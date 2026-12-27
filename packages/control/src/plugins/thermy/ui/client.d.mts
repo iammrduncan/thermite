@@ -114,6 +114,7 @@ export interface ThermyStore {
   setGuidedDraftHandler(handler: ((patch: Record<string, unknown>) => void) | null): void;
   setCornerCloser(closer: (() => void) | null): void;
   resetGuidedSession(): void;
+  hydrateGuidedSession(sessionId?: string, scopeId?: string): Promise<string>;
   startFreshThread(opts?: Record<string, unknown>): Promise<string | null>;
   sendMessage(rawText: string, opts?: Record<string, unknown>): Promise<unknown>;
   stopTurn(sessionId?: string): Promise<void>;
@@ -201,6 +202,17 @@ export declare function shouldResetGuidedSessionOnContextChange(
   prevKey: string,
   nextKey: string,
 ): boolean;
+export declare function findMatchingCampaignDraftForSession<
+  T extends {
+    readonly draftId: string;
+    readonly status?: string;
+    readonly guidedSessionId?: string | null;
+    readonly guidedScopeId?: string | null;
+  },
+>(
+  drafts: readonly T[] | null | undefined,
+  session: { readonly id?: string; readonly scopeId?: string } | null | undefined,
+): T | null;
 export declare function buildPredefinedTemplateBriefing(tpl: {
   id?: string;
   name?: string;

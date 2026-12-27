@@ -36,6 +36,7 @@ export function Act({
   onClick?: (event: MouseEvent<HTMLElement>) => void;
   className?: string;
   children: ReactNode;
+  "data-testid"?: string;
 } & Pick<ComponentProps<"button">, "type" | "disabled" | "title" | "aria-label">) {
   const looks = cn("h-(--control-h) gap-2 font-semibold", LOOK[look], className);
   const inside = (
@@ -47,7 +48,13 @@ export function Act({
   if (href !== undefined)
     return (
       <Button variant="ghost" className={looks} asChild>
-        <a href={href} onClick={onClick} title={rest.title} aria-label={rest["aria-label"]}>
+        <a
+          href={href}
+          onClick={onClick}
+          title={rest.title}
+          aria-label={rest["aria-label"]}
+          data-testid={rest["data-testid"]}
+        >
           {inside}
         </a>
       </Button>

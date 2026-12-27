@@ -86,13 +86,24 @@ function extractHillClimbJudgeTimingContract(manifest: CampaignManifest): unknow
             : null;
         })
         .filter((x) => x !== null);
-      if (!fractionalPool && isoPref === "auto" && deviceTiming.length === 0) return null;
+      const cpuPinning =
+        p.cpuSet !== undefined ||
+        (p.cpuCoreClass !== undefined && p.cpuCoreClass !== "any") ||
+        p.cpuSmtPolicy !== undefined;
+      if (!fractionalPool && isoPref === "auto" && deviceTiming.length === 0 && !cpuPinning) {
+        return null;
+      }
       return {
         poolId: p.poolId,
         role: p.role,
         isolationPreference: isoPref,
         ...(fractionalPool ? { gpuMilliShare: shareMilli } : {}),
         ...(deviceTiming.length ? { devices: deviceTiming } : {}),
+        ...(p.cpuSet !== undefined ? { cpuSet: p.cpuSet } : {}),
+        ...(p.cpuCoreClass !== undefined && p.cpuCoreClass !== "any"
+          ? { cpuCoreClass: p.cpuCoreClass }
+          : {}),
+        ...(p.cpuSmtPolicy !== undefined ? { cpuSmtPolicy: p.cpuSmtPolicy } : {}),
       };
     })
     .filter((x) => x !== null);
@@ -298,7 +309,7 @@ const RULES: readonly FieldRule[] = [
     "hillClimbJudgeTiming",
     "judge",
     (m) => extractHillClimbJudgeTimingContract(m),
-    "Changes Hill-Climb Judge GPU timing isolation policy.",
+    "Changes Hill-Climb Judge hardware timing isolation policy.",
   ],
   ["judge_files", "judge", (m, r) => rawField(m, r, "judge_files"), "Changes judge harness files."],
   ["env", "judge", (m, r) => rawField(m, r, "env"), "Changes evaluation environment variables."],

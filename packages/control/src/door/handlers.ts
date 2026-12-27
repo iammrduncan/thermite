@@ -154,7 +154,16 @@ import type {
   ProviderStore,
   UpdateProviderConfigInput,
 } from "../providers/store.ts";
-import type { AttemptArtifactStore, ControlRecord } from "../record/index.ts";
+import {
+  type AttemptArtifactStore,
+  type ControlRecord,
+  deleteCampaignDraft,
+  getCampaignDraft,
+  listCampaignDrafts,
+  markCampaignDraftLaunched,
+  resolveDraftOwnerPrincipalId,
+  saveCampaignDraft,
+} from "../record/index.ts";
 import {
   createSystemRegistryClient,
   extractTemplateDeviceFromYaml,
@@ -1298,6 +1307,19 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             fractionalCapabilities: {
               ...d.fractionalCapabilities,
               modes: [...d.fractionalCapabilities.modes],
+            },
+          }
+        : {}),
+      ...(d.cpuTopology
+        ? {
+            cpuTopology: {
+              ...d.cpuTopology,
+              groups: d.cpuTopology.groups.map((g) => ({
+                ...g,
+                logicalCpus: [...g.logicalCpus],
+                primaryLogicalCpus: [...g.primaryLogicalCpus],
+                ...(g.smtSiblings ? { smtSiblings: g.smtSiblings.map((pair) => [...pair]) } : {}),
+              })),
             },
           }
         : {}),
@@ -2739,6 +2761,80 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   };
   const poolRoleLabel = (role: M.ResourcePoolRole): S =>
     M.isLanePoolRole(role) ? `lane:${role.laneId}` : role;
+  const validateCpuPoolsAcrossTargets = (opts: {
+    curState: M.ControlState;
+    mode: M.RunMode;
+    device: S;
+    resources?: M.ResourceAllocation;
+    matched?: readonly M.MachineState[];
+    machineIds?: readonly S[];
+    machineNames?: ReadonlyMap<S, S>;
+  }): { errors: S[]; warnings: S[] } => {
+    const modeReqs = modeReqsFor(opts.mode);
+    if (modeReqs.devicePolicy === "none") return { errors: [], warnings: [] };
+    const pools = opts.resources?.pools ?? [];
+    const allocs = M.getMachineAllocations(opts.resources);
+    const targetMap = new Map<S, M.MachineState>();
+    const addTarget = (m: M.MachineState | undefined) => {
+      if (m && !targetMap.has(m.machineId)) targetMap.set(m.machineId, m);
+    };
+    for (const pool of pools) {
+      if (pool.machineId) addTarget(opts.curState.machines[pool.machineId]);
+    }
+    for (const alloc of allocs) {
+      addTarget(opts.curState.machines[alloc.machineId]);
+    }
+    const hasUnscopedPools =
+      pools.length === 0 ? allocs.length === 0 : pools.some((p) => !p.machineId);
+    if (hasUnscopedPools) {
+      if (opts.matched) {
+        for (const m of opts.matched) addTarget(m);
+      } else {
+        const online = filt(opts.curState.machines, (m) => m.status === "online");
+        const scoped = opts.machineIds
+          ? online.filter((m) => opts.machineIds?.includes(m.machineId))
+          : online;
+        for (const m of scoped) {
+          if (devMatches(m, opts.device)) addTarget(m);
+        }
+      }
+      if (targetMap.size === 0 && opts.machineIds?.length) {
+        for (const mid of opts.machineIds) {
+          const m = opts.curState.machines[mid];
+          if (m && devMatches(m, opts.device)) addTarget(m);
+        }
+      }
+    }
+    const hasCpuJudgePool =
+      !M.isGpuDevicePool(opts.device) ||
+      pools.some(
+        (p) =>
+          (p.role === "judge" || p.role === "shared") &&
+          p.gpuShare === 0 &&
+          !(p.devices?.length || p.deviceIds?.length),
+      );
+    const outErrors: S[] = [];
+    const outWarnings: S[] = [];
+    for (const m of targetMap.values()) {
+      const mName = opts.machineNames?.get(m.machineId);
+      const machineArg = mName ? { ...m, name: mName } : m;
+      const poolsForMachine = hasCpuJudgePool
+        ? pools
+        : pools.filter(
+            (p) =>
+              (!p.machineId || p.machineId === m.machineId) &&
+              (p.cpuSet !== undefined ||
+                p.cpuCoreClass === "p_core" ||
+                p.cpuCoreClass === "e_core" ||
+                p.cpuSmtPolicy === "one_thread_per_core"),
+          );
+      if (!hasCpuJudgePool && poolsForMachine.length === 0) continue;
+      const cpuRes = M.validateMachineCpuPools(poolsForMachine, machineArg, { mode: opts.mode });
+      for (const e of cpuRes.errors) if (!outErrors.includes(e)) outErrors.push(e);
+      for (const w of cpuRes.warnings) if (!outWarnings.includes(w)) outWarnings.push(w);
+    }
+    return { errors: outErrors, warnings: outWarnings };
+  };
   const buildDryRunPoolCheck = (
     manifest: CampaignManifest | undefined,
     curState: M.ControlState,
@@ -2746,6 +2842,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     modeRequirements: M.ModeRuntimeRequirements,
     warnings: S[],
     errors: S[],
+    machineIds?: readonly S[],
+    machineNames?: ReadonlyMap<S, S>,
   ) => {
     if (!manifest) return undefined;
     const pools = manifest.resources?.pools ?? [];
@@ -2760,10 +2858,27 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       parallelism,
       machines: allMachines,
     });
+    const cpuValidation = validateCpuPoolsAcrossTargets({
+      curState,
+      mode: manifest.mode,
+      device: manifest.device,
+      resources: manifest.resources,
+      matched,
+      machineIds,
+      machineNames,
+    });
     const poolErrors: S[] = [...timingGuard.errors];
     const poolWarnings: S[] = [...timingGuard.warnings];
     for (const w of timingGuard.warnings) if (!warnings.includes(w)) warnings.push(w);
     for (const e of timingGuard.errors) if (!errors.includes(e)) errors.push(e);
+    for (const w of cpuValidation.warnings) {
+      if (!poolWarnings.includes(w)) poolWarnings.push(w);
+      if (!warnings.includes(w)) warnings.push(w);
+    }
+    for (const e of cpuValidation.errors) {
+      if (!poolErrors.includes(e)) poolErrors.push(e);
+      if (!errors.includes(e)) errors.push(e);
+    }
 
     const poolEntries: Array<{
       poolId: S;
@@ -3452,10 +3567,15 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           }
         }
       }
-      const machineNames =
-        p.valid && p.manifest && modeRequirements.devicePolicy !== "none" && matched.length > 0
-          ? await loadMachineNames()
-          : new Map<S, S>();
+      const needsMachineNames =
+        p.valid &&
+        p.manifest &&
+        modeRequirements.devicePolicy !== "none" &&
+        (matched.length > 0 ||
+          allocs.length > 0 ||
+          (p.manifest.resources?.pools?.some((pool) => Boolean(pool.machineId)) ?? false) ||
+          Boolean(ids?.length));
+      const machineNames = needsMachineNames ? await loadMachineNames() : new Map<S, S>();
       const readiness =
         p.valid && p.manifest
           ? evaluateRuntimeReadiness(p.manifest, matched, machineNames, modeRequirements)
@@ -3465,7 +3585,16 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       }
       const modelCheck = p.valid ? await buildDryRunModelCheck(p.manifest, warnings) : undefined;
       const poolCheck = p.valid
-        ? buildDryRunPoolCheck(p.manifest, curState, matched, modeRequirements, warnings, errors)
+        ? buildDryRunPoolCheck(
+            p.manifest,
+            curState,
+            matched,
+            modeRequirements,
+            warnings,
+            errors,
+            ids,
+            machineNames,
+          )
         : undefined;
       const effectiveRepoUrl = trimOpt(repoUrl) ?? trimOpt(p.manifest?.repo);
       const gitCheck = await buildDryRunGitCheck(
@@ -3555,7 +3684,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       });
     },
     "campaigns.create": async (
-      { name, yaml, repoUrl, gitCredentialId, readableCollectionIds },
+      { name, yaml, repoUrl, gitCredentialId, readableCollectionIds, draftId },
       { nowMs, actor, grant, auth },
     ) => {
       const p = parseCampaignYaml(yaml);
@@ -3593,13 +3722,49 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         auth,
       );
       const [campaignId, createdAt] = [rnd("cmp"), iso(nowMs)];
-      await q`INSERT INTO thermite_campaigns (campaign_id,name,mode,yaml,repo_url,git_credential_id,created_at) VALUES (${campaignId},${name},${p.mode},${yaml},${cleanRepoUrl ?? null},${cleanGitCredId ?? null},${createdAt})`;
+      const cleanDraftId = trimOpt(draftId);
+      const ownerPrincipalId = resolveDraftOwnerPrincipalId(auth, actor.principalId);
+      const insertAndMark = async (tx: PluginSql) => {
+        await tx`INSERT INTO thermite_campaigns (campaign_id,name,mode,yaml,repo_url,git_credential_id,created_at) VALUES (${campaignId},${name},${p.mode},${yaml},${cleanRepoUrl ?? null},${cleanGitCredId ?? null},${createdAt})`;
+        if (cleanDraftId) {
+          await markCampaignDraftLaunched(tx, {
+            ownerPrincipalId,
+            draftId: cleanDraftId,
+            launchedCampaignId: campaignId,
+            nowMs,
+          });
+        }
+      };
+      await (q.begin ? q.begin(insertAndMark) : insertAndMark(q));
       const col = await ensureCampaignCollection(campaignId, name);
       for (const targetId of verifiedReadable) {
         if (targetId === col.collectionId) continue;
         await kb.grantCollection(col.collectionId, targetId, actor.principalId);
       }
       return { campaignId, name, mode: p.mode, createdAt, collectionId: col.collectionId };
+    },
+    "campaigns.drafts_list": async ({ limit, includeLaunched }, { actor, auth }) => {
+      const ownerPrincipalId = resolveDraftOwnerPrincipalId(auth, actor.principalId);
+      const drafts = await listCampaignDrafts(q, {
+        ownerPrincipalId,
+        ...(limit !== undefined ? { limit } : {}),
+        ...(includeLaunched !== undefined ? { includeLaunched } : {}),
+      });
+      return { drafts };
+    },
+    "campaigns.drafts_get": async ({ draftId }, { actor, auth }) => {
+      const ownerPrincipalId = resolveDraftOwnerPrincipalId(auth, actor.principalId);
+      const draft = await getCampaignDraft(q, { ownerPrincipalId, draftId });
+      return { draft };
+    },
+    "campaigns.drafts_save": async (input, { actor, auth, nowMs }) => {
+      const ownerPrincipalId = resolveDraftOwnerPrincipalId(auth, actor.principalId);
+      const draft = await saveCampaignDraft(q, { ownerPrincipalId, input, nowMs });
+      return { draft };
+    },
+    "campaigns.drafts_delete": async ({ draftId }, { actor, auth }) => {
+      const ownerPrincipalId = resolveDraftOwnerPrincipalId(auth, actor.principalId);
+      return deleteCampaignDraft(q, { ownerPrincipalId, draftId });
     },
     "events.list": ({ runId, type, sinceSeq, limit }, { grant, actor, nowMs, auth }) => {
       const hasScope = Boolean(grant.scope?.runIds || grant.scope?.campaignIds);
@@ -4073,6 +4238,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         parentHandoffRef,
         workflowGroupId,
         requireRemotePush,
+        draftId,
       },
       { nowMs, grant, actor, auth },
     ) => {
@@ -4196,6 +4362,13 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         machines: Object.values(curState.machines),
       });
       check(timingGuard.ok, "VALIDATION_ERROR", timingGuard.errors.join(" "));
+      const cpuPoolCheck = validateCpuPoolsAcrossTargets({
+        curState,
+        mode: baseCfg.mode,
+        device: dev,
+        resources: baseCfg.resources,
+      });
+      check(cpuPoolCheck.errors.length === 0, "VALIDATION_ERROR", cpuPoolCheck.errors.join(" "));
 
       const repoUrl =
         (row.repo_url == null ? "" : str(row.repo_url)).trim() || mf?.repo?.trim() || undefined;
@@ -4404,6 +4577,14 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         actor,
         ...(needsBootstrap ? { initialStatus, bootstrap } : {}),
       });
+      const cleanStartDraftId = trimOpt(draftId);
+      await markCampaignDraftLaunched(q, {
+        ownerPrincipalId: resolveDraftOwnerPrincipalId(auth, actor.principalId),
+        ...(cleanStartDraftId ? { draftId: cleanStartDraftId } : {}),
+        launchedCampaignId: campaignId,
+        launchedRunId: runId,
+        nowMs,
+      });
       return { runId, campaignId, status: initialStatus };
     },
     "runs.pause": (i, c) => setRun(i.runId, "paused", c.actor, i.reason),
@@ -4423,6 +4604,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const rawPools = Object.hasOwn(patch, "pools") ? patch.pools : undefined;
       if (Object.hasOwn(nextPatch, "pools")) delete nextPatch.pools;
       let effectiveNextResources: M.ResourceAllocation | undefined = run.config.resources;
+      let resolvedDeviceForPatch: S | undefined;
       if (
         (Object.hasOwn(patch, "resources") && patch.resources !== undefined) ||
         rawPools !== undefined
@@ -4447,6 +4629,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         const sanitizedRes = sanitizeResources(mergedResInput);
         const curCamp = await resolveRunCampaign(run).catch(() => null);
         const dev = curCamp?.parsed.manifest?.device ?? "cpu";
+        resolvedDeviceForPatch = dev;
         assertComputePool(st(), run.mode, dev, sanitizedRes, {
           excludeRunId: runId,
           checkHeadroomOnAttached: true,
@@ -4461,13 +4644,25 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         effectiveNextParallelism = sanitizedPar;
       }
       if (Object.hasOwn(nextPatch, "resources") || Object.hasOwn(nextPatch, "parallelism")) {
+        const curStateForPatch = st();
         const timingGuard = M.checkHillClimbJudgeTimingGuard({
           mode: run.mode,
           pools: effectiveNextResources?.pools,
           parallelism: effectiveNextParallelism,
-          machines: Object.values(st().machines),
+          machines: Object.values(curStateForPatch.machines),
         });
         check(timingGuard.ok, "VALIDATION_ERROR", timingGuard.errors.join(" "));
+        const patchDev =
+          resolvedDeviceForPatch ??
+          (await resolveRunCampaign(run).catch(() => null))?.parsed.manifest?.device ??
+          "cpu";
+        const cpuPoolCheck = validateCpuPoolsAcrossTargets({
+          curState: curStateForPatch,
+          mode: run.mode,
+          device: patchDev,
+          resources: effectiveNextResources,
+        });
+        check(cpuPoolCheck.errors.length === 0, "VALIDATION_ERROR", cpuPoolCheck.errors.join(" "));
       }
       let typedPatch = nextPatch as M.RunConfigPatch;
       if (patch.models && deps.providerStore) {
@@ -4852,7 +5047,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             checkHeadroomOnAttached: true,
           });
         }
-        if (resourcesChanged || parallelismChanged) {
+        if (resourcesChanged || parallelismChanged || deviceChanged) {
           const effRes = resourcesChanged ? sanitizedResources : run.config.resources;
           const effPar = parallelismChanged ? nextManifest.parallelism : run.config.parallelism;
           const timingGuard = M.checkHillClimbJudgeTimingGuard({
@@ -4867,6 +5062,16 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             } else {
               fail("VALIDATION_ERROR", timingGuard.errors.join(" "));
             }
+          }
+          const cpuPoolCheck = validateCpuPoolsAcrossTargets({
+            curState,
+            mode: run.mode,
+            device: nextManifest.device,
+            resources: effRes,
+          });
+          for (const w of cpuPoolCheck.warnings) if (!warnings.includes(w)) warnings.push(w);
+          if (cpuPoolCheck.errors.length > 0) {
+            fail("VALIDATION_ERROR", cpuPoolCheck.errors.join(" "));
           }
         }
 

@@ -3,7 +3,7 @@ export type WallBoundary = "app" | "wasm" | "os" | "container" | "microvm";
 type Cap1 = { boundary: WallBoundary; localShell: boolean };
 export type WallCapabilities = Cap1 & { externalCli: boolean; networkProxy: boolean };
 type Lim1 = { memoryMb: number; diskMb: number; cpuCores?: number };
-export type ZoneLimits = Lim1 & { maxProcs?: number; timeoutMs?: number };
+export type ZoneLimits = Lim1 & { maxProcs?: number; timeoutMs?: number; cpusetCpus?: string };
 export type ReadOnlyMountKind = "bind" | "volume";
 export type ReadOnlyMount =
   string | Readonly<{ kind?: ReadOnlyMountKind; source: string; target: string }>;

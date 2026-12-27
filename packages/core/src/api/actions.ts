@@ -1,5 +1,8 @@
 import { z } from "zod";
 import {
+  isValidCpuSetSpec,
+  MAX_CPU_ID,
+  MAX_CPUSET_SPEC_LENGTH,
   toGpuMilliShare,
   validateGpuMilliShare,
   WHOLE_GPU_MILLI_SHARE,
@@ -348,6 +351,69 @@ export const GitCheckSchema = o({
   warnings: oss,
 });
 export const GpuIsolationModeSchema = e(["exclusive", "mig", "mps_soft", "unisolated_time_slice"]);
+export const CpuCoreGroupKindSchema = e(["p_core", "e_core", "standard"]);
+export const CpuCpusetMethodSchema = e(["cgroup_cpuset", "taskset", "none"]);
+export const CpuCoreClassSchema = e(["any", "p_core", "e_core"]);
+export const CpuSmtPolicySchema = e(["allow_smt", "one_thread_per_core"]);
+export const CpuCoreGroupSchema = o({
+  kind: CpuCoreGroupKindSchema.describe("Core group classification (p_core, e_core, or standard)."),
+  label: id.describe("Human-readable group label (for example P-cores or E-cores)."),
+  physicalCores: z
+    .number()
+    .int()
+    .positive()
+    .max(MAX_CPU_ID + 1)
+    .describe("Count of physical CPU cores in this group."),
+  logicalCpus: arr(z.number().int().min(0).max(MAX_CPU_ID))
+    .min(1)
+    .max(MAX_CPU_ID + 1)
+    .readonly()
+    .describe("Sorted logical CPU IDs belonging to this core group."),
+  primaryLogicalCpus: arr(z.number().int().min(0).max(MAX_CPU_ID))
+    .min(1)
+    .max(MAX_CPU_ID + 1)
+    .readonly()
+    .describe("Sorted primary (one thread per physical core) logical CPU IDs in this group."),
+  smtSiblings: arr(arr(z.number().int().min(0).max(MAX_CPU_ID)).min(1).max(16).readonly())
+    .max(MAX_CPU_ID + 1)
+    .readonly()
+    .optional()
+    .describe("Physical-core SMT sibling logical CPU groups when SMT is active."),
+}).describe("Physical and logical core group within a host CPU topology.");
+export const CpuTopologySchema = o({
+  physicalCores: z
+    .number()
+    .int()
+    .positive()
+    .max(MAX_CPU_ID + 1)
+    .describe("Total physical CPU cores detected on this host."),
+  logicalCpus: z
+    .number()
+    .int()
+    .positive()
+    .max(MAX_CPU_ID + 1)
+    .describe("Total logical CPU threads detected on this host."),
+  smtEnabled: b.describe(
+    "True when simultaneous multithreading (SMT/Hyper-Threading) is active on this CPU.",
+  ),
+  hybrid: b.describe("True when distinct performance and efficiency core groups were detected."),
+  numaNodes: z.number().int().positive().max(256).describe("Number of detected NUMA memory nodes."),
+  groups: arr(CpuCoreGroupSchema)
+    .min(1)
+    .max(16)
+    .readonly()
+    .describe("Detected CPU core groups (standard, or hybrid p_core and e_core)."),
+  cpusetEnforceable: b.describe(
+    "True when the active execution wall can enforce hard CPU core pinning.",
+  ),
+  cpusetMethod: CpuCpusetMethodSchema.describe(
+    "Enforcement mechanism used for CPU pinning (cgroup_cpuset, taskset, or none).",
+  ),
+  cpusetDetail: s
+    .max(512)
+    .optional()
+    .describe("Diagnostic detail explaining cpuset enforcement or remediation when unavailable."),
+}).describe("Probed physical/logical CPU layout, hybrid core groups, and cpuset support.");
 export const FractionalCapabilitiesSchema = o({
   supported: b.describe("Whether the device supports fractional GPU sharing."),
   modes: arr(GpuIsolationModeSchema)
@@ -429,6 +495,20 @@ export const ResourcePoolEntrySchema = o({
   ),
   machineId: opt.describe("Pin this pool to a specific enrolled machine ID."),
   cpuCores: z.number().positive().max(1024).optional().describe("CPU core budget for this pool."),
+  cpuSet: s
+    .max(MAX_CPUSET_SPEC_LENGTH)
+    .refine(
+      isValidCpuSetSpec,
+      'Invalid CPU set specification (expected comma-separated CPU IDs or ascending ranges 0–4095, e.g. "0,2,4-7").',
+    )
+    .optional()
+    .describe('Explicit Linux cpuset CPU list/range pinned to this pool (for example "0,2,4,6").'),
+  cpuCoreClass: CpuCoreClassSchema.optional().describe(
+    "Declarative CPU core class filter on hybrid hosts (any, p_core, or e_core).",
+  ),
+  cpuSmtPolicy: CpuSmtPolicySchema.optional().describe(
+    "SMT thread allocation policy (allow_smt or one_thread_per_core).",
+  ),
   memoryMb: pInt.describe("Host RAM budget in MiB for this pool."),
   diskMb: pInt.describe("Scratch disk budget in MiB for this pool."),
   gpuShare: z
@@ -551,6 +631,11 @@ export const RunParallelismConfigSchema = o({
 export const ResourceLeaseSchema = o({
   gpuMilliShare: nnInt,
   cpuCores: z.number().positive().max(1024).optional(),
+  cpusetCpus: s
+    .max(MAX_CPUSET_SPEC_LENGTH)
+    .refine(isValidCpuSetSpec, "Invalid cpusetCpus specification.")
+    .optional(),
+  cpuSmtExclusive: ob,
   memoryMb: pInt,
   diskMb: pInt,
   poolId: opt,
@@ -1978,6 +2063,9 @@ const Dev = o({
   parentDeviceId: opt.describe(
     "Parent physical GPU ID for partitioned devices such as MIG slices.",
   ),
+  cpuTopology: CpuTopologySchema.optional().describe(
+    "Probed physical core layout, hybrid P/E core groups, and cpuset enforcement capability.",
+  ),
 }).describe("Compute device reported by a hardware runner.");
 export const DeviceInfoSchema = Dev;
 const DevTelemetry = o({
@@ -2278,6 +2366,189 @@ export const CampaignInspectRepoOutputSchema = o({
   snippets: arr(RepoInspectSnippetSchema).describe("Requested file content snippets."),
   warnings: ss.describe("Non-fatal inspection warnings."),
 });
+export const MAX_CAMPAIGN_DRAFTS_PER_PRINCIPAL = 50 as const;
+export const MAX_CAMPAIGN_DRAFT_YAML_BYTES = 256 * 1024;
+export const CAMPAIGN_DRAFT_ID_RE = /^[a-zA-Z0-9_-]{1,96}$/;
+export const CampaignDraftEntrySchema = e(["guided", "template_guided", "manual"]);
+export const CampaignDraftStatusSchema = e(["draft", "launched"]);
+export const CampaignDraftSummarySchema = o({
+  draftId: s.describe("Unique campaign draft identifier."),
+  name: s.describe("Draft campaign display name (may be empty before naming)."),
+  mode: Mode.describe("Campaign execution mode (hill_climb, goal, or research)."),
+  entry: CampaignDraftEntrySchema.describe(
+    "Campaign Studio creation path (guided, template_guided, or manual).",
+  ),
+  templateId: s.nullable().optional().describe("Starter template slug if seeded from a template."),
+  blankMode: Mode.nullable()
+    .optional()
+    .describe("Selected blank-canvas campaign mode when not starting from a template."),
+  repoUrl: s.nullable().optional().describe("Attached Git repository URL, if any."),
+  device: s
+    .nullable()
+    .optional()
+    .describe("Target compute device kind (for example cpu, cuda, metal)."),
+  guidedSessionId: s
+    .nullable()
+    .optional()
+    .describe("Opaque linked guided assistant session identifier, if any."),
+  guidedScopeId: s
+    .nullable()
+    .optional()
+    .describe("Opaque linked guided assistant scope identifier, if any."),
+  dryRunValid: b
+    .nullable()
+    .optional()
+    .describe("Validity status from the most recent preflight dry-run, if recorded."),
+  summaryNote: s
+    .nullable()
+    .optional()
+    .describe("Short human-readable summary of the latest draft update."),
+  status: CampaignDraftStatusSchema.describe("Draft lifecycle status (draft or launched)."),
+  launchedRunId: s
+    .nullable()
+    .optional()
+    .describe("Launched run ID once this draft has been launched."),
+  createdAt: s.describe("ISO-8601 draft creation timestamp."),
+  updatedAt: s.describe("ISO-8601 draft last-modified timestamp."),
+}).describe("Summary metadata for a persisted Campaign Studio draft.");
+export const CampaignDraftDetailSchema = CampaignDraftSummarySchema.extend({
+  yaml: s.describe("Persisted draft campaign YAML text (up to 256 KiB UTF-8)."),
+  gitCredentialId: s
+    .nullable()
+    .optional()
+    .describe("Referenced saved Git credential ID (never raw credentials)."),
+  structuredState: rec
+    .nullable()
+    .optional()
+    .describe(
+      "Non-secret Campaign Studio UI state (pools, parallelism, models, step, editor mode).",
+    ),
+  lastDryRun: rec
+    .nullable()
+    .optional()
+    .describe("Most recent preflight dry-run snapshot JSON, if recorded."),
+}).describe("Full persisted Campaign Studio draft record.");
+export type CampaignDraftEntry = z.output<typeof CampaignDraftEntrySchema>;
+export type CampaignDraftStatus = z.output<typeof CampaignDraftStatusSchema>;
+export type CampaignDraftSummary = z.output<typeof CampaignDraftSummarySchema>;
+export type CampaignDraftDetail = z.output<typeof CampaignDraftDetailSchema>;
+const campDraftListI = o({
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_CAMPAIGN_DRAFTS_PER_PRINCIPAL)
+    .optional()
+    .describe("Maximum number of drafts to return (1–50, newest first)."),
+  includeLaunched: ob.describe(
+    "Include previously launched drafts in the response when true (hidden by default).",
+  ),
+});
+const campDraftListO = o({
+  drafts: arr(CampaignDraftSummarySchema).describe(
+    "Caller-owned Campaign Studio drafts ordered newest-first.",
+  ),
+});
+const campDraftGetI = o({
+  draftId: s
+    .regex(CAMPAIGN_DRAFT_ID_RE, "Invalid campaign draft ID.")
+    .describe("Unique campaign draft identifier to load."),
+});
+const campDraftGetO = o({
+  draft: CampaignDraftDetailSchema.describe(
+    "Full persisted Campaign Studio draft including YAML, structured UI state, and dry-run snapshot.",
+  ),
+});
+export const CampaignDraftSaveInputSchema = o({
+  draftId: s
+    .regex(CAMPAIGN_DRAFT_ID_RE, "Invalid campaign draft ID.")
+    .optional()
+    .describe("Existing campaign draft ID to update, or omit to create a new draft."),
+  name: s.max(200).optional().describe("Human-readable draft name (up to 200 characters)."),
+  mode: Mode.default("hill_climb").describe(
+    "Campaign execution mode (hill_climb, goal, or research).",
+  ),
+  entry: CampaignDraftEntrySchema.default("manual").describe(
+    "Campaign Studio entry path (guided, template_guided, or manual).",
+  ),
+  templateId: s
+    .max(128)
+    .nullable()
+    .optional()
+    .describe("Starter template slug if seeded from a template, or null."),
+  blankMode: Mode.nullable().optional().describe("Selected blank-canvas campaign mode, or null."),
+  repoUrl: s
+    .max(2048)
+    .nullable()
+    .optional()
+    .describe("Attached Git repository URL without embedded credentials, or null."),
+  device: s
+    .max(64)
+    .nullable()
+    .optional()
+    .describe("Target compute device kind (for example cpu, cuda, metal), or null."),
+  gitCredentialId: s
+    .max(128)
+    .nullable()
+    .optional()
+    .describe("Referenced saved Git credential ID (never raw secrets), or null."),
+  yaml: s
+    .max(MAX_CAMPAIGN_DRAFT_YAML_BYTES)
+    .refine(
+      (v) => utf8.encode(v).length <= MAX_CAMPAIGN_DRAFT_YAML_BYTES,
+      `Draft YAML exceeds maximum size of ${MAX_CAMPAIGN_DRAFT_YAML_BYTES} UTF-8 bytes (256 KiB).`,
+    )
+    .default("")
+    .describe("Campaign YAML draft content (up to 256 KiB UTF-8)."),
+  structuredState: rec
+    .nullable()
+    .optional()
+    .describe(
+      "Non-secret Campaign Studio UI state (pools, parallelism, models, step, editor mode), or null.",
+    ),
+  guidedSessionId: s
+    .max(128)
+    .nullable()
+    .optional()
+    .describe("Opaque linked guided assistant session identifier, or null."),
+  guidedScopeId: s
+    .max(256)
+    .nullable()
+    .optional()
+    .describe("Opaque linked guided assistant scope identifier, or null."),
+  lastDryRun: rec
+    .nullable()
+    .optional()
+    .describe("Most recent preflight dry-run snapshot JSON, or null."),
+  dryRunValid: b
+    .nullable()
+    .optional()
+    .describe("Validity status from the most recent preflight dry-run, or null."),
+  summaryNote: s
+    .max(500)
+    .nullable()
+    .optional()
+    .describe("Short human-readable summary of the latest draft update, or null."),
+  expectedUpdatedAt: s
+    .max(64)
+    .optional()
+    .describe(
+      "Optional optimistic concurrency timestamp matching the draft's current updatedAt ISO-8601 value.",
+    ),
+});
+export type CampaignDraftSaveInput = z.input<typeof CampaignDraftSaveInputSchema>;
+const campDraftSaveO = o({
+  draft: CampaignDraftDetailSchema.describe("Persisted Campaign Studio draft record."),
+});
+const campDraftDelI = o({
+  draftId: s
+    .regex(CAMPAIGN_DRAFT_ID_RE, "Invalid campaign draft ID.")
+    .describe("Unique campaign draft identifier to delete."),
+});
+const campDraftDelO = o({
+  deleted: lit(true).describe("Confirmation flag (always true)."),
+  draftId: s.describe("Deleted campaign draft identifier."),
+});
 const cI = o({
   name: id.describe("Human-readable campaign name."),
   yaml: id.describe(
@@ -2291,6 +2562,12 @@ const cI = o({
     .optional()
     .describe(
       "Existing Knowledge Base collection IDs granted read access to runs of this campaign.",
+    ),
+  draftId: s
+    .regex(CAMPAIGN_DRAFT_ID_RE, "Invalid campaign draft ID.")
+    .optional()
+    .describe(
+      "Optional Campaign Studio draft ID to mark as launched once the campaign is created.",
     ),
 });
 const cO = o({
@@ -2439,6 +2716,12 @@ const stI = o({
   requireRemotePush: ob.describe(
     "Fail preflight if the remote Git repository cannot be pushed to when champion delivery is configured.",
   ),
+  draftId: s
+    .regex(CAMPAIGN_DRAFT_ID_RE, "Invalid campaign draft ID.")
+    .optional()
+    .describe(
+      "Optional Campaign Studio draft ID to link with the launched runId and mark as launched.",
+    ),
 });
 const stO = o({
   runId: s.describe("Unique ID of the newly started run."),
@@ -4591,6 +4874,38 @@ export const CORE_ACTIONS = [
     cI,
     cO,
     "Saves a named campaign YAML definition with optional repository and Knowledge Base bindings. Does not start execution; call runs.start with the returned campaignId to launch a run.",
+  ),
+  roNoStore(
+    "campaigns.drafts_list",
+    "GET /campaigns/drafts|runs:read|List saved Campaign Studio drafts.",
+    campDraftListI,
+    campDraftListO,
+    "Lists persisted Campaign Studio drafts owned by the caller principal, ordered newest-first. Previously launched drafts are omitted unless includeLaunched is true.",
+  ),
+  roNoStore(
+    "campaigns.drafts_get",
+    "GET /campaigns/drafts/:draftId|runs:read|Get a saved Campaign Studio draft.",
+    campDraftGetI,
+    campDraftGetO,
+    "Loads a single caller-owned Campaign Studio draft by draftId, including full YAML, non-secret structured UI state, linked guided session IDs, and launchedRunId if already launched.",
+  ),
+  idemNoStore(
+    "campaigns.drafts_save",
+    "POST /campaigns/drafts|runs:write|Create or update a Campaign Studio draft.",
+    CampaignDraftSaveInputSchema,
+    campDraftSaveO,
+    "Creates or updates a caller-owned Campaign Studio draft (up to 50 active drafts per principal and 256 KiB YAML), supporting optimistic concurrency via expectedUpdatedAt without storing raw secrets.",
+  ),
+  mk({
+    idempotent: true,
+    mcp: { destructive: true },
+    http: { cacheControl: "no-store" },
+  })(
+    "campaigns.drafts_delete",
+    "DELETE /campaigns/drafts/:draftId|runs:write|Delete a saved Campaign Studio draft.",
+    campDraftDelI,
+    campDraftDelO,
+    "Deletes a caller-owned Campaign Studio draft without deleting any linked assistant chat history.",
   ),
   mk({ idempotent: true, mcp: { readOnly: true }, deferScopeToHandler: true })(
     "events.list",

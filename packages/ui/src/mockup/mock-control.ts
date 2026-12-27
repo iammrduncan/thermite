@@ -1,6 +1,9 @@
 import {
+  CAMPAIGN_DRAFT_ID_RE,
   CORE_ACTIONS,
   type CoreActionName,
+  MAX_CAMPAIGN_DRAFT_YAML_BYTES,
+  MAX_CAMPAIGN_DRAFTS_PER_PRINCIPAL,
   type OutputOf,
   type RegistrySource,
   type SystemPluginUpdateEntry,
@@ -14,7 +17,7 @@ import {
   validateSafeRepoUrl,
 } from "@thermite/core/git";
 import { normalizeKbPath, validateKbPath } from "@thermite/core/kb";
-import type { IdeaState } from "@thermite/core/machine";
+import { type IdeaState, validateMachineCpuPools } from "@thermite/core/machine";
 import { PLUGIN_NAME_RE, SEMVER_RE } from "@thermite/core/plugin";
 import { resolvePricingSettings } from "@thermite/core/providers";
 import {
@@ -1051,7 +1054,16 @@ function handleCoreAction(
           : "goal";
       const errors = [...res.errors];
       const warnings = [...res.warnings];
-      const online = state.machines.filter((m) => m.status === "online").map((m) => m.machineId);
+      const onlineMachines = state.machines.filter((m) => m.status === "online");
+      const online = onlineMachines.map((m) => m.machineId);
+      const parsedPools = res.manifest?.resources?.pools ?? [];
+      if (parsedPools.length > 0) {
+        for (const m of onlineMachines) {
+          const cpuCheck = validateMachineCpuPools(parsedPools, m, { mode });
+          errors.push(...cpuCheck.errors);
+          warnings.push(...cpuCheck.warnings);
+        }
+      }
       const gitValid = !repoUrl || validateSafeRepoUrl(repoUrl).ok;
       const parsedRepo = repoUrl ? parseGitRemoteUrl(repoUrl) : null;
       const gitCheck = repoUrl
@@ -1091,6 +1103,190 @@ function handleCoreAction(
       };
     }
 
+    case "campaigns.drafts_list": {
+      const includeLaunched = input.includeLaunched === true;
+      const rawLimit =
+        typeof input.limit === "number" && Number.isFinite(input.limit)
+          ? Math.max(1, Math.min(Math.trunc(input.limit), MAX_CAMPAIGN_DRAFTS_PER_PRINCIPAL))
+          : MAX_CAMPAIGN_DRAFTS_PER_PRINCIPAL;
+      const filtered = state.campaignDrafts
+        .filter((d) => includeLaunched || d.status !== "launched")
+        .slice(0, rawLimit)
+        .map(
+          ({
+            yaml: _y,
+            gitCredentialId: _g,
+            structuredState: _s,
+            lastDryRun: _d,
+            launchedCampaignId: _c,
+            ...summary
+          }) => summary,
+        );
+      return { body: { drafts: filtered } };
+    }
+
+    case "campaigns.drafts_get": {
+      const draftId = str(input.draftId);
+      if (!CAMPAIGN_DRAFT_ID_RE.test(draftId)) {
+        return {
+          status: 400,
+          body: { error: { code: "VALIDATION_ERROR", message: "Invalid campaign draft ID." } },
+        };
+      }
+      const found = state.campaignDrafts.find((d) => d.draftId === draftId);
+      if (!found) {
+        return {
+          status: 404,
+          body: { error: { code: "NOT_FOUND", message: `Campaign draft "${draftId}" not found.` } },
+        };
+      }
+      const { launchedCampaignId: _c, ...detail } = found;
+      return { body: { draft: detail } };
+    }
+
+    case "campaigns.drafts_save": {
+      const rawDraftId = typeof input.draftId === "string" ? input.draftId.trim() : "";
+      if (rawDraftId && !CAMPAIGN_DRAFT_ID_RE.test(rawDraftId)) {
+        return {
+          status: 400,
+          body: { error: { code: "VALIDATION_ERROR", message: "Invalid campaign draft ID." } },
+        };
+      }
+      const yaml = str(input.yaml, "");
+      if (new TextEncoder().encode(yaml).length > MAX_CAMPAIGN_DRAFT_YAML_BYTES) {
+        return {
+          status: 400,
+          body: { error: { code: "VALIDATION_ERROR", message: "Draft YAML exceeds 256 KiB." } },
+        };
+      }
+      const repoUrlRaw =
+        input.repoUrl === null
+          ? null
+          : typeof input.repoUrl === "string" && input.repoUrl.trim()
+            ? input.repoUrl.trim()
+            : undefined;
+      if (repoUrlRaw && !validateSafeRepoUrl(repoUrlRaw).ok) {
+        return {
+          status: 400,
+          body: { error: { code: "VALIDATION_ERROR", message: "Invalid repository URL." } },
+        };
+      }
+      const draftId = rawDraftId || nextId("draft");
+      const idx = state.campaignDrafts.findIndex((d) => d.draftId === draftId);
+      const prev = idx >= 0 ? state.campaignDrafts[idx] : undefined;
+      if (prev?.status === "launched") {
+        return {
+          status: 409,
+          body: {
+            error: {
+              code: "CONFLICT",
+              message: `Campaign draft "${draftId}" has already been launched.`,
+            },
+          },
+        };
+      }
+      if (typeof input.expectedUpdatedAt === "string") {
+        if (!prev || prev.updatedAt !== input.expectedUpdatedAt) {
+          return {
+            status: 409,
+            body: {
+              error: { code: "CONFLICT", message: "Campaign draft was modified elsewhere." },
+            },
+          };
+        }
+      }
+      if (!prev) {
+        const activeCount = state.campaignDrafts.filter((d) => d.status === "draft").length;
+        if (activeCount >= MAX_CAMPAIGN_DRAFTS_PER_PRINCIPAL) {
+          return {
+            status: 400,
+            body: {
+              error: {
+                code: "VALIDATION_ERROR",
+                message: `Maximum of ${MAX_CAMPAIGN_DRAFTS_PER_PRINCIPAL} active drafts reached.`,
+              },
+            },
+          };
+        }
+      }
+      const modeVal =
+        input.mode === "goal" || input.mode === "research" || input.mode === "hill_climb"
+          ? input.mode
+          : (prev?.mode ?? "hill_climb");
+      const entryVal =
+        input.entry === "guided" || input.entry === "template_guided" || input.entry === "manual"
+          ? input.entry
+          : (prev?.entry ?? "manual");
+      const nextDraft = {
+        draftId,
+        name: typeof input.name === "string" ? input.name.trim() : (prev?.name ?? ""),
+        mode: modeVal,
+        entry: entryVal,
+        templateId:
+          input.templateId !== undefined
+            ? (input.templateId as string | null)
+            : (prev?.templateId ?? null),
+        blankMode:
+          input.blankMode !== undefined
+            ? (input.blankMode as "hill_climb" | "goal" | "research" | null)
+            : (prev?.blankMode ?? null),
+        repoUrl: repoUrlRaw !== undefined ? repoUrlRaw : (prev?.repoUrl ?? null),
+        device:
+          input.device !== undefined ? (input.device as string | null) : (prev?.device ?? null),
+        gitCredentialId:
+          input.gitCredentialId !== undefined
+            ? (input.gitCredentialId as string | null)
+            : (prev?.gitCredentialId ?? null),
+        guidedSessionId:
+          input.guidedSessionId !== undefined
+            ? (input.guidedSessionId as string | null)
+            : (prev?.guidedSessionId ?? null),
+        guidedScopeId:
+          input.guidedScopeId !== undefined
+            ? (input.guidedScopeId as string | null)
+            : (prev?.guidedScopeId ?? null),
+        dryRunValid:
+          input.dryRunValid !== undefined
+            ? (input.dryRunValid as boolean | null)
+            : (prev?.dryRunValid ?? null),
+        summaryNote:
+          input.summaryNote !== undefined
+            ? (input.summaryNote as string | null)
+            : (prev?.summaryNote ?? null),
+        status: "draft" as const,
+        launchedRunId: null,
+        createdAt: prev?.createdAt ?? nowIso,
+        updatedAt: nowIso,
+        yaml,
+        structuredState:
+          input.structuredState !== undefined
+            ? (input.structuredState as Record<string, unknown> | null)
+            : (prev?.structuredState ?? {}),
+        lastDryRun:
+          input.lastDryRun !== undefined
+            ? (input.lastDryRun as Record<string, unknown> | null)
+            : (prev?.lastDryRun ?? null),
+      };
+      if (idx >= 0) {
+        state.campaignDrafts.splice(idx, 1);
+      }
+      state.campaignDrafts.unshift(nextDraft);
+      return { body: { draft: nextDraft } };
+    }
+
+    case "campaigns.drafts_delete": {
+      const draftId = str(input.draftId);
+      const idx = state.campaignDrafts.findIndex((d) => d.draftId === draftId);
+      if (idx === -1) {
+        return {
+          status: 404,
+          body: { error: { code: "NOT_FOUND", message: `Campaign draft "${draftId}" not found.` } },
+        };
+      }
+      state.campaignDrafts.splice(idx, 1);
+      return { body: { deleted: true, draftId } };
+    }
+
     case "campaigns.create": {
       const campaignId = nextId("camp");
       const nameStr = str(input.name, "untitled-campaign");
@@ -1121,6 +1317,19 @@ function handleCoreAction(
         itemCount: 0,
         updatedAt: nowIso,
       });
+      const launchDraftId = str(input.draftId).trim();
+      if (launchDraftId) {
+        const dIdx = state.campaignDrafts.findIndex((d) => d.draftId === launchDraftId);
+        const cur = dIdx >= 0 ? state.campaignDrafts[dIdx] : undefined;
+        if (cur) {
+          state.campaignDrafts[dIdx] = {
+            ...cur,
+            status: "launched",
+            launchedCampaignId: campaignId,
+            updatedAt: nowIso,
+          };
+        }
+      }
       return {
         body: { campaignId, name: nameStr, mode, createdAt: nowIso, collectionId },
       };
@@ -1181,6 +1390,27 @@ function handleCoreAction(
       state.runYaml[runId] = camp?.yaml ?? MOCK_MATMUL_YAML;
       state.attemptsByRun[runId] = [];
       state.ideasByRun[runId] = [];
+      const startDraftId = str(input.draftId).trim();
+      const draftIdx = startDraftId
+        ? state.campaignDrafts.findIndex((d) => d.draftId === startDraftId)
+        : state.campaignDrafts.findIndex(
+            (d) =>
+              d.status === "launched" &&
+              d.launchedCampaignId === created.campaignId &&
+              !d.launchedRunId,
+          );
+      if (draftIdx >= 0) {
+        const cur = state.campaignDrafts[draftIdx];
+        if (cur) {
+          state.campaignDrafts[draftIdx] = {
+            ...cur,
+            status: "launched",
+            launchedCampaignId: created.campaignId,
+            launchedRunId: runId,
+            updatedAt: nowIso,
+          };
+        }
+      }
       return { body: { runId, campaignId: created.campaignId, status: "running" } };
     }
 

@@ -3,7 +3,8 @@ import type * as Api from "./api.ts";
 import { isAllEditablePaths, parseEditablePathsInput } from "./campaign-draft.ts";
 
 export type ConfigErrorKind = "editable_paths" | "build_loop" | "invalid_yaml" | "epoch_baseline";
-export type ConfigFocusSection = "paths" | "commands" | "runtime" | "limits" | "yaml" | "history";
+export type ConfigFocusSection =
+  "paths" | "commands" | "runtime" | "limits" | "yaml" | "history" | "compute";
 
 export interface PathChipSuggestion {
   readonly label: string;
@@ -44,6 +45,7 @@ const VALID_SECTIONS = new Set<ConfigFocusSection>([
   "limits",
   "yaml",
   "history",
+  "compute",
 ]);
 
 export function parseConfigQueryParam(raw: string | undefined | null): ConfigFocusSection | null {

@@ -124,6 +124,9 @@ export type MockPluginCatalogItem = NonNullable<OutputOf<"plugins.list">["availa
 export type MockProvider = OutputOf<"providers.list">["providers"][number];
 export type MockProviderCatalog = OutputOf<"providers.catalog">["providers"][number];
 export type MockCampaign = OutputOf<"campaigns.list">["campaigns"][number];
+export type MockCampaignDraft = OutputOf<"campaigns.drafts_get">["draft"] & {
+  launchedCampaignId?: string | null;
+};
 export type MockEvent = OutputOf<"events.list">["events"][number];
 export type MockLlmRequest = LlmRequestSummary & {
   requestBody: Record<string, unknown> | null;
@@ -143,6 +146,7 @@ export interface MockControlState {
     updatedAt: string;
   };
   campaigns: MockCampaign[];
+  campaignDrafts: MockCampaignDraft[];
   runs: Record<string, MockRunDetail>;
   runYaml: Record<string, string>;
   attemptsByRun: Record<string, MockAttempt[]>;
@@ -497,6 +501,34 @@ function buildMachines(degradedGpu = false, isoOffset: OffsetIsoFn): MockMachine
           cpuCores: 16,
           memoryBytes: 137_438_953_472,
           capabilities: ["cpu", "x64"],
+          cpuTopology: {
+            physicalCores: 8,
+            logicalCpus: 16,
+            smtEnabled: true,
+            hybrid: false,
+            numaNodes: 1,
+            groups: [
+              {
+                kind: "standard",
+                label: "CPU cores",
+                physicalCores: 8,
+                logicalCpus: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+                primaryLogicalCpus: [0, 2, 4, 6, 8, 10, 12, 14],
+                smtSiblings: [
+                  [0, 1],
+                  [2, 3],
+                  [4, 5],
+                  [6, 7],
+                  [8, 9],
+                  [10, 11],
+                  [12, 13],
+                  [14, 15],
+                ],
+              },
+            ],
+            cpusetEnforceable: true,
+            cpusetMethod: "cgroup_cpuset",
+          },
           fractionalCapabilities: {
             supported: true,
             modes: ["exclusive", "unisolated_time_slice"],
@@ -615,6 +647,24 @@ function buildMachines(degradedGpu = false, isoOffset: OffsetIsoFn): MockMachine
           cpuCores: 8,
           memoryBytes: 68_719_476_736,
           capabilities: ["cpu", "x64"],
+          cpuTopology: {
+            physicalCores: 8,
+            logicalCpus: 8,
+            smtEnabled: false,
+            hybrid: false,
+            numaNodes: 1,
+            groups: [
+              {
+                kind: "standard",
+                label: "CPU cores",
+                physicalCores: 8,
+                logicalCpus: [0, 1, 2, 3, 4, 5, 6, 7],
+                primaryLogicalCpus: [0, 1, 2, 3, 4, 5, 6, 7],
+              },
+            ],
+            cpusetEnforceable: true,
+            cpusetMethod: "cgroup_cpuset",
+          },
         },
         {
           id: "cuda-0",
@@ -692,6 +742,32 @@ function buildMachines(degradedGpu = false, isoOffset: OffsetIsoFn): MockMachine
           cpuCores: 24,
           memoryBytes: 137_438_953_472,
           capabilities: ["cpu", "arm64"],
+          cpuTopology: {
+            physicalCores: 24,
+            logicalCpus: 24,
+            smtEnabled: false,
+            hybrid: true,
+            numaNodes: 1,
+            groups: [
+              {
+                kind: "p_core",
+                label: "P-cores",
+                physicalCores: 16,
+                logicalCpus: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+                primaryLogicalCpus: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+              },
+              {
+                kind: "e_core",
+                label: "E-cores",
+                physicalCores: 8,
+                logicalCpus: [16, 17, 18, 19, 20, 21, 22, 23],
+                primaryLogicalCpus: [16, 17, 18, 19, 20, 21, 22, 23],
+              },
+            ],
+            cpusetEnforceable: false,
+            cpusetMethod: "none",
+            cpusetDetail: "macOS wall-host does not support Linux cpuset pinning.",
+          },
         },
         {
           id: "metal-0",
@@ -766,6 +842,7 @@ export function createMockState(
       version: "1.0.0-alpha.0",
       owner,
       campaigns: [],
+      campaignDrafts: [],
       runs: {},
       runYaml: {},
       attemptsByRun: {},
@@ -793,6 +870,30 @@ export function createMockState(
               cpuCores: 8,
               memoryBytes: 34_359_738_368,
               capabilities: ["cpu", "x64"],
+              cpuTopology: {
+                physicalCores: 4,
+                logicalCpus: 8,
+                smtEnabled: true,
+                hybrid: false,
+                numaNodes: 1,
+                groups: [
+                  {
+                    kind: "standard",
+                    label: "CPU cores",
+                    physicalCores: 4,
+                    logicalCpus: [0, 1, 2, 3, 4, 5, 6, 7],
+                    primaryLogicalCpus: [0, 2, 4, 6],
+                    smtSiblings: [
+                      [0, 1],
+                      [2, 3],
+                      [4, 5],
+                      [6, 7],
+                    ],
+                  },
+                ],
+                cpusetEnforceable: true,
+                cpusetMethod: "taskset",
+              },
             },
           ],
           telemetry: [
@@ -1820,6 +1921,60 @@ export function createMockState(
         repoUrl: null,
         yaml: MOCK_RESEARCH_YAML,
         createdAt: isoOffset(130),
+      },
+    ],
+    campaignDrafts: [
+      {
+        draftId: "draft_matmul_cpu_pin",
+        name: "matmul-cpu-pinned",
+        mode: "hill_climb",
+        entry: "guided",
+        templateId: "matmul-cpu",
+        blankMode: null,
+        repoUrl: "https://github.com/thermite-examples/matmul-cpu",
+        device: "cpu",
+        gitCredentialId: null,
+        guidedSessionId: "sess_setup_matmul_01",
+        guidedScopeId: "campaign_setup:matmul-cpu-pinned",
+        dryRunValid: true,
+        summaryNote: "4-core Worker (0,2,4,6) + 2-core Judge (8,10) · 1 thr/core",
+        status: "draft",
+        launchedRunId: null,
+        createdAt: isoOffset(45),
+        updatedAt: isoOffset(4),
+        yaml: MOCK_MATMUL_YAML,
+        structuredState: {
+          rawYamlMode: false,
+          device: "cpu",
+          step: "guided",
+        },
+        lastDryRun: null,
+      },
+      {
+        draftId: "draft_llvm_goal",
+        name: "llvm-loop-vectorizer",
+        mode: "goal",
+        entry: "manual",
+        templateId: "llvm-pass-goal",
+        blankMode: null,
+        repoUrl: null,
+        device: "cpu",
+        gitCredentialId: null,
+        guidedSessionId: null,
+        guidedScopeId: null,
+        dryRunValid: null,
+        summaryNote: "Manual draft · 2 goal milestones",
+        status: "draft",
+        launchedRunId: null,
+        createdAt: isoOffset(180),
+        updatedAt: isoOffset(52),
+        yaml: MOCK_MATMUL_YAML.replace("name: matmul-cpu", "name: llvm-loop-vectorizer"),
+        structuredState: {
+          rawYamlMode: false,
+          device: "cpu",
+          step: "manual",
+        },
+        lastDryRun: null,
       },
     ],
     runs: {

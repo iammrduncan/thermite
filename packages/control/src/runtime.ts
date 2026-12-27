@@ -23,6 +23,7 @@ import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import {
   type ArtifactStorageTarget,
   type AttemptModelProvenance,
+  allocateCpuSetForJob,
   buildDefaultBuildCacheEnv,
   type CampaignHandoffV1,
   type ControlState,
@@ -40,6 +41,7 @@ import {
   type GpuIsolationMode,
   getAllocationForMachine,
   getMachineAllocations,
+  getMachineCpuTopology,
   HILL_CLIMB_MAX_FAILED_COMPLETION_REASON,
   HILL_CLIMB_TARGET_COMPLETION_REASON,
   type IdeaState,
@@ -67,6 +69,7 @@ import {
   type ResourceLease,
   type ResourcePoolEntry,
   type RunGitMode,
+  type RunParallelismConfig,
   type RunStartupStage,
   type RunState,
   type RuntimePrepareStage,
@@ -75,12 +78,14 @@ import {
   resolveGoalBaseCommitRef,
   resolveGoalExecutionBase,
   resolveModeRuntimeRequirements,
+  resolvePoolCpuSet,
   resolvePoolPrecedence,
   resolveRunModelSpec,
   sanitizeJobError,
   sanitizeJobExcerpt,
   selectNextIdea,
   toGpuMilliShare,
+  validateMachineCpuPools,
   WHOLE_GPU_MILLI_SHARE,
 } from "@thermite/core/machine";
 import {
@@ -507,7 +512,7 @@ function resolvePoolDeviceIds(
   return matched.length > 0 ? matched : raw;
 }
 
-function buildJobResourceLease(opts: {
+export type BuildJobResourceLeaseOptions = Readonly<{
   run: RunState | undefined;
   manifest: CampaignManifest;
   machine: MachineState;
@@ -515,7 +520,119 @@ function buildJobResourceLease(opts: {
   executionRole: "judge" | "worker_preview" | "baseline" | "clean_room" | "prepare";
   laneId?: string;
   poolId?: string;
-}): ResourceLease {
+  state?: Pick<ControlState, "jobs">;
+  externalLeases?: readonly ExternalMachineLease[];
+  excludeJobId?: string;
+  /**
+   * When `false`, validates static CPU pool configuration (e.g. Gate 5 `4A` `cpusetEnforceable`
+   * and `1A` overlap checks) without locking a specific `cpusetCpus` slice yet, leaving
+   * dynamic disjoint core selection to `scheduler.ts` `execJob` at admission time.
+   * Defaults to `true`.
+   */
+  allocateCpuSet?: boolean;
+}>;
+
+export type BuildJobResourceLeaseResult =
+  | Readonly<{ ok: true; lease: ResourceLease }>
+  | Readonly<{ ok: false; reason: string; error: string; transient: boolean }>;
+
+function poolHasExplicitCpuPin(pool: ResourcePoolEntry | undefined): boolean {
+  return (
+    pool !== undefined &&
+    (pool.cpuSet !== undefined || pool.cpuCoreClass === "p_core" || pool.cpuCoreClass === "e_core")
+  );
+}
+
+function poolWantsCpuSetAllocation(
+  pool: ResourcePoolEntry | undefined,
+  machine: Pick<MachineState, "devices">,
+): boolean {
+  if (!pool) return false;
+  if (poolHasExplicitCpuPin(pool)) return true;
+  return (
+    pool.cpuSmtPolicy === "one_thread_per_core" &&
+    getMachineCpuTopology(machine)?.cpusetEnforceable === true
+  );
+}
+
+function isTransientCpuAllocationReason(reason: string, hasActiveOnMachine: boolean): boolean {
+  return (
+    hasActiveOnMachine &&
+    (reason === "pool_cpu_capacity_exhausted" || reason.startsWith("insufficient_disjoint_cpus:"))
+  );
+}
+
+function isPoolCpuPinnedForLease(
+  run: RunState | undefined,
+  manifest: CampaignManifest,
+  machine: Pick<MachineState, "machineId" | "devices">,
+  lease?: ResourceLease,
+): boolean {
+  if (!lease) return false;
+  const pools = run?.config.resources?.pools ?? manifest.resources?.pools ?? [];
+  if (pools.length === 0) return false;
+  const pool = lease.poolId
+    ? pools.find((p) => p.poolId === lease.poolId)
+    : (pools.find((p) => p.machineId === machine.machineId) ?? pools.find((p) => !p.machineId));
+  return poolWantsCpuSetAllocation(pool, machine);
+}
+
+function isDisjointCpuPinnedLeaseOrPool(
+  run: RunState | undefined,
+  manifest: CampaignManifest,
+  machine: Pick<MachineState, "machineId" | "devices">,
+  lease?: ResourceLease,
+): boolean {
+  if (!lease || lease.gpuMilliShare > 0) return false;
+  if (lease.cpusetCpus !== undefined) return true;
+  return isPoolCpuPinnedForLease(run, manifest, machine, lease);
+}
+
+function computePinnedPerSlotCpuCores(
+  pool: ResourcePoolEntry,
+  pools: readonly ResourcePoolEntry[],
+  machine: Pick<MachineState, "machineId" | "devices">,
+  parallelism: RunParallelismConfig | undefined,
+  isWorkerPreview: boolean,
+): number | undefined {
+  const topo = getMachineCpuTopology(machine);
+  const resolved = resolvePoolCpuSet(pool, topo);
+  const resolvedCount =
+    resolved.smtExclusive && topo ? resolved.physicalCores : resolved.cpus.length;
+  const poolCpuBudget =
+    pool.cpuCores !== undefined
+      ? resolvedCount > 0
+        ? Math.min(pool.cpuCores, resolvedCount)
+        : pool.cpuCores
+      : resolvedCount > 0
+        ? resolvedCount
+        : undefined;
+  if (poolCpuBudget === undefined || poolCpuBudget <= 0) return undefined;
+  let concurrency = 1;
+  if (!isWorkerPreview && pool.role === "judge") {
+    concurrency = Math.max(1, parallelism?.judgeConcurrency ?? 1);
+  } else if (isLanePoolRole(pool.role)) {
+    concurrency = 1;
+  } else if (pool.role === "worker") {
+    const workerPoolCount = Math.max(
+      1,
+      pools.filter(
+        (p) => p.role === "worker" && (!p.machineId || p.machineId === machine.machineId),
+      ).length,
+    );
+    concurrency = Math.max(1, Math.ceil((parallelism?.workerLanes ?? 1) / workerPoolCount));
+  } else {
+    concurrency = Math.max(
+      1,
+      (parallelism?.workerLanes ?? 1) + (parallelism?.judgeConcurrency ?? 1),
+    );
+  }
+  return Math.max(1, Math.floor(poolCpuBudget / concurrency));
+}
+
+export function buildJobResourceLeaseResult(
+  opts: BuildJobResourceLeaseOptions,
+): BuildJobResourceLeaseResult {
   const { run, manifest, machine, deviceIds, executionRole, laneId, poolId } = opts;
   const gpuPool = isGpuDevicePool(manifest.device);
   const pools = run?.config.resources?.pools ?? manifest.resources?.pools ?? [];
@@ -538,6 +655,28 @@ function buildJobResourceLease(opts: {
     orderedPools.find((p) => !p.machineId) ??
     orderedPools[0];
 
+  const wantsCpuPin = poolWantsCpuSetAllocation(matchedPool, machine);
+  const explicitPinRequested = poolHasExplicitCpuPin(matchedPool);
+  const anyMachinePoolExplicitPin = pools.some(
+    (p) => (!p.machineId || p.machineId === machine.machineId) && poolHasExplicitCpuPin(p),
+  );
+  if (pools.length > 0 && (wantsCpuPin || anyMachinePoolExplicitPin)) {
+    const cpuVal = validateMachineCpuPools(pools, machine, { mode: manifest.mode });
+    if (cpuVal.errors.length > 0) {
+      const topo = getMachineCpuTopology(machine);
+      const reason =
+        !topo?.cpusetEnforceable && (explicitPinRequested || anyMachinePoolExplicitPin)
+          ? "cpuset_unenforceable"
+          : "invalid_cpu_pool";
+      return {
+        ok: false,
+        reason,
+        error: cpuVal.errors.join(" "),
+        transient: false,
+      };
+    }
+  }
+
   const poolDeviceIds = resolvePoolDeviceIds(matchedPool, machine);
   const effectiveDeviceIds = poolDeviceIds.length > 0 ? poolDeviceIds : [...deviceIds];
   const firstDev =
@@ -558,13 +697,23 @@ function buildJobResourceLease(opts: {
       })
     : undefined;
   const slotDivisor = Math.max(1, slotRes?.effectiveSlots ?? 1);
-  const perSlotCpuCores =
-    demand?.cpuCores ??
-    (matchedPool?.cpuCores !== undefined
-      ? slotDivisor > 1
+  let perSlotCpuCores: number | undefined;
+  if (demand?.cpuCores !== undefined) {
+    perSlotCpuCores = demand.cpuCores;
+  } else if (wantsCpuPin && matchedPool) {
+    perSlotCpuCores = computePinnedPerSlotCpuCores(
+      matchedPool,
+      pools,
+      machine,
+      parallelism,
+      isWorkerPreview,
+    );
+  } else if (matchedPool?.cpuCores !== undefined) {
+    perSlotCpuCores =
+      slotDivisor > 1
         ? Math.max(0.25, Math.floor((matchedPool.cpuCores / slotDivisor) * 100) / 100)
-        : matchedPool.cpuCores
-      : undefined);
+        : matchedPool.cpuCores;
+  }
   const perSlotMemoryMb =
     demand?.memoryMb ??
     (matchedPool?.memoryMb !== undefined
@@ -580,21 +729,66 @@ function buildJobResourceLease(opts: {
         : matchedPool.diskMb
       : undefined);
 
+  let cpusetCpus: string | undefined;
+  let cpuSmtExclusive: boolean | undefined;
+  if (wantsCpuPin && opts.allocateCpuSet !== false && matchedPool) {
+    const filteredState =
+      opts.state && opts.excludeJobId
+        ? {
+            jobs: Object.fromEntries(
+              Object.entries(opts.state.jobs).filter(([id]) => id !== opts.excludeJobId),
+            ),
+          }
+        : opts.state;
+    const alloc = allocateCpuSetForJob({
+      pool: matchedPool,
+      machine,
+      cpuCores: perSlotCpuCores ?? 1,
+      ...(filteredState ? { state: filteredState } : {}),
+      ...(opts.externalLeases?.length ? { externalLeases: opts.externalLeases } : {}),
+    });
+    if (!alloc.ok) {
+      const hasActive =
+        (filteredState
+          ? Object.values(filteredState.jobs).some(
+              (j) => j.machineId === machine.machineId && j.status !== "finished",
+            )
+          : false) ||
+        (opts.externalLeases?.some((ext) => ext.machineId === machine.machineId) ?? false);
+      return {
+        ok: false,
+        reason: alloc.reason,
+        error: `CPU core pinning failed for pool "${matchedPool.poolId}" on machine "${machine.machineId}": ${alloc.reason}`,
+        transient: isTransientCpuAllocationReason(alloc.reason, hasActive),
+      };
+    }
+    cpusetCpus = alloc.cpusetCpus;
+    cpuSmtExclusive = alloc.cpuSmtExclusive;
+    if (perSlotCpuCores === undefined) {
+      perSlotCpuCores = alloc.cpus.length;
+    }
+  }
+
   if (executionRole === "clean_room") {
     return {
-      gpuMilliShare:
-        gpuPool && effectiveDeviceIds.length > 0
-          ? WHOLE_GPU_MILLI_SHARE * effectiveDeviceIds.length
-          : 0,
-      ...(perSlotCpuCores !== undefined ? { cpuCores: perSlotCpuCores } : {}),
-      ...(perSlotMemoryMb !== undefined ? { memoryMb: perSlotMemoryMb } : {}),
-      ...(perSlotDiskMb !== undefined ? { diskMb: perSlotDiskMb } : {}),
-      ...(matchedPool?.poolId ? { poolId: matchedPool.poolId } : {}),
-      ...(effectiveDeviceIds.length > 0 ? { deviceIds: [...effectiveDeviceIds] } : {}),
-      exclusive: true,
-      ...(gpuPool && effectiveDeviceIds.length > 0
-        ? { isolationMode: (isMigDev ? "mig" : "exclusive") as GpuIsolationMode }
-        : {}),
+      ok: true,
+      lease: {
+        gpuMilliShare:
+          gpuPool && effectiveDeviceIds.length > 0
+            ? WHOLE_GPU_MILLI_SHARE * effectiveDeviceIds.length
+            : 0,
+        ...(perSlotCpuCores !== undefined ? { cpuCores: perSlotCpuCores } : {}),
+        ...(cpusetCpus !== undefined ? { cpusetCpus } : {}),
+        ...(cpuSmtExclusive !== undefined ? { cpuSmtExclusive } : {}),
+        ...(perSlotMemoryMb !== undefined ? { memoryMb: perSlotMemoryMb } : {}),
+        ...(perSlotDiskMb !== undefined ? { diskMb: perSlotDiskMb } : {}),
+        ...(matchedPool?.poolId ? { poolId: matchedPool.poolId } : {}),
+        ...(effectiveDeviceIds.length > 0 ? { deviceIds: [...effectiveDeviceIds] } : {}),
+        exclusive: true,
+        ...(gpuPool && effectiveDeviceIds.length > 0
+          ? { isolationMode: (isMigDev ? "mig" : "exclusive") as GpuIsolationMode }
+          : {}),
+      },
     };
   }
 
@@ -662,15 +856,28 @@ function buildJobResourceLease(opts: {
   }
 
   return {
-    gpuMilliShare,
-    ...(perSlotCpuCores !== undefined ? { cpuCores: perSlotCpuCores } : {}),
-    ...(perSlotMemoryMb !== undefined ? { memoryMb: perSlotMemoryMb } : {}),
-    ...(perSlotDiskMb !== undefined ? { diskMb: perSlotDiskMb } : {}),
-    ...(matchedPool?.poolId ? { poolId: matchedPool.poolId } : {}),
-    ...(effectiveDeviceIds.length > 0 ? { deviceIds: [...effectiveDeviceIds] } : {}),
-    ...(isolationMode ? { isolationMode } : {}),
-    ...(exclusive !== undefined ? { exclusive } : {}),
+    ok: true,
+    lease: {
+      gpuMilliShare,
+      ...(perSlotCpuCores !== undefined ? { cpuCores: perSlotCpuCores } : {}),
+      ...(cpusetCpus !== undefined ? { cpusetCpus } : {}),
+      ...(cpuSmtExclusive !== undefined ? { cpuSmtExclusive } : {}),
+      ...(perSlotMemoryMb !== undefined ? { memoryMb: perSlotMemoryMb } : {}),
+      ...(perSlotDiskMb !== undefined ? { diskMb: perSlotDiskMb } : {}),
+      ...(matchedPool?.poolId ? { poolId: matchedPool.poolId } : {}),
+      ...(effectiveDeviceIds.length > 0 ? { deviceIds: [...effectiveDeviceIds] } : {}),
+      ...(isolationMode ? { isolationMode } : {}),
+      ...(exclusive !== undefined ? { exclusive } : {}),
+    },
   };
+}
+
+export function buildJobResourceLease(opts: BuildJobResourceLeaseOptions): ResourceLease {
+  const res = buildJobResourceLeaseResult(opts);
+  if (!res.ok) {
+    throw new ThermiteError(res.transient ? "CONFLICT" : "VALIDATION_ERROR", res.error);
+  }
+  return res.lease;
 }
 
 function computeDesiredCodeTopology(
@@ -5407,22 +5614,74 @@ export async function bootControlRuntime(
             (job.kind === "worker_preview" ? "worker_preview" : "judge");
           const isCleanRoom =
             ctx.cleanRoom === true || job.cleanRoom === true || effExecRole === "clean_room";
-          const effectiveLease: ResourceLease =
-            job.resourceLease ??
-            buildJobResourceLease({
+          const targetExternalLeases = realPluginHost?.getExternalMachineLeases(targetMid);
+          let effectiveLease: ResourceLease;
+          if (job.resourceLease) {
+            if (
+              job.resourceLease.cpusetCpus === undefined &&
+              isPoolCpuPinnedForLease(curRun, activeManifest, targetMachine, job.resourceLease)
+            ) {
+              const built = buildJobResourceLeaseResult({
+                run: curRun,
+                manifest: activeManifest,
+                machine: targetMachine,
+                deviceIds: fallbackDeviceIds,
+                executionRole: isCleanRoom ? "clean_room" : effExecRole,
+                laneId: job.laneId,
+                ...(job.resourceLease.poolId ? { poolId: job.resourceLease.poolId } : {}),
+                state: curState,
+                externalLeases: targetExternalLeases,
+                excludeJobId: jobId,
+              });
+              if (!built.ok) {
+                return {
+                  outcome: "crash_infra",
+                  passed: false,
+                  error: built.error,
+                };
+              }
+              effectiveLease = {
+                ...job.resourceLease,
+                ...(built.lease.cpusetCpus !== undefined
+                  ? { cpusetCpus: built.lease.cpusetCpus }
+                  : {}),
+                ...(built.lease.cpuSmtExclusive !== undefined
+                  ? { cpuSmtExclusive: built.lease.cpuSmtExclusive }
+                  : {}),
+                ...(job.resourceLease.cpuCores === undefined && built.lease.cpuCores !== undefined
+                  ? { cpuCores: built.lease.cpuCores }
+                  : {}),
+              };
+            } else {
+              effectiveLease = job.resourceLease;
+            }
+          } else {
+            const built = buildJobResourceLeaseResult({
               run: curRun,
               manifest: activeManifest,
               machine: targetMachine,
               deviceIds: fallbackDeviceIds,
               executionRole: isCleanRoom ? "clean_room" : effExecRole,
               laneId: job.laneId,
+              state: curState,
+              externalLeases: targetExternalLeases,
+              excludeJobId: jobId,
             });
+            if (!built.ok) {
+              return {
+                outcome: "crash_infra",
+                passed: false,
+                error: built.error,
+              };
+            }
+            effectiveLease = built.lease;
+          }
           const admitCheck = canAdmitExcludingJob(
             curState,
             targetMachine,
             effectiveLease,
             jobId,
-            realPluginHost?.getExternalMachineLeases(targetMid),
+            targetExternalLeases,
           );
           if (!admitCheck.ok) {
             return {
@@ -5576,9 +5835,12 @@ export async function bootControlRuntime(
             // Attach rejection handler immediately so aborting while dispatchJob is awaiting
             // never triggers Node's fatal unhandledRejection event (#341).
             void waiter.catch(() => {});
+            const skipDeviceDrainWait =
+              isNonExclusiveFractionalLease(finalLease) ||
+              (finalLease.gpuMilliShare === 0 && finalLease.cpusetCpus !== undefined);
             let r: JobResultMessage;
             try {
-              if (!isNonExclusiveFractionalLease(finalLease)) {
+              if (!skipDeviceDrainWait) {
                 await waitForDevicesDrained(targetMid, deviceIds, signal);
               }
               if (signal.aborted || closed) {
@@ -5604,8 +5866,8 @@ export async function bootControlRuntime(
               unsubCapture?.();
             }
             const jobDurationMs = Math.max(0, clock.now() - jobStartedAt);
-            // Skip waitForDevicesDrained for non-exclusive fractional jobs; keep strict drain for exclusive/MIG jobs.
-            if (!isNonExclusiveFractionalLease(finalLease)) {
+            // Skip waitForDevicesDrained for non-exclusive fractional jobs and disjoint CPU-pinned jobs; keep strict drain for exclusive/MIG jobs.
+            if (!skipDeviceDrainWait) {
               await waitForDevicesDrained(targetMid, deviceIds, signal);
             }
             const metrics = normalizeMetrics(r.metrics, epochManifest.score?.metric ?? "time_s");
@@ -6032,24 +6294,68 @@ export async function bootControlRuntime(
             epochManifest.device,
             baseSlice,
           );
-          const baseLease = buildJobResourceLease({
+          const baseTimeoutMs =
+            opts.jobTimeoutMs ??
+            epochManifest.limits?.timeoutMs ??
+            rec.getState().runs[runId]?.config.defaultJobTimeoutMs ??
+            DEFAULT_BREAKER_CONFIG.defaultJobTimeoutMs;
+          const failEpochBaselineEarly = async (detail: string) => {
+            await rec.dispatch({
+              type: "run.epoch_baseline_recorded",
+              runId,
+              judgeEpoch: coordinatorEpoch,
+              campaignRevision: activeRevision,
+              baseCommitRef,
+              status: "failed",
+              judgeDigest: snapshot.digest,
+              detail,
+            });
+            publishLive(runId, {
+              type: "control.blocked",
+              reason: "epoch_baseline_failed",
+              summary: detail,
+            });
+            await blockRun(runId, detail, "epoch_baseline", "epoch_baseline_failed");
+          };
+          const baseLeaseDeadline = clock.now() + Math.max(baseTimeoutMs, 60_000);
+          let baseLeaseRes = buildJobResourceLeaseResult({
             run: curBaselineRun,
             manifest: epochManifest,
             machine,
             deviceIds: rawBaseDeviceIds,
             executionRole: "judge",
             laneId: "epoch-baseline",
+            state: rec.getState(),
+            externalLeases: realPluginHost?.getExternalMachineLeases(machine.machineId),
           });
+          while (!baseLeaseRes.ok && baseLeaseRes.transient && clock.now() < baseLeaseDeadline) {
+            if (signal.aborted || closed) return;
+            await clock.sleep(75, signal);
+            if (signal.aborted || closed) return;
+            const liveMachine = rec.getState().machines[machine.machineId] ?? machine;
+            baseLeaseRes = buildJobResourceLeaseResult({
+              run: rec.getState().runs[runId] ?? curBaselineRun,
+              manifest: epochManifest,
+              machine: liveMachine,
+              deviceIds: rawBaseDeviceIds,
+              executionRole: "judge",
+              laneId: "epoch-baseline",
+              state: rec.getState(),
+              externalLeases: realPluginHost?.getExternalMachineLeases(machine.machineId),
+            });
+          }
+          if (!baseLeaseRes.ok) {
+            await failEpochBaselineEarly(baseLeaseRes.error);
+            return;
+          }
+          const baseLease = baseLeaseRes.lease;
           const baseDeviceIds = baseLease.deviceIds?.length
             ? [...baseLease.deviceIds]
             : rawBaseDeviceIds;
-          await waitForDevicesDrained(machine.machineId, baseDeviceIds, signal);
+          if (!(baseLease.gpuMilliShare === 0 && baseLease.cpusetCpus !== undefined)) {
+            await waitForDevicesDrained(machine.machineId, baseDeviceIds, signal);
+          }
           if (signal.aborted || closed) return;
-          const baseTimeoutMs =
-            opts.jobTimeoutMs ??
-            epochManifest.limits?.timeoutMs ??
-            rec.getState().runs[runId]?.config.defaultJobTimeoutMs ??
-            DEFAULT_BREAKER_CONFIG.defaultJobTimeoutMs;
 
           if (epochManifest.mode === "goal") {
             let baseJobSeq = 0;
@@ -6709,7 +7015,7 @@ export async function bootControlRuntime(
               epochManifest.device,
               workerSlice,
             );
-            const judgeLease = buildJobResourceLease({
+            const judgeLeaseRes = buildJobResourceLeaseResult({
               run: curRun,
               manifest: curManifest,
               machine: curMachine,
@@ -6717,8 +7023,18 @@ export async function bootControlRuntime(
               executionRole: "judge",
               laneId,
               ...(handle.poolId ? { poolId: handle.poolId } : {}),
+              allocateCpuSet: false,
             });
-            const workerPreviewLease = buildJobResourceLease({
+            if (!judgeLeaseRes.ok) {
+              publishLive(runId, {
+                type: "control.blocked",
+                reason: "cpu_pinning_rejected",
+                summary: judgeLeaseRes.error,
+              });
+              await blockRun(runId, judgeLeaseRes.error, "cpu_pinning", "cpu_pinning_rejected");
+              break;
+            }
+            const workerPreviewLeaseRes = buildJobResourceLeaseResult({
               run: curRun,
               manifest: curManifest,
               machine: workerMachine,
@@ -6726,11 +7042,32 @@ export async function bootControlRuntime(
               executionRole: "worker_preview",
               laneId,
               ...(handle.poolId ? { poolId: handle.poolId } : {}),
+              allocateCpuSet: false,
             });
+            if (!workerPreviewLeaseRes.ok) {
+              publishLive(runId, {
+                type: "control.blocked",
+                reason: "cpu_pinning_rejected",
+                summary: workerPreviewLeaseRes.error,
+              });
+              await blockRun(
+                runId,
+                workerPreviewLeaseRes.error,
+                "cpu_pinning",
+                "cpu_pinning_rejected",
+              );
+              break;
+            }
+            const judgeLease = judgeLeaseRes.lease;
+            const workerPreviewLease = workerPreviewLeaseRes.lease;
             const deviceIds = judgeLease.deviceIds?.length
               ? [...judgeLease.deviceIds]
               : rawJudgeDeviceIds;
-            if (epochManifest.mode === "hill_climb" && !isNonExclusiveFractionalLease(judgeLease)) {
+            if (
+              epochManifest.mode === "hill_climb" &&
+              !isNonExclusiveFractionalLease(judgeLease) &&
+              !isDisjointCpuPinnedLeaseOrPool(curRun, curManifest, curMachine, judgeLease)
+            ) {
               await waitForDevicesDrained(curMachine.machineId, deviceIds, laneSignal);
             }
             if (handle.draining || laneSignal.aborted || signal.aborted || closed) break;
@@ -8992,22 +9329,78 @@ export async function bootControlRuntime(
                 if (tok) jobRuntime = { ...dispatchRuntime, artifactPrepToken: tok };
               }
             }
-            const rejudgeLease: ResourceLease =
-              innerJob.resourceLease ??
-              buildJobResourceLease({
-                run: stNow.runs[runId],
+            const rejudgeExternalLeases = realPluginHost?.getExternalMachineLeases(targetMid);
+            const rejudgeRun = stNow.runs[runId];
+            let rejudgeLease: ResourceLease;
+            if (innerJob.resourceLease) {
+              if (
+                innerJob.resourceLease.cpusetCpus === undefined &&
+                isPoolCpuPinnedForLease(rejudgeRun, manifest, targetMachine, innerJob.resourceLease)
+              ) {
+                const built = buildJobResourceLeaseResult({
+                  run: rejudgeRun,
+                  manifest,
+                  machine: targetMachine,
+                  deviceIds: innerJob.deviceIds,
+                  executionRole: innerJob.cleanRoom ? "clean_room" : "judge",
+                  laneId: innerJob.laneId,
+                  ...(innerJob.resourceLease.poolId
+                    ? { poolId: innerJob.resourceLease.poolId }
+                    : {}),
+                  state: stNow,
+                  externalLeases: rejudgeExternalLeases,
+                  excludeJobId: innerJobId,
+                });
+                if (!built.ok) {
+                  return {
+                    outcome: "crash_infra",
+                    passed: false,
+                    error: built.error,
+                  };
+                }
+                rejudgeLease = {
+                  ...innerJob.resourceLease,
+                  ...(built.lease.cpusetCpus !== undefined
+                    ? { cpusetCpus: built.lease.cpusetCpus }
+                    : {}),
+                  ...(built.lease.cpuSmtExclusive !== undefined
+                    ? { cpuSmtExclusive: built.lease.cpuSmtExclusive }
+                    : {}),
+                  ...(innerJob.resourceLease.cpuCores === undefined &&
+                  built.lease.cpuCores !== undefined
+                    ? { cpuCores: built.lease.cpuCores }
+                    : {}),
+                };
+              } else {
+                rejudgeLease = innerJob.resourceLease;
+              }
+            } else {
+              const built = buildJobResourceLeaseResult({
+                run: rejudgeRun,
                 manifest,
                 machine: targetMachine,
                 deviceIds: innerJob.deviceIds,
                 executionRole: innerJob.cleanRoom ? "clean_room" : "judge",
                 laneId: innerJob.laneId,
+                state: stNow,
+                externalLeases: rejudgeExternalLeases,
+                excludeJobId: innerJobId,
               });
+              if (!built.ok) {
+                return {
+                  outcome: "crash_infra",
+                  passed: false,
+                  error: built.error,
+                };
+              }
+              rejudgeLease = built.lease;
+            }
             const admitCheck = canAdmitExcludingJob(
               stNow,
               targetMachine,
               rejudgeLease,
               innerJobId,
-              realPluginHost?.getExternalMachineLeases(targetMid),
+              rejudgeExternalLeases,
             );
             if (!admitCheck.ok) {
               return {
@@ -9064,7 +9457,10 @@ export async function bootControlRuntime(
               throw dispatchErr;
             }
             const r = await waiter;
-            if (!isNonExclusiveFractionalLease(finalLease)) {
+            if (
+              !isNonExclusiveFractionalLease(finalLease) &&
+              !(finalLease.gpuMilliShare === 0 && finalLease.cpusetCpus !== undefined)
+            ) {
               await waitForDevicesDrained(targetMid, resolvedRejudgeDeviceIds, signal);
             }
             const metrics = normalizeMetrics(r.metrics, manifest.score?.metric ?? "time_s");

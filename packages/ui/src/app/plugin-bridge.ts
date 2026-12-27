@@ -59,6 +59,11 @@ export type PluginGuidedCampaignContext = Readonly<{
   template: Api.TemplateDetail | null;
   blankMode: "hill_climb" | "goal" | "research" | null;
   initialPrompt?: string;
+  draftId?: string | null;
+  guidedSessionId?: string;
+  guidedScopeId?: string;
+  draftSaveStatus?: "idle" | "saving" | "saved";
+  draftUpdatedAt?: string;
   draftYaml: string;
   draftName: string;
   draftMode: "hill_climb" | "goal" | "research";
@@ -71,6 +76,7 @@ export type PluginGuidedCampaignContext = Readonly<{
   providers: readonly Api.ProviderRecord[];
   gitCredentials: readonly Api.GitCredentialSummary[];
   lastPatchSummary: string;
+  onBindGuidedSession?: (binding: { sessionId: string; scopeId: string }) => void;
   onChangeRepoUrl: (repoUrl: string) => void;
   onChangeGitCredentialChoice: (choice: string) => void;
   onApplyDraftPatch: (patch: GuidedCampaignDraftPatch) => void;

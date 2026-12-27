@@ -9,10 +9,10 @@ Thermite v1 defines one typed action surface across `packages/core/src/api/actio
 | Metric | Value |
 | --- | --- |
 | Schema / Core version | `1.0.0-alpha.2` |
-| Core actions (`CORE_ACTIONS`) | **90** |
+| Core actions (`CORE_ACTIONS`) | **94** |
 | Bundled Control plugin actions (6 default-on plugins) | **56** |
-| Total default-on actions | **146** |
-| MCP tool coverage | **146 / 146 (100%)** |
+| Total default-on actions | **150** |
+| MCP tool coverage | **150 / 150 (100%)** |
 | Special non-MCP endpoints | **33** |
 | First-class ergonomic CLI commands | **20** |
 | Host wrapper lifecycle commands | **4** |
@@ -23,15 +23,15 @@ Every Core and bundled plugin action checks a single capability through `@thermi
 
 | Profile / Principal | Kind | Allowed Actions | Coverage | Summary |
 | --- | --- | --- | --- | --- |
-| `viewer` | Read-only token | **55 / 146** | 38% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
-| `operator` | Day-to-day operator | **110 / 146** | 75% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
-| `autonomous_delegate` | Full campaign delegation | **117 / 146** | 80% | End-to-end campaign operations (including promotions, needs, settings, terminal, and plugins) excluding `tokens:manage` and `plugins:manage`. |
-| `owner` | Full control (`*`) | **146 / 146** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
-| `run_worker` | Internal agent (blocked) | **0 / 146** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
-| `run_advisor` | Internal agent (blocked) | **0 / 146** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
+| `viewer` | Read-only token | **57 / 150** | 38% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
+| `operator` | Day-to-day operator | **114 / 150** | 76% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
+| `autonomous_delegate` | Full campaign delegation | **121 / 150** | 81% | End-to-end campaign operations (including promotions, needs, settings, terminal, and plugins) excluding `tokens:manage` and `plugins:manage`. |
+| `owner` | Full control (`*`) | **150 / 150** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
+| `run_worker` | Internal agent (blocked) | **0 / 150** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
+| `run_advisor` | Internal agent (blocked) | **0 / 150** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
 
 <details>
-<summary>Per-action PolicyGrant matrix (146 actions across 4 profiles + 2 blocked internal principals)</summary>
+<summary>Per-action PolicyGrant matrix (150 actions across 4 profiles + 2 blocked internal principals)</summary>
 
 | Action | Capability | `viewer` | `operator` | `autonomous_delegate` | `owner` | `run_worker` | `run_advisor` |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -40,6 +40,10 @@ Every Core and bundled plugin action checks a single capability through `@thermi
 | `campaigns.dry_run` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
 | `campaigns.inspect_repo` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
 | `campaigns.create` | `runs:write` | — | Yes | Yes | Yes | — | — |
+| `campaigns.drafts_list` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
+| `campaigns.drafts_get` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
+| `campaigns.drafts_save` | `runs:write` | — | Yes | Yes | Yes | — | — |
+| `campaigns.drafts_delete` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `events.list` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
 | `logs.query` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
 | `logs.facets` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
@@ -184,13 +188,13 @@ Every Core and bundled plugin action checks a single capability through `@thermi
 
 </details>
 
-## Core Actions (90)
+## Core Actions (94)
 
 All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mcp`, filtered per caller `PolicyGrant`), and CLI (`thermite <group> <subcommand>` with `--json` output and `--camelCase` / `--kebab-case` / `--snake_case` flags).
 
 ### `campaigns`
 
-*5 actions.*
+*9 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
@@ -198,7 +202,11 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`campaigns.validate`**<br>Validate campaign yaml. | `POST /v1/campaigns/validate` | `campaigns_validate` | `thermite campaigns validate` | `runs:read`<br>read-only | `yaml` (string, required) — Campaign YAML document to parse and validate.<br>`repoUrl` (string, optional) — Optional repository URL used to validate Git and runtime references. |
 | **`campaigns.dry_run`**<br>Dry-run campaign plan. | `POST /v1/campaigns/dry-run` | `campaigns_dry_run` | `thermite campaigns dry-run` | `runs:read`<br>read-only | `yaml` (string, required) — Campaign YAML document to dry-run against current workspace state.<br>`machineIds` (string[], optional) — Optional subset of enrolled machine IDs to evaluate scheduling against.<br>`repoUrl` (string, optional) — Optional Git repository URL to preflight alongside the campaign.<br>`gitCredentialId` (string, optional) — Optional saved Git credential ID used for repository preflight. |
 | **`campaigns.inspect_repo`**<br>Inspect repository file tree and text snippets read-only. | `POST /v1/campaigns/inspect-repo` | `campaigns_inspect_repo` | `thermite campaigns inspect-repo` | `runs:read`<br>read-only | `repoUrl` (string, required) — Git repository HTTPS, SSH, or local URL to inspect.<br>`gitCredentialId` (string, optional) — Optional saved Git credential ID for authenticating private repos.<br>`ref` (string, optional) — Optional Git branch, tag, or commit ref (defaults to HEAD).<br>`paths` (string[], optional) — Up to 10 repo-relative file paths whose bounded text contents should be returned.<br>`maxFiles` (integer, optional, default `100`) — Maximum number of file paths returned from the repository tree (1–200, default 100).<br>`maxBytesPerFile` (integer, optional, default `8192`) — Maximum UTF-8 bytes returned per requested snippet (256–16384, default 8192). |
-| **`campaigns.create`**<br>Create a campaign. | `POST /v1/campaigns` | `campaigns_create` | `thermite campaigns create` | `runs:write`<br>mutating | `name` (string, required) — Human-readable campaign name.<br>`yaml` (string, required) — Campaign YAML manifest defining mode, commands, metrics, goals, or research config.<br>`repoUrl` (string, optional) — Optional Git repository URL attached to this campaign.<br>`gitCredentialId` (string, optional) — Optional saved Git credential ID used for cloning and champion delivery.<br>`readableCollectionIds` (string[], optional) — Existing Knowledge Base collection IDs granted read access to runs of this campaign. |
+| **`campaigns.create`**<br>Create a campaign. | `POST /v1/campaigns` | `campaigns_create` | `thermite campaigns create` | `runs:write`<br>mutating | `name` (string, required) — Human-readable campaign name.<br>`yaml` (string, required) — Campaign YAML manifest defining mode, commands, metrics, goals, or research config.<br>`repoUrl` (string, optional) — Optional Git repository URL attached to this campaign.<br>`gitCredentialId` (string, optional) — Optional saved Git credential ID used for cloning and champion delivery.<br>`readableCollectionIds` (string[], optional) — Existing Knowledge Base collection IDs granted read access to runs of this campaign.<br>`draftId` (string, optional) — Optional Campaign Studio draft ID to mark as launched once the campaign is created. |
+| **`campaigns.drafts_list`**<br>List saved Campaign Studio drafts. | `GET /v1/campaigns/drafts` | `campaigns_drafts_list` | `thermite campaigns drafts-list` | `runs:read`<br>read-only | `limit` (integer, optional) — Maximum number of drafts to return (1–50, newest first).<br>`includeLaunched` (boolean, optional) — Include previously launched drafts in the response when true (hidden by default). |
+| **`campaigns.drafts_get`**<br>Get a saved Campaign Studio draft. | `GET /v1/campaigns/drafts/:draftId` | `campaigns_drafts_get` | `thermite campaigns drafts-get` | `runs:read`<br>read-only | `draftId` (string, required) — Unique campaign draft identifier to load. |
+| **`campaigns.drafts_save`**<br>Create or update a Campaign Studio draft. | `POST /v1/campaigns/drafts` | `campaigns_drafts_save` | `thermite campaigns drafts-save` | `runs:write`<br>idempotent | `draftId` (string, optional) — Existing campaign draft ID to update, or omit to create a new draft.<br>`name` (string, optional) — Human-readable draft name (up to 200 characters).<br>`mode` (`hill_climb` \| `goal` \| `research`, optional, default `"hill_climb"`) — Campaign execution mode (hill_climb, goal, or research).<br>`entry` (`guided` \| `template_guided` \| `manual`, optional, default `"manual"`) — Campaign Studio entry path (guided, template_guided, or manual).<br>`templateId` (string \| null, optional) — Starter template slug if seeded from a template, or null.<br>`blankMode` (`hill_climb` \| `goal` \| `research` \| null, optional) — Selected blank-canvas campaign mode, or null.<br>`repoUrl` (string \| null, optional) — Attached Git repository URL without embedded credentials, or null.<br>`device` (string \| null, optional) — Target compute device kind (for example cpu, cuda, metal), or null.<br>`gitCredentialId` (string \| null, optional) — Referenced saved Git credential ID (never raw secrets), or null.<br>`yaml` (string, optional, default `""`) — Campaign YAML draft content (up to 256 KiB UTF-8).<br>`structuredState` (Record<string, unknown> \| null, optional) — Non-secret Campaign Studio UI state (pools, parallelism, models, step, editor mode), or null.<br>`guidedSessionId` (string \| null, optional) — Opaque linked guided assistant session identifier, or null.<br>`guidedScopeId` (string \| null, optional) — Opaque linked guided assistant scope identifier, or null.<br>`lastDryRun` (Record<string, unknown> \| null, optional) — Most recent preflight dry-run snapshot JSON, or null.<br>`dryRunValid` (unknown, optional) — Validity status from the most recent preflight dry-run, or null.<br>`summaryNote` (string \| null, optional) — Short human-readable summary of the latest draft update, or null.<br>`expectedUpdatedAt` (string, optional) — Optional optimistic concurrency timestamp matching the draft's current updatedAt ISO-8601 value. |
+| **`campaigns.drafts_delete`**<br>Delete a saved Campaign Studio draft. | `DELETE /v1/campaigns/drafts/:draftId` | `campaigns_drafts_delete` | `thermite campaigns drafts-delete` | `runs:write`<br>idempotent, destructive | `draftId` (string, required) — Unique campaign draft identifier to delete. |
 
 ### `runs`
 
@@ -208,7 +216,7 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | --- | --- | --- | --- | --- | --- |
 | **`runs.list`**<br>List campaign runs. | `GET /v1/runs` | `runs_list` | `thermite runs list` | `runs:read`<br>read-only | `campaignId` (string, optional) — Filter runs belonging to a specific campaign ID.<br>`status` (`bootstrapping` \| `awaiting_confirmation` \| `running` \| `paused` \| `completed` \| `closed`, optional) — Filter by lifecycle status (bootstrapping, awaiting_confirmation, running, paused, completed, closed).<br>`mode` (`hill_climb` \| `goal` \| `research`, optional) — Filter by campaign mode (hill_climb, goal, or research).<br>`q` (string, optional) — Case-insensitive search substring matched against run and campaign names.<br>`archived` (boolean, optional) — Include archived runs when true; omit or false to show active navigation runs.<br>`limit` (integer, optional) — Maximum number of runs to return (1–200). |
 | **`runs.get`**<br>Get run details and config. | `GET /v1/runs/:runId` | `runs_get` | `thermite runs get` | `runs:read`<br>read-only | `runId` (string, required) — Unique run identifier. |
-| **`runs.start`**<br>Start a campaign run. | `POST /v1/campaigns/:campaignId/runs` | `runs_start` | `thermite runs start` | `runs:write`<br>mutating | `campaignId` (string, required) — Saved campaign ID to launch a run from.<br>`live` (boolean, optional) — Enable live streaming updates for this run.<br>`resources` (object, optional) — Override compute resource limits, pinned machine(s), or role-scoped GPU pools.<br>`parallelism` (object, optional) — Override worker lane count, judge concurrency, per-job demand, and submission policy.<br>`models` (object, optional) — Override default, fallback, per-role, per-lane, or advisor model routing.<br>`configOverrides` (Record<string, unknown>, optional) — Additional run-level configuration key/value overrides merged at launch.<br>`readableCollectionIds` (string[], optional) — Additional Knowledge Base collection IDs readable by agents in this run.<br>`briefingItemIds` (integer[], optional) — Up to 50 Knowledge Base item IDs injected into the run's initial briefing.<br>`briefingText` (string, optional) — Free-form operator briefing text provided to workers at run startup (up to 16,000 chars).<br>`ownRunOnly` (boolean, optional) — Restrict agent Knowledge Base reads strictly to this run's own items.<br>`parentRunId` (string, optional) — Optional upstream run ID this run chains from.<br>`parentHandoffRef` (string, optional) — Optional handoff artifact path or ref produced by parentRunId.<br>`workflowGroupId` (string, optional) — Optional workflow identifier grouping related chained runs.<br>`requireRemotePush` (boolean, optional) — Fail preflight if the remote Git repository cannot be pushed to when champion delivery is configured. |
+| **`runs.start`**<br>Start a campaign run. | `POST /v1/campaigns/:campaignId/runs` | `runs_start` | `thermite runs start` | `runs:write`<br>mutating | `campaignId` (string, required) — Saved campaign ID to launch a run from.<br>`live` (boolean, optional) — Enable live streaming updates for this run.<br>`resources` (object, optional) — Override compute resource limits, pinned machine(s), or role-scoped GPU pools.<br>`parallelism` (object, optional) — Override worker lane count, judge concurrency, per-job demand, and submission policy.<br>`models` (object, optional) — Override default, fallback, per-role, per-lane, or advisor model routing.<br>`configOverrides` (Record<string, unknown>, optional) — Additional run-level configuration key/value overrides merged at launch.<br>`readableCollectionIds` (string[], optional) — Additional Knowledge Base collection IDs readable by agents in this run.<br>`briefingItemIds` (integer[], optional) — Up to 50 Knowledge Base item IDs injected into the run's initial briefing.<br>`briefingText` (string, optional) — Free-form operator briefing text provided to workers at run startup (up to 16,000 chars).<br>`ownRunOnly` (boolean, optional) — Restrict agent Knowledge Base reads strictly to this run's own items.<br>`parentRunId` (string, optional) — Optional upstream run ID this run chains from.<br>`parentHandoffRef` (string, optional) — Optional handoff artifact path or ref produced by parentRunId.<br>`workflowGroupId` (string, optional) — Optional workflow identifier grouping related chained runs.<br>`requireRemotePush` (boolean, optional) — Fail preflight if the remote Git repository cannot be pushed to when champion delivery is configured.<br>`draftId` (string, optional) — Optional Campaign Studio draft ID to link with the launched runId and mark as launched. |
 | **`runs.pause`**<br>Pause an active run. | `POST /v1/runs/:runId/pause` | `runs_pause` | `thermite runs pause` | `runs:write`<br>idempotent | `runId` (string, required) — Unique run identifier.<br>`reason` (string, optional) — Optional audit reason recorded with this lifecycle transition. |
 | **`runs.resume`**<br>Resume a paused run. | `POST /v1/runs/:runId/resume` | `runs_resume` | `thermite runs resume` | `runs:write`<br>idempotent | `runId` (string, required) — Unique run identifier.<br>`reason` (string, optional) — Optional audit reason recorded with this lifecycle transition. |
 | **`runs.close`**<br>Permanently close a run. | `POST /v1/runs/:runId/close` | `runs_close` | `thermite runs close` | `runs:close`<br>idempotent, destructive | `runId` (string, required) — Unique run identifier.<br>`reason` (string, optional) — Optional audit reason recorded with this lifecycle transition. |
@@ -569,7 +577,7 @@ The Control server exposes 33 non-MCP HTTP/WebSocket endpoints for unauthenticat
 
 ## First-Class Ergonomic CLI & Host Commands (20 CLI + 4 Host)
 
-In addition to auto-generating commands for all 146 default-on actions (90 Core + 56 Bundled Plugins), the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
+In addition to auto-generating commands for all 150 default-on actions (94 Core + 56 Bundled Plugins), the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
 
 | Command | Usage | Layer | Purpose |
 | --- | --- | --- | --- |

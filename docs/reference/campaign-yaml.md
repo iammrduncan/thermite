@@ -214,7 +214,7 @@ Supported only in code execution modes (`hill_climb` and `goal`; rejected in `re
 | `cpu_cores`, `memory_mb`, `gpu_count`, `gpu_memory_mb` | numbers | Top-level single-machine resource slice (`cpu_cores <= 1024`, `gpu_count <= 64`). |
 | `machine_id` | `string` | Pin run to a single enrolled machine. |
 | `machines` | `MachineAlloc[]` (max `64`) | Multi-machine allocation: `{ machine_id, cpu_cores?, memory_mb?, gpu_count?, gpu_memory_mb?, device_ids? }`. Unique `machine_id`s. |
-| `pools` | `ResourcePool[]` (max `64`) | Fine-grained role pools: `{ pool_id, role: "judge" \| "worker" \| "shared" \| { lane_id }, machine_id?, cpu_cores?, memory_mb?, disk_mb?, gpu_share?, gpu_memory_mb?, device_ids?, devices?, attached_devices?, isolation_preference? }`. `isolation_preference`: `"auto" \| "exclusive" \| "mig" \| "mps" \| "time_slice"`. |
+| `pools` | `ResourcePool[]` (max `64`) | Fine-grained role pools: `{ pool_id, role: "judge" \| "worker" \| "shared" \| { lane_id }, machine_id?, cpu_cores?, cpu_set?, cpu_core_class?, cpu_smt_policy?, memory_mb?, disk_mb?, gpu_share?, gpu_memory_mb?, device_ids?, devices?, attached_devices?, isolation_preference? }`. `cpu_set`: Linux cpuset list/range (`0..4095`, max `256` chars); `cpu_core_class`: `"any" \| "p_core" \| "e_core"`; `cpu_smt_policy`: `"allow_smt" \| "one_thread_per_core"`; `isolation_preference`: `"auto" \| "exclusive" \| "mig" \| "mps" \| "time_slice"`. |
 
 ### `parallelism`
 

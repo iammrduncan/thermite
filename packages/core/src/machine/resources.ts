@@ -4,7 +4,7 @@ import {
   deviceMatchesPool,
   type MachineState,
 } from "./state.ts";
-import type { DeviceInfo, RunMode, SubmissionGateMode } from "./types.ts";
+import type { CpuTopology, DeviceInfo, RunMode, SubmissionGateMode } from "./types.ts";
 
 type R<X> = Readonly<X>;
 type Strs = readonly string[];
@@ -12,8 +12,13 @@ type Strs = readonly string[];
 export const RUNNER_CONSUMER_MAX_ACK_PENDING = 16 as const;
 export const MIN_GPU_MILLI_SHARE = 100 as const;
 export const WHOLE_GPU_MILLI_SHARE = 1000 as const;
+export const MAX_CPU_ID = 4095 as const;
+export const MAX_CPUSET_SPEC_LENGTH = 256 as const;
+export const CPUSET_PATTERN = /^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$/;
 
 export type GpuIsolationMode = "exclusive" | "mig" | "mps_soft" | "unisolated_time_slice";
+export type CpuCoreClass = "any" | "p_core" | "e_core";
+export type CpuSmtPolicy = "allow_smt" | "one_thread_per_core";
 
 export type FractionalCapabilities = R<{
   supported: boolean;
@@ -42,6 +47,9 @@ export type ResourcePoolEntry = R<{
   role: ResourcePoolRole;
   machineId?: string;
   cpuCores?: number;
+  cpuSet?: string;
+  cpuCoreClass?: CpuCoreClass;
+  cpuSmtPolicy?: CpuSmtPolicy;
   memoryMb?: number;
   diskMb?: number;
   gpuShare?: number;
@@ -80,6 +88,8 @@ export type RunParallelismConfig = R<{
 export type ResourceLease = R<{
   gpuMilliShare: number;
   cpuCores?: number;
+  cpusetCpus?: string;
+  cpuSmtExclusive?: boolean;
   memoryMb?: number;
   diskMb?: number;
   poolId?: string;
@@ -87,6 +97,43 @@ export type ResourceLease = R<{
   isolationMode?: GpuIsolationMode;
   exclusive?: boolean;
 }>;
+
+export type CpuSetParseResult = R<{ ok: true; cpus: number[] }> | R<{ ok: false; error: string }>;
+
+export type ResolvedPoolCpuSet = R<{
+  cpus: number[];
+  physicalCores: number;
+  source: "explicit" | "core_class" | "all";
+  smtExclusive: boolean;
+}>;
+
+export type CpuPoolValidationResult = R<{
+  errors: string[];
+  warnings: string[];
+}>;
+
+export type AllocateCpuSetForJobInput = R<{
+  pool: Pick<
+    ResourcePoolEntry,
+    "poolId" | "cpuSet" | "cpuCoreClass" | "cpuSmtPolicy" | "cpuCores"
+  > &
+    Partial<Pick<ResourcePoolEntry, "role" | "machineId">>;
+  machine: Pick<MachineState, "machineId" | "devices">;
+  cpuCores: number;
+  state?: Pick<ControlState, "jobs">;
+  activeLeases?: readonly ResourceLease[];
+  externalLeases?: readonly ExternalMachineLease[];
+}>;
+
+export type AllocateCpuSetForJobResult =
+  | R<{
+      ok: true;
+      cpusetCpus: string;
+      cpus: number[];
+      reservedSiblings: number[];
+      cpuSmtExclusive: boolean;
+    }>
+  | R<{ ok: false; reason: string }>;
 
 export type ExternalMachineLease = R<{
   leaseId: string;
@@ -168,6 +215,525 @@ export type HillClimbJudgeTimingGuardResult = R<{
 
 const MIB = 1024 * 1024;
 const CPU_CORES_RE = /\((\d+)\s+cores?\)/i;
+
+export function tryParseCpuSet(spec: string): CpuSetParseResult {
+  if (typeof spec !== "string" || spec.length === 0) {
+    return { ok: false, error: "CPU set specification cannot be empty." };
+  }
+  if (spec.length > MAX_CPUSET_SPEC_LENGTH) {
+    return {
+      ok: false,
+      error: `CPU set specification exceeds maximum length of ${MAX_CPUSET_SPEC_LENGTH} characters.`,
+    };
+  }
+  if (!CPUSET_PATTERN.test(spec)) {
+    return {
+      ok: false,
+      error: `Invalid CPU set syntax "${spec}". Expected comma-separated CPU IDs or ranges (for example "0,2,4-7").`,
+    };
+  }
+  const cpus = new Set<number>();
+  for (const token of spec.split(",")) {
+    const dashIdx = token.indexOf("-");
+    if (dashIdx === -1) {
+      const id = Number(token);
+      if (!Number.isSafeInteger(id) || id < 0 || id > MAX_CPU_ID) {
+        return {
+          ok: false,
+          error: `CPU ID "${token}" is out of allowed bounds (0–${MAX_CPU_ID}).`,
+        };
+      }
+      cpus.add(id);
+    } else {
+      const startStr = token.slice(0, dashIdx);
+      const endStr = token.slice(dashIdx + 1);
+      const start = Number(startStr);
+      const end = Number(endStr);
+      if (
+        !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) ||
+        start < 0 ||
+        end < 0 ||
+        start > MAX_CPU_ID ||
+        end > MAX_CPU_ID
+      ) {
+        return {
+          ok: false,
+          error: `CPU range "${token}" is out of allowed bounds (0–${MAX_CPU_ID}).`,
+        };
+      }
+      if (end < start) {
+        return {
+          ok: false,
+          error: `Invalid descending CPU range "${token}" (${start} > ${end}).`,
+        };
+      }
+      for (let id = start; id <= end; id += 1) {
+        cpus.add(id);
+      }
+    }
+  }
+  return { ok: true, cpus: [...cpus].sort((a, b) => a - b) };
+}
+
+export function isValidCpuSetSpec(spec: string): boolean {
+  return tryParseCpuSet(spec).ok;
+}
+
+export function parseCpuSet(spec: string): number[] {
+  const res = tryParseCpuSet(spec);
+  if (!res.ok) {
+    throw new RangeError(res.error);
+  }
+  return res.cpus;
+}
+
+export function formatCpuSet(cpus: readonly number[]): string {
+  const unique = [
+    ...new Set(cpus.filter((c) => Number.isInteger(c) && c >= 0 && c <= MAX_CPU_ID)),
+  ].sort((a, b) => a - b);
+  if (unique.length === 0) return "";
+  const parts: string[] = [];
+  let start = unique[0] as number;
+  let prev = start;
+  for (let i = 1; i < unique.length; i += 1) {
+    const cur = unique[i] as number;
+    if (cur === prev + 1) {
+      prev = cur;
+    } else {
+      parts.push(prev > start ? `${start}-${prev}` : `${start}`);
+      start = cur;
+      prev = cur;
+    }
+  }
+  parts.push(prev > start ? `${start}-${prev}` : `${start}`);
+  return parts.join(",");
+}
+
+export function getMachineCpuTopology(
+  machine?: Pick<MachineState, "devices"> | null,
+): CpuTopology | undefined {
+  if (!machine) return undefined;
+  for (const d of machine.devices) {
+    if (canonicalDevicePool(d.kind) !== "cpu") continue;
+    if (d.cpuTopology) return d.cpuTopology;
+  }
+  return undefined;
+}
+
+export function buildCpuSiblingMap(
+  topology?: CpuTopology | null,
+): ReadonlyMap<number, readonly number[]> {
+  const map = new Map<number, readonly number[]>();
+  if (!topology) return map;
+  for (const group of topology.groups) {
+    if (group.smtSiblings?.length) {
+      for (const rawPair of group.smtSiblings) {
+        const pair = [...new Set(rawPair)].sort((a, b) => a - b);
+        for (const id of pair) map.set(id, pair);
+      }
+    }
+    for (const id of group.logicalCpus) {
+      if (!map.has(id)) map.set(id, [id]);
+    }
+  }
+  return map;
+}
+
+function getAllTopologyLogicalCpus(topology: CpuTopology): number[] {
+  const set = new Set<number>();
+  for (const g of topology.groups) {
+    for (const id of g.logicalCpus) set.add(id);
+  }
+  if (set.size === 0 && topology.logicalCpus > 0) {
+    for (let i = 0; i < topology.logicalCpus; i += 1) set.add(i);
+  }
+  return [...set].sort((a, b) => a - b);
+}
+
+function countPhysicalCores(
+  cpus: readonly number[],
+  sibMap: ReadonlyMap<number, readonly number[]>,
+): number {
+  const seen = new Set<string>();
+  for (const id of cpus) {
+    const pair = sibMap.get(id);
+    seen.add(pair && pair.length > 0 ? pair.join(":") : String(id));
+  }
+  return seen.size;
+}
+
+export function resolvePoolCpuSet(
+  pool: Pick<ResourcePoolEntry, "cpuSet" | "cpuCoreClass" | "cpuSmtPolicy" | "cpuCores">,
+  topology?: CpuTopology | null,
+): ResolvedPoolCpuSet {
+  const smtExclusive = pool.cpuSmtPolicy === "one_thread_per_core";
+  const sibMap = buildCpuSiblingMap(topology);
+
+  if (pool.cpuSet !== undefined && pool.cpuSet.length > 0) {
+    const parsed = tryParseCpuSet(pool.cpuSet);
+    const cpus = parsed.ok ? parsed.cpus : [];
+    return {
+      cpus,
+      physicalCores: countPhysicalCores(cpus, sibMap),
+      source: "explicit",
+      smtExclusive,
+    };
+  }
+
+  if (pool.cpuCoreClass === "p_core" || pool.cpuCoreClass === "e_core") {
+    if (!topology) {
+      return { cpus: [], physicalCores: 0, source: "core_class", smtExclusive };
+    }
+    const set = new Set<number>();
+    for (const g of topology.groups) {
+      if (g.kind !== pool.cpuCoreClass) continue;
+      const list = smtExclusive ? g.primaryLogicalCpus : g.logicalCpus;
+      for (const id of list) set.add(id);
+    }
+    const cpus = [...set].sort((a, b) => a - b);
+    return {
+      cpus,
+      physicalCores: countPhysicalCores(cpus, sibMap),
+      source: "core_class",
+      smtExclusive,
+    };
+  }
+
+  if (!topology) {
+    return { cpus: [], physicalCores: 0, source: "all", smtExclusive };
+  }
+  const set = new Set<number>();
+  for (const g of topology.groups) {
+    const list = smtExclusive ? g.primaryLogicalCpus : g.logicalCpus;
+    for (const id of list) set.add(id);
+  }
+  if (set.size === 0 && topology.logicalCpus > 0) {
+    const limit = smtExclusive ? topology.physicalCores : topology.logicalCpus;
+    for (let i = 0; i < limit; i += 1) set.add(i);
+  }
+  const cpus = [...set].sort((a, b) => a - b);
+  return {
+    cpus,
+    physicalCores: countPhysicalCores(cpus, sibMap),
+    source: "all",
+    smtExclusive,
+  };
+}
+
+function collectActiveMachineLeases(
+  machineId: string,
+  opts: R<{
+    state?: Pick<ControlState, "jobs">;
+    activeLeases?: readonly ResourceLease[];
+    externalLeases?: readonly ExternalMachineLease[];
+  }>,
+): ResourceLease[] {
+  const leases: ResourceLease[] = [];
+  if (opts.state) {
+    for (const job of Object.values(opts.state.jobs)) {
+      if (job.machineId !== machineId || job.status === "finished") continue;
+      if (job.resourceLease) leases.push(job.resourceLease);
+    }
+  }
+  if (opts.externalLeases?.length) {
+    for (const ext of opts.externalLeases) {
+      if (ext.machineId !== machineId) continue;
+      leases.push(ext.resourceLease);
+    }
+  }
+  if (opts.activeLeases?.length) {
+    for (const lease of opts.activeLeases) leases.push(lease);
+  }
+  return leases;
+}
+
+function buildBusyCpuSets(
+  leases: readonly ResourceLease[],
+  sibMap: ReadonlyMap<number, readonly number[]>,
+): { busyLogical: Set<number>; busyForSmtExclusive: Set<number> } {
+  const busyLogical = new Set<number>();
+  const busyForSmtExclusive = new Set<number>();
+  for (const lease of leases) {
+    if (!lease.cpusetCpus) continue;
+    const parsed = tryParseCpuSet(lease.cpusetCpus);
+    if (!parsed.ok) continue;
+    for (const cpu of parsed.cpus) {
+      busyLogical.add(cpu);
+      const siblings = sibMap.get(cpu) ?? [cpu];
+      for (const s of siblings) {
+        busyForSmtExclusive.add(s);
+        if (lease.cpuSmtExclusive === true) busyLogical.add(s);
+      }
+    }
+  }
+  return { busyLogical, busyForSmtExclusive };
+}
+
+export function validateMachineCpuPools(
+  pools: readonly ResourcePoolEntry[],
+  machine: Pick<MachineState, "machineId" | "devices"> & { readonly name?: string },
+  opts?: R<{ mode?: string }>,
+): CpuPoolValidationResult {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const machineLabel = machine.name?.trim() || machine.machineId;
+  const topo = getMachineCpuTopology(machine);
+  const hostCap = readMachineCpuAndRam(machine.devices);
+  const sibMap = buildCpuSiblingMap(topo);
+  const allHostCpus = topo ? new Set(getAllTopologyLogicalCpus(topo)) : null;
+
+  const machinePools = pools.filter(
+    (p) => p.machineId === undefined || p.machineId === machine.machineId,
+  );
+
+  if (pools.length === 0) {
+    if (opts?.mode === "hill_climb" && topo?.hybrid) {
+      warnings.push(
+        `${machineLabel}: hybrid CPU host has P-cores and E-cores and Hill-Climb Judge is unpinned; pin the Judge pool to P-cores (cpuCoreClass: p_core) for repeatable timing.`,
+      );
+    }
+    return { errors, warnings };
+  }
+  if (machinePools.length === 0) {
+    return { errors, warnings };
+  }
+
+  type ExplicitClaim = {
+    pool: ResourcePoolEntry;
+    cpus: number[];
+    physicalKeys: Map<string, number[]>;
+  };
+  const claims: ExplicitClaim[] = [];
+
+  for (const pool of machinePools) {
+    const hasExplicitCpuSet = pool.cpuSet !== undefined;
+    const hasCoreClass = pool.cpuCoreClass === "p_core" || pool.cpuCoreClass === "e_core";
+    const wantsPin = hasExplicitCpuSet || hasCoreClass;
+
+    let parsedCpus: number[] | null = null;
+    if (hasExplicitCpuSet) {
+      const parsed = tryParseCpuSet(pool.cpuSet as string);
+      if (!parsed.ok) {
+        errors.push(`${machineLabel} (${pool.poolId}): ${parsed.error}`);
+      } else {
+        parsedCpus = parsed.cpus;
+      }
+    }
+
+    if (wantsPin) {
+      if (topo && !topo.cpusetEnforceable) {
+        const detail = topo.cpusetDetail || topo.cpusetMethod;
+        errors.push(
+          `${machineLabel} (${pool.poolId}): runner reports cpuset pinning unavailable (${detail}) — cannot enforce hard CPU pinning.`,
+        );
+      } else if (!topo) {
+        errors.push(
+          `${machineLabel} (${pool.poolId}): runner did not report CPU topology (cpusetEnforceable unavailable) — upgrade runner to enforce CPU core pinning.`,
+        );
+      }
+    }
+
+    if (parsedCpus) {
+      const oob = allHostCpus
+        ? parsedCpus.filter((id) => !allHostCpus.has(id))
+        : hostCap.cpuCores > 0
+          ? parsedCpus.filter((id) => id >= hostCap.cpuCores)
+          : [];
+      if (oob.length > 0) {
+        errors.push(
+          `${machineLabel} (${pool.poolId}): CPU ID(s) ${formatCpuSet(oob)} do not exist on host (${topo?.logicalCpus ?? hostCap.cpuCores} logical CPUs).`,
+        );
+      } else {
+        const physicalKeys = new Map<string, number[]>();
+        let siblingCollisionInsidePool = false;
+        for (const id of parsedCpus) {
+          const pair = sibMap.get(id) ?? [id];
+          const key = pair.join(":");
+          const existing = physicalKeys.get(key);
+          if (existing) {
+            existing.push(id);
+            siblingCollisionInsidePool = true;
+          } else {
+            physicalKeys.set(key, [id]);
+          }
+        }
+        if (pool.cpuSmtPolicy === "one_thread_per_core" && siblingCollisionInsidePool) {
+          warnings.push(
+            `${machineLabel} (${pool.poolId}): cpuSet "${pool.cpuSet}" includes multiple SMT siblings of the same physical core while cpuSmtPolicy is "one_thread_per_core".`,
+          );
+        }
+        claims.push({ pool, cpus: parsedCpus, physicalKeys });
+      }
+    }
+
+    if (hasCoreClass && topo) {
+      const classCpus = new Set<number>();
+      for (const g of topo.groups) {
+        if (g.kind !== pool.cpuCoreClass) continue;
+        for (const id of g.logicalCpus) classCpus.add(id);
+      }
+      if (classCpus.size === 0) {
+        errors.push(
+          `${machineLabel} (${pool.poolId}): requested cpuCoreClass "${pool.cpuCoreClass}" matched 0 cores on ${topo.hybrid ? "machine" : "non-hybrid machine"}.`,
+        );
+      } else if (parsedCpus) {
+        const outside = parsedCpus.filter((id) => !classCpus.has(id));
+        if (outside.length > 0) {
+          warnings.push(
+            `${machineLabel} (${pool.poolId}): explicit cpuSet "${pool.cpuSet}" includes CPU(s) ${formatCpuSet(outside)} outside cpuCoreClass "${pool.cpuCoreClass}"; explicit cpuSet takes precedence.`,
+          );
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < claims.length; i += 1) {
+    for (let j = i + 1; j < claims.length; j += 1) {
+      const a = claims[i] as ExplicitClaim;
+      const b = claims[j] as ExplicitClaim;
+      const bSet = new Set(b.cpus);
+      const directOverlap = a.cpus.filter((c) => bSet.has(c));
+      if (directOverlap.length > 0) {
+        errors.push(
+          `CPU core overlap on ${machineLabel}: pools "${a.pool.poolId}" and "${b.pool.poolId}" both claim logical CPU(s) ${formatCpuSet(directOverlap)}.`,
+        );
+        continue;
+      }
+      const sharedPhysKeys = [...a.physicalKeys.keys()].filter((k) => b.physicalKeys.has(k));
+      if (sharedPhysKeys.length > 0) {
+        const strictSmt =
+          a.pool.cpuSmtPolicy === "one_thread_per_core" ||
+          b.pool.cpuSmtPolicy === "one_thread_per_core";
+        if (strictSmt) {
+          errors.push(
+            `SMT sibling collision on ${machineLabel}: pools "${a.pool.poolId}" and "${b.pool.poolId}" share physical core(s) (${sharedPhysKeys.join(", ")}) while one_thread_per_core isolation is enabled.`,
+          );
+        } else if (
+          opts?.mode === "hill_climb" &&
+          (a.pool.role === "judge" || b.pool.role === "judge")
+        ) {
+          warnings.push(
+            `${machineLabel}: Judge pool and "${a.pool.role === "judge" ? b.pool.poolId : a.pool.poolId}" share SMT sibling threads on physical core(s) (${sharedPhysKeys.join(", ")}); enable cpuSmtPolicy: one_thread_per_core for isolated timing.`,
+          );
+        }
+      }
+    }
+  }
+
+  if (opts?.mode === "hill_climb" && topo?.hybrid) {
+    const judgePools = machinePools.filter((p) => p.role === "judge" || p.role === "shared");
+    const hasUnpinnedJudge = judgePools.some(
+      (p) => !p.cpuSet?.trim() && (!p.cpuCoreClass || p.cpuCoreClass === "any"),
+    );
+    if (hasUnpinnedJudge) {
+      warnings.push(
+        `${machineLabel}: hybrid CPU host has P-cores and E-cores and an unpinned Hill-Climb Judge pool; pin Judge to P-cores (cpuCoreClass: p_core) for repeatable timing.`,
+      );
+    }
+  }
+
+  return { errors, warnings };
+}
+
+export function allocateCpuSetForJob(opts: AllocateCpuSetForJobInput): AllocateCpuSetForJobResult {
+  const { pool, machine, cpuCores } = opts;
+  if (typeof cpuCores !== "number" || !Number.isFinite(cpuCores) || cpuCores <= 0) {
+    return { ok: false, reason: "invalid_cpu_cores_demand" };
+  }
+  const needed = Math.max(1, Math.ceil(cpuCores));
+  const topo = getMachineCpuTopology(machine);
+  const hasExplicitCpuSet = pool.cpuSet !== undefined;
+  const hasCoreClass = pool.cpuCoreClass === "p_core" || pool.cpuCoreClass === "e_core";
+  const wantsPin = hasExplicitCpuSet || hasCoreClass;
+
+  if (hasExplicitCpuSet) {
+    const parsed = tryParseCpuSet(pool.cpuSet as string);
+    if (!parsed.ok) {
+      return { ok: false, reason: `invalid_cpuset:${parsed.error}` };
+    }
+  }
+
+  if (!topo?.cpusetEnforceable) {
+    return {
+      ok: false,
+      reason:
+        wantsPin && topo?.cpusetDetail
+          ? `cpuset_unenforceable:${topo.cpusetDetail}`
+          : "cpuset_unenforceable",
+    };
+  }
+
+  const resolved = resolvePoolCpuSet(pool, topo);
+  if (resolved.cpus.length === 0) {
+    return { ok: false, reason: "no_matching_cpus_in_pool" };
+  }
+
+  const allHostCpus = new Set(getAllTopologyLogicalCpus(topo));
+  if (resolved.cpus.some((id) => !allHostCpus.has(id))) {
+    return { ok: false, reason: "cpuset_out_of_bounds" };
+  }
+
+  const activeLeases = collectActiveMachineLeases(machine.machineId, opts);
+  if (pool.cpuCores !== undefined && pool.cpuCores > 0) {
+    const poolCap = Math.floor(pool.cpuCores);
+    if (needed > poolCap) {
+      return { ok: false, reason: "insufficient_pool_cpu_cores" };
+    }
+    let usedInPool = 0;
+    for (const lease of activeLeases) {
+      if (lease.poolId !== pool.poolId) continue;
+      if (lease.cpusetCpus) {
+        const parsed = tryParseCpuSet(lease.cpusetCpus);
+        usedInPool += parsed.ok ? parsed.cpus.length : (lease.cpuCores ?? 0);
+      } else if (lease.cpuCores && lease.cpuCores > 0) {
+        usedInPool += Math.ceil(lease.cpuCores);
+      }
+    }
+    if (usedInPool + needed > poolCap) {
+      return { ok: false, reason: "pool_cpu_capacity_exhausted" };
+    }
+  }
+
+  const sibMap = buildCpuSiblingMap(topo);
+  const { busyLogical, busyForSmtExclusive } = buildBusyCpuSets(activeLeases, sibMap);
+  const blocked = new Set<number>(resolved.smtExclusive ? busyForSmtExclusive : busyLogical);
+
+  const picked: number[] = [];
+  const reservedSet = new Set<number>();
+
+  for (const cpu of resolved.cpus) {
+    if (blocked.has(cpu)) continue;
+    if (resolved.smtExclusive) {
+      const siblings = sibMap.get(cpu) ?? [cpu];
+      if (siblings.some((s) => blocked.has(s))) continue;
+      picked.push(cpu);
+      for (const s of siblings) {
+        blocked.add(s);
+        if (s !== cpu) reservedSet.add(s);
+      }
+    } else {
+      picked.push(cpu);
+      blocked.add(cpu);
+    }
+    if (picked.length === needed) break;
+  }
+
+  if (picked.length < needed) {
+    return {
+      ok: false,
+      reason: `insufficient_disjoint_cpus:need_${needed}_have_${picked.length}`,
+    };
+  }
+
+  return {
+    ok: true,
+    cpusetCpus: formatCpuSet(picked),
+    cpus: picked,
+    reservedSiblings: [...reservedSet].sort((a, b) => a - b),
+    cpuSmtExclusive: resolved.smtExclusive,
+  };
+}
 
 function isGpuDevice(d: DeviceInfo): boolean {
   const k = canonicalDevicePool(d.kind);
@@ -553,7 +1119,33 @@ export function computePoolSlots(input: PoolSlotComputationInput): PoolSlotCompu
   }
 
   const hostCap = machine ? readMachineCpuAndRam(machine.devices) : { cpuCores: 0, ramMb: 0 };
-  const availCpu = pool.cpuCores ?? (hostCap.cpuCores > 0 ? hostCap.cpuCores : undefined);
+  const topo = getMachineCpuTopology(machine);
+  let resolvedCpuCap: number | undefined;
+  if (pool.cpuSet !== undefined) {
+    const parsedCpuSet = tryParseCpuSet(pool.cpuSet);
+    if (!parsedCpuSet.ok) {
+      errors.push(`Pool "${pool.poolId}": ${parsedCpuSet.error}`);
+    } else {
+      const resolved = resolvePoolCpuSet(pool, topo);
+      resolvedCpuCap =
+        resolved.smtExclusive && topo ? resolved.physicalCores : resolved.cpus.length;
+    }
+  } else if (
+    pool.cpuCoreClass === "p_core" ||
+    pool.cpuCoreClass === "e_core" ||
+    pool.cpuSmtPolicy === "one_thread_per_core"
+  ) {
+    if (topo) {
+      const resolved = resolvePoolCpuSet(pool, topo);
+      resolvedCpuCap = resolved.cpus.length;
+    }
+  }
+  const availCpu =
+    resolvedCpuCap !== undefined
+      ? pool.cpuCores !== undefined
+        ? Math.min(resolvedCpuCap, pool.cpuCores)
+        : resolvedCpuCap
+      : (pool.cpuCores ?? (hostCap.cpuCores > 0 ? hostCap.cpuCores : undefined));
   const availMem = pool.memoryMb ?? (hostCap.ramMb > 0 ? hostCap.ramMb : undefined);
   const availDisk = pool.diskMb;
 
@@ -610,6 +1202,9 @@ export function computePoolSlots(input: PoolSlotComputationInput): PoolSlotCompu
     }
   } else if (availCpu !== undefined && availCpu > 0) {
     uncappedSlots = Math.max(1, Math.floor(availCpu));
+    bottleneck = "cpu";
+  } else if (availCpu === 0) {
+    uncappedSlots = 0;
     bottleneck = "cpu";
   }
 
@@ -809,6 +1404,35 @@ export function canAdmitJobOnMachine(
   }
 
   const hostCap = readMachineCpuAndRam(machine.devices);
+  if (lease.cpusetCpus !== undefined) {
+    const parsedLeaseCpus = tryParseCpuSet(lease.cpusetCpus);
+    if (!parsedLeaseCpus.ok) {
+      return { ok: false, reason: "invalid_cpuset" };
+    }
+    const topo = getMachineCpuTopology(machine);
+    if (!topo?.cpusetEnforceable) {
+      return { ok: false, reason: "cpuset_unenforceable" };
+    }
+    const allHostCpus = new Set(getAllTopologyLogicalCpus(topo));
+    if (parsedLeaseCpus.cpus.some((id) => !allHostCpus.has(id))) {
+      return { ok: false, reason: "cpuset_out_of_bounds" };
+    }
+    const sibMap = buildCpuSiblingMap(topo);
+    const activeLeases = collectActiveMachineLeases(machine.machineId, { state, externalLeases });
+    const { busyLogical, busyForSmtExclusive } = buildBusyCpuSets(activeLeases, sibMap);
+    const checkSet = lease.cpuSmtExclusive === true ? busyForSmtExclusive : busyLogical;
+    for (const cpu of parsedLeaseCpus.cpus) {
+      if (checkSet.has(cpu)) {
+        return { ok: false, reason: "cpuset_collision" };
+      }
+      if (lease.cpuSmtExclusive === true) {
+        const siblings = sibMap.get(cpu) ?? [cpu];
+        if (siblings.some((s) => busyLogical.has(s))) {
+          return { ok: false, reason: "cpuset_smt_sibling_collision" };
+        }
+      }
+    }
+  }
   if (lease.cpuCores !== undefined && lease.cpuCores > 0 && hostCap.cpuCores > 0) {
     if (activeCpu + lease.cpuCores > hostCap.cpuCores) {
       return { ok: false, reason: "insufficient_cpu_cores" };

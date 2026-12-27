@@ -1,8 +1,17 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
-import { MinusIcon, PlusIcon, XIcon } from "lucide-react";
+import { CpuIcon, MinusIcon, PlusIcon, XIcon } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import * as Api from "./api.ts";
+import {
+  formatCpuSet,
+  formatCpuTopologySummary,
+  getMachineCpuTopology,
+  parseCpuSetInput,
+  resolvePoolResolvedCpus,
+  suggestDisjointCpuSet,
+  validateMachineCpuPoolsUi,
+} from "./cpu-topology.ts";
 
 const SHARE_PRESETS = [
   { label: "25%", share: 0.25 },
@@ -38,6 +47,9 @@ export type PoolSlotSummary = Readonly<{
   judgeGpus: number;
   sharedGpus: number;
   lanePinnedGpus: number;
+  workerPinnedCpus: number;
+  judgePinnedCpus: number;
+  sharedPinnedCpus: number;
   workerSlots: number;
   judgeSlots: number;
   cappedByRunnerLimit: boolean;
@@ -281,6 +293,9 @@ export function summarizePoolsSlotMath(input: {
   let judgeGpus = 0;
   let sharedGpus = 0;
   let lanePinnedGpus = 0;
+  let workerPinnedCpus = 0;
+  let judgePinnedCpus = 0;
+  let sharedPinnedCpus = 0;
   let workerSlots = 0;
   let judgeSlots = 0;
   let cappedByRunnerLimit = false;
@@ -297,6 +312,9 @@ export function summarizePoolsSlotMath(input: {
 
   for (const pool of input.pools) {
     const machine = pool.machineId ? byId.get(pool.machineId) : undefined;
+    const topo = machine ? getMachineCpuTopology(machine) : undefined;
+    const resolvedPin = resolvePoolResolvedCpus(pool, topo);
+    const pinnedCount = resolvedPin.ok ? resolvedPin.cpus.length : 0;
     const computed = Api.computePoolSlots({
       pool,
       ...(machine
@@ -321,16 +339,20 @@ export function summarizePoolsSlotMath(input: {
     totalGpus += gpuCount;
     if (pool.role === "worker") {
       workerGpus += gpuCount;
+      workerPinnedCpus += pinnedCount;
       workerSlots += computed.effectiveSlots;
     } else if (pool.role === "judge") {
       judgeGpus += gpuCount;
+      judgePinnedCpus += pinnedCount;
       judgeSlots += computed.effectiveSlots;
     } else if (pool.role === "shared") {
       sharedGpus += gpuCount;
+      sharedPinnedCpus += pinnedCount;
       workerSlots += computed.effectiveSlots;
       judgeSlots += computed.effectiveSlots;
     } else if (Api.isLanePoolRole(pool.role)) {
       lanePinnedGpus += gpuCount;
+      workerPinnedCpus += pinnedCount;
       workerSlots += computed.effectiveSlots;
     }
 
@@ -360,6 +382,9 @@ export function summarizePoolsSlotMath(input: {
     judgeGpus,
     sharedGpus,
     lanePinnedGpus,
+    workerPinnedCpus,
+    judgePinnedCpus,
+    sharedPinnedCpus,
     workerSlots,
     judgeSlots,
     cappedByRunnerLimit,
@@ -1117,6 +1142,345 @@ function rebuildPoolsFromRoleAssignment(
   }));
 }
 
+const CPU_SMT_OPTIONS = [
+  { value: "one_thread_per_core", label: "1 thr/core" },
+  { value: "allow_smt", label: "Allow SMT" },
+] as const;
+
+export function buildNewCpuPoolEntry(opts: {
+  machineId: string;
+  existingPools: readonly Api.ResourcePoolEntry[];
+  topo?: Api.CpuTopology;
+  workerLanes: number;
+}): Api.ResourcePoolEntry {
+  const { machineId, existingPools, topo, workerLanes } = opts;
+  const usedLogical = new Set<number>();
+  for (const p of existingPools) {
+    const r = resolvePoolResolvedCpus(p, topo);
+    if (r.ok) {
+      for (const id of r.cpus) usedLogical.add(id);
+    }
+  }
+  const hasJudge = existingPools.some((p) => p.role === "judge");
+  const hasWorker = existingPools.some((p) => p.role === "worker");
+  const nextRole: Api.ResourcePoolRole = !hasJudge
+    ? "judge"
+    : !hasWorker
+      ? "worker"
+      : { laneId: `lane-${Math.max(1, Math.min(workerLanes, existingPools.length))}` };
+  const rolePrefix = Api.isLanePoolRole(nextRole) ? nextRole.laneId : nextRole;
+  let poolId = `${rolePrefix}-${machineId}`;
+  let idx = 2;
+  while (existingPools.some((p) => p.poolId === poolId)) {
+    poolId = `${rolePrefix}-${idx}-${machineId}`;
+    idx += 1;
+  }
+  const nextCount = nextRole === "judge" ? 2 : 4;
+  const nextClass: Api.CpuCoreClass = topo?.hybrid ? "p_core" : "any";
+  // Decision 3A: default new pinned CPU pools to one_thread_per_core (toggleable in 1 click to Allow SMT).
+  const nextSmt: Api.CpuSmtPolicy = "one_thread_per_core";
+  const suggested = topo?.cpusetEnforceable
+    ? suggestDisjointCpuSet({
+        topo,
+        coreClass: nextClass,
+        smtPolicy: nextSmt,
+        count: nextCount,
+        usedLogicalCpus: usedLogical,
+      })
+    : { cpuSet: "", cpus: [] };
+  const isPinned = Boolean(suggested.cpuSet || nextClass !== "any");
+  return {
+    poolId,
+    role: nextRole,
+    machineId,
+    gpuShare: 0,
+    cpuCores: suggested.cpus.length > 0 ? suggested.cpus.length : nextCount,
+    ...(topo?.cpusetEnforceable && nextClass !== "any" ? { cpuCoreClass: nextClass } : {}),
+    ...(topo?.cpusetEnforceable && (isPinned || topo.smtEnabled) ? { cpuSmtPolicy: nextSmt } : {}),
+    ...(suggested.cpuSet ? { cpuSet: suggested.cpuSet } : {}),
+  };
+}
+
+function CpuPinPoolRow({
+  machine,
+  topo,
+  poolEntry,
+  workerLanes,
+  demandCpuCores,
+  disabled,
+  canRemove,
+  hasError,
+  otherUsedCpus,
+  onUpdate,
+  onRemove,
+}: {
+  machine: Api.MachineSummary;
+  topo?: Api.CpuTopology;
+  poolEntry: Api.ResourcePoolEntry;
+  workerLanes: number;
+  demandCpuCores?: number;
+  disabled: boolean;
+  canRemove: boolean;
+  hasError: boolean;
+  otherUsedCpus: ReadonlySet<number>;
+  onUpdate: (next: Api.ResourcePoolEntry) => void;
+  onRemove: () => void;
+}) {
+  const rowId = useId();
+  const assignedVal = roleToSelectValue(poolEntry.role);
+  const extraLane = assignedVal.startsWith("lane:") ? assignedVal.slice(5) : undefined;
+  const roleOpts = buildRoleOptions(workerLanes, extraLane).filter((o) => o.value !== "unassigned");
+  const coreClass: Api.CpuCoreClass = poolEntry.cpuCoreClass ?? "any";
+  const smtPolicy: Api.CpuSmtPolicy = poolEntry.cpuSmtPolicy ?? "one_thread_per_core";
+  const parsedSet = parseCpuSetInput(poolEntry.cpuSet ?? "");
+  const effectiveCores =
+    parsedSet.ok && parsedSet.cpus.length > 0
+      ? parsedSet.cpus.length
+      : Math.max(1, Math.round(poolEntry.cpuCores ?? Math.min(4, topo?.physicalCores ?? 4)));
+  const estSlots =
+    demandCpuCores && demandCpuCores > 0
+      ? Math.max(0, Math.floor(effectiveCores / demandCpuCores))
+      : effectiveCores;
+  const roleTone: M.Tone =
+    poolEntry.role === "judge" ? "good" : poolEntry.role === "shared" ? "none" : "working";
+
+  const pGroup = topo?.groups.find((g) => g.kind === "p_core");
+  const eGroup = topo?.groups.find((g) => g.kind === "e_core");
+  const maxClassCores = topo
+    ? coreClass === "p_core"
+      ? smtPolicy === "one_thread_per_core"
+        ? (pGroup?.physicalCores ?? topo.physicalCores)
+        : (pGroup?.logicalCpus.length ?? topo.logicalCpus)
+      : coreClass === "e_core"
+        ? smtPolicy === "one_thread_per_core"
+          ? (eGroup?.physicalCores ?? topo.physicalCores)
+          : (eGroup?.logicalCpus.length ?? topo.logicalCpus)
+        : smtPolicy === "one_thread_per_core"
+          ? topo.physicalCores
+          : topo.logicalCpus
+    : 128;
+
+  const isPinned = Boolean(poolEntry.cpuSet?.trim() || coreClass !== "any");
+
+  const applyClassOrPolicy = (
+    nextClass: Api.CpuCoreClass,
+    nextSmt: Api.CpuSmtPolicy,
+    nextCount: number,
+  ) => {
+    if (!topo?.cpusetEnforceable) {
+      onUpdate({
+        ...poolEntry,
+        cpuCores: nextCount,
+        cpuCoreClass: nextClass === "any" ? undefined : nextClass,
+        ...(nextClass !== "any" || poolEntry.cpuSet?.trim() || poolEntry.cpuSmtPolicy
+          ? { cpuSmtPolicy: nextSmt }
+          : {}),
+      });
+      return;
+    }
+    if (nextClass === "any" && !poolEntry.cpuSet?.trim()) {
+      onUpdate({
+        ...poolEntry,
+        cpuCores: nextCount,
+        cpuCoreClass: undefined,
+        cpuSmtPolicy: nextSmt,
+        cpuSet: undefined,
+      });
+      return;
+    }
+    const suggested = suggestDisjointCpuSet({
+      topo,
+      coreClass: nextClass,
+      smtPolicy: nextSmt,
+      count: nextCount,
+      usedLogicalCpus: otherUsedCpus,
+    });
+    onUpdate({
+      ...poolEntry,
+      cpuCores: suggested.cpus.length > 0 ? suggested.cpus.length : nextCount,
+      cpuCoreClass: nextClass === "any" ? undefined : nextClass,
+      cpuSmtPolicy: nextSmt,
+      cpuSet: suggested.cpuSet || poolEntry.cpuSet,
+    });
+  };
+
+  return (
+    <div
+      data-testid={`cpu-pool-row-${poolEntry.poolId}`}
+      className={
+        hasError
+          ? "flex min-w-0 flex-col gap-2.5 rounded-md border border-wrong-edge bg-wrong-tint/20 p-2.5"
+          : "flex min-w-0 flex-col gap-2.5 rounded-md border border-border bg-sidebar/40 p-2.5"
+      }
+    >
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <M.Dot tone={hasError ? "wrong" : roleTone} className="size-1.5 shrink-0" />
+          <span className="truncate font-mono text-xs font-semibold text-foreground">
+            {poolEntry.poolId}
+          </span>
+          <P.Badge
+            variant="outline"
+            className={`font-mono text-[10.5px] tabular-nums ${badgeToneClass(hasError ? "wrong" : isPinned ? roleTone : "none")}`}
+          >
+            {isPinned
+              ? `${effectiveCores} ${coreClass === "p_core" ? "P-core" : coreClass === "e_core" ? "E-core" : "core"}${effectiveCores === 1 ? "" : "s"} · ${estSlots} ${estSlots === 1 ? "slot" : "slots"}`
+              : `${effectiveCores} cores · unpinned`}
+          </P.Badge>
+          {isPinned && topo?.smtEnabled && smtPolicy === "one_thread_per_core" && (
+            <span className="font-mono text-[10.5px] text-quiet">SMT idle</span>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          <div className="w-full min-w-[120px] sm:w-32">
+            <M.Select
+              aria-label={`CPU pool role for ${poolEntry.poolId}`}
+              data-testid={`cpu-pool-role-${poolEntry.poolId}`}
+              value={assignedVal}
+              disabled={disabled}
+              onChange={(e) => {
+                const nextRole = selectValueToRole(e.target.value as DeviceRoleValue);
+                if (!nextRole) return;
+                onUpdate({ ...poolEntry, role: nextRole });
+              }}
+              className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7 sm:[&_select]:text-xs"
+            >
+              {roleOpts.map((opt) => (
+                <P.NativeSelectOption key={opt.value} value={opt.value}>
+                  {opt.label}
+                </P.NativeSelectOption>
+              ))}
+            </M.Select>
+          </div>
+          {canRemove && (
+            <P.Button
+              type="button"
+              size="icon-xs"
+              variant="ghost"
+              disabled={disabled}
+              aria-label={`Remove CPU pool ${poolEntry.poolId}`}
+              onClick={onRemove}
+              className="size-8 shrink-0 text-quiet hover:text-wrong sm:size-7"
+            >
+              <XIcon className="size-3.5" aria-hidden="true" />
+            </P.Button>
+          )}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 gap-2.5 border-t border-border/70 pt-2 sm:grid-cols-2">
+        {topo?.hybrid && (
+          <div className="flex min-w-0 flex-col gap-1">
+            <label htmlFor={`${rowId}-class`} className="text-[11px] font-medium text-quiet">
+              Core class
+            </label>
+            <M.Select
+              id={`${rowId}-class`}
+              aria-label={`Core class for ${poolEntry.poolId}`}
+              value={coreClass}
+              disabled={disabled}
+              onChange={(e) =>
+                applyClassOrPolicy(e.target.value as Api.CpuCoreClass, smtPolicy, effectiveCores)
+              }
+              className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7 sm:[&_select]:text-xs"
+            >
+              <P.NativeSelectOption value="p_core">
+                P-cores ({pGroup?.physicalCores ?? 0})
+              </P.NativeSelectOption>
+              <P.NativeSelectOption value="e_core">
+                E-cores ({eGroup?.physicalCores ?? 0})
+              </P.NativeSelectOption>
+              <P.NativeSelectOption value="any">Any (unpinned)</P.NativeSelectOption>
+            </M.Select>
+          </div>
+        )}
+
+        <div className="flex min-w-0 flex-col gap-1">
+          <label htmlFor={`${rowId}-cores`} className="text-[11px] font-medium text-quiet">
+            Cores
+          </label>
+          <div className="flex items-center gap-1.5">
+            <NumericField
+              id={`${rowId}-cores`}
+              ariaLabel={`CPU cores for ${poolEntry.poolId}`}
+              value={effectiveCores}
+              min={1}
+              max={Math.max(1, maxClassCores)}
+              step={1}
+              integer
+              disabled={disabled}
+              onCommit={(n) => {
+                if (n !== undefined) applyClassOrPolicy(coreClass, smtPolicy, n);
+              }}
+            />
+            <span className="font-mono text-[11px] text-quiet">/ {maxClassCores}</span>
+          </div>
+        </div>
+
+        {(topo?.smtEnabled || poolEntry.cpuSmtPolicy !== undefined) && (
+          <div className="flex min-w-0 flex-col gap-1">
+            <span className="text-[11px] font-medium text-quiet">SMT policy</span>
+            <M.Segmented
+              small
+              label={`SMT policy for ${poolEntry.poolId}`}
+              options={CPU_SMT_OPTIONS}
+              chosen={smtPolicy}
+              onChoose={(next) => {
+                if (!disabled) {
+                  applyClassOrPolicy(coreClass, next as Api.CpuSmtPolicy, effectiveCores);
+                }
+              }}
+            />
+          </div>
+        )}
+
+        <div className="flex flex-col gap-1">
+          <label htmlFor={`${rowId}-cpuset`} className="text-[11px] font-medium text-quiet">
+            Pin (<span className="font-mono">--cpuset-cpus</span>)
+          </label>
+          <P.Input
+            id={`${rowId}-cpuset`}
+            aria-label={`Explicit CPU set for ${poolEntry.poolId}`}
+            data-testid={`cpu-pool-set-${poolEntry.poolId}`}
+            placeholder="Auto (unpinned)"
+            disabled={disabled}
+            value={poolEntry.cpuSet ?? ""}
+            aria-invalid={hasError || !parsedSet.ok}
+            onChange={(e) => {
+              const raw = e.target.value;
+              const trimmed = raw.trim();
+              const p = parseCpuSetInput(raw);
+              onUpdate({
+                ...poolEntry,
+                cpuSet: trimmed ? raw : undefined,
+                ...(trimmed && poolEntry.cpuSmtPolicy === undefined
+                  ? { cpuSmtPolicy: "one_thread_per_core" }
+                  : {}),
+                ...(trimmed && p.ok && p.cpus.length > 0 ? { cpuCores: p.cpus.length } : {}),
+              });
+            }}
+            className="h-8 bg-background px-2 font-mono text-base sm:h-7 sm:text-xs"
+          />
+        </div>
+      </div>
+
+      {!parsedSet.ok && parsedSet.error && (
+        <p className="text-[11px] text-wrong">{parsedSet.error}</p>
+      )}
+      {parsedSet.ok && poolEntry.cpuSet?.trim() && topo?.cpusetEnforceable && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-quiet">
+          <span className="font-mono">
+            {topo.cpusetMethod === "cgroup_cpuset" ? "--cpuset-cpus" : "taskset -c"}{" "}
+            {formatCpuSet(parsedSet.cpus)}
+          </span>
+          <span>{machine.name} · disjoint physical core lease per slot</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function MachineHardwareSection({
   machine,
   slice,
@@ -1125,10 +1489,14 @@ function MachineHardwareSection({
   targetDevice,
   gpuShare,
   workerLanes,
+  demandCpuCores,
   effectivePools,
+  overlappingPoolIds,
+  invalidPoolIds,
   disabled,
   canRemove,
   onRoleChange,
+  onCpuPoolsChange,
   onSliceUpdate,
   onRemove,
 }: {
@@ -1139,10 +1507,14 @@ function MachineHardwareSection({
   targetDevice: string;
   gpuShare: number;
   workerLanes: number;
+  demandCpuCores?: number;
   effectivePools: readonly Api.ResourcePoolEntry[];
+  overlappingPoolIds: ReadonlySet<string>;
+  invalidPoolIds: ReadonlySet<string>;
   disabled: boolean;
   canRemove: boolean;
   onRoleChange: (deviceId: string | null, nextRole: DeviceRoleValue) => void;
+  onCpuPoolsChange: (nextMachinePools: readonly Api.ResourcePoolEntry[]) => void;
   onSliceUpdate: (next: Api.MachineResourceAllocation) => void;
   onRemove?: () => void;
 }) {
@@ -1154,9 +1526,56 @@ function MachineHardwareSection({
   const gpus = gpuPool
     ? machine.devices.filter((d) => isGpuDevice(d) && Api.deviceMatchesPool(d, pool))
     : [];
+  const cpuTopo = getMachineCpuTopology(machine);
   const hwSummary = Api.formatMachineResources(Api.summarizeMachineResources(machine.devices));
   const cap = resolveMachineCapacity(machine, onlineCount, openRuns, pool);
   const controlsDisabled = disabled || !isOnline || cap.exhausted;
+
+  const machineCpuPools: readonly Api.ResourcePoolEntry[] = useMemo(() => {
+    const existing = effectivePools.filter((p) => p.machineId === machine.machineId);
+    if (existing.length > 0) return existing;
+    return [
+      {
+        poolId: `shared-${machine.machineId}`,
+        role: "shared",
+        machineId: machine.machineId,
+        gpuShare: 0,
+        cpuCores: cap.availCores > 0 ? cap.availCores : undefined,
+      },
+    ];
+  }, [effectivePools, machine.machineId, cap.availCores]);
+
+  const cpuPinLedger = useMemo(() => {
+    if (!cpuTopo) return null;
+    const allClaimed = new Set<number>();
+    for (const p of machineCpuPools) {
+      const resolved = resolvePoolResolvedCpus(p, cpuTopo);
+      if (resolved.ok) {
+        for (const id of resolved.cpus) allClaimed.add(id);
+      }
+    }
+    if (allClaimed.size === 0) return `${cap.availCores} cores unpinned`;
+    if (cpuTopo.hybrid) {
+      const pGroup = cpuTopo.groups.find((g) => g.kind === "p_core");
+      const eGroup = cpuTopo.groups.find((g) => g.kind === "e_core");
+      const pSet = new Set(pGroup?.logicalCpus ?? []);
+      const eSet = new Set(eGroup?.logicalCpus ?? []);
+      const pUsed = [...allClaimed].filter((c) => pSet.has(c)).length;
+      const eUsed = [...allClaimed].filter((c) => eSet.has(c)).length;
+      return `${pUsed}/${pGroup?.physicalCores ?? 0} P-cores · ${eUsed}/${eGroup?.physicalCores ?? 0} E-cores pinned`;
+    }
+    return `${allClaimed.size}/${cpuTopo.physicalCores} physical cores pinned`;
+  }, [cpuTopo, machineCpuPools, cap.availCores]);
+
+  const handleAddCpuPool = () => {
+    const nextEntry = buildNewCpuPoolEntry({
+      machineId: machine.machineId,
+      existingPools: machineCpuPools,
+      topo: cpuTopo,
+      workerLanes,
+    });
+    onCpuPoolsChange([...machineCpuPools, nextEntry]);
+  };
 
   const fallbackSlice = buildPresetSlice(cap, 0.5, machine.machineId, gpuPool && cap.availGpus > 0);
   const currentCores =
@@ -1225,8 +1644,40 @@ function MachineHardwareSection({
             {machine.status !== "online" && (
               <M.Status tone={Api.machineTone(machine.status)}>{machine.status}</M.Status>
             )}
+            {gpus.length === 0 && cpuTopo && (
+              <P.Badge
+                variant="outline"
+                data-testid={`cpu-pin-cap-badge-${machine.machineId}`}
+                title={
+                  cpuTopo.cpusetEnforceable
+                    ? `Probed read-only by runner selfTest(): ${cpuTopo.cpusetMethod}`
+                    : cpuTopo.cpusetDetail || "CPU pinning unavailable on this runner"
+                }
+                className={`font-mono text-[10px] ${badgeToneClass(
+                  cpuTopo.cpusetEnforceable
+                    ? cpuTopo.cpusetMethod === "cgroup_cpuset"
+                      ? "good"
+                      : "working"
+                    : "needs",
+                )}`}
+              >
+                {cpuTopo.cpusetEnforceable
+                  ? cpuTopo.cpusetMethod === "cgroup_cpuset"
+                    ? "cgroup cpuset"
+                    : "taskset"
+                  : "Unpinned only"}
+              </P.Badge>
+            )}
           </div>
-          {hwSummary && <span className="text-[11px] text-quiet">{hwSummary}</span>}
+          {gpus.length === 0 && cpuTopo ? (
+            <span className="inline-flex flex-wrap items-center gap-1.5 text-[11px] text-quiet">
+              <CpuIcon className="size-3 shrink-0 text-soft" aria-hidden="true" />
+              <span>{formatCpuTopologySummary(cpuTopo)}</span>
+              {cap.totalRamMb > 0 && <span>· {Api.formatMemoryMb(cap.totalRamMb)} RAM</span>}
+            </span>
+          ) : (
+            hwSummary && <span className="text-[11px] text-quiet">{hwSummary}</span>
+          )}
         </div>
         <div className="flex shrink-0 items-center gap-1">
           {SHARE_PRESETS.map((preset) => (
@@ -1342,30 +1793,81 @@ function MachineHardwareSection({
           })}
         </div>
       ) : (
-        <div className="flex flex-col gap-2 rounded-md border border-border bg-sidebar/40 p-2.5 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-soft">
-            <span className="font-mono font-semibold text-foreground">CPU pool</span>
-            <span className="text-quiet">
-              {!gpuPool && hasAnyGpu
-                ? "CPU-targeted campaign (GPUs unused)"
-                : "No GPU devices probed on this host"}
-            </span>
-          </div>
-          <div className="w-full shrink-0 sm:w-36">
-            <M.Select
-              aria-label={`Pool role for ${machine.name}`}
-              data-testid={`machine-role-select-${machine.machineId}`}
-              value={lookupDeviceRole(effectivePools, machine.machineId)}
+        <div className="flex min-w-0 flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+              <span className="font-mono font-semibold text-foreground">CPU pools</span>
+              <span className="text-[11px] text-quiet">
+                {cpuPinLedger ??
+                  (!gpuPool && hasAnyGpu
+                    ? "CPU-targeted campaign (GPUs unused)"
+                    : "No GPU devices probed on this host")}
+              </span>
+            </div>
+            <P.Button
+              type="button"
+              size="xs"
+              variant="outline"
               disabled={disabled || !isOnline}
-              onChange={(e) => onRoleChange(null, e.target.value as DeviceRoleValue)}
-              className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7 sm:[&_select]:text-xs"
+              data-testid={`add-cpu-pool-${machine.machineId}`}
+              onClick={handleAddCpuPool}
+              className="h-7 gap-1 bg-background px-2 text-xs"
             >
-              {buildRoleOptions(workerLanes).map((opt) => (
-                <P.NativeSelectOption key={opt.value} value={opt.value}>
-                  {opt.label}
-                </P.NativeSelectOption>
-              ))}
-            </M.Select>
+              <PlusIcon className="size-3" aria-hidden="true" />
+              Add CPU pool
+            </P.Button>
+          </div>
+
+          {cpuTopo && !cpuTopo.cpusetEnforceable && (
+            <div
+              data-testid={`cpu-pin-unenforceable-hint-${machine.machineId}`}
+              className="flex items-start gap-2 rounded-md border border-needs-edge bg-needs-tint/30 px-2.5 py-2 text-[11px] leading-relaxed text-needs"
+            >
+              <M.Dot tone="needs" className="mt-1 size-1.5 shrink-0" />
+              <span>
+                {cpuTopo.cpusetDetail ||
+                  "CPU core pinning is unavailable on this runner (enable systemd Delegate=yes for cgroup v2 cpuset, or install util-linux taskset on Linux wall-host). Plain CPU core budgets still work."}
+              </span>
+            </div>
+          )}
+
+          <div className="flex flex-col gap-2">
+            {machineCpuPools.map((poolEntry, idx) => {
+              const otherUsed = new Set<number>();
+              for (let j = 0; j < machineCpuPools.length; j += 1) {
+                if (j === idx) continue;
+                const otherPool = machineCpuPools[j];
+                if (!otherPool) continue;
+                const r = resolvePoolResolvedCpus(otherPool, cpuTopo);
+                if (r.ok) {
+                  for (const id of r.cpus) otherUsed.add(id);
+                }
+              }
+              return (
+                <CpuPinPoolRow
+                  key={poolEntry.poolId}
+                  machine={machine}
+                  topo={cpuTopo}
+                  poolEntry={poolEntry}
+                  workerLanes={workerLanes}
+                  demandCpuCores={demandCpuCores}
+                  disabled={disabled || !isOnline}
+                  canRemove={machineCpuPools.length > 1}
+                  hasError={
+                    overlappingPoolIds.has(poolEntry.poolId) || invalidPoolIds.has(poolEntry.poolId)
+                  }
+                  otherUsedCpus={otherUsed}
+                  onUpdate={(nextEntry) => {
+                    const updated = machineCpuPools.map((p, i) => (i === idx ? nextEntry : p));
+                    onCpuPoolsChange(updated);
+                  }}
+                  onRemove={() => {
+                    const remaining = machineCpuPools.filter((_, i) => i !== idx);
+                    onCpuPoolsChange(remaining);
+                  }}
+                />
+              );
+            })}
           </div>
         </div>
       )}
@@ -1467,9 +1969,15 @@ export function ResourceAllocationPicker({
   const effectiveParallelism = parallelismProp ?? localParallelism;
 
   const explicitPools = poolsProp ?? value.pools;
+  const userChoseAutoRef = useRef(false);
   const [presetMode, setPresetMode] = useState<PoolPresetMode>(() =>
     explicitPools && explicitPools.length > 0 ? "custom" : "auto",
   );
+  useEffect(() => {
+    if (explicitPools && explicitPools.length > 0 && !userChoseAutoRef.current) {
+      setPresetMode("custom");
+    }
+  }, [explicitPools]);
 
   const onlineMachines = useMemo(() => machines.filter((m) => m.status === "online"), [machines]);
   const openRuns = useMemo(() => (runs ?? []).filter(Api.isOpenRun), [runs]);
@@ -1585,6 +2093,52 @@ export function ResourceAllocationPicker({
     [mode, effectivePools, effectiveParallelism, displayMachines],
   );
 
+  const cpuValidation = useMemo(() => {
+    const errors: string[] = [];
+    const warnings: string[] = [];
+    const overlappingPoolIds = new Set<string>();
+    const invalidPoolIds = new Set<string>();
+    if (!isResearchMode && !gpuPool) {
+      for (const m of displayMachines) {
+        const res = validateMachineCpuPoolsUi({
+          pools: effectivePools,
+          machine: m,
+          mode,
+        });
+        errors.push(...res.errors);
+        warnings.push(...res.warnings);
+        for (const id of res.overlappingPoolIds) overlappingPoolIds.add(id);
+        for (const id of res.invalidPoolIds) invalidPoolIds.add(id);
+      }
+    }
+    return { errors, warnings, overlappingPoolIds, invalidPoolIds };
+  }, [isResearchMode, gpuPool, displayMachines, effectivePools, mode]);
+
+  const hasExplicitCpuPools = useMemo(
+    () =>
+      !gpuPool &&
+      Boolean(
+        explicitPools?.some(
+          (p) =>
+            Boolean(p.cpuSet?.trim()) ||
+            (p.cpuCoreClass !== undefined && p.cpuCoreClass !== "any") ||
+            p.role === "judge" ||
+            p.role === "worker",
+        ),
+      ),
+    [gpuPool, explicitPools],
+  );
+
+  const handleMachineCpuPoolsChange = (
+    machineId: string,
+    nextMachinePools: readonly Api.ResourcePoolEntry[],
+  ) => {
+    userChoseAutoRef.current = false;
+    setPresetMode("custom");
+    const otherPools = effectivePools.filter((p) => p.machineId !== machineId);
+    emitPools([...otherPools, ...nextMachinePools]);
+  };
+
   const emitParallelism = (patch: Partial<Api.RunParallelismConfig>) => {
     const next: Record<string, unknown> = {
       ...effectiveParallelism,
@@ -1624,6 +2178,7 @@ export function ResourceAllocationPicker({
   };
 
   const handlePresetChange = (nextPreset: PoolPresetMode) => {
+    userChoseAutoRef.current = nextPreset === "auto";
     setPresetMode(nextPreset);
     if (nextPreset === "auto") {
       emitPools(undefined);
@@ -1872,6 +2427,37 @@ export function ResourceAllocationPicker({
         </M.Callout>
       )}
 
+      {/* CPU Pinning Errors & Hybrid Timing Advisories */}
+      {!isResearchMode && !gpuPool && cpuValidation.errors.length > 0 && (
+        <M.Callout
+          tone="wrong"
+          eyebrow="CPU core pinning conflict"
+          data-testid="cpu-pinning-error-callout"
+        >
+          <div className="flex flex-col gap-1 text-xs leading-relaxed text-wrong">
+            {cpuValidation.errors.map((err) => (
+              <p key={err}>{err}</p>
+            ))}
+          </div>
+        </M.Callout>
+      )}
+      {!isResearchMode &&
+        !gpuPool &&
+        cpuValidation.errors.length === 0 &&
+        cpuValidation.warnings.length > 0 && (
+          <M.Callout
+            tone="needs"
+            eyebrow="Hybrid CPU timing isolation"
+            data-testid="cpu-pinning-warning-callout"
+          >
+            <div className="flex flex-col gap-1 text-xs leading-relaxed text-needs">
+              {cpuValidation.warnings.map((w) => (
+                <p key={w}>{w}</p>
+              ))}
+            </div>
+          </M.Callout>
+        )}
+
       {/* Concise Live Pool Capacity Summary (2 cards normally, 3rd only when Lane-Pinned > 0) */}
       {!isResearchMode && displayMachines.length > 0 && (
         <div
@@ -1901,7 +2487,9 @@ export function ResourceAllocationPicker({
             <span className="text-[11px] text-quiet">
               {showGpuSlotSummary
                 ? `${slotMath.workerGpus} dedicated${slotMath.sharedGpus ? ` + ${slotMath.sharedGpus} shared` : ""} GPU · ${workerLanes} ${workerLanes === 1 ? "lane" : "lanes"}`
-                : `CPU host pool · ${workerLanes} ${workerLanes === 1 ? "lane" : "lanes"}`}
+                : slotMath.workerPinnedCpus > 0
+                  ? `${slotMath.workerPinnedCpus} pinned CPU cores · ${workerLanes} ${workerLanes === 1 ? "lane" : "lanes"}`
+                  : `CPU host pool · ${workerLanes} ${workerLanes === 1 ? "lane" : "lanes"}`}
             </span>
           </div>
 
@@ -1924,7 +2512,9 @@ export function ResourceAllocationPicker({
             <span className="text-[11px] text-quiet">
               {showGpuSlotSummary
                 ? `${slotMath.judgeGpus} dedicated${slotMath.sharedGpus ? ` + ${slotMath.sharedGpus} shared` : ""} GPU · Clean-room verifiers`
-                : "Clean-room verifiers (non-preemptive priority)"}
+                : slotMath.judgePinnedCpus > 0
+                  ? `${slotMath.judgePinnedCpus} pinned CPU cores · Clean-room verifiers`
+                  : "Clean-room verifiers (non-preemptive priority)"}
             </span>
           </div>
 
@@ -1946,8 +2536,8 @@ export function ResourceAllocationPicker({
         </div>
       )}
 
-      {/* Collapsed Expert Disclosure (Simple-First Default) */}
-      <M.Fold title="Advanced pool & hardware allocation">
+      {/* Collapsed Expert Disclosure (Simple-First Default; auto-opens when explicit CPU pools exist) */}
+      <M.Fold title="Advanced pool & hardware allocation" defaultOpen={hasExplicitCpuPools}>
         <div className="flex min-w-0 flex-col gap-3.5 text-foreground">
           {/* Row 1: Judge Concurrency + GPU Share */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -2150,11 +2740,17 @@ export function ResourceAllocationPicker({
                       targetDevice={pool}
                       gpuShare={gpuShare}
                       workerLanes={workerLanes}
+                      demandCpuCores={effectiveParallelism.experimentDemand?.cpuCores}
                       effectivePools={effectivePools}
+                      overlappingPoolIds={cpuValidation.overlappingPoolIds}
+                      invalidPoolIds={cpuValidation.invalidPoolIds}
                       disabled={disabled}
                       canRemove={attached.length > 0 && attachedIds.has(m.machineId)}
                       onRoleChange={(deviceId, nextRole) =>
                         handleDeviceRoleChange(m.machineId, deviceId, nextRole)
+                      }
+                      onCpuPoolsChange={(nextMachinePools) =>
+                        handleMachineCpuPoolsChange(m.machineId, nextMachinePools)
                       }
                       onSliceUpdate={(nextSlice) => handleSliceUpdate(m.machineId, nextSlice)}
                       onRemove={() => handleRemoveMachine(m.machineId)}

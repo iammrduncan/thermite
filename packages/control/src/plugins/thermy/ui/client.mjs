@@ -778,6 +778,21 @@ export function shouldResetGuidedSessionOnContextChange(prevKey, nextKey) {
   return true;
 }
 
+export function findMatchingCampaignDraftForSession(drafts, session) {
+  if (!Array.isArray(drafts) || !session || typeof session !== "object") return null;
+  const sid = typeof session.id === "string" ? session.id.trim() : "";
+  const scopeId = typeof session.scopeId === "string" ? session.scopeId.trim() : "";
+  if (!sid && !scopeId) return null;
+  return (
+    drafts.find((d) => {
+      if (!d || typeof d !== "object" || d.status === "launched") return false;
+      if (sid && d.guidedSessionId && d.guidedSessionId === sid) return true;
+      if (scopeId && d.guidedScopeId && d.guidedScopeId === scopeId) return true;
+      return false;
+    }) ?? null
+  );
+}
+
 function stripYamlScalarValue(raw) {
   let s = String(raw ?? "").trim();
   if (!s) return "";
@@ -2680,7 +2695,10 @@ export function createThermyStore(rt) {
                     : {}),
                 }
               : isGuided
-                ? { guidedSessionId: sid }
+                ? {
+                    guidedSessionId: sid,
+                    ...(resolvedScopeId ? { guidedScopeId: resolvedScopeId } : {}),
+                  }
                 : { activeSessionId: sid }),
             ...(movedFrom && movedFrom !== sid && isSlashCompact
               ? {
@@ -3194,6 +3212,48 @@ export function createThermyStore(rt) {
     });
   }
 
+  async function hydrateGuidedSession(sessionId, scopeId) {
+    const cleanSid = typeof sessionId === "string" ? sessionId.trim() : "";
+    const cleanScope = typeof scopeId === "string" ? scopeId.trim() : "";
+    if (!cleanSid && !cleanScope) {
+      resetGuidedSession();
+      return "";
+    }
+    let resolvedSid = cleanSid;
+    update((prev) => {
+      const nextDetails = { ...prev.sessionDetails };
+      if (nextDetails.__guided_pending__) delete nextDetails.__guided_pending__;
+      return {
+        ...prev,
+        guidedSessionId: cleanSid,
+        guidedScopeId: cleanScope,
+        sendingError: "",
+        sessionDetails: nextDetails,
+      };
+    });
+    if (!resolvedSid && cleanScope) {
+      try {
+        const res = await api.sessionsList({ scopeKind: "page", scopeId: cleanScope, limit: 5 });
+        const list = Array.isArray(res?.sessions) ? res.sessions : [];
+        const match =
+          list.find((s) => s && s.scopeId === cleanScope && s.current) ??
+          list.find((s) => s && s.scopeId === cleanScope) ??
+          list[0];
+        if (match?.id) {
+          resolvedSid = match.id;
+          update({ guidedSessionId: resolvedSid, guidedScopeId: cleanScope });
+        }
+      } catch {
+        // Keep scope bound even if session listing fails transiently.
+      }
+    }
+    if (resolvedSid) {
+      connectStream(resolvedSid);
+      await loadSession(resolvedSid);
+    }
+    return resolvedSid;
+  }
+
   async function openPage(pageId, version) {
     const cleanId = String(pageId ?? "").trim();
     if (!cleanId) return null;
@@ -3344,6 +3404,7 @@ export function createThermyStore(rt) {
     setGuidedDraftHandler,
     setCornerCloser,
     resetGuidedSession,
+    hydrateGuidedSession,
     startFreshThread,
     sendMessage,
     stopTurn,
@@ -7103,6 +7164,7 @@ function makeWorkbenchScreen(rt, store, ui) {
     const vw = useViewportWidth();
     const isMd = vw >= 768;
     const [panelOpen, setPanelOpen] = useState(false);
+    const [linkedDrafts, setLinkedDrafts] = useState([]);
     const closeBtnRef = useRef(null);
     const toggleBtnRef = useRef(null);
 
@@ -7113,6 +7175,35 @@ function makeWorkbenchScreen(rt, store, ui) {
       void store.refreshLibrary();
       void store.refreshMemories();
     }, []);
+
+    const activeSession =
+      (state.sessions ?? []).find((s) => s && s.id === state.activeSessionId) ??
+      (state.activeSessionId ? state.sessionDetails?.[state.activeSessionId] : null) ??
+      null;
+    const activeScopeId = typeof activeSession?.scopeId === "string" ? activeSession.scopeId : "";
+    const isCampaignSetupThread = activeScopeId.startsWith("campaign_setup:");
+
+    useEffect(() => {
+      if (!isCampaignSetupThread || typeof rt?.client?.call !== "function") return undefined;
+      let cancelled = false;
+      void rt.client
+        .call("campaigns.drafts_list", {})
+        .then((res) => {
+          if (!cancelled && Array.isArray(res?.drafts)) {
+            setLinkedDrafts(res.drafts);
+          }
+        })
+        .catch(() => {
+          // Drafts endpoint unavailable or caller lacks runs:read; hide contextual resume CTA.
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, [isCampaignSetupThread, state.activeSessionId, activeScopeId]);
+
+    const matchedCampaignDraft = isCampaignSetupThread
+      ? findMatchingCampaignDraftForSession(linkedDrafts, activeSession)
+      : null;
 
     useEffect(() => {
       if (!panelOpen || isMd || typeof window === "undefined") return undefined;
@@ -7142,6 +7233,25 @@ function makeWorkbenchScreen(rt, store, ui) {
         actions: h(
           Fragment,
           null,
+          matchedCampaignDraft &&
+            h(
+              M.Act,
+              {
+                look: "main",
+                href: `#/campaigns/new?draft=${encodeURIComponent(matchedCampaignDraft.draftId)}`,
+                "data-testid": "thermy-workbench-resume-draft",
+                onClick: (e) => {
+                  if (navigate) {
+                    e.preventDefault();
+                    navigate(
+                      `#/campaigns/new?draft=${encodeURIComponent(matchedCampaignDraft.draftId)}`,
+                    );
+                  }
+                },
+                className: "h-8 gap-1.5 px-2.5 text-xs",
+              },
+              "Resume in Campaign Studio",
+            ),
           h(
             M.Act,
             {
@@ -8603,11 +8713,22 @@ function makeGuidedCampaignSurface(rt, store, ui) {
 
     const onApplyRef = useRef(ctx?.onApplyDraftPatch);
     onApplyRef.current = ctx?.onApplyDraftPatch;
+    const onBindRef = useRef(ctx?.onBindGuidedSession);
+    onBindRef.current = ctx?.onBindGuidedSession;
 
+    const draftId = typeof ctx?.draftId === "string" ? ctx.draftId.trim() : "";
+    const linkedSessionId =
+      typeof ctx?.guidedSessionId === "string" ? ctx.guidedSessionId.trim() : "";
+    const linkedScopeId = typeof ctx?.guidedScopeId === "string" ? ctx.guidedScopeId.trim() : "";
     const contextKey = ctx
       ? `${ctx.entry}:${ctx.template?.id ?? ctx.blankMode ?? "fresh"}`
       : "none";
     const prevContextKeyRef = useRef(contextKey);
+    const prevDraftIdRef = useRef(draftId);
+    const didInitSessionRef = useRef(false);
+    const ownsGuidedSessionRef = useRef(false);
+    const lastHydratedKeyRef = useRef("");
+    const lastBoundKeyRef = useRef("");
     const consumedInitialPromptRef = useRef("");
 
     useEffect(() => {
@@ -8618,7 +8739,6 @@ function makeGuidedCampaignSurface(rt, store, ui) {
       });
       return () => {
         store.setGuidedDraftHandler(null);
-        store.resetGuidedSession();
       };
     }, []);
 
@@ -8634,16 +8754,83 @@ function makeGuidedCampaignSurface(rt, store, ui) {
       };
     }, []);
 
+    // Rehydrate linked session when resuming a draft; reset stale store sessions on unlinked or fresh visits.
     useEffect(() => {
-      const prev = prevContextKeyRef.current;
-      if (prev !== contextKey) {
-        prevContextKeyRef.current = contextKey;
-        if (shouldResetGuidedSessionOnContextChange(prev, contextKey)) {
+      const prevKey = prevContextKeyRef.current;
+      const prevDraft = prevDraftIdRef.current;
+      prevContextKeyRef.current = contextKey;
+      prevDraftIdRef.current = draftId;
+
+      if (linkedSessionId || linkedScopeId) {
+        didInitSessionRef.current = true;
+        ownsGuidedSessionRef.current = false;
+        const bindKey = `${linkedSessionId}|${linkedScopeId}`;
+        lastBoundKeyRef.current = bindKey;
+        const cur = store.getState();
+        const needsHydrate =
+          lastHydratedKeyRef.current !== bindKey &&
+          (cur.guidedSessionId !== linkedSessionId ||
+            (Boolean(linkedScopeId) && cur.guidedScopeId !== linkedScopeId));
+        if (needsHydrate) {
+          lastHydratedKeyRef.current = bindKey;
           consumedInitialPromptRef.current = "";
-          store.resetGuidedSession();
+          void store.hydrateGuidedSession(linkedSessionId, linkedScopeId);
         }
+        return;
       }
-    }, [contextKey]);
+
+      if (draftId) {
+        const justPersistedOwnedDraft =
+          didInitSessionRef.current && ownsGuidedSessionRef.current && !prevDraft;
+        didInitSessionRef.current = true;
+        if (justPersistedOwnedDraft) return;
+        // Unlinked draft (or switched to a different unlinked draft): clear any stale session from an earlier draft.
+        ownsGuidedSessionRef.current = false;
+        lastHydratedKeyRef.current = "";
+        lastBoundKeyRef.current = "";
+        consumedInitialPromptRef.current = "";
+        store.resetGuidedSession();
+        return;
+      }
+
+      if (!didInitSessionRef.current) {
+        didInitSessionRef.current = true;
+        ownsGuidedSessionRef.current = false;
+        lastHydratedKeyRef.current = "";
+        lastBoundKeyRef.current = "";
+        consumedInitialPromptRef.current = "";
+        store.resetGuidedSession();
+        return;
+      }
+
+      if (shouldResetGuidedSessionOnContextChange(prevKey, contextKey)) {
+        ownsGuidedSessionRef.current = false;
+        lastHydratedKeyRef.current = "";
+        lastBoundKeyRef.current = "";
+        consumedInitialPromptRef.current = "";
+        store.resetGuidedSession();
+      }
+    }, [contextKey, draftId, linkedSessionId, linkedScopeId]);
+
+    // Persist newly created guided session binding back into the active Campaign Studio draft
+    // strictly when this pane initiated the session (never for stale sessions from prior drafts).
+    useEffect(() => {
+      if (!ownsGuidedSessionRef.current) return;
+      const sid = typeof state.guidedSessionId === "string" ? state.guidedSessionId.trim() : "";
+      const scope = typeof state.guidedScopeId === "string" ? state.guidedScopeId.trim() : "";
+      if (!sid || !scope) return;
+      const key = `${sid}|${scope}`;
+      if (key === lastBoundKeyRef.current) return;
+      if (sid === linkedSessionId && scope === linkedScopeId) {
+        lastBoundKeyRef.current = key;
+        return;
+      }
+      lastBoundKeyRef.current = key;
+      lastHydratedKeyRef.current = key;
+      if (typeof onBindRef.current === "function") {
+        onBindRef.current({ sessionId: sid, scopeId: scope });
+      }
+    }, [state.guidedSessionId, state.guidedScopeId, linkedSessionId, linkedScopeId]);
 
     if (!ctx) return null;
 
@@ -8730,10 +8917,14 @@ function makeGuidedCampaignSurface(rt, store, ui) {
       const clean = String(rawText ?? "").trim();
       if (!clean && (!Array.isArray(files) || files.length === 0)) return;
       if (isStreaming) return;
+      ownsGuidedSessionRef.current = true;
+      const effectiveSid = activeDetail.id || linkedSessionId || undefined;
+      const effectiveScope = linkedScopeId || state.guidedScopeId || undefined;
       void store.sendMessage(clean, {
         target: "guided",
         files,
-        sessionId: activeDetail.id || undefined,
+        sessionId: effectiveSid,
+        ...(effectiveScope ? { scopeId: effectiveScope } : {}),
         routeContext: buildGuidedRouteContext(),
       });
     };
@@ -9015,12 +9206,36 @@ function makeGuidedCampaignSurface(rt, store, ui) {
       ),
     );
 
+    const activeGuidedScope = linkedScopeId || state.guidedScopeId || "";
+
     return h(
       "div",
       {
         "data-testid": "thermy-guided-studio-pane",
         className: "flex min-h-0 flex-1 flex-col overflow-hidden bg-background",
       },
+      draftId &&
+        activeGuidedScope &&
+        h(
+          "div",
+          {
+            "data-testid": "guided-resumed-session-bar",
+            className:
+              "flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-header/70 px-4 py-2 text-xs",
+          },
+          h(
+            "span",
+            { className: "inline-flex min-w-0 items-center gap-2 text-soft" },
+            h(M.Dot, { tone: "good", className: "size-1.5 shrink-0" }),
+            h(
+              "span",
+              { className: "truncate" },
+              "Linked session ",
+              h("strong", { className: "font-mono text-foreground" }, activeGuidedScope),
+            ),
+          ),
+          h("span", { className: "font-mono text-[11px] text-quiet" }, `Draft ${draftId}`),
+        ),
       h(
         "div",
         {

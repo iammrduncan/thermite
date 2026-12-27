@@ -834,6 +834,9 @@ const normPoolEntry = (v: unknown): unknown => {
     "poolId:pool_id",
     "machineId:machine_id",
     "cpuCores:cpu_cores",
+    "cpuSet:cpu_set",
+    "cpuCoreClass:cpu_core_class",
+    "cpuSmtPolicy:cpu_smt_policy",
     "memoryMb:memory_mb",
     "diskMb:disk_mb",
     "gpuShare:gpu_share",
@@ -845,6 +848,9 @@ const normPoolEntry = (v: unknown): unknown => {
   delete p.pool_id;
   delete p.machine_id;
   delete p.cpu_cores;
+  delete p.cpu_set;
+  delete p.cpu_core_class;
+  delete p.cpu_smt_policy;
   delete p.memory_mb;
   delete p.disk_mb;
   delete p.gpu_share;
@@ -852,6 +858,9 @@ const normPoolEntry = (v: unknown): unknown => {
   delete p.device_ids;
   delete p.attached_devices;
   delete p.isolation_preference;
+  if (typeof p.cpuSet === "number" && Number.isInteger(p.cpuSet) && p.cpuSet >= 0) {
+    p.cpuSet = String(p.cpuSet);
+  }
   if (isObj(p.role)) {
     const roleObj = al(p.role, "laneId:lane_id");
     delete roleObj.lane_id;

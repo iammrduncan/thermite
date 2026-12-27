@@ -138,9 +138,17 @@ export function Segmented<T extends string>({
 }
 
 /** A collapsible section closed by default, e.g. Advanced form options or example code. */
-export function Fold({ title = "Advanced", children }: { title?: string; children: ReactNode }) {
+export function Fold({
+  title = "Advanced",
+  defaultOpen = false,
+  children,
+}: {
+  title?: string;
+  defaultOpen?: boolean;
+  children: ReactNode;
+}) {
   return (
-    <details className="group border-y">
+    <details open={defaultOpen || undefined} className="group border-y">
       <summary className="flex min-h-14 cursor-pointer list-none items-center gap-2 font-semibold outline-none focus-visible:text-brand-accent [&::-webkit-details-marker]:hidden">
         <ChevronRightIcon
           className="size-4 shrink-0 text-quiet transition-transform group-open:rotate-90"

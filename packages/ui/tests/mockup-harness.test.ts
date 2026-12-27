@@ -70,6 +70,7 @@ test("real-app mockup harness validates read endpoints against live CORE_ACTIONS
 
     const readChecks: readonly [CoreActionName, string, string, unknown?][] = [
       ["campaigns.list", "GET", "/v1/campaigns"],
+      ["campaigns.drafts_list", "GET", "/v1/campaigns/drafts"],
       ["runs.list", "GET", "/v1/runs"],
       ["needs.list", "GET", "/v1/needs?status=open"],
       ["machines.list", "GET", "/v1/machines"],
@@ -125,6 +126,7 @@ test("real-app mockup harness validates read endpoints against live CORE_ACTIONS
         ["attempts.logs", "GET", "/v1/runs/run_goal_cuda/attempts/att_cuda_06/logs"],
         ["ideas.list", "GET", "/v1/runs/run_goal_cuda/ideas"],
         ["machines.get", "GET", "/v1/machines/m_gpu_a"],
+        ["campaigns.drafts_get", "GET", "/v1/campaigns/drafts/draft_matmul_cpu_pin"],
         ["kb.tree", "GET", "/v1/kb/tree?collectionId=col_cuda_port"],
         ["kb.tree", "GET", "/v1/kb/tree?collectionId=col_cuda_port&prefix=attempt-log"],
         ["kb.item_get", "GET", "/v1/kb/items/101"],
@@ -284,6 +286,69 @@ test("real-app mockup harness supports interactive in-memory mutations, resets, 
   assertMatchesActionOutput("tokens.revoke", rev.body);
 
   // Reset restores clean initial scenario state, and setRouteOverrides swaps overrides live.
+  // Campaign drafts CRUD + launched draft transition (2A) validate against CORE_ACTIONS Zod schemas.
+  const savedDraft = await callMock(ctrl, "POST", "/v1/campaigns/drafts", {
+    name: "cpu-bench-draft",
+    mode: "hill_climb",
+    entry: "guided",
+    device: "cpu",
+    yaml: MOCK_MATMUL_YAML,
+    guidedSessionId: "sess_draft_test_1",
+    guidedScopeId: "campaign_setup:cpu-bench-draft",
+  });
+  assert.equal(savedDraft.status ?? 200, 200);
+  assertMatchesActionOutput("campaigns.drafts_save", savedDraft.body);
+  const newDraftId = (savedDraft.body as { draft: { draftId: string } }).draft.draftId;
+  const loadedDraft = await callMock(
+    ctrl,
+    "GET",
+    `/v1/campaigns/drafts/${encodeURIComponent(newDraftId)}`,
+  );
+  assertMatchesActionOutput("campaigns.drafts_get", loadedDraft.body);
+  const createdCmp = await callMock(ctrl, "POST", "/v1/campaigns", {
+    name: "cpu-bench-draft",
+    yaml: MOCK_MATMUL_YAML,
+    draftId: newDraftId,
+  });
+  const cmpId = (createdCmp.body as { campaignId: string }).campaignId;
+  const startedRun = await callMock(
+    ctrl,
+    "POST",
+    `/v1/campaigns/${encodeURIComponent(cmpId)}/runs`,
+    {
+      draftId: newDraftId,
+    },
+  );
+  assertMatchesActionOutput("runs.start", startedRun.body);
+  const launchedRunId = (startedRun.body as { runId: string }).runId;
+  const afterLaunchList = await callMock(ctrl, "GET", "/v1/campaigns/drafts");
+  assertMatchesActionOutput("campaigns.drafts_list", afterLaunchList.body);
+  assert.equal(
+    (afterLaunchList.body as { drafts: { draftId: string }[] }).drafts.some(
+      (d) => d.draftId === newDraftId,
+    ),
+    false,
+    "Launched draft must be hidden from default campaigns.drafts_list",
+  );
+  const afterLaunchDetail = await callMock(
+    ctrl,
+    "GET",
+    `/v1/campaigns/drafts/${encodeURIComponent(newDraftId)}`,
+  );
+  assertMatchesActionOutput("campaigns.drafts_get", afterLaunchDetail.body);
+  assert.equal(
+    (afterLaunchDetail.body as { draft: { status: string; launchedRunId: string | null } }).draft
+      .status,
+    "launched",
+  );
+  assert.equal(
+    (afterLaunchDetail.body as { draft: { status: string; launchedRunId: string | null } }).draft
+      .launchedRunId,
+    launchedRunId,
+  );
+  const delDraft = await callMock(ctrl, "DELETE", "/v1/campaigns/drafts/draft_llvm_goal");
+  assertMatchesActionOutput("campaigns.drafts_delete", delDraft.body);
+
   ctrl.reset("active-lab");
   assert.equal(ctrl.getState().settings.registries.offlineMode, false);
   ctrl.setRouteOverrides([

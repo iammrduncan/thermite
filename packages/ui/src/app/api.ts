@@ -1,6 +1,11 @@
 import type { Tone } from "@iammrduncan/magnesium/parts";
 import type { DeviceSignInState, ProviderCatalogEntry } from "@iammrduncan/magnesium/providers";
 import {
+  type CampaignDraftDetail,
+  type CampaignDraftEntry,
+  type CampaignDraftSaveInput,
+  type CampaignDraftStatus,
+  type CampaignDraftSummary,
   type CampaignRuntimeInput,
   type GoalFrontierSummary,
   type GoalProgress,
@@ -118,6 +123,14 @@ export type {
   ComputePoolValidationInput,
   ComputePoolValidationResult,
   ComputeRunRef,
+  CpuCoreClass,
+  CpuCoreGroup,
+  CpuCoreGroupKind,
+  CpuCpusetMethod,
+  CpuPoolValidationResult,
+  CpuSetParseResult,
+  CpuSmtPolicy,
+  CpuTopology,
   DeviceFractionSpec,
   DeviceTelemetry,
   ExperimentDemand,
@@ -169,6 +182,7 @@ export type {
   ResearchProgressClock,
   ResearchQuestionKind,
   ResearchQuestionSpec,
+  ResolvedPoolCpuSet,
   ResourceLease,
   ResourcePoolEntry,
   ResourcePoolRole,
@@ -191,31 +205,42 @@ export type {
 } from "@thermite/core/machine";
 export {
   ANSWER_GRADE_RANK,
+  buildCpuSiblingMap,
+  CPUSET_PATTERN,
   checkHillClimbJudgeTimingGuard,
   computePoolSlots,
   DEFAULT_TEACHER_INTERVAL_MS,
   DEFAULT_TEACHER_LEASE_MS,
   deviceMatchesPool,
+  formatCpuSet,
   getAllocationForMachine,
   getMachineAllocations,
+  getMachineCpuTopology,
   IDEA_PRIORITIES,
   IDEA_PRIORITY_RANK,
   IDEA_PRODUCER_KINDS,
   IDEA_STATUSES,
   isGpuDevicePool,
   isLanePoolRole,
+  isValidCpuSetSpec,
+  MAX_CPU_ID,
+  MAX_CPUSET_SPEC_LENGTH,
   MIN_GPU_MILLI_SHARE,
   machineMatchesDevicePool,
+  parseCpuSet,
   RUNNER_CONSUMER_MAX_ACK_PENDING,
   resolveAdvisorModelSpec,
   resolveCombinerModelSpec,
   resolveModeRuntimeRequirements,
+  resolvePoolCpuSet,
   resolvePoolPrecedence,
   resolveRunModelSpec,
   resolveTeacherModelSpecs,
   toGpuMilliShare,
+  tryParseCpuSet,
   validateComputePoolMatch,
   validateGpuMilliShare,
+  validateMachineCpuPools,
   WHOLE_GPU_MILLI_SHARE,
 } from "@thermite/core/machine";
 export type {
@@ -253,6 +278,11 @@ export type {
   AnalyticsQueryInput,
   AnalyticsQueryOutput,
   AnalyticsRow,
+  CampaignDraftDetail,
+  CampaignDraftEntry,
+  CampaignDraftSaveInput,
+  CampaignDraftStatus,
+  CampaignDraftSummary,
   CampaignRuntimeInput,
   DeviceInfo,
   ExplorerExportRequest,
@@ -893,6 +923,27 @@ export const setMachineArtifactStorage = (
   createAppClient().call("machines.set_artifact_storage", { machineId, artifactStorage });
 export const listCampaigns = (): Promise<{ campaigns: CampaignListItem[] }> =>
   createAppClient().call("campaigns.list", {});
+export type ListCampaignDraftsInput = InputOf<"campaigns.drafts_list">;
+export type ListCampaignDraftsResult = OutputOf<"campaigns.drafts_list">;
+export type GetCampaignDraftResult = OutputOf<"campaigns.drafts_get">;
+export type SaveCampaignDraftResult = OutputOf<"campaigns.drafts_save">;
+export type DeleteCampaignDraftResult = OutputOf<"campaigns.drafts_delete">;
+export const listCampaignDrafts = (
+  input: ListCampaignDraftsInput = {},
+  client: ThermiteClient = createAppClient(),
+): Promise<ListCampaignDraftsResult> => client.call("campaigns.drafts_list", input);
+export const getCampaignDraft = (
+  draftId: S,
+  client: ThermiteClient = createAppClient(),
+): Promise<GetCampaignDraftResult> => client.call("campaigns.drafts_get", { draftId });
+export const saveCampaignDraft = (
+  input: CampaignDraftSaveInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<SaveCampaignDraftResult> => client.call("campaigns.drafts_save", input);
+export const deleteCampaignDraft = (
+  draftId: S,
+  client: ThermiteClient = createAppClient(),
+): Promise<DeleteCampaignDraftResult> => client.call("campaigns.drafts_delete", { draftId });
 export const listEvents = (params?: {
   runId?: S;
   type?: S;

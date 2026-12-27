@@ -38,6 +38,7 @@ export const CONTROL_TABLES = [
   "thermite_explorer_views",
   "thermite_metric_samples",
   "thermite_attempt_artifacts",
+  "thermite_campaign_drafts",
 ] as const;
 
 export type ControlTableName = (typeof CONTROL_TABLES)[number];
@@ -167,6 +168,11 @@ export const MIGRATIONS: readonly ControlMigration[] = [
     "UPDATE thermite_log_chunks SET meta = (meta #>> '{}')::jsonb WHERE jsonb_typeof(meta) = 'string' AND left(meta #>> '{}', 1) IN ('{', '[')",
     "UPDATE thermite_llm_requests SET request_body = (request_body #>> '{}')::jsonb WHERE request_body IS NOT NULL AND jsonb_typeof(request_body) = 'string' AND left(request_body #>> '{}', 1) IN ('{', '[')",
     "UPDATE thermite_llm_requests SET response_body = (response_body #>> '{}')::jsonb WHERE response_body IS NOT NULL AND jsonb_typeof(response_body) = 'string' AND left(response_body #>> '{}', 1) IN ('{', '[')",
+  ]),
+  mig("018_campaign_drafts", "thermite_campaign_drafts", [
+    "CREATE TABLE IF NOT EXISTS thermite_campaign_drafts (draft_id TEXT PRIMARY KEY, owner_principal_id TEXT NOT NULL DEFAULT 'owner', name TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL DEFAULT 'hill_climb', entry TEXT NOT NULL DEFAULT 'manual', template_id TEXT, blank_mode TEXT, repo_url TEXT, device TEXT, git_credential_id TEXT REFERENCES thermite_git_credentials(id) ON DELETE SET NULL, yaml TEXT NOT NULL DEFAULT '', structured_state JSONB NOT NULL DEFAULT '{}'::jsonb, guided_session_id TEXT, guided_scope_id TEXT, last_dry_run JSONB, dry_run_valid BOOLEAN, summary_note TEXT, status TEXT NOT NULL DEFAULT 'draft', launched_campaign_id TEXT, launched_run_id TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
+    "CREATE INDEX IF NOT EXISTS idx_campaign_drafts_owner_updated ON thermite_campaign_drafts (owner_principal_id, status, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_campaign_drafts_guided_scope ON thermite_campaign_drafts (owner_principal_id, guided_scope_id) WHERE guided_scope_id IS NOT NULL",
   ]),
 ];
 

@@ -121,7 +121,7 @@ function collectUndescribedProperties(
 }
 
 describe("Shared JSON Schema sanitizer & Core action documentation contract", () => {
-  it("strips readOnly:true and MAX/MIN_SAFE_INTEGER boilerplate across all 90 CORE_ACTIONS and MCP schemas", () => {
+  it("strips readOnly:true and MAX/MIN_SAFE_INTEGER boilerplate across all 94 CORE_ACTIONS and MCP schemas", () => {
     // Prove the raw Zod output for runs.start still contains readOnly: true so this test can fail if sanitizer regresses.
     const rawRunsStart = z.toJSONSchema(getCoreAction("runs.start").input, {
       io: "input",
@@ -304,7 +304,7 @@ describe("Shared JSON Schema sanitizer & Core action documentation contract", ()
     assert.equal(minimalTool?.description, "Ping service.");
   });
 
-  it("enforces 100% non-empty plain-English descriptions on all 90 CORE_ACTIONS inputs down to depth 3 (and shared plugin schemas)", () => {
+  it("enforces 100% non-empty plain-English descriptions on all 94 CORE_ACTIONS inputs down to depth 3 (and shared plugin schemas)", () => {
     const missingDepth3: string[] = [];
     let totalChecked = 0;
     for (const def of CORE_ACTIONS) {
@@ -321,7 +321,7 @@ describe("Shared JSON Schema sanitizer & Core action documentation contract", ()
       `Undescribed CORE_ACTIONS input properties (depth <= 3):\n${missingDepth3.join("\n")}`,
     );
 
-    // Top-level output properties across all 90 CORE_ACTIONS are also described
+    // Top-level output properties across all 94 CORE_ACTIONS are also described
     const missingOutputDepth1: string[] = [];
     for (const def of CORE_ACTIONS) {
       const outSchema = actionOutputJsonSchema(def, { stripDollarSchema: true });

@@ -20,6 +20,7 @@ import {
 import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Thermy } from "../brand/index.ts";
 import * as Api from "./api.ts";
+import { formatCpuTopologyCompact, getMachineCpuTopology } from "./cpu-topology.ts";
 import { LocalRunnerCard } from "./LocalRunnerCard.tsx";
 import { goPluginHash, PluginErrorBoundary, usePluginSlots } from "./plugin-bridge.ts";
 import { FieldInput, useAsync, useForm } from "./ui.tsx";
@@ -644,7 +645,10 @@ export function formatHardwareSummary(
     .join(" · ");
 }
 
-export function formatMachineCapacityLines(summary: Api.MachineResourceSummary): {
+export function formatMachineCapacityLines(
+  summary: Api.MachineResourceSummary,
+  machine?: Api.MachineSummary,
+): {
   primary: string;
   secondary: string;
 } {
@@ -656,6 +660,7 @@ export function formatMachineCapacityLines(summary: Api.MachineResourceSummary):
     primaryParts.push(Api.formatBytes(summary.ramBytes));
   }
   let secondary = "";
+  const topo = machine ? getMachineCpuTopology(machine) : undefined;
   if (summary.gpus.length > 0) {
     const gpuLabel = `${summary.gpus.length} ${summary.gpus.length === 1 ? "GPU" : "GPUs"}`;
     const vram =
@@ -663,6 +668,8 @@ export function formatMachineCapacityLines(summary: Api.MachineResourceSummary):
         ? Api.formatMemoryMb(summary.totalGpuVramBytes / 1024 ** 2)
         : "";
     secondary = vram ? `${gpuLabel} · ${vram} VRAM` : gpuLabel;
+  } else if (topo) {
+    secondary = formatCpuTopologyCompact(topo);
   } else if (summary.cpuCores > 0) {
     secondary = "CPU only";
   }
@@ -1557,7 +1564,7 @@ export function ComputeView({
                       const busy = busyId === m.machineId;
                       const heartbeatAge = Api.formatRelativeAge(m.lastHeartbeatAt);
                       const machineSummary = Api.summarizeMachineResources(m.devices);
-                      const capacity = formatMachineCapacityLines(machineSummary);
+                      const capacity = formatMachineCapacityLines(machineSummary, m);
                       const sliceLedger = summarizeMachineSliceLedger(m);
                       const activeCount = m.activeJobs?.length ?? 0;
                       const machineTone = Api.machineTone(m.status);
@@ -1642,9 +1649,15 @@ export function ComputeView({
                       const nonDefaultSliceBadges = sliceLedger.badges.filter(
                         (b) => b.mode !== "exclusive",
                       );
+                      const cpuTopo = getMachineCpuTopology(m);
                       const capacityTooltipParts = [
                         capacity.primary,
                         capacity.secondary,
+                        cpuTopo
+                          ? cpuTopo.cpusetEnforceable
+                            ? "CPU core pinning supported (cpuset)"
+                            : "CPU core pinning unavailable (unpinned only)"
+                          : "",
                         sliceLedger.badges.length > 0
                           ? `Mode: ${sliceLedger.badges.map((b) => b.label).join(", ")}`
                           : "",
@@ -1724,14 +1737,14 @@ export function ComputeView({
 
                             {/* Col 2: Capacity */}
                             <div
-                              className="col-span-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 pl-3.5 font-mono text-[11.5px] text-quiet tabular-nums lg:col-span-1 lg:flex-col lg:items-stretch lg:gap-1 lg:pl-0"
+                              className="col-span-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 pl-3.5 font-mono text-[11.5px] text-quiet tabular-nums lg:col-span-1 lg:flex-col lg:flex-nowrap lg:items-stretch lg:gap-1 lg:overflow-hidden lg:pl-0"
                               title={capacityTooltip}
                             >
                               <span
                                 className={
                                   capacity.primary
-                                    ? "truncate text-foreground lg:text-xs"
-                                    : "truncate text-quiet"
+                                    ? "block max-w-full truncate text-foreground lg:text-xs"
+                                    : "block max-w-full truncate text-quiet"
                                 }
                               >
                                 {capacity.primary || "Awaiting report"}
@@ -1741,7 +1754,7 @@ export function ComputeView({
                                   <span aria-hidden="true" className="lg:hidden">
                                     ·
                                   </span>
-                                  <span className="truncate text-[11.5px] text-quiet">
+                                  <span className="block max-w-full truncate text-[11.5px] text-quiet">
                                     {capacity.secondary}
                                   </span>
                                 </>

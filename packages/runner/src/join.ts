@@ -291,6 +291,7 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
     runnerVersion,
   });
   if (!wallProof.passed) throw new Error(`Wall ${wall.id} self-test failed: ${wallProof.detail}`);
+  const enrolledDevices = wallProof.devices ?? devices;
 
   // Step 2: Local Ed25519 NKey generation (private seed never sent over network).
   const keypair = createUser();
@@ -309,9 +310,22 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
     wallPlugin,
     wallVersion,
     runnerVersion,
-    devices: devices.map(({ capabilities, ...d }) => ({
+    devices: enrolledDevices.map(({ capabilities, cpuTopology, ...d }) => ({
       ...d,
       ...(capabilities ? { capabilities: [...capabilities] } : {}),
+      ...(cpuTopology
+        ? {
+            cpuTopology: {
+              ...cpuTopology,
+              groups: cpuTopology.groups.map((g) => ({
+                ...g,
+                logicalCpus: [...g.logicalCpus],
+                primaryLogicalCpus: [...g.primaryLogicalCpus],
+                ...(g.smtSiblings ? { smtSiblings: g.smtSiblings.map((pair) => [...pair]) } : {}),
+              })),
+            },
+          }
+        : {}),
     })),
   });
   const { machineId } = en;
@@ -354,5 +368,14 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
     ? undefined
     : await writeServiceFile({ ...opts, platform, outDir });
   const opt = { ...(caPath ? { caPath } : {}), ...(service ? { service } : {}) };
-  return { machineId, publicKey, nkeyPath, configPath, config: cfg, devices, wallProof, ...opt };
+  return {
+    machineId,
+    publicKey,
+    nkeyPath,
+    configPath,
+    config: cfg,
+    devices: enrolledDevices,
+    wallProof,
+    ...opt,
+  };
 }

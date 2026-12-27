@@ -133,6 +133,47 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       mode: "hill_climb",
       createdAt: "2026-11-28T00:00:00Z",
     }),
+    "campaigns.drafts_list": () => ({
+      drafts: [
+        {
+          draftId: "draft_1",
+          name: "matmul-draft",
+          mode: "hill_climb",
+          entry: "manual",
+          status: "draft",
+          createdAt: "2026-11-28T00:00:00Z",
+          updatedAt: "2026-11-28T00:00:00Z",
+        },
+      ],
+    }),
+    "campaigns.drafts_get": (i) => ({
+      draft: {
+        draftId: i.draftId,
+        name: "matmul-draft",
+        mode: "hill_climb",
+        entry: "manual",
+        yaml: "name: matmul-draft\nmode: hill_climb\n",
+        status: "draft",
+        createdAt: "2026-11-28T00:00:00Z",
+        updatedAt: "2026-11-28T00:00:00Z",
+      },
+    }),
+    "campaigns.drafts_save": (i) => ({
+      draft: {
+        draftId: i.draftId ?? "draft_1",
+        name: i.name ?? "",
+        mode: i.mode,
+        entry: i.entry,
+        yaml: i.yaml,
+        status: "draft",
+        createdAt: "2026-11-28T00:00:00Z",
+        updatedAt: "2026-11-28T00:00:00Z",
+      },
+    }),
+    "campaigns.drafts_delete": (i) => ({
+      deleted: true as const,
+      draftId: i.draftId,
+    }),
     "events.list": () => ({
       events: [
         {
@@ -933,6 +974,16 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "campaigns.dry_run": { yaml: "name: matmul\nmode: hill_climb\n", machineIds: ["m-1"] },
   "campaigns.inspect_repo": { repoUrl: "https://example.test/matmul.git", paths: ["README.md"] },
   "campaigns.create": { name: "matmul", yaml: "name: matmul\nmode: hill_climb\n" },
+  "campaigns.drafts_list": { limit: 20, includeLaunched: false },
+  "campaigns.drafts_get": { draftId: "draft_1" },
+  "campaigns.drafts_save": {
+    draftId: "draft_1",
+    name: "matmul-draft",
+    mode: "hill_climb",
+    entry: "manual",
+    yaml: "name: matmul-draft\nmode: hill_climb\n",
+  },
+  "campaigns.drafts_delete": { draftId: "draft_1" },
   "events.list": { runId: "run-1", sinceSeq: 0, limit: 10 },
   "logs.query": { runId: "run-1", sources: ["attempt_log"], limit: 50 },
   "logs.facets": { runId: "run-1", buckets: 24 },
@@ -1069,7 +1120,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 90);
+    assert.equal(CORE_ACTIONS.length, 94);
 
     const names = new Set<string>();
     const routes = new Set<string>();

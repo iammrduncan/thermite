@@ -1,0 +1,2210 @@
+diff --git a/packages/design-system/src/parts/field.tsx b/packages/design-system/src/parts/field.tsx
+index 1257407..fc2c181 100644
+--- a/packages/design-system/src/parts/field.tsx
++++ b/packages/design-system/src/parts/field.tsx
+@@ -138,9 +138,17 @@ export function Segmented<T extends string>({
+ }
+ 
+ /** A collapsible section closed by default, e.g. Advanced form options or example code. */
+-export function Fold({ title = "Advanced", children }: { title?: string; children: ReactNode }) {
++export function Fold({
++  title = "Advanced",
++  defaultOpen = false,
++  children,
++}: {
++  title?: string;
++  defaultOpen?: boolean;
++  children: ReactNode;
++}) {
+   return (
+-    <details className="group border-y">
++    <details open={defaultOpen || undefined} className="group border-y">
+       <summary className="flex min-h-14 cursor-pointer list-none items-center gap-2 font-semibold outline-none focus-visible:text-brand-accent [&::-webkit-details-marker]:hidden">
+         <ChevronRightIcon
+           className="size-4 shrink-0 text-quiet transition-transform group-open:rotate-90"
+diff --git a/packages/ui/src/app/CampaignsView.tsx b/packages/ui/src/app/CampaignsView.tsx
+index e9e6ef0..cfedb54 100644
+--- a/packages/ui/src/app/CampaignsView.tsx
++++ b/packages/ui/src/app/CampaignsView.tsx
+@@ -13,8 +13,10 @@ import {
+ import type { ThermiteClient } from "@thermite/core/client";
+ import {
+   ArrowLeftIcon,
++  ArrowRightIcon,
+   CheckIcon,
+   ChevronDownIcon,
++  ClockIcon,
+   CompassIcon,
+   CopyIcon,
+   LayoutGridIcon,
+@@ -23,6 +25,7 @@ import {
+   PlusIcon,
+   SearchIcon,
+   SlidersHorizontalIcon,
++  Trash2Icon,
+   XIcon,
+ } from "lucide-react";
+ import {
+@@ -35,6 +38,14 @@ import {
+   useState,
+ } from "react";
+ import * as Api from "./api.ts";
++import {
++  type CampaignDraftSummary,
++  deleteCampaignDraft,
++  formatDraftAge,
++  getCampaignDraft,
++  listCampaignDrafts,
++  saveCampaignDraft,
++} from "./campaign-drafts.ts";
+ import {
+   CommandsAndScoreFields,
+   EditablePathsField,
+@@ -1433,8 +1444,10 @@ export function parseNewCampaignQuery(query?: string): {
+   path: NewCampaignPathId | null;
+   modal: "template-guided" | "manual" | null;
+   templateId: string;
++  draftId: string;
+   prompt: string;
+   repoUrl: string;
++  focus: string;
+   raw: boolean;
+   advanced: boolean;
+ } {
+@@ -1449,8 +1462,10 @@ export function parseNewCampaignQuery(query?: string): {
+     path,
+     modal,
+     templateId: sp.get("template")?.trim() ?? "",
++    draftId: sp.get("draft")?.trim() ?? "",
+     prompt: sp.get("prompt")?.trim() ?? "",
+     repoUrl: (sp.get("repo") ?? sp.get("repoUrl"))?.trim() ?? "",
++    focus: sp.get("focus")?.trim() ?? "",
+     raw: sp.get("raw") === "1",
+     advanced: sp.get("advanced") === "1",
+   };
+@@ -1491,12 +1506,24 @@ function NewCampaignWorkbench({
+   const [step, setStep] = useState<NewCampaignStep>(() => {
+     if (initialQuery.advanced) return "manual";
+     if (initialQuery.path === "manual") return "manual";
++    if (initialQuery.draftId) return guidedAvailable ? "guided" : "manual";
+     if (initialQuery.path === "guided" || initialQuery.path === "template-guided") {
+       return guidedAvailable ? "guided" : "manual";
+     }
+     if (hasPendingCloneDraft()) return "manual";
+     return guidedAvailable ? "pick" : "manual";
+   });
++  const [savedDrafts, setSavedDrafts] = useState<readonly CampaignDraftSummary[]>([]);
++  const [showAllDrafts, setShowAllDrafts] = useState(false);
++  const [activeDraftId, setActiveDraftId] = useState<string>(initialQuery.draftId);
++  const [draftSaveStatus, setDraftSaveStatus] = useState<"idle" | "saving" | "saved">("idle");
++  const [draftUpdatedAt, setDraftUpdatedAt] = useState<string>("");
++  const [guidedSessionId, setGuidedSessionId] = useState<string>("");
++  const [guidedScopeId, setGuidedScopeId] = useState<string>("");
++  const [deletingDraftId, setDeletingDraftId] = useState<string>("");
++  const hydratedDraftIdRef = useRef<string>("");
++  const draftDirtyRef = useRef<boolean>(false);
++  const computeSectionRef = useRef<HTMLDivElement | null>(null);
+   const [guidedEntry, setGuidedEntry] = useState<"guided" | "template_guided">(() =>
+     initialQuery.path === "template-guided" ? "template_guided" : "guided",
+   );
+@@ -1588,6 +1615,16 @@ function NewCampaignWorkbench({
+       setStep("manual");
+       return;
+     }
++    if (parsed.draftId) {
++      setStep1ModalTarget(null);
++      setTemplatePickerOpen(false);
++      if (parsed.path === "manual") {
++        setStep("manual");
++      } else if (parsed.path === "guided" || parsed.path === "template-guided") {
++        setStep(guidedAvailable ? "guided" : "manual");
++      }
++      return;
++    }
+     if (parsed.path === "guided") {
+       setStep1ModalTarget(null);
+       setTemplatePickerOpen(false);
+@@ -1636,6 +1673,13 @@ function NewCampaignWorkbench({
+     }
+     if (!routeQuery) {
+       if (hasPendingCloneDraft() || hydratedCloneRef.current) return;
++      setActiveDraftId("");
++      setGuidedSessionId("");
++      setGuidedScopeId("");
++      setDraftSaveStatus("idle");
++      setDraftUpdatedAt("");
++      hydratedDraftIdRef.current = "";
++      draftDirtyRef.current = false;
+       setStep1ModalTarget(null);
+       if (guidedAvailable) {
+         setTemplatePickerOpen(false);
+@@ -1647,6 +1691,75 @@ function NewCampaignWorkbench({
+     }
+   }, [routeQuery, guidedAvailable]);
+ 
++  // Load saved drafts whenever entering Step 1 (or initial mount).
++  useEffect(() => {
++    let cancelled = false;
++    void listCampaignDrafts().then((list) => {
++      if (!cancelled) setSavedDrafts(list.filter((d) => d.status === "draft"));
++    });
++    return () => {
++      cancelled = true;
++    };
++  }, [step]);
++
++  // Hydrate `?draft=<draftId>` into Guided or Manual studio.
++  useEffect(() => {
++    const parsed = parseNewCampaignQuery(routeQuery);
++    if (!parsed.draftId) return;
++    if (hydratedDraftIdRef.current === parsed.draftId) return;
++    let cancelled = false;
++    void getCampaignDraft(parsed.draftId).then((detail) => {
++      if (cancelled || !detail) return;
++      hydratedDraftIdRef.current = detail.draftId;
++      draftDirtyRef.current = false;
++      setActiveDraftId(detail.draftId);
++      setDraftUpdatedAt(detail.updatedAt);
++      setDraftSaveStatus("saved");
++      setGuidedSessionId(detail.guidedSessionId ?? "");
++      setGuidedScopeId(detail.guidedScopeId ?? "");
++      const structured = parseYamlToStructured(detail.yaml || "", INITIAL_DRAFT);
++      if (detail.name && !structured.name) structured.name = detail.name;
++      if (detail.repoUrl && !structured.repoUrl) structured.repoUrl = detail.repoUrl;
++      if (detail.device) structured.device = detail.device;
++      structured.mode = detail.mode;
++      const poolExtras = parsePoolsAndParallelismFromYaml(detail.yaml || "");
++      const savedAlloc = detail.structuredState?.allocation;
++      const nextAlloc: Api.ResourceAllocation =
++        savedAlloc && Object.keys(savedAlloc).length > 0
++          ? savedAlloc
++          : poolExtras.pools
++            ? { pools: poolExtras.pools }
++            : {};
++      if (nextAlloc.pools?.length || nextAlloc.machines?.length) {
++        allocTouched.current = true;
++      }
++      setAllocation(nextAlloc);
++      setParallelism(detail.structuredState?.parallelism ?? poolExtras.parallelism);
++      if (detail.structuredState?.extensions) setExtensions(detail.structuredState.extensions);
++      if (detail.structuredState?.gitAuthChoice) {
++        setGitAuthChoice(detail.structuredState.gitAuthChoice);
++      }
++      setDraft(structured);
++      setRawYaml(detail.yaml || "");
++      setRawYamlMode(Boolean(detail.structuredState?.rawYamlMode));
++      setLastPatchSummary(detail.summaryNote ?? "");
++      setDryRun(detail.lastDryRun ?? null);
++      setFormErr("");
++      setGuidedEntry(detail.entry === "template_guided" ? "template_guided" : "guided");
++      const preferManual =
++        parsed.path === "manual" || detail.entry === "manual" || !guidedAvailable;
++      setStep(preferManual ? "manual" : "guided");
++      if (parsed.focus === "compute") {
++        window.setTimeout(() => {
++          computeSectionRef.current?.scrollIntoView({ behavior: "instant", block: "start" });
++        }, 60);
++      }
++    });
++    return () => {
++      cancelled = true;
++    };
++  }, [routeQuery, guidedAvailable]);
++
+   // Hydrate pre-filled draft when navigated via "Clone as new run".
+   useEffect(() => {
+     const cloned = isNew === false ? null : consumeCloneCampaignDraft();
+@@ -1731,11 +1844,13 @@ function NewCampaignWorkbench({
+ 
+   const onAllocationChange = (next: Api.ResourceAllocation) => {
+     allocTouched.current = true;
++    draftDirtyRef.current = true;
+     setAllocation(next);
+     setDryRun(null);
+   };
+   const onPoolsChange = (nextPools: readonly Api.ResourcePoolEntry[] | undefined) => {
+     allocTouched.current = true;
++    draftDirtyRef.current = true;
+     setAllocation((prev) => {
+       const next: Api.ResourceAllocation = {
+         ...prev,
+@@ -1746,6 +1861,7 @@ function NewCampaignWorkbench({
+     setDryRun(null);
+   };
+   const onParallelismChange = (next: Api.RunParallelismConfig | undefined) => {
++    draftDirtyRef.current = true;
+     setParallelism(next);
+     setDryRun(null);
+   };
+@@ -1771,6 +1887,7 @@ function NewCampaignWorkbench({
+   };
+ 
+   const patchDraft = (patch: Partial<StructuredDraft>) => {
++    draftDirtyRef.current = true;
+     setDraft((p) => ({ ...p, ...patch }));
+     if (
+       patch.device !== undefined ||
+@@ -2294,12 +2411,90 @@ function NewCampaignWorkbench({
+     }
+   };
+ 
++  const persistActiveDraftNow = async (overrides?: {
++    yaml?: string;
++    name?: string;
++    mode?: "hill_climb" | "goal" | "research";
++    repoUrl?: string;
++    guidedSessionId?: string;
++    guidedScopeId?: string;
++    summaryNote?: string;
++  }) => {
++    setDraftSaveStatus("saving");
++    const saved = await saveCampaignDraft({
++      ...(activeDraftId ? { draftId: activeDraftId } : {}),
++      name: (overrides?.name ?? draft.name).trim() || "Untitled draft",
++      mode: overrides?.mode ?? draft.mode,
++      entry: step === "manual" ? "manual" : guidedEntry,
++      templateId: selectedTemplateDetail?.id ?? null,
++      blankMode: selectedBlankMode ?? null,
++      repoUrl: (overrides?.repoUrl ?? effectiveRepoUrl) || null,
++      device: draft.device || null,
++      gitCredentialId: resolvePinnedGitCredentialId(gitAuthChoice) ?? null,
++      yaml: overrides?.yaml ?? activeYaml,
++      structuredState: {
++        rawYamlMode,
++        device: draft.device,
++        allocation,
++        parallelism,
++        modelConfig,
++        extensions,
++        gitAuthChoice,
++        step: step === "manual" ? "manual" : "guided",
++      },
++      guidedSessionId: overrides?.guidedSessionId ?? (guidedSessionId || null),
++      guidedScopeId: overrides?.guidedScopeId ?? (guidedScopeId || null),
++      dryRunValid: dryRun ? dryRun.valid : null,
++      summaryNote: overrides?.summaryNote ?? (lastPatchSummary || null),
++    });
++    if (saved) {
++      hydratedDraftIdRef.current = saved.draftId;
++      draftDirtyRef.current = false;
++      setActiveDraftId(saved.draftId);
++      setDraftUpdatedAt(saved.updatedAt);
++      setDraftSaveStatus("saved");
++    } else {
++      setDraftSaveStatus("idle");
++    }
++  };
++
++  // Debounced auto-save after first user edit or chat turn (zero DB writes on empty browse).
++  useEffect(() => {
++    if (step === "pick" || !draftDirtyRef.current) return;
++    const timer = window.setTimeout(() => {
++      void persistActiveDraftNow();
++    }, 800);
++    return () => window.clearTimeout(timer);
++  }, [step, draft, activeYaml, allocation, parallelism, guidedSessionId, guidedScopeId]);
++
++  const onResumeDraft = (summary: CampaignDraftSummary) => {
++    hydratedDraftIdRef.current = "";
++    const targetHash =
++      summary.entry === "manual" || !guidedAvailable
++        ? `#/campaigns/new?draft=${encodeURIComponent(summary.draftId)}&path=manual`
++        : `#/campaigns/new?draft=${encodeURIComponent(summary.draftId)}`;
++    onNavigate(targetHash);
++  };
++
++  const onDeleteSavedDraft = async (draftId: string) => {
++    setDeletingDraftId(draftId);
++    const ok = await deleteCampaignDraft(draftId);
++    setDeletingDraftId("");
++    if (ok) {
++      setSavedDrafts((prev) => prev.filter((d) => d.draftId !== draftId));
++    }
++  };
++
+   const onSwitchToManualFromGuided = () => {
+     preserveDraftOnNextRouteRef.current = true;
+     if (selectedTemplateDetail) {
+       appliedQueryTemplateRef.current = buildTemplateLoadKey("manual", selectedTemplateDetail.id);
+     }
+     setStep("manual");
++    if (activeDraftId) {
++      onNavigate(`#/campaigns/new?draft=${encodeURIComponent(activeDraftId)}&path=manual`);
++      return;
++    }
+     onNavigate(
+       selectedTemplateDetail
+         ? `#/campaigns/new?path=manual&template=${encodeURIComponent(selectedTemplateDetail.id)}`
+@@ -2533,6 +2728,11 @@ function NewCampaignWorkbench({
+     template: effectiveGuidedTemplate,
+     blankMode: selectedBlankMode,
+     ...(effectiveInitialPrompt ? { initialPrompt: effectiveInitialPrompt } : {}),
++    draftId: activeDraftId || null,
++    ...(guidedSessionId ? { guidedSessionId } : {}),
++    ...(guidedScopeId ? { guidedScopeId } : {}),
++    draftSaveStatus,
++    ...(draftUpdatedAt ? { draftUpdatedAt } : {}),
+     draftYaml: activeYaml,
+     draftName: draft.name,
+     draftMode: draft.mode,
+@@ -2545,12 +2745,27 @@ function NewCampaignWorkbench({
+     providers,
+     gitCredentials,
+     lastPatchSummary,
++    onBindGuidedSession: ({ sessionId, scopeId }) => {
++      setGuidedSessionId(sessionId);
++      setGuidedScopeId(scopeId);
++      draftDirtyRef.current = true;
++      void persistActiveDraftNow({ guidedSessionId: sessionId, guidedScopeId: scopeId });
++    },
+     onChangeRepoUrl: (repoUrl) => patchDraft({ repoUrl }),
+     onChangeGitCredentialChoice: (choice) => {
+       setGitAuthChoice(choice);
+       setDryRun(null);
+     },
+-    onApplyDraftPatch: onApplyGuidedDraftPatch,
++    onApplyDraftPatch: (patch) => {
++      draftDirtyRef.current = true;
++      onApplyGuidedDraftPatch(patch);
++      void persistActiveDraftNow({
++        yaml: patch.yaml,
++        ...(patch.name ? { name: patch.name } : {}),
++        ...(patch.repoUrl ? { repoUrl: patch.repoUrl } : {}),
++        ...(patch.summary ? { summaryNote: patch.summary } : {}),
++      });
++    },
+     onRunDryRun: onDry,
+     onOpenManual: onSwitchToManualFromGuided,
+     onBackToPaths,
+@@ -2638,10 +2853,132 @@ function NewCampaignWorkbench({
+           data-mg-surface="pane"
+           className="min-h-0 flex-1 overflow-y-auto bg-background"
+         >
+-          <div className="mx-auto flex w-full max-w-[1060px] flex-col gap-5 px-4 py-8 sm:px-6 sm:py-12">
++          <div className="mx-auto flex w-full max-w-[1060px] flex-col gap-6 px-4 py-8 sm:px-6 sm:py-10">
++            {savedDrafts.length > 0 && (
++              <section
++                aria-label="Continue a draft"
++                data-testid="new-campaign-continue-drafts"
++                className="flex flex-col gap-2.5"
++              >
++                <div className="flex flex-wrap items-center justify-between gap-2">
++                  <div className="flex items-baseline gap-2">
++                    <h2 className="text-xs font-semibold uppercase tracking-wide text-soft">
++                      Continue a draft
++                    </h2>
++                    <span className="font-mono text-[11px] text-quiet tabular-nums">
++                      {savedDrafts.length} in progress
++                    </span>
++                  </div>
++                  {savedDrafts.length > 3 && (
++                    <P.Button
++                      type="button"
++                      size="xs"
++                      variant="ghost"
++                      onClick={() => setShowAllDrafts((v) => !v)}
++                      className="h-6 px-2 text-xs text-soft hover:text-foreground"
++                    >
++                      {showAllDrafts ? "Show recent 3" : `Show all (${savedDrafts.length})`}
++                    </P.Button>
++                  )}
++                </div>
++
++                <div className="flex flex-col gap-2">
++                  {(showAllDrafts ? savedDrafts : savedDrafts.slice(0, 3)).map((d) => {
++                    const modeLbl =
++                      d.mode === "goal"
++                        ? "Goal"
++                        : d.mode === "research"
++                          ? "Research"
++                          : "Hill-Climb";
++                    const isGuidedDraft = d.entry !== "manual";
++                    return (
++                      <div
++                        key={d.draftId}
++                        data-testid={`saved-draft-card-${d.draftId}`}
++                        className="flex flex-col gap-2.5 rounded-md border border-border bg-card px-3.5 py-2.5 transition-colors hover:border-brand-accent/60 sm:flex-row sm:items-center sm:justify-between"
++                      >
++                        <div className="flex min-w-0 flex-1 items-start gap-2.5 sm:items-center">
++                          <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm border border-border bg-sidebar">
++                            {isGuidedDraft ? (
++                              guidedSlot?.iconNode ?? (
++                                <MessageSquareIcon
++                                  className="size-3.5 text-brand-accent"
++                                  aria-hidden="true"
++                                />
++                              )
++                            ) : (
++                              <SlidersHorizontalIcon
++                                className="size-3.5 text-soft"
++                                aria-hidden="true"
++                              />
++                            )}
++                          </span>
++                          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
++                            <div className="flex flex-wrap items-center gap-1.5">
++                              <span className="truncate font-mono text-xs font-semibold text-foreground">
++                                {d.name || "Untitled draft"}
++                              </span>
++                              <P.Badge variant="secondary" className="text-[10px]">
++                                {modeLbl}
++                              </P.Badge>
++                              <P.Badge variant="outline" className="font-mono text-[10px] text-soft">
++                                {isGuidedDraft ? `${guidedName} guided` : "Manual"}
++                              </P.Badge>
++                              {d.device && d.mode !== "research" && (
++                                <P.Badge variant="outline" className="font-mono text-[10px] text-quiet">
++                                  {d.device}
++                                </P.Badge>
++                              )}
++                            </div>
++                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-quiet">
++                              <span className="inline-flex items-center gap-1 font-mono tabular-nums">
++                                <ClockIcon className="size-3 shrink-0" aria-hidden="true" />
++                                Saved {formatDraftAge(d.updatedAt)}
++                              </span>
++                              {d.summaryNote && (
++                                <span className="truncate text-soft">· {d.summaryNote}</span>
++                              )}
++                            </div>
++                          </div>
++                        </div>
++
++                        <div className="flex shrink-0 items-center justify-end gap-1.5">
++                          <P.Button
++                            type="button"
++                            size="xs"
++                            variant="outline"
++                            data-testid={`resume-draft-btn-${d.draftId}`}
++                            onClick={() => onResumeDraft(d)}
++                            className="h-8 flex-1 gap-1.5 bg-background font-semibold text-brand-accent hover:border-brand-accent hover:text-brand-accent sm:h-7 sm:flex-initial"
++                          >
++                            <span>Resume</span>
++                            <ArrowRightIcon className="size-3" aria-hidden="true" />
++                          </P.Button>
++                          <P.Button
++                            type="button"
++                            size="icon-xs"
++                            variant="ghost"
++                            disabled={deletingDraftId === d.draftId}
++                            aria-label={`Delete draft ${d.name || d.draftId}`}
++                            data-testid={`delete-draft-btn-${d.draftId}`}
++                            onClick={() => void onDeleteSavedDraft(d.draftId)}
++                            className="size-8 text-quiet hover:text-wrong sm:size-7"
++                          >
++                            <Trash2Icon className="size-3.5" aria-hidden="true" />
++                          </P.Button>
++                        </div>
++                      </div>
++                    );
++                  })}
++                </div>
++              </section>
++            )}
++
+             <div className="flex flex-col gap-1">
+               <h2 className="text-base font-semibold tracking-tight text-foreground">
+-                How would you like to set up this campaign?
++                {savedDrafts.length > 0
++                  ? "Or start a new campaign"
++                  : "How would you like to set up this campaign?"}
+               </h2>
+               <p className="text-xs text-quiet">
+                 Pick a path below — you can switch between guided setup and the full manual editor
+@@ -2780,9 +3117,27 @@ function NewCampaignWorkbench({
+           crumbs={[{ label: "Campaigns", href: "#/campaigns" }]}
+           title="New campaign"
+           meta={
+-            guidedEntry === "template_guided" && selectedTemplateLabel
+-              ? `${guidedName} · ${selectedTemplateLabel}`
+-              : `Step 2 of 2 · ${guidedName} guided`
++            <span className="inline-flex flex-wrap items-center gap-2">
++              <span>
++                {guidedEntry === "template_guided" && selectedTemplateLabel
++                  ? `${guidedName} · ${selectedTemplateLabel}`
++                  : `Step 2 of 2 · ${guidedName} guided`}
++              </span>
++              {draftSaveStatus !== "idle" && (
++                <span
++                  data-testid="draft-save-indicator"
++                  className="inline-flex items-center gap-1 font-mono text-[11px] text-quiet"
++                >
++                  <M.Dot
++                    tone={draftSaveStatus === "saving" ? "working" : "good"}
++                    className="size-1.5"
++                  />
++                  {draftSaveStatus === "saving"
++                    ? "Saving draft…"
++                    : `Saved · ${formatDraftAge(draftUpdatedAt)}`}
++                </span>
++              )}
++            </span>
+           }
+           actions={
+             <>
+@@ -3195,9 +3550,27 @@ function NewCampaignWorkbench({
+         crumbs={[{ label: "Campaigns", href: "#/campaigns" }]}
+         title="New campaign"
+         meta={
+-          selectedTemplateLabel
+-            ? `Manual · ${selectedTemplateLabel}`
+-            : `Manual · ${modeDisplayLabel}`
++          <span className="inline-flex flex-wrap items-center gap-2">
++            <span>
++              {selectedTemplateLabel
++                ? `Manual · ${selectedTemplateLabel}`
++                : `Manual · ${modeDisplayLabel}`}
++            </span>
++            {draftSaveStatus !== "idle" && (
++              <span
++                data-testid="draft-save-indicator"
++                className="inline-flex items-center gap-1 font-mono text-[11px] text-quiet"
++              >
++                <M.Dot
++                  tone={draftSaveStatus === "saving" ? "working" : "good"}
++                  className="size-1.5"
++                />
++                {draftSaveStatus === "saving"
++                  ? "Saving draft…"
++                  : `Saved · ${formatDraftAge(draftUpdatedAt)}`}
++              </span>
++            )}
++          </span>
+         }
+         actions={
+           <>
+@@ -3212,7 +3585,25 @@ function NewCampaignWorkbench({
+                 Change path
+               </M.Act>
+             )}
+-            {onOpenCorner && (
++            {activeDraftId && guidedAvailable && (
++              <M.Act
++                disabled={busy !== null}
++                data-testid="campaigns-return-guided-btn"
++                onClick={() => {
++                  preserveDraftOnNextRouteRef.current = true;
++                  setStep("guided");
++                  onNavigate(`#/campaigns/new?draft=${encodeURIComponent(activeDraftId)}`);
++                }}
++              >
++                <span className="inline-flex size-4 items-center justify-center">
++                  {guidedSlot?.iconNode ?? (
++                    <MessageSquareIcon className="size-3.5" aria-hidden="true" />
++                  )}
++                </span>
++                <span>Resume with {guidedName}</span>
++              </M.Act>
++            )}
++            {onOpenCorner && !activeDraftId && (
+               <M.Act
+                 disabled={busy !== null}
+                 data-testid="campaigns-ask-guided-btn"
+@@ -3853,6 +4244,7 @@ function NewCampaignWorkbench({
+                   </div>
+                 </M.Callout>
+               ) : (
++                <div ref={computeSectionRef}>
+                 <ResourceAllocationPicker
+                   multiMachine
+                   mode={draft.mode}
+@@ -3869,6 +4261,7 @@ function NewCampaignWorkbench({
+                   disabled={busy !== null}
+                   validationError={poolValidationError}
+                 />
++                </div>
+               )}
+ 
+               <M.Fold
+diff --git a/packages/ui/src/app/ComputeView.tsx b/packages/ui/src/app/ComputeView.tsx
+index 8c69271..05c6f69 100644
+--- a/packages/ui/src/app/ComputeView.tsx
++++ b/packages/ui/src/app/ComputeView.tsx
+@@ -20,6 +20,7 @@ import {
+ import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
+ import { Thermy } from "../brand/index.ts";
+ import * as Api from "./api.ts";
++import { formatCpuTopologyCompact, getMachineCpuTopology } from "./cpu-topology.ts";
+ import { LocalRunnerCard } from "./LocalRunnerCard.tsx";
+ import { goPluginHash, PluginErrorBoundary, usePluginSlots } from "./plugin-bridge.ts";
+ import { FieldInput, useAsync, useForm } from "./ui.tsx";
+@@ -644,7 +645,10 @@ export function formatHardwareSummary(
+     .join(" · ");
+ }
+ 
+-export function formatMachineCapacityLines(summary: Api.MachineResourceSummary): {
++export function formatMachineCapacityLines(
++  summary: Api.MachineResourceSummary,
++  machine?: Api.MachineSummary,
++): {
+   primary: string;
+   secondary: string;
+ } {
+@@ -656,6 +660,7 @@ export function formatMachineCapacityLines(summary: Api.MachineResourceSummary):
+     primaryParts.push(Api.formatBytes(summary.ramBytes));
+   }
+   let secondary = "";
++  const topo = machine ? getMachineCpuTopology(machine) : null;
+   if (summary.gpus.length > 0) {
+     const gpuLabel = `${summary.gpus.length} ${summary.gpus.length === 1 ? "GPU" : "GPUs"}`;
+     const vram =
+@@ -663,6 +668,9 @@ export function formatMachineCapacityLines(summary: Api.MachineResourceSummary):
+         ? Api.formatMemoryMb(summary.totalGpuVramBytes / 1024 ** 2)
+         : "";
+     secondary = vram ? `${gpuLabel} · ${vram} VRAM` : gpuLabel;
++  } else if (topo) {
++    const pinHint = topo.cpusetEnforceable ? "cpuset" : "unpinned";
++    secondary = `${formatCpuTopologyCompact(topo)} · ${pinHint}`;
+   } else if (summary.cpuCores > 0) {
+     secondary = "CPU only";
+   }
+@@ -1557,7 +1565,7 @@ export function ComputeView({
+                       const busy = busyId === m.machineId;
+                       const heartbeatAge = Api.formatRelativeAge(m.lastHeartbeatAt);
+                       const machineSummary = Api.summarizeMachineResources(m.devices);
+-                      const capacity = formatMachineCapacityLines(machineSummary);
++                      const capacity = formatMachineCapacityLines(machineSummary, m);
+                       const sliceLedger = summarizeMachineSliceLedger(m);
+                       const activeCount = m.activeJobs?.length ?? 0;
+                       const machineTone = Api.machineTone(m.status);
+diff --git a/packages/ui/src/app/ResourceAllocationPicker.tsx b/packages/ui/src/app/ResourceAllocationPicker.tsx
+index 12cf908..8676fb8 100644
+--- a/packages/ui/src/app/ResourceAllocationPicker.tsx
++++ b/packages/ui/src/app/ResourceAllocationPicker.tsx
+@@ -1,8 +1,22 @@
+ import * as M from "@iammrduncan/magnesium/parts";
+ import * as P from "@iammrduncan/magnesium/primitives";
+-import { MinusIcon, PlusIcon, XIcon } from "lucide-react";
++import { CpuIcon, MinusIcon, PlusIcon, XIcon } from "lucide-react";
+ import { useEffect, useId, useMemo, useRef, useState } from "react";
+ import * as Api from "./api.ts";
++import {
++  applyPoolPinOverlay,
++  type CpuCoreClassPreference,
++  type CpuSmtPolicy,
++  type CpuTopology,
++  type ExtendedResourcePoolEntry,
++  formatCpuSet,
++  formatCpuTopologySummary,
++  getMachineCpuTopology,
++  parseCpuSet,
++  resolvePoolResolvedCpus,
++  suggestDisjointCpuSet,
++  validateMachineCpuPoolsUi,
++} from "./cpu-topology.ts";
+ 
+ const SHARE_PRESETS = [
+   { label: "25%", share: 0.25 },
+@@ -38,6 +52,9 @@ export type PoolSlotSummary = Readonly<{
+   judgeGpus: number;
+   sharedGpus: number;
+   lanePinnedGpus: number;
++  workerPinnedCpus: number;
++  judgePinnedCpus: number;
++  sharedPinnedCpus: number;
+   workerSlots: number;
+   judgeSlots: number;
+   cappedByRunnerLimit: boolean;
+@@ -281,6 +298,9 @@ export function summarizePoolsSlotMath(input: {
+   let judgeGpus = 0;
+   let sharedGpus = 0;
+   let lanePinnedGpus = 0;
++  let workerPinnedCpus = 0;
++  let judgePinnedCpus = 0;
++  let sharedPinnedCpus = 0;
+   let workerSlots = 0;
+   let judgeSlots = 0;
+   let cappedByRunnerLimit = false;
+@@ -295,10 +315,22 @@ export function summarizePoolsSlotMath(input: {
+ 
+   const gpuShareDemand = input.demand?.gpuShare ?? 1;
+ 
+-  for (const pool of input.pools) {
++  for (const rawPool of input.pools) {
++    const pool = rawPool as ExtendedResourcePoolEntry;
+     const machine = pool.machineId ? byId.get(pool.machineId) : undefined;
++    const topo = machine ? getMachineCpuTopology(machine) : null;
++    const resolvedPin = resolvePoolResolvedCpus(pool, topo);
++    const pinnedCount = resolvedPin.ok ? resolvedPin.cpus.length : 0;
++    const poolWithPinnedCpu: Api.ResourcePoolEntry =
++      pinnedCount > 0
++        ? {
++            ...pool,
++            cpuCores:
++              pool.cpuCores !== undefined ? Math.min(pool.cpuCores, pinnedCount) : pinnedCount,
++          }
++        : pool;
+     const computed = Api.computePoolSlots({
+-      pool,
++      pool: poolWithPinnedCpu,
+       ...(machine
+         ? {
+             machine: {
+@@ -321,16 +353,20 @@ export function summarizePoolsSlotMath(input: {
+     totalGpus += gpuCount;
+     if (pool.role === "worker") {
+       workerGpus += gpuCount;
++      workerPinnedCpus += pinnedCount;
+       workerSlots += computed.effectiveSlots;
+     } else if (pool.role === "judge") {
+       judgeGpus += gpuCount;
++      judgePinnedCpus += pinnedCount;
+       judgeSlots += computed.effectiveSlots;
+     } else if (pool.role === "shared") {
+       sharedGpus += gpuCount;
++      sharedPinnedCpus += pinnedCount;
+       workerSlots += computed.effectiveSlots;
+       judgeSlots += computed.effectiveSlots;
+     } else if (Api.isLanePoolRole(pool.role)) {
+       lanePinnedGpus += gpuCount;
++      workerPinnedCpus += pinnedCount;
+       workerSlots += computed.effectiveSlots;
+     }
+ 
+@@ -360,6 +396,9 @@ export function summarizePoolsSlotMath(input: {
+     judgeGpus,
+     sharedGpus,
+     lanePinnedGpus,
++    workerPinnedCpus,
++    judgePinnedCpus,
++    sharedPinnedCpus,
+     workerSlots,
+     judgeSlots,
+     cappedByRunnerLimit,
+@@ -1117,6 +1156,291 @@ function rebuildPoolsFromRoleAssignment(
+   }));
+ }
+ 
++const CPU_SMT_OPTIONS = [
++  { value: "one_thread_per_core", label: "1 thr/core" },
++  { value: "allow_smt", label: "Allow SMT" },
++] as const;
++
++function CpuPinPoolRow({
++  machine,
++  topo,
++  poolEntry,
++  workerLanes,
++  demandCpuCores,
++  disabled,
++  canRemove,
++  hasError,
++  otherUsedCpus,
++  onUpdate,
++  onRemove,
++}: {
++  machine: Api.MachineSummary;
++  topo: CpuTopology | null;
++  poolEntry: ExtendedResourcePoolEntry;
++  workerLanes: number;
++  demandCpuCores?: number;
++  disabled: boolean;
++  canRemove: boolean;
++  hasError: boolean;
++  otherUsedCpus: ReadonlySet<number>;
++  onUpdate: (next: ExtendedResourcePoolEntry) => void;
++  onRemove: () => void;
++}) {
++  const rowId = useId();
++  const assignedVal = roleToSelectValue(poolEntry.role);
++  const extraLane = assignedVal.startsWith("lane:") ? assignedVal.slice(5) : undefined;
++  const roleOpts = buildRoleOptions(workerLanes, extraLane).filter((o) => o.value !== "unassigned");
++  const coreClass: CpuCoreClassPreference = poolEntry.cpuCoreClass ?? "any";
++  const smtPolicy: CpuSmtPolicy = poolEntry.cpuSmtPolicy ?? "one_thread_per_core";
++  const parsedSet = parseCpuSet(poolEntry.cpuSet ?? "");
++  const effectiveCores =
++    parsedSet.ok && parsedSet.cpus.length > 0
++      ? parsedSet.cpus.length
++      : Math.max(1, Math.round(poolEntry.cpuCores ?? Math.min(4, topo?.physicalCores ?? 4)));
++  const estSlots =
++    demandCpuCores && demandCpuCores > 0
++      ? Math.max(0, Math.floor(effectiveCores / demandCpuCores))
++      : effectiveCores;
++  const roleTone: M.Tone =
++    poolEntry.role === "judge" ? "good" : poolEntry.role === "shared" ? "none" : "working";
++
++  const pGroup = topo?.groups.find((g) => g.kind === "p_core");
++  const eGroup = topo?.groups.find((g) => g.kind === "e_core");
++  const maxClassCores = topo
++    ? coreClass === "p_core"
++      ? smtPolicy === "one_thread_per_core"
++        ? (pGroup?.physicalCores ?? topo.physicalCores)
++        : (pGroup?.logicalCpus.length ?? topo.logicalCpus)
++      : coreClass === "e_core"
++        ? smtPolicy === "one_thread_per_core"
++          ? (eGroup?.physicalCores ?? topo.physicalCores)
++          : (eGroup?.logicalCpus.length ?? topo.logicalCpus)
++        : smtPolicy === "one_thread_per_core"
++          ? topo.physicalCores
++          : topo.logicalCpus
++    : 128;
++
++  const isPinned = Boolean(poolEntry.cpuSet?.trim() || coreClass !== "any");
++
++  const applyClassOrPolicy = (
++    nextClass: CpuCoreClassPreference,
++    nextSmt: CpuSmtPolicy,
++    nextCount: number,
++  ) => {
++    if (!topo || !topo.cpusetEnforceable) {
++      onUpdate({
++        ...poolEntry,
++        cpuCores: nextCount,
++        cpuCoreClass: nextClass,
++        cpuSmtPolicy: nextSmt,
++      });
++      return;
++    }
++    if (nextClass === "any" && !poolEntry.cpuSet?.trim()) {
++      onUpdate({
++        ...poolEntry,
++        cpuCores: nextCount,
++        cpuCoreClass: undefined,
++        cpuSmtPolicy: nextSmt,
++        cpuSet: undefined,
++      });
++      return;
++    }
++    const suggested = suggestDisjointCpuSet({
++      topo,
++      coreClass: nextClass,
++      smtPolicy: nextSmt,
++      count: nextCount,
++      usedLogicalCpus: otherUsedCpus,
++    });
++    onUpdate({
++      ...poolEntry,
++      cpuCores: suggested.cpus.length > 0 ? suggested.cpus.length : nextCount,
++      cpuCoreClass: nextClass === "any" ? undefined : nextClass,
++      cpuSmtPolicy: nextSmt,
++      cpuSet: suggested.cpuSet || poolEntry.cpuSet,
++    });
++  };
++
++  return (
++    <div
++      data-testid={`cpu-pool-row-${poolEntry.poolId}`}
++      className={
++        hasError
++          ? "flex min-w-0 flex-col gap-2.5 rounded-md border border-wrong-edge bg-wrong-tint/20 p-2.5"
++          : "flex min-w-0 flex-col gap-2.5 rounded-md border border-border bg-sidebar/40 p-2.5"
++      }
++    >
++      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
++        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
++          <M.Dot tone={hasError ? "wrong" : roleTone} className="size-1.5 shrink-0" />
++          <span className="truncate font-mono text-xs font-semibold text-foreground">
++            {poolEntry.poolId}
++          </span>
++          <P.Badge
++            variant="outline"
++            className={`font-mono text-[10.5px] tabular-nums ${badgeToneClass(hasError ? "wrong" : isPinned ? roleTone : "none")}`}
++          >
++            {isPinned
++              ? `${effectiveCores} ${coreClass === "p_core" ? "P-core" : coreClass === "e_core" ? "E-core" : "core"}${effectiveCores === 1 ? "" : "s"} · ${estSlots} ${estSlots === 1 ? "slot" : "slots"}`
++              : `${effectiveCores} cores · unpinned`}
++          </P.Badge>
++          {isPinned && topo?.smtEnabled && smtPolicy === "one_thread_per_core" && (
++            <span className="font-mono text-[10.5px] text-quiet">SMT idle</span>
++          )}
++        </div>
++
++        <div className="flex shrink-0 items-center gap-1.5">
++          <div className="w-full min-w-[120px] sm:w-32">
++            <M.Select
++              aria-label={`CPU pool role for ${poolEntry.poolId}`}
++              data-testid={`cpu-pool-role-${poolEntry.poolId}`}
++              value={assignedVal}
++              disabled={disabled}
++              onChange={(e) => {
++                const nextRole = selectValueToRole(e.target.value as DeviceRoleValue);
++                if (!nextRole) return;
++                onUpdate({ ...poolEntry, role: nextRole });
++              }}
++              className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7 sm:[&_select]:text-xs"
++            >
++              {roleOpts.map((opt) => (
++                <P.NativeSelectOption key={opt.value} value={opt.value}>
++                  {opt.label}
++                </P.NativeSelectOption>
++              ))}
++            </M.Select>
++          </div>
++          {canRemove && (
++            <P.Button
++              type="button"
++              size="icon-xs"
++              variant="ghost"
++              disabled={disabled}
++              aria-label={`Remove CPU pool ${poolEntry.poolId}`}
++              onClick={onRemove}
++              className="size-8 shrink-0 text-quiet hover:text-wrong sm:size-7"
++            >
++              <XIcon className="size-3.5" aria-hidden="true" />
++            </P.Button>
++          )}
++        </div>
++      </div>
++
++      <div className="grid grid-cols-1 gap-2 border-t border-border/70 pt-2 sm:grid-cols-2 lg:grid-cols-4">
++        {topo?.hybrid && (
++          <div className="flex flex-col gap-1">
++            <label htmlFor={`${rowId}-class`} className="text-[11px] font-medium text-quiet">
++              Core class
++            </label>
++            <M.Select
++              id={`${rowId}-class`}
++              aria-label={`Core class for ${poolEntry.poolId}`}
++              value={coreClass}
++              disabled={disabled}
++              onChange={(e) =>
++                applyClassOrPolicy(
++                  e.target.value as CpuCoreClassPreference,
++                  smtPolicy,
++                  effectiveCores,
++                )
++              }
++              className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7 sm:[&_select]:text-xs"
++            >
++              <P.NativeSelectOption value="p_core">
++                P-cores ({pGroup?.physicalCores ?? 0})
++              </P.NativeSelectOption>
++              <P.NativeSelectOption value="e_core">
++                E-cores ({eGroup?.physicalCores ?? 0})
++              </P.NativeSelectOption>
++              <P.NativeSelectOption value="any">Any (unpinned)</P.NativeSelectOption>
++            </M.Select>
++          </div>
++        )}
++
++        <div className="flex flex-col gap-1">
++          <label htmlFor={`${rowId}-cores`} className="text-[11px] font-medium text-quiet">
++            Cores
++          </label>
++          <div className="flex items-center gap-1.5">
++            <NumericField
++              id={`${rowId}-cores`}
++              ariaLabel={`CPU cores for ${poolEntry.poolId}`}
++              value={effectiveCores}
++              min={1}
++              max={Math.max(1, maxClassCores)}
++              step={1}
++              integer
++              disabled={disabled}
++              onCommit={(n) => {
++                if (n !== undefined) applyClassOrPolicy(coreClass, smtPolicy, n);
++              }}
++            />
++            <span className="font-mono text-[11px] text-quiet">/ {maxClassCores}</span>
++          </div>
++        </div>
++
++        {topo?.smtEnabled && (
++          <div className="flex flex-col gap-1">
++            <span className="text-[11px] font-medium text-quiet">SMT policy</span>
++            <M.Segmented
++              small
++              label={`SMT policy for ${poolEntry.poolId}`}
++              options={CPU_SMT_OPTIONS}
++              chosen={smtPolicy}
++              onChoose={(next) => {
++                if (!disabled) {
++                  applyClassOrPolicy(coreClass, next as CpuSmtPolicy, effectiveCores);
++                }
++              }}
++            />
++          </div>
++        )}
++
++        <div className="flex flex-col gap-1">
++          <label htmlFor={`${rowId}-cpuset`} className="text-[11px] font-medium text-quiet">
++            Pin (<span className="font-mono">--cpuset-cpus</span>)
++          </label>
++          <P.Input
++            id={`${rowId}-cpuset`}
++            aria-label={`Explicit CPU set for ${poolEntry.poolId}`}
++            data-testid={`cpu-pool-set-${poolEntry.poolId}`}
++            placeholder="Auto (unpinned)"
++            disabled={disabled}
++            value={poolEntry.cpuSet ?? ""}
++            aria-invalid={hasError || !parsedSet.ok}
++            onChange={(e) => {
++              const raw = e.target.value;
++              const p = parseCpuSet(raw);
++              onUpdate({
++                ...poolEntry,
++                cpuSet: raw.trim() ? raw : undefined,
++                ...(raw.trim() && p.ok && p.cpus.length > 0 ? { cpuCores: p.cpus.length } : {}),
++              });
++            }}
++            className="h-8 bg-background px-2 font-mono text-base sm:h-7 sm:text-xs"
++          />
++        </div>
++      </div>
++
++      {!parsedSet.ok && parsedSet.error && (
++        <p className="text-[11px] text-wrong">{parsedSet.error}</p>
++      )}
++      {parsedSet.ok && poolEntry.cpuSet?.trim() && topo?.cpusetEnforceable && (
++        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-quiet">
++          <span className="font-mono">
++            {topo.cpusetMethod === "cgroup_cpuset" ? "--cpuset-cpus" : "taskset -c"}{" "}
++            {formatCpuSet(parsedSet.cpus)}
++          </span>
++          <span>
++            {machine.name} · disjoint physical core lease per slot
++          </span>
++        </div>
++      )}
++    </div>
++  );
++}
++
+ function MachineHardwareSection({
+   machine,
+   slice,
+@@ -1125,10 +1449,14 @@ function MachineHardwareSection({
+   targetDevice,
+   gpuShare,
+   workerLanes,
++  demandCpuCores,
+   effectivePools,
++  overlappingPoolIds,
++  invalidPoolIds,
+   disabled,
+   canRemove,
+   onRoleChange,
++  onCpuPoolsChange,
+   onSliceUpdate,
+   onRemove,
+ }: {
+@@ -1139,10 +1467,14 @@ function MachineHardwareSection({
+   targetDevice: string;
+   gpuShare: number;
+   workerLanes: number;
+-  effectivePools: readonly Api.ResourcePoolEntry[];
++  demandCpuCores?: number;
++  effectivePools: readonly ExtendedResourcePoolEntry[];
++  overlappingPoolIds: ReadonlySet<string>;
++  invalidPoolIds: ReadonlySet<string>;
+   disabled: boolean;
+   canRemove: boolean;
+   onRoleChange: (deviceId: string | null, nextRole: DeviceRoleValue) => void;
++  onCpuPoolsChange: (nextMachinePools: readonly ExtendedResourcePoolEntry[]) => void;
+   onSliceUpdate: (next: Api.MachineResourceAllocation) => void;
+   onRemove?: () => void;
+ }) {
+@@ -1154,10 +1486,95 @@ function MachineHardwareSection({
+   const gpus = gpuPool
+     ? machine.devices.filter((d) => isGpuDevice(d) && Api.deviceMatchesPool(d, pool))
+     : [];
++  const cpuTopo = getMachineCpuTopology(machine);
+   const hwSummary = Api.formatMachineResources(Api.summarizeMachineResources(machine.devices));
+   const cap = resolveMachineCapacity(machine, onlineCount, openRuns, pool);
+   const controlsDisabled = disabled || !isOnline || cap.exhausted;
+ 
++  const machineCpuPools: readonly ExtendedResourcePoolEntry[] = useMemo(() => {
++    const existing = effectivePools.filter((p) => p.machineId === machine.machineId);
++    if (existing.length > 0) return existing;
++    return [
++      {
++        poolId: `shared-${machine.machineId}`,
++        role: "shared",
++        machineId: machine.machineId,
++        gpuShare: 0,
++        cpuCores: cap.availCores > 0 ? cap.availCores : undefined,
++      },
++    ];
++  }, [effectivePools, machine.machineId, cap.availCores]);
++
++  const cpuPinLedger = useMemo(() => {
++    if (!cpuTopo) return null;
++    const allClaimed = new Set<number>();
++    for (const p of machineCpuPools) {
++      const resolved = resolvePoolResolvedCpus(p, cpuTopo);
++      if (resolved.ok) {
++        for (const id of resolved.cpus) allClaimed.add(id);
++      }
++    }
++    if (allClaimed.size === 0) return `${cap.availCores} cores unpinned`;
++    if (cpuTopo.hybrid) {
++      const pGroup = cpuTopo.groups.find((g) => g.kind === "p_core");
++      const eGroup = cpuTopo.groups.find((g) => g.kind === "e_core");
++      const pSet = new Set(pGroup?.logicalCpus ?? []);
++      const eSet = new Set(eGroup?.logicalCpus ?? []);
++      const pUsed = [...allClaimed].filter((c) => pSet.has(c)).length;
++      const eUsed = [...allClaimed].filter((c) => eSet.has(c)).length;
++      return `${pUsed}/${pGroup?.physicalCores ?? 0} P-cores · ${eUsed}/${eGroup?.physicalCores ?? 0} E-cores pinned`;
++    }
++    return `${allClaimed.size}/${cpuTopo.physicalCores} physical cores pinned`;
++  }, [cpuTopo, machineCpuPools, cap.availCores]);
++
++  const handleAddCpuPool = () => {
++    const usedLogical = new Set<number>();
++    for (const p of machineCpuPools) {
++      const r = resolvePoolResolvedCpus(p, cpuTopo);
++      if (r.ok) {
++        for (const id of r.cpus) usedLogical.add(id);
++      }
++    }
++    const hasJudge = machineCpuPools.some((p) => p.role === "judge");
++    const hasWorker = machineCpuPools.some((p) => p.role === "worker");
++    const nextRole: Api.ResourcePoolRole = !hasJudge
++      ? "judge"
++      : !hasWorker
++        ? "worker"
++        : { laneId: `lane-${Math.min(workerLanes, machineCpuPools.length)}` };
++    const rolePrefix = Api.isLanePoolRole(nextRole) ? nextRole.laneId : nextRole;
++    let poolId = `${rolePrefix}-${machine.machineId}`;
++    let idx = 2;
++    while (machineCpuPools.some((p) => p.poolId === poolId)) {
++      poolId = `${rolePrefix}-${idx}-${machine.machineId}`;
++      idx += 1;
++    }
++    const nextCount = nextRole === "judge" ? 2 : 4;
++    const nextClass: CpuCoreClassPreference = cpuTopo?.hybrid ? "p_core" : "any";
++    const nextSmt: CpuSmtPolicy = "one_thread_per_core";
++    const suggested =
++      cpuTopo && cpuTopo.cpusetEnforceable
++        ? suggestDisjointCpuSet({
++            topo: cpuTopo,
++            coreClass: nextClass,
++            smtPolicy: nextSmt,
++            count: nextCount,
++            usedLogicalCpus: usedLogical,
++          })
++        : { cpuSet: "", cpus: [] };
++    const nextEntry: ExtendedResourcePoolEntry = {
++      poolId,
++      role: nextRole,
++      machineId: machine.machineId,
++      gpuShare: 0,
++      cpuCores: suggested.cpus.length > 0 ? suggested.cpus.length : nextCount,
++      ...(nextClass !== "any" ? { cpuCoreClass: nextClass } : {}),
++      ...(cpuTopo?.smtEnabled ? { cpuSmtPolicy: nextSmt } : {}),
++      ...(suggested.cpuSet ? { cpuSet: suggested.cpuSet } : {}),
++    };
++    onCpuPoolsChange([...machineCpuPools, nextEntry]);
++  };
++
+   const fallbackSlice = buildPresetSlice(cap, 0.5, machine.machineId, gpuPool && cap.availGpus > 0);
+   const currentCores =
+     cap.availCores > 0
+@@ -1225,8 +1642,42 @@ function MachineHardwareSection({
+             {machine.status !== "online" && (
+               <M.Status tone={Api.machineTone(machine.status)}>{machine.status}</M.Status>
+             )}
++            {gpus.length === 0 && cpuTopo && (
++              <P.Badge
++                variant="outline"
++                data-testid={`cpu-pin-cap-badge-${machine.machineId}`}
++                title={
++                  cpuTopo.cpusetEnforceable
++                    ? `Probed read-only by runner selfTest(): ${cpuTopo.cpusetMethod}`
++                    : cpuTopo.cpusetDetail || "CPU pinning unavailable on this runner"
++                }
++                className={`font-mono text-[10px] ${badgeToneClass(
++                  cpuTopo.cpusetEnforceable
++                    ? cpuTopo.cpusetMethod === "cgroup_cpuset"
++                      ? "good"
++                      : "working"
++                    : "needs",
++                )}`}
++              >
++                {cpuTopo.cpusetEnforceable
++                  ? cpuTopo.cpusetMethod === "cgroup_cpuset"
++                    ? "cgroup cpuset"
++                    : "taskset"
++                  : "Unpinned only"}
++              </P.Badge>
++            )}
+           </div>
+-          {hwSummary && <span className="text-[11px] text-quiet">{hwSummary}</span>}
++          {gpus.length === 0 && cpuTopo ? (
++            <span className="inline-flex flex-wrap items-center gap-1.5 text-[11px] text-quiet">
++              <CpuIcon className="size-3 shrink-0 text-soft" aria-hidden="true" />
++              <span>{formatCpuTopologySummary(cpuTopo)}</span>
++              {cap.totalRamMb > 0 && (
++                <span>· {Api.formatMemoryMb(cap.totalRamMb)} RAM</span>
++              )}
++            </span>
++          ) : (
++            hwSummary && <span className="text-[11px] text-quiet">{hwSummary}</span>
++          )}
+         </div>
+         <div className="flex shrink-0 items-center gap-1">
+           {SHARE_PRESETS.map((preset) => (
+@@ -1342,30 +1793,67 @@ function MachineHardwareSection({
+           })}
+         </div>
+       ) : (
+-        <div className="flex flex-col gap-2 rounded-md border border-border bg-sidebar/40 p-2.5 sm:flex-row sm:items-center sm:justify-between">
+-          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-soft">
+-            <span className="font-mono font-semibold text-foreground">CPU pool</span>
+-            <span className="text-quiet">
+-              {!gpuPool && hasAnyGpu
+-                ? "CPU-targeted campaign (GPUs unused)"
+-                : "No GPU devices probed on this host"}
+-            </span>
+-          </div>
+-          <div className="w-full shrink-0 sm:w-36">
+-            <M.Select
+-              aria-label={`Pool role for ${machine.name}`}
+-              data-testid={`machine-role-select-${machine.machineId}`}
+-              value={lookupDeviceRole(effectivePools, machine.machineId)}
++        <div className="flex min-w-0 flex-col gap-2">
++          <div className="flex flex-wrap items-center justify-between gap-2">
++            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
++              <span className="font-mono font-semibold text-foreground">CPU pools</span>
++              <span className="text-[11px] text-quiet">
++                {cpuPinLedger ??
++                  (!gpuPool && hasAnyGpu
++                    ? "CPU-targeted campaign (GPUs unused)"
++                    : "No GPU devices probed on this host")}
++              </span>
++            </div>
++            <P.Button
++              type="button"
++              size="xs"
++              variant="outline"
+               disabled={disabled || !isOnline}
+-              onChange={(e) => onRoleChange(null, e.target.value as DeviceRoleValue)}
+-              className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7 sm:[&_select]:text-xs"
++              data-testid={`add-cpu-pool-${machine.machineId}`}
++              onClick={handleAddCpuPool}
++              className="h-7 gap-1 bg-background px-2 text-xs"
+             >
+-              {buildRoleOptions(workerLanes).map((opt) => (
+-                <P.NativeSelectOption key={opt.value} value={opt.value}>
+-                  {opt.label}
+-                </P.NativeSelectOption>
+-              ))}
+-            </M.Select>
++              <PlusIcon className="size-3" aria-hidden="true" />
++              Add CPU pool
++            </P.Button>
++          </div>
++
++          <div className="flex flex-col gap-2">
++            {machineCpuPools.map((poolEntry, idx) => {
++              const otherUsed = new Set<number>();
++              for (let j = 0; j < machineCpuPools.length; j += 1) {
++                if (j === idx) continue;
++                const r = resolvePoolResolvedCpus(machineCpuPools[j]!, cpuTopo);
++                if (r.ok) {
++                  for (const id of r.cpus) otherUsed.add(id);
++                }
++              }
++              return (
++                <CpuPinPoolRow
++                  key={`${poolEntry.poolId}-${idx}`}
++                  machine={machine}
++                  topo={cpuTopo}
++                  poolEntry={poolEntry}
++                  workerLanes={workerLanes}
++                  demandCpuCores={demandCpuCores}
++                  disabled={disabled || !isOnline}
++                  canRemove={machineCpuPools.length > 1}
++                  hasError={
++                    overlappingPoolIds.has(poolEntry.poolId) ||
++                    invalidPoolIds.has(poolEntry.poolId)
++                  }
++                  otherUsedCpus={otherUsed}
++                  onUpdate={(nextEntry) => {
++                    const updated = machineCpuPools.map((p, i) => (i === idx ? nextEntry : p));
++                    onCpuPoolsChange(updated);
++                  }}
++                  onRemove={() => {
++                    const remaining = machineCpuPools.filter((_, i) => i !== idx);
++                    onCpuPoolsChange(remaining);
++                  }}
++                />
++              );
++            })}
+           </div>
+         </div>
+       )}
+@@ -1466,10 +1954,19 @@ export function ResourceAllocationPicker({
+   );
+   const effectiveParallelism = parallelismProp ?? localParallelism;
+ 
+-  const explicitPools = poolsProp ?? value.pools;
++  const explicitPools = useMemo(
++    () => (poolsProp ?? value.pools)?.map(applyPoolPinOverlay),
++    [poolsProp, value.pools],
++  );
++  const userChoseAutoRef = useRef(false);
+   const [presetMode, setPresetMode] = useState<PoolPresetMode>(() =>
+     explicitPools && explicitPools.length > 0 ? "custom" : "auto",
+   );
++  useEffect(() => {
++    if (explicitPools && explicitPools.length > 0 && !userChoseAutoRef.current) {
++      setPresetMode("custom");
++    }
++  }, [explicitPools]);
+ 
+   const onlineMachines = useMemo(() => machines.filter((m) => m.status === "online"), [machines]);
+   const openRuns = useMemo(() => (runs ?? []).filter(Api.isOpenRun), [runs]);
+@@ -1585,6 +2082,49 @@ export function ResourceAllocationPicker({
+     [mode, effectivePools, effectiveParallelism, displayMachines],
+   );
+ 
++  const cpuValidation = useMemo(() => {
++    const errors: string[] = [];
++    const warnings: string[] = [];
++    const overlappingPoolIds = new Set<string>();
++    const invalidPoolIds = new Set<string>();
++    if (!isResearchMode && !gpuPool) {
++      for (const m of displayMachines) {
++        const res = validateMachineCpuPoolsUi({
++          pools: effectivePools as readonly ExtendedResourcePoolEntry[],
++          machine: m,
++          mode,
++        });
++        errors.push(...res.errors);
++        warnings.push(...res.warnings);
++        for (const id of res.overlappingPoolIds) overlappingPoolIds.add(id);
++        for (const id of res.invalidPoolIds) invalidPoolIds.add(id);
++      }
++    }
++    return { errors, warnings, overlappingPoolIds, invalidPoolIds };
++  }, [isResearchMode, gpuPool, displayMachines, effectivePools, mode]);
++
++  const hasExplicitCpuPools = useMemo(
++    () =>
++      !gpuPool &&
++      Boolean(
++        explicitPools?.some((p) => {
++          const ext = p as ExtendedResourcePoolEntry;
++          return Boolean(ext.cpuSet || ext.cpuCoreClass || p.role === "judge" || p.role === "worker");
++        }),
++      ),
++    [gpuPool, explicitPools],
++  );
++
++  const handleMachineCpuPoolsChange = (
++    machineId: string,
++    nextMachinePools: readonly ExtendedResourcePoolEntry[],
++  ) => {
++    userChoseAutoRef.current = false;
++    setPresetMode("custom");
++    const otherPools = effectivePools.filter((p) => p.machineId !== machineId);
++    emitPools([...otherPools, ...nextMachinePools]);
++  };
++
+   const emitParallelism = (patch: Partial<Api.RunParallelismConfig>) => {
+     const next: Record<string, unknown> = {
+       ...effectiveParallelism,
+@@ -1624,6 +2164,7 @@ export function ResourceAllocationPicker({
+   };
+ 
+   const handlePresetChange = (nextPreset: PoolPresetMode) => {
++    userChoseAutoRef.current = nextPreset === "auto";
+     setPresetMode(nextPreset);
+     if (nextPreset === "auto") {
+       emitPools(undefined);
+@@ -1872,6 +2413,37 @@ export function ResourceAllocationPicker({
+         </M.Callout>
+       )}
+ 
++      {/* CPU Pinning Errors & Hybrid Timing Advisories */}
++      {!isResearchMode && !gpuPool && cpuValidation.errors.length > 0 && (
++        <M.Callout
++          tone="wrong"
++          eyebrow="CPU core pinning conflict"
++          data-testid="cpu-pinning-error-callout"
++        >
++          <div className="flex flex-col gap-1 text-xs leading-relaxed text-wrong">
++            {cpuValidation.errors.map((err, i) => (
++              <p key={i}>{err}</p>
++            ))}
++          </div>
++        </M.Callout>
++      )}
++      {!isResearchMode &&
++        !gpuPool &&
++        cpuValidation.errors.length === 0 &&
++        cpuValidation.warnings.length > 0 && (
++          <M.Callout
++            tone="needs"
++            eyebrow="Hybrid CPU timing isolation"
++            data-testid="cpu-pinning-warning-callout"
++          >
++            <div className="flex flex-col gap-1 text-xs leading-relaxed text-needs">
++              {cpuValidation.warnings.map((w, i) => (
++                <p key={i}>{w}</p>
++              ))}
++            </div>
++          </M.Callout>
++        )}
++
+       {/* Concise Live Pool Capacity Summary (2 cards normally, 3rd only when Lane-Pinned > 0) */}
+       {!isResearchMode && displayMachines.length > 0 && (
+         <div
+@@ -1901,7 +2473,9 @@ export function ResourceAllocationPicker({
+             <span className="text-[11px] text-quiet">
+               {showGpuSlotSummary
+                 ? `${slotMath.workerGpus} dedicated${slotMath.sharedGpus ? ` + ${slotMath.sharedGpus} shared` : ""} GPU · ${workerLanes} ${workerLanes === 1 ? "lane" : "lanes"}`
+-                : `CPU host pool · ${workerLanes} ${workerLanes === 1 ? "lane" : "lanes"}`}
++                : slotMath.workerPinnedCpus > 0
++                  ? `${slotMath.workerPinnedCpus} pinned CPU cores · ${workerLanes} ${workerLanes === 1 ? "lane" : "lanes"}`
++                  : `CPU host pool · ${workerLanes} ${workerLanes === 1 ? "lane" : "lanes"}`}
+             </span>
+           </div>
+ 
+@@ -1924,7 +2498,9 @@ export function ResourceAllocationPicker({
+             <span className="text-[11px] text-quiet">
+               {showGpuSlotSummary
+                 ? `${slotMath.judgeGpus} dedicated${slotMath.sharedGpus ? ` + ${slotMath.sharedGpus} shared` : ""} GPU · Clean-room verifiers`
+-                : "Clean-room verifiers (non-preemptive priority)"}
++                : slotMath.judgePinnedCpus > 0
++                  ? `${slotMath.judgePinnedCpus} pinned CPU cores · Clean-room verifiers`
++                  : "Clean-room verifiers (non-preemptive priority)"}
+             </span>
+           </div>
+ 
+@@ -1946,8 +2522,11 @@ export function ResourceAllocationPicker({
+         </div>
+       )}
+ 
+-      {/* Collapsed Expert Disclosure (Simple-First Default) */}
+-      <M.Fold title="Advanced pool & hardware allocation">
++      {/* Collapsed Expert Disclosure (Simple-First Default; auto-opens when explicit CPU pools exist) */}
++      <M.Fold
++        title="Advanced pool & hardware allocation"
++        defaultOpen={hasExplicitCpuPools}
++      >
+         <div className="flex min-w-0 flex-col gap-3.5 text-foreground">
+           {/* Row 1: Judge Concurrency + GPU Share */}
+           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+@@ -2150,12 +2729,18 @@ export function ResourceAllocationPicker({
+                       targetDevice={pool}
+                       gpuShare={gpuShare}
+                       workerLanes={workerLanes}
+-                      effectivePools={effectivePools}
++                      demandCpuCores={effectiveParallelism.experimentDemand?.cpuCores}
++                      effectivePools={effectivePools as readonly ExtendedResourcePoolEntry[]}
++                      overlappingPoolIds={cpuValidation.overlappingPoolIds}
++                      invalidPoolIds={cpuValidation.invalidPoolIds}
+                       disabled={disabled}
+                       canRemove={attached.length > 0 && attachedIds.has(m.machineId)}
+                       onRoleChange={(deviceId, nextRole) =>
+                         handleDeviceRoleChange(m.machineId, deviceId, nextRole)
+                       }
++                      onCpuPoolsChange={(nextMachinePools) =>
++                        handleMachineCpuPoolsChange(m.machineId, nextMachinePools)
++                      }
+                       onSliceUpdate={(nextSlice) => handleSliceUpdate(m.machineId, nextSlice)}
+                       onRemove={() => handleRemoveMachine(m.machineId)}
+                     />
+diff --git a/packages/ui/src/app/campaign-draft.ts b/packages/ui/src/app/campaign-draft.ts
+index f101102..aace385 100644
+--- a/packages/ui/src/app/campaign-draft.ts
++++ b/packages/ui/src/app/campaign-draft.ts
+@@ -867,8 +867,98 @@ export function parsePoolsAndParallelismFromYaml(yaml: string): Readonly<{
+   parallelism?: Api.RunParallelismConfig;
+ }> {
+   const parsed = parseCampaignYaml(yaml);
+-  const pools = parsed.manifest?.resources?.pools;
+-  const parallelism = parsed.manifest?.parallelism;
++  let pools = parsed.manifest?.resources?.pools as
++    | readonly (Api.ResourcePoolEntry & {
++        cpuSet?: string;
++        cpuCoreClass?: string;
++        cpuSmtPolicy?: string;
++      })[]
++    | undefined;
++  let parallelism = parsed.manifest?.parallelism;
++  try {
++    const raw = parseSimpleYaml(yaml);
++    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
++      const rawRes = raw.resources as Record<string, unknown> | undefined;
++      if (rawRes && Array.isArray(rawRes.pools) && rawRes.pools.length > 0) {
++        const extraById = new Map<string, Record<string, unknown>>();
++        for (const item of rawRes.pools) {
++          if (item && typeof item === "object" && !Array.isArray(item)) {
++            const rec = item as Record<string, unknown>;
++            const pid = typeof rec.poolId === "string" ? rec.poolId : typeof rec.pool_id === "string" ? rec.pool_id : "";
++            if (pid) extraById.set(pid, rec);
++          }
++        }
++        if (pools && pools.length > 0) {
++          pools = pools.map((p) => {
++            const rawRec = extraById.get(p.poolId);
++            if (!rawRec) return p;
++            const cpuSet =
++              typeof (rawRec.cpuSet ?? rawRec.cpu_set) === "string"
++                ? String(rawRec.cpuSet ?? rawRec.cpu_set)
++                : undefined;
++            const cpuCoreClass =
++              typeof (rawRec.cpuCoreClass ?? rawRec.cpu_core_class) === "string"
++                ? String(rawRec.cpuCoreClass ?? rawRec.cpu_core_class)
++                : undefined;
++            const cpuSmtPolicy =
++              typeof (rawRec.cpuSmtPolicy ?? rawRec.cpu_smt_policy) === "string"
++                ? String(rawRec.cpuSmtPolicy ?? rawRec.cpu_smt_policy)
++                : undefined;
++            return {
++              ...p,
++              ...(cpuSet ? { cpuSet } : {}),
++              ...(cpuCoreClass ? { cpuCoreClass } : {}),
++              ...(cpuSmtPolicy ? { cpuSmtPolicy } : {}),
++            };
++          });
++        } else {
++          const fallbackPools: (Api.ResourcePoolEntry & {
++            cpuSet?: string;
++            cpuCoreClass?: string;
++            cpuSmtPolicy?: string;
++          })[] = [];
++          for (const item of rawRes.pools) {
++            if (!item || typeof item !== "object" || Array.isArray(item)) continue;
++            const rec = item as Record<string, unknown>;
++            const poolId = String(rec.poolId ?? rec.pool_id ?? "");
++            const role = rec.role as Api.ResourcePoolRole | undefined;
++            if (!poolId || !role) continue;
++            fallbackPools.push({
++              poolId,
++              role,
++              ...(typeof (rec.machineId ?? rec.machine_id) === "string"
++                ? { machineId: String(rec.machineId ?? rec.machine_id) }
++                : {}),
++              ...(typeof (rec.cpuCores ?? rec.cpu_cores) === "number"
++                ? { cpuCores: Number(rec.cpuCores ?? rec.cpu_cores) }
++                : {}),
++              ...(typeof (rec.memoryMb ?? rec.memory_mb) === "number"
++                ? { memoryMb: Number(rec.memoryMb ?? rec.memory_mb) }
++                : {}),
++              ...(typeof (rec.gpuShare ?? rec.gpu_share) === "number"
++                ? { gpuShare: Number(rec.gpuShare ?? rec.gpu_share) }
++                : {}),
++              ...(typeof (rec.cpuSet ?? rec.cpu_set) === "string"
++                ? { cpuSet: String(rec.cpuSet ?? rec.cpu_set) }
++                : {}),
++              ...(typeof (rec.cpuCoreClass ?? rec.cpu_core_class) === "string"
++                ? { cpuCoreClass: String(rec.cpuCoreClass ?? rec.cpu_core_class) }
++                : {}),
++              ...(typeof (rec.cpuSmtPolicy ?? rec.cpu_smt_policy) === "string"
++                ? { cpuSmtPolicy: String(rec.cpuSmtPolicy ?? rec.cpu_smt_policy) }
++                : {}),
++            });
++          }
++          if (fallbackPools.length > 0) pools = fallbackPools;
++        }
++      }
++      if (!parallelism && raw.parallelism && typeof raw.parallelism === "object") {
++        parallelism = raw.parallelism as Api.RunParallelismConfig;
++      }
++    }
++  } catch {
++    // Ignore incomplete YAML while typing
++  }
+   return {
+     ...(pools && pools.length > 0 ? { pools } : {}),
+     ...(parallelism ? { parallelism } : {}),
+@@ -1475,13 +1565,28 @@ function formatDeviceFractionFlow(d: Api.DeviceFractionSpec): string {
+   return `{ ${parts.join(", ")} }`;
+ }
+ 
+-function formatResourcePoolFlow(pool: Api.ResourcePoolEntry): string {
++function formatResourcePoolFlow(
++  pool: Api.ResourcePoolEntry & {
++    cpuSet?: string;
++    cpuCoreClass?: string;
++    cpuSmtPolicy?: string;
++  },
++): string {
+   const roleStr = Api.isLanePoolRole(pool.role)
+     ? `{ laneId: ${yamlScalar(pool.role.laneId, true)} }`
+     : pool.role;
+   const parts = [`poolId: ${yamlScalar(pool.poolId, true)}`, `role: ${roleStr}`];
+   if (pool.machineId?.trim()) parts.push(`machineId: ${yamlScalar(pool.machineId.trim(), true)}`);
+   if (pool.cpuCores !== undefined && pool.cpuCores > 0) parts.push(`cpuCores: ${pool.cpuCores}`);
++  if (pool.cpuCoreClass && pool.cpuCoreClass !== "any") {
++    parts.push(`cpuCoreClass: ${yamlScalar(pool.cpuCoreClass, true)}`);
++  }
++  if (pool.cpuSmtPolicy) {
++    parts.push(`cpuSmtPolicy: ${yamlScalar(pool.cpuSmtPolicy, true)}`);
++  }
++  if (pool.cpuSet?.trim()) {
++    parts.push(`cpuSet: ${yamlScalar(pool.cpuSet.trim(), true)}`);
++  }
+   if (pool.memoryMb !== undefined && pool.memoryMb > 0) {
+     parts.push(`memoryMb: ${Math.round(pool.memoryMb)}`);
+   }
+diff --git a/packages/ui/src/app/campaign-drafts.ts b/packages/ui/src/app/campaign-drafts.ts
+new file mode 100644
+index 0000000..903294e
+--- /dev/null
++++ b/packages/ui/src/app/campaign-drafts.ts
+@@ -0,0 +1,134 @@
++import type * as Api from "./api.ts";
++import type { CampaignExtensions } from "./plugin-bridge.ts";
++import type { ExtendedResourcePoolEntry } from "./cpu-topology.ts";
++
++export type CampaignDraftEntry = "guided" | "template_guided" | "manual";
++export type CampaignDraftStatus = "draft" | "launched";
++
++export interface CampaignDraftStructuredState {
++  readonly rawYamlMode?: boolean;
++  readonly device?: string;
++  readonly allocation?: Api.ResourceAllocation & {
++    readonly pools?: readonly ExtendedResourcePoolEntry[];
++  };
++  readonly parallelism?: Api.RunParallelismConfig;
++  readonly modelConfig?: Api.RunModelConfig;
++  readonly extensions?: CampaignExtensions;
++  readonly gitAuthChoice?: string;
++  readonly step?: "guided" | "manual";
++}
++
++export interface CampaignDraftSummary {
++  readonly draftId: string;
++  readonly name: string;
++  readonly mode: "hill_climb" | "goal" | "research";
++  readonly entry: CampaignDraftEntry;
++  readonly templateId?: string | null;
++  readonly blankMode?: "hill_climb" | "goal" | "research" | null;
++  readonly repoUrl?: string | null;
++  readonly device?: string | null;
++  readonly guidedSessionId?: string | null;
++  readonly guidedScopeId?: string | null;
++  readonly dryRunValid?: boolean | null;
++  readonly summaryNote?: string | null;
++  readonly status: CampaignDraftStatus;
++  readonly launchedRunId?: string | null;
++  readonly createdAt: string;
++  readonly updatedAt: string;
++}
++
++export interface CampaignDraftDetail extends CampaignDraftSummary {
++  readonly yaml: string;
++  readonly gitCredentialId?: string | null;
++  readonly structuredState?: CampaignDraftStructuredState | null;
++  readonly lastDryRun?: Api.DryRunOut | null;
++}
++
++export interface CampaignDraftSaveInput {
++  readonly draftId?: string;
++  readonly name?: string;
++  readonly mode: "hill_climb" | "goal" | "research";
++  readonly entry: CampaignDraftEntry;
++  readonly templateId?: string | null;
++  readonly blankMode?: "hill_climb" | "goal" | "research" | null;
++  readonly repoUrl?: string | null;
++  readonly device?: string | null;
++  readonly gitCredentialId?: string | null;
++  readonly yaml: string;
++  readonly structuredState?: CampaignDraftStructuredState | null;
++  readonly guidedSessionId?: string | null;
++  readonly guidedScopeId?: string | null;
++  readonly dryRunValid?: boolean | null;
++  readonly summaryNote?: string | null;
++}
++
++export async function listCampaignDrafts(): Promise<readonly CampaignDraftSummary[]> {
++  try {
++    const res = await fetch("/v1/campaigns/drafts", {
++      method: "GET",
++      headers: { Accept: "application/json" },
++    });
++    if (!res.ok) return [];
++    const body = (await res.json()) as { drafts?: CampaignDraftSummary[] };
++    return Array.isArray(body.drafts) ? body.drafts : [];
++  } catch {
++    return [];
++  }
++}
++
++export async function getCampaignDraft(draftId: string): Promise<CampaignDraftDetail | null> {
++  try {
++    const res = await fetch(`/v1/campaigns/drafts/${encodeURIComponent(draftId)}`, {
++      method: "GET",
++      headers: { Accept: "application/json" },
++    });
++    if (!res.ok) return null;
++    const body = (await res.json()) as { draft?: CampaignDraftDetail };
++    return body.draft ?? null;
++  } catch {
++    return null;
++  }
++}
++
++export async function saveCampaignDraft(
++  input: CampaignDraftSaveInput,
++): Promise<CampaignDraftDetail | null> {
++  try {
++    const res = await fetch("/v1/campaigns/drafts", {
++      method: "POST",
++      headers: { "Content-Type": "application/json", Accept: "application/json" },
++      body: JSON.stringify(input),
++    });
++    if (!res.ok) return null;
++    const body = (await res.json()) as { draft?: CampaignDraftDetail };
++    return body.draft ?? null;
++  } catch {
++    return null;
++  }
++}
++
++export async function deleteCampaignDraft(draftId: string): Promise<boolean> {
++  try {
++    const res = await fetch(`/v1/campaigns/drafts/${encodeURIComponent(draftId)}`, {
++      method: "DELETE",
++      headers: { Accept: "application/json" },
++    });
++    return res.ok;
++  } catch {
++    return false;
++  }
++}
++
++export function formatDraftAge(iso: string | undefined): string {
++  if (!iso) return "just now";
++  const ts = Date.parse(iso);
++  if (!Number.isFinite(ts)) return "just now";
++  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
++  if (diffSec < 45) return "just now";
++  const mins = Math.floor(diffSec / 60);
++  if (mins < 60) return `${mins}m ago`;
++  const hrs = Math.floor(mins / 60);
++  if (hrs < 24) return `${hrs}h ago`;
++  const days = Math.floor(hrs / 24);
++  return `${days}d ago`;
++}
+diff --git a/packages/ui/src/app/cpu-topology.ts b/packages/ui/src/app/cpu-topology.ts
+new file mode 100644
+index 0000000..cc2f5f7
+--- /dev/null
++++ b/packages/ui/src/app/cpu-topology.ts
+@@ -0,0 +1,378 @@
++import type * as Api from "./api.ts";
++
++export type CpuCoreClass = "p_core" | "e_core" | "standard";
++export type CpuCoreClassPreference = "any" | "p_core" | "e_core";
++export type CpuSmtPolicy = "allow_smt" | "one_thread_per_core";
++export type CpusetMethod = "cgroup_cpuset" | "taskset" | "none";
++
++export type CpuCoreGroup = Readonly<{
++  kind: CpuCoreClass;
++  label: string;
++  physicalCores: number;
++  logicalCpus: readonly number[];
++  primaryLogicalCpus: readonly number[];
++  smtSiblings?: readonly (readonly number[])[];
++}>;
++
++export type CpuTopology = Readonly<{
++  physicalCores: number;
++  logicalCpus: number;
++  smtEnabled: boolean;
++  hybrid: boolean;
++  numaNodes: number;
++  groups: readonly CpuCoreGroup[];
++  cpusetEnforceable: boolean;
++  cpusetMethod: CpusetMethod;
++  cpusetDetail?: string;
++}>;
++
++export type CpuPinningFields = Readonly<{
++  cpuSet?: string;
++  cpuCoreClass?: CpuCoreClassPreference;
++  cpuSmtPolicy?: CpuSmtPolicy;
++}>;
++
++export type ExtendedResourcePoolEntry = Api.ResourcePoolEntry & CpuPinningFields;
++
++const CPUSET_TOKEN_RE = /^(\d+)(?:-(\d+))?$/;
++const MAX_CPU_ID = 4095;
++
++export function parseCpuSet(raw: string): {
++  ok: boolean;
++  cpus: number[];
++  error?: string;
++} {
++  const trimmed = raw.trim();
++  if (!trimmed) return { ok: true, cpus: [] };
++  const set = new Set<number>();
++  for (const part of trimmed.split(",")) {
++    const tok = part.trim();
++    if (!tok) {
++      return { ok: false, cpus: [], error: `Invalid empty entry in CPU set "${raw}".` };
++    }
++    const m = CPUSET_TOKEN_RE.exec(tok);
++    if (!m) {
++      return {
++        ok: false,
++        cpus: [],
++        error: `Invalid CPU set token "${tok}". Use comma-separated IDs or ranges (e.g. 0,2,4-7).`,
++      };
++    }
++    const start = Number(m[1]);
++    const end = m[2] !== undefined ? Number(m[2]) : start;
++    if (
++      !Number.isInteger(start) ||
++      !Number.isInteger(end) ||
++      start < 0 ||
++      end < start ||
++      end > MAX_CPU_ID
++    ) {
++      return {
++        ok: false,
++        cpus: [],
++        error: `Invalid CPU range "${tok}".`,
++      };
++    }
++    if (end - start > 512) {
++      return {
++        ok: false,
++        cpus: [],
++        error: `CPU range "${tok}" exceeds maximum span.`,
++      };
++    }
++    for (let id = start; id <= end; id += 1) {
++      set.add(id);
++    }
++  }
++  return { ok: true, cpus: [...set].sort((a, b) => a - b) };
++}
++
++export function formatCpuSet(cpus: readonly number[]): string {
++  const unique = [...new Set(cpus.filter((c) => Number.isInteger(c) && c >= 0))].sort(
++    (a, b) => a - b,
++  );
++  if (unique.length === 0) return "";
++  const ranges: string[] = [];
++  let start = unique[0]!;
++  let prev = start;
++  for (let i = 1; i < unique.length; i += 1) {
++    const cur = unique[i]!;
++    if (cur === prev + 1) {
++      prev = cur;
++    } else {
++      ranges.push(prev > start + 1 ? `${start}-${prev}` : prev > start ? `${start},${prev}` : `${start}`);
++      start = cur;
++      prev = cur;
++    }
++  }
++  ranges.push(prev > start + 1 ? `${start}-${prev}` : prev > start ? `${start},${prev}` : `${start}`);
++  return ranges.join(",");
++}
++
++let topologyOverlay: ReadonlyMap<string, CpuTopology> | null = null;
++let poolPinOverlay: ReadonlyMap<string, CpuPinningFields> | null = null;
++
++/** Used by Gate 4 mockups before `@thermite/core` Zod schemas include additive CPU topology/pinning fields. */
++export function setCpuTopologyOverlay(map: ReadonlyMap<string, CpuTopology> | null): void {
++  topologyOverlay = map;
++}
++
++export function setCpuPoolPinOverlay(map: ReadonlyMap<string, CpuPinningFields> | null): void {
++  poolPinOverlay = map;
++}
++
++export function applyPoolPinOverlay(pool: Api.ResourcePoolEntry): ExtendedResourcePoolEntry {
++  const ext = pool as ExtendedResourcePoolEntry;
++  if (ext.cpuSet !== undefined || ext.cpuCoreClass !== undefined || ext.cpuSmtPolicy !== undefined) {
++    return ext;
++  }
++  const overlay = poolPinOverlay?.get(pool.poolId);
++  return overlay ? { ...ext, ...overlay } : ext;
++}
++
++export function getMachineCpuTopology(machine: Api.MachineSummary): CpuTopology | null {
++  for (const d of machine.devices) {
++    if (d.kind !== "cpu") continue;
++    const maybe = (d as { cpuTopology?: CpuTopology }).cpuTopology;
++    if (maybe && typeof maybe.physicalCores === "number" && Array.isArray(maybe.groups)) {
++      return maybe;
++    }
++  }
++  return topologyOverlay?.get(machine.machineId) ?? null;
++}
++
++export function formatCpuTopologySummary(topo: CpuTopology): string {
++  if (topo.hybrid) {
++    const p = topo.groups.find((g) => g.kind === "p_core");
++    const e = topo.groups.find((g) => g.kind === "e_core");
++    const parts: string[] = [];
++    if (p) parts.push(`${p.physicalCores} P-cores`);
++    if (e) parts.push(`${e.physicalCores} E-cores`);
++    if (parts.length > 0) {
++      return `${parts.join(" + ")} · ${topo.logicalCpus} threads`;
++    }
++  }
++  if (topo.smtEnabled) {
++    return `${topo.physicalCores} physical · ${topo.logicalCpus} threads`;
++  }
++  return `${topo.logicalCpus} cores`;
++}
++
++export function formatCpuTopologyCompact(topo: CpuTopology): string {
++  if (topo.hybrid) {
++    const p = topo.groups.find((g) => g.kind === "p_core");
++    const e = topo.groups.find((g) => g.kind === "e_core");
++    if (p && e) return `${p.physicalCores}P + ${e.physicalCores}E · ${topo.logicalCpus} thr`;
++  }
++  return topo.smtEnabled
++    ? `${topo.physicalCores}C / ${topo.logicalCpus}T`
++    : `${topo.logicalCpus} cores`;
++}
++
++export function buildSiblingMap(topo: CpuTopology): ReadonlyMap<number, readonly number[]> {
++  const map = new Map<number, readonly number[]>();
++  for (const group of topo.groups) {
++    if (group.smtSiblings?.length) {
++      for (const pair of group.smtSiblings) {
++        for (const id of pair) map.set(id, pair);
++      }
++    }
++    for (const id of group.logicalCpus) {
++      if (!map.has(id)) map.set(id, [id]);
++    }
++  }
++  return map;
++}
++
++export function getCandidateCpusForClass(
++  topo: CpuTopology,
++  coreClass: CpuCoreClassPreference = "any",
++  smtPolicy: CpuSmtPolicy = "one_thread_per_core",
++): number[] {
++  const groups =
++    coreClass === "any" ? topo.groups : topo.groups.filter((g) => g.kind === coreClass);
++  const out: number[] = [];
++  for (const g of groups) {
++    const list = smtPolicy === "one_thread_per_core" ? g.primaryLogicalCpus : g.logicalCpus;
++    for (const id of list) out.push(id);
++  }
++  return out.sort((a, b) => a - b);
++}
++
++export function suggestDisjointCpuSet(opts: {
++  topo: CpuTopology;
++  coreClass: CpuCoreClassPreference;
++  smtPolicy: CpuSmtPolicy;
++  count: number;
++  usedLogicalCpus: ReadonlySet<number>;
++}): { cpuSet: string; cpus: number[] } {
++  const { topo, coreClass, smtPolicy, count, usedLogicalCpus } = opts;
++  const sibMap = buildSiblingMap(topo);
++  const blocked = new Set<number>(usedLogicalCpus);
++  if (smtPolicy === "one_thread_per_core") {
++    for (const used of usedLogicalCpus) {
++      for (const s of sibMap.get(used) ?? [used]) blocked.add(s);
++    }
++  }
++  const candidates = getCandidateCpusForClass(topo, coreClass, smtPolicy).filter(
++    (id) => !blocked.has(id),
++  );
++  const picked = candidates.slice(0, Math.max(1, count));
++  return { cpuSet: formatCpuSet(picked), cpus: picked };
++}
++
++export function resolvePoolResolvedCpus(
++  pool: ExtendedResourcePoolEntry,
++  topo: CpuTopology | null,
++): { ok: boolean; cpus: number[]; error?: string } {
++  if (pool.cpuSet?.trim()) {
++    const parsed = parseCpuSet(pool.cpuSet);
++    if (!parsed.ok) return parsed;
++    return { ok: true, cpus: parsed.cpus };
++  }
++  if (topo && pool.cpuCoreClass && pool.cpuCoreClass !== "any") {
++    const smt = pool.cpuSmtPolicy ?? "one_thread_per_core";
++    const cands = getCandidateCpusForClass(topo, pool.cpuCoreClass, smt);
++    const limit =
++      pool.cpuCores !== undefined && pool.cpuCores > 0
++        ? Math.min(cands.length, Math.max(1, Math.round(pool.cpuCores)))
++        : cands.length;
++    return { ok: true, cpus: cands.slice(0, limit) };
++  }
++  return { ok: true, cpus: [] };
++}
++
++export interface CpuPoolValidationResult {
++  readonly errors: readonly string[];
++  readonly warnings: readonly string[];
++  readonly overlappingPoolIds: ReadonlySet<string>;
++  readonly invalidPoolIds: ReadonlySet<string>;
++}
++
++export function validateMachineCpuPoolsUi(opts: {
++  pools: readonly ExtendedResourcePoolEntry[];
++  machine: Api.MachineSummary;
++  mode?: "hill_climb" | "goal" | "research";
++}): CpuPoolValidationResult {
++  const { pools, machine, mode } = opts;
++  const topo = getMachineCpuTopology(machine);
++  const errors: string[] = [];
++  const warnings: string[] = [];
++  const overlappingPoolIds = new Set<string>();
++  const invalidPoolIds = new Set<string>();
++  const machinePools = pools.filter((p) => p.machineId === machine.machineId);
++  if (machinePools.length === 0) {
++    return { errors, warnings, overlappingPoolIds, invalidPoolIds };
++  }
++
++  const allHostCpus = topo
++    ? new Set(topo.groups.flatMap((g) => g.logicalCpus))
++    : null;
++  const sibMap = topo ? buildSiblingMap(topo) : null;
++
++  const claims: Array<{
++    pool: ExtendedResourcePoolEntry;
++    cpus: number[];
++    physicalKeys: Set<string>;
++  }> = [];
++
++  for (const p of machinePools) {
++    const wantsPin = Boolean(p.cpuSet?.trim() || (p.cpuCoreClass && p.cpuCoreClass !== "any"));
++    if (wantsPin && topo && !topo.cpusetEnforceable) {
++      invalidPoolIds.add(p.poolId);
++      errors.push(
++        `${machine.name} (${p.poolId}): runner reports cpuset unavailable (${topo.cpusetDetail || topo.cpusetMethod}) — cannot enforce hard CPU core pinning.`,
++      );
++    } else if (wantsPin && !topo) {
++      invalidPoolIds.add(p.poolId);
++      errors.push(
++        `${machine.name} (${p.poolId}): runner did not report CPU topology (legacy runner) — upgrade runner to enforce --cpuset-cpus pinning.`,
++      );
++    }
++
++    if (p.cpuSet?.trim()) {
++      const parsed = parseCpuSet(p.cpuSet);
++      if (!parsed.ok) {
++        invalidPoolIds.add(p.poolId);
++        errors.push(`${machine.name} (${p.poolId}): ${parsed.error}`);
++        continue;
++      }
++      if (allHostCpus) {
++        const oob = parsed.cpus.filter((id) => !allHostCpus.has(id));
++        if (oob.length > 0) {
++          invalidPoolIds.add(p.poolId);
++          errors.push(
++            `${machine.name} (${p.poolId}): CPU ID(s) ${formatCpuSet(oob)} do not exist on this host.`,
++          );
++          continue;
++        }
++      }
++      if (p.cpuSmtPolicy === "one_thread_per_core" && sibMap) {
++        const seenPhys = new Set<string>();
++        let siblingCollision = false;
++        for (const id of parsed.cpus) {
++          const pair = sibMap.get(id) ?? [id];
++          const key = pair.join(":");
++          if (seenPhys.has(key)) {
++            siblingCollision = true;
++            break;
++          }
++          seenPhys.add(key);
++        }
++        if (siblingCollision) {
++          warnings.push(
++            `${machine.name} (${p.poolId}): cpuSet "${p.cpuSet}" includes both SMT threads of a physical core while "1 thread/core" is active.`,
++          );
++        }
++      }
++      const physicalKeys = new Set<string>();
++      for (const id of parsed.cpus) {
++        const pair = sibMap?.get(id) ?? [id];
++        physicalKeys.add(pair.join(":"));
++      }
++      claims.push({ pool: p, cpus: parsed.cpus, physicalKeys });
++    }
++  }
++
++  for (let i = 0; i < claims.length; i += 1) {
++    for (let j = i + 1; j < claims.length; j += 1) {
++      const a = claims[i]!;
++      const b = claims[j]!;
++      const directOverlap = a.cpus.filter((c) => b.cpus.includes(c));
++      const strictSmt =
++        a.pool.cpuSmtPolicy === "one_thread_per_core" ||
++        b.pool.cpuSmtPolicy === "one_thread_per_core";
++      const smtOverlap =
++        directOverlap.length === 0 && strictSmt
++          ? [...a.physicalKeys].filter((k) => b.physicalKeys.has(k))
++          : [];
++      if (directOverlap.length > 0) {
++        overlappingPoolIds.add(a.pool.poolId);
++        overlappingPoolIds.add(b.pool.poolId);
++        errors.push(
++          `CPU core overlap on ${machine.name}: "${a.pool.poolId}" and "${b.pool.poolId}" both claim logical CPU(s) ${formatCpuSet(directOverlap)}.`,
++        );
++      } else if (smtOverlap.length > 0) {
++        overlappingPoolIds.add(a.pool.poolId);
++        overlappingPoolIds.add(b.pool.poolId);
++        errors.push(
++          `SMT sibling collision on ${machine.name}: "${a.pool.poolId}" and "${b.pool.poolId}" share physical core(s) (${smtOverlap.join(", ")}) while 1-thread/core isolation is enabled.`,
++        );
++      }
++    }
++  }
++
++  if (mode === "hill_climb" && topo?.hybrid) {
++    const judgePools = machinePools.filter((p) => p.role === "judge" || p.role === "shared");
++    const hasUnpinnedJudge = judgePools.some(
++      (p) => !p.cpuSet?.trim() && (!p.cpuCoreClass || p.cpuCoreClass === "any"),
++    );
++    if (hasUnpinnedJudge) {
++      warnings.push(
++        `${machine.name} has hybrid P-cores + E-cores and an unpinned Hill-Climb Judge pool. Pin Judge to P-cores (1 thread/core) for repeatable timing.`,
++      );
++    }
++  }
++
++  return { errors, warnings, overlappingPoolIds, invalidPoolIds };
++}
+diff --git a/packages/ui/src/app/plugin-bridge.ts b/packages/ui/src/app/plugin-bridge.ts
+index b42583c..08cbcfe 100644
+--- a/packages/ui/src/app/plugin-bridge.ts
++++ b/packages/ui/src/app/plugin-bridge.ts
+@@ -59,6 +59,11 @@ export type PluginGuidedCampaignContext = Readonly<{
+   template: Api.TemplateDetail | null;
+   blankMode: "hill_climb" | "goal" | "research" | null;
+   initialPrompt?: string;
++  draftId?: string | null;
++  guidedSessionId?: string;
++  guidedScopeId?: string;
++  draftSaveStatus?: "idle" | "saving" | "saved";
++  draftUpdatedAt?: string;
+   draftYaml: string;
+   draftName: string;
+   draftMode: "hill_climb" | "goal" | "research";
+@@ -71,6 +76,7 @@ export type PluginGuidedCampaignContext = Readonly<{
+   providers: readonly Api.ProviderRecord[];
+   gitCredentials: readonly Api.GitCredentialSummary[];
+   lastPatchSummary: string;
++  onBindGuidedSession?: (binding: { sessionId: string; scopeId: string }) => void;
+   onChangeRepoUrl: (repoUrl: string) => void;
+   onChangeGitCredentialChoice: (choice: string) => void;
+   onApplyDraftPatch: (patch: GuidedCampaignDraftPatch) => void;
+diff --git a/packages/ui/src/app/run-config-errors.ts b/packages/ui/src/app/run-config-errors.ts
+index af56ba7..aa67c9c 100644
+--- a/packages/ui/src/app/run-config-errors.ts
++++ b/packages/ui/src/app/run-config-errors.ts
+@@ -3,7 +3,14 @@ import type * as Api from "./api.ts";
+ import { isAllEditablePaths, parseEditablePathsInput } from "./campaign-draft.ts";
+ 
+ export type ConfigErrorKind = "editable_paths" | "build_loop" | "invalid_yaml" | "epoch_baseline";
+-export type ConfigFocusSection = "paths" | "commands" | "runtime" | "limits" | "yaml" | "history";
++export type ConfigFocusSection =
++  | "paths"
++  | "commands"
++  | "runtime"
++  | "limits"
++  | "yaml"
++  | "history"
++  | "compute";
+ 
+ export interface PathChipSuggestion {
+   readonly label: string;
+@@ -44,6 +51,7 @@ const VALID_SECTIONS = new Set<ConfigFocusSection>([
+   "limits",
+   "yaml",
+   "history",
++  "compute",
+ ]);
+ 
+ export function parseConfigQueryParam(raw: string | undefined | null): ConfigFocusSection | null {

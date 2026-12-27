@@ -225,7 +225,11 @@ export function resolveCornerSuppression(
     const guided = guidedCampaignSlots[0];
     const sp = new URLSearchParams(route.query ?? "");
     const p = sp.get("path");
-    if (guided?.suppressesCorner && (p === "guided" || p === "template-guided")) {
+    const hasDraft = Boolean(sp.get("draft")?.trim());
+    if (
+      guided?.suppressesCorner &&
+      (p === "guided" || p === "template-guided" || (hasDraft && p !== "manual"))
+    ) {
       return { suppressed: true, composerSelector: guided.composerSelector };
     }
   }

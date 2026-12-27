@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { isValidSafeVolumeName } from "@thermite/core/api";
+import { MAX_CPU_ID, tryParseCpuSet } from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
 import {
   isSafeBuildCacheVolumeName,
@@ -64,6 +65,9 @@ const FORBIDDEN_NOTEBOOK_FALLBACK_ROOTS = new Set([
 const SAFE_CONTAINER_DEVICE_RE =
   /^(?:[a-z0-9.-]+\/[a-z0-9._-]+=[a-zA-Z0-9._:-]+|\/dev\/[a-zA-Z0-9._/-]+)$/;
 const SAFE_CONTAINER_GROUP_RE = /^[a-zA-Z0-9_-]{1,32}$/;
+const CPUSET_UNAVAILABLE_STDERR_RE =
+  /resource limits are not supported|cpuset.*(?:not available|not supported|ignored|not delegated|failed)|cgroup.*(?:not delegated|v1.*rootless|controller.*cpuset.*not available)/i;
+export const MISSING_TASKSET_PROBE_DETAIL = "unavailable: install util-linux for taskset";
 const SECRET_HOST_ENV_RE =
   /(?:SECRET|TOKEN|PASSWORD|PRIVATE_KEY|API_KEY|AUTH|CREDENTIAL|^AWS_|^OPENAI_|^ANTHROPIC_|^GITHUB_TOKEN|^NATS_)/i;
 export const UNISOLATED_HOST_WARNING =
@@ -84,11 +88,17 @@ type B1 = {
 };
 export type GitProbeResult = R<{ ok: boolean; detail?: string }>;
 export type GitProbeFn = () => Promise<GitProbeResult>;
+export type CpusetProbeResult = R<{ ok: boolean; detail?: string }>;
+export type CpusetProbeFn = (engine: ContainerEngine) => Promise<CpusetProbeResult>;
+export type TasksetProbeResult = R<{ ok: boolean; detail?: string }>;
+export type TasksetProbeFn = () => Promise<TasksetProbeResult>;
 type W1 = {
   engine?: ContainerEngine | "auto";
   image?: string;
   execRunner?: ContainerExecRunner;
   gitProbe?: GitProbeFn;
+  cpusetProbe?: CpusetProbeFn;
+  probeCpuId?: string;
   workRoot?: string;
 };
 export type ContainerStepSessionOptions = R<{
@@ -135,6 +145,9 @@ export type WallHostOptions = R<{
   id?: string;
   onWarning?: (msg: string) => void;
   gitProbe?: GitProbeFn;
+  tasksetProbe?: TasksetProbeFn;
+  platform?: NodeJS.Platform;
+  execRunner?: ContainerExecRunner;
   allowedHostEnv?: readonly string[];
   workRoot?: string;
 }>;
@@ -142,12 +155,125 @@ export type HostTestWallOptions = R<{
   id?: string;
   failProbe?: FP;
   gitProbe?: GitProbeFn;
+  tasksetProbe?: TasksetProbeFn;
+  platform?: NodeJS.Platform;
+  execRunner?: ContainerExecRunner;
   allowedHostEnv?: readonly string[];
   workRoot?: string;
 }>;
 export type ContainerWallPlugin = Omit<P.WallPlugin, "createZone"> &
   MkZ &
   R<{ defaultImage?: string; detectEngine?: () => Promise<ContainerEngine | null> }>;
+export function validateCpusetCpus(raw: string): string {
+  const res = tryParseCpuSet(raw);
+  if (!res.ok) throw new Error(`Invalid cpusetCpus specification '${raw}': ${res.error}`);
+  return raw;
+}
+export function expandCpusetCpus(raw: string): number[] {
+  const res = tryParseCpuSet(raw);
+  if (!res.ok) throw new Error(`Invalid cpusetCpus specification '${raw}': ${res.error}`);
+  return res.cpus;
+}
+export function countCpusetCpus(raw: string): number {
+  return expandCpusetCpus(raw).length;
+}
+async function detectFirstOnlineCpu(sysfsRoot = "/sys/devices"): Promise<string> {
+  const m = /^\s*(\d+)/.exec(await rdF(path.join(sysfsRoot, "system", "cpu", "online")));
+  const id = m?.[1] ? Number(m[1]) : -1;
+  return Number.isInteger(id) && id >= 0 && id <= MAX_CPU_ID ? String(id) : "0";
+}
+export function formatContainerCpusetProbeResult(res: CpusetProbeResult): string {
+  if (res.ok) return "enforced";
+  const detail = res.detail?.trim();
+  return detail
+    ? `unavailable: ${detail}`
+    : "unavailable: cgroup v2 cpuset delegation unavailable; set systemd Delegate=yes";
+}
+export async function probeContainerCpuset(
+  engine: ContainerEngine,
+  image: string,
+  execRunner: ContainerExecRunner = spawnInProcessGroup,
+  probeCpuId?: string,
+): Promise<CpusetProbeResult> {
+  const cpuId = validateCpusetCpus(probeCpuId ?? (await detectFirstOnlineCpu()));
+  const containerName = `thermite-cpuset-probe-${randomBytes(4).toString("hex")}`;
+  try {
+    const r = await execRunner(
+      [
+        engine,
+        "run",
+        "--rm",
+        "--name",
+        containerName,
+        "--network=none",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--cpuset-cpus",
+        cpuId,
+        image,
+        "true",
+      ],
+      { timeoutMs: 5_000 },
+    );
+    if (r.timedOut || r.cancelled) {
+      await execRunner([engine, "kill", containerName], { timeoutMs: 5_000 }).catch(ignErr);
+    }
+    const combined = `${r.stderr}\n${r.stdout}`.trim();
+    if (
+      r.exitCode === 0 &&
+      !r.timedOut &&
+      !r.cancelled &&
+      !CPUSET_UNAVAILABLE_STDERR_RE.test(combined)
+    ) {
+      return { ok: true };
+    }
+    const reason = r.timedOut
+      ? "timed out"
+      : r.cancelled
+        ? "cancelled"
+        : (r.stderr || r.stdout).trim().split(/\r?\n/).pop()?.slice(0, 160) ||
+          `exit=${String(r.exitCode)}`;
+    return {
+      ok: false,
+      detail: `cgroup v2 cpuset delegation unavailable (${reason}); for rootless Podman/systemd configure Delegate=yes`,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      detail: `cgroup v2 cpuset probe failed (${msg}); for rootless Podman/systemd configure Delegate=yes`,
+    };
+  }
+}
+export function formatHostCpusetProbeResult(res: TasksetProbeResult): string {
+  if (res.ok) return "taskset";
+  const detail = res.detail?.trim();
+  return detail ? `unavailable: ${detail}` : MISSING_TASKSET_PROBE_DETAIL;
+}
+export async function probeTasksetBinary(
+  execRunner: ContainerExecRunner = spawnInProcessGroup,
+  platform: NodeJS.Platform = process.platform,
+): Promise<TasksetProbeResult> {
+  if (platform !== "linux") {
+    return {
+      ok: false,
+      detail: `host CPU pinning via taskset is only supported on Linux (detected platform: ${platform})`,
+    };
+  }
+  try {
+    const r = await execRunner(["taskset", "--version"], { timeoutMs: 5_000 });
+    if (r.exitCode === 0 && !r.timedOut && !r.cancelled) return { ok: true };
+    const detail =
+      r.stderr.trim() ||
+      (r.timedOut ? "timed out" : r.cancelled ? "cancelled" : `exit=${String(r.exitCode)}`);
+    return { ok: false, detail: `install util-linux for taskset (${detail})` };
+  } catch (err) {
+    const detail = isErrno(err, "ENOENT")
+      ? "install util-linux for taskset"
+      : `install util-linux for taskset (${err instanceof Error ? err.message : String(err)})`;
+    return { ok: false, detail };
+  }
+}
 export function formatGitProbeResult(res: GitProbeResult): string {
   if (res.ok) return "ok";
   const extra = res.detail?.trim();
@@ -878,6 +1004,9 @@ function buildCommonContainerFlags(s: P.ZoneSpec, o: R<B1>): { flags: string[]; 
   ) {
     a.push("--cpus", String(s.limits.cpuCores));
   }
+  if (s.limits.cpusetCpus !== undefined) {
+    a.push("--cpuset-cpus", validateCpusetCpus(s.limits.cpusetCpus));
+  }
   for (const dev of validatedDevices) a.push("--device", dev);
   for (const grp of s.groups ?? []) a.push("--group-add", validateContainerGroup(grp));
   a.push("-w", "/workspace");
@@ -1144,6 +1273,14 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
   const checkGit: GitProbeFn = opts?.gitProbe ?? (() => probeGitBinary(exec));
   const [image, req] = [opts?.image ?? DEFAULT_WALL_IMAGE, opts?.engine ?? "auto"];
   let [det, lastErr]: [ContainerEngine | null, string] = [null, "podman/docker not available"];
+  let cpusetProbeState: CpusetProbeResult | null = null;
+  const runCpusetProbe = async (engine: ContainerEngine): Promise<CpusetProbeResult> => {
+    const res = opts?.cpusetProbe
+      ? await opts.cpusetProbe(engine)
+      : await probeContainerCpuset(engine, image, exec, opts?.probeCpuId);
+    cpusetProbeState = res;
+    return res;
+  };
   const detect = async (): Promise<ContainerEngine | null> => {
     for (const c of req === "auto" ? (["podman", "docker"] as const) : [req])
       try {
@@ -1160,6 +1297,15 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
   const createZone = async (spec: P.ZoneSpec): Promise<ContainerZone> => {
     const engine = det ?? (await detect());
     if (!engine) throw new Error("No container engine (podman/docker) available");
+    if (spec.limits.cpusetCpus !== undefined) {
+      const validatedCpuset = validateCpusetCpus(spec.limits.cpusetCpus);
+      const cap = cpusetProbeState ?? (await runCpusetProbe(engine));
+      if (!cap.ok) {
+        throw new Error(
+          `CPU pinning (--cpuset-cpus=${validatedCpuset}) is unenforceable on wall-container (${cap.detail ?? "cgroup v2 cpuset delegation unavailable; set systemd Delegate=yes"})`,
+        );
+      }
+    }
     const blockedCacheTargets = new Set<string>(["/workspace", "/judge-hidden"]);
     for (const ro of spec.readOnlyMounts ?? []) {
       const tgt = typeof ro === "string" ? ro : ro.target;
@@ -1419,6 +1565,8 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
               k,
               await z.exec(["sh", "-c", SH[k], "_", ...a[k]], { timeoutMs: 3_000 }),
             );
+          const cpusetRes = await runCpusetProbe(engine);
+          out.cpuset = formatContainerCpusetProbeResult(cpusetRes);
           return out;
         },
         checkGit,
@@ -1430,7 +1578,13 @@ async function runHostWallSelfTest(
   id: string,
   createZone: MkZ["createZone"],
   t: P.WallSelfTestTargets,
-  opts?: R<{ failProbe?: FP; onWarning?: (msg: string) => void; gitProbe?: GitProbeFn }>,
+  opts?: R<{
+    failProbe?: FP;
+    onWarning?: (msg: string) => void;
+    gitProbe?: GitProbeFn;
+    tasksetProbe?: TasksetProbeFn;
+    platform?: NodeJS.Platform;
+  }>,
 ): Promise<P.WallSelfTestReport> {
   const fp = opts?.failProbe;
   const base = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-wall-"));
@@ -1455,9 +1609,12 @@ async function runHostWallSelfTest(
       sibling_read: await checkJail(() => z.listFiles(t.siblingDir)),
     };
     const jailOk = Object.values(jailResults).every(Boolean);
-    const [orphan_kill, gitRes] = await Promise.all([
+    const checkTaskset: TasksetProbeFn =
+      opts?.tasksetProbe ?? (() => probeTasksetBinary(spawnInProcessGroup, opts?.platform));
+    const [orphan_kill, gitRes, tasksetRes] = await Promise.all([
       orphanProbe(scratchDir),
       (opts?.gitProbe ?? probeGitBinary)(),
+      checkTaskset(),
     ]);
     const probeVal = (k: FP) => {
       if (fp === k) return `ALLOWED: ${k}`;
@@ -1473,6 +1630,7 @@ async function runHostWallSelfTest(
       workspace_jail: jailOk ? "blocked" : "ALLOWED: workspace_jail leaked",
       orphan_kill,
       git: formatGitProbeResult(gitRes),
+      cpuset: formatHostCpusetProbeResult(tasksetRes),
     };
     opts?.onWarning?.(UNISOLATED_HOST_WARNING);
     return {
@@ -1588,13 +1746,15 @@ function createHostDetachedLauncher(
   s: P.ZoneSpec,
   hostMappings: readonly HostCacheFallbackMapping[],
   allowedHostEnv?: readonly string[],
+  pinnedCpuset?: string,
 ) {
   const activeHandles = new Set<() => Promise<void>>();
   const startDetached = async (
     argv: readonly string[],
     detachedOpts?: ContainerDetachedOptions,
   ): Promise<ContainerDetachedHandle> => {
-    const [cmd, ...args] = argv;
+    const effectiveArgv = pinnedCpuset ? ["taskset", "-c", pinnedCpuset, ...argv] : argv;
+    const [cmd, ...args] = effectiveArgv;
     if (!cmd) throw new Error("startDetached requires a command");
     await fs.mkdir(s.workspaceDir, { recursive: true });
     await fs.mkdir(s.scratchDir, { recursive: true });
@@ -1669,14 +1829,54 @@ function createHostDetachedLauncher(
   return { startDetached, destroyAll };
 }
 
-export function createHostWallPlugin(opts?: WallHostOptions): ContainerWallPlugin {
-  const id = opts?.id ?? "wall-host";
+function makeHostWallPlugin(
+  id: string,
+  opts?: R<{
+    failProbe?: FP;
+    onWarning?: (msg: string) => void;
+    gitProbe?: GitProbeFn;
+    tasksetProbe?: TasksetProbeFn;
+    platform?: NodeJS.Platform;
+    execRunner?: ContainerExecRunner;
+    allowedHostEnv?: readonly string[];
+    workRoot?: string;
+  }>,
+): ContainerWallPlugin {
+  const platform = opts?.platform ?? process.platform;
+  const hostExec = opts?.execRunner ?? spawnInProcessGroup;
+  let tasksetState: TasksetProbeResult | null = null;
+  const checkTaskset: TasksetProbeFn = async () => {
+    const res = opts?.tasksetProbe
+      ? await opts.tasksetProbe()
+      : await probeTasksetBinary(hostExec, platform);
+    tasksetState = res;
+    return res;
+  };
   const createZone = async (s: P.ZoneSpec) => {
+    let pinnedCpuset: string | undefined;
+    if (s.limits.cpusetCpus !== undefined) {
+      pinnedCpuset = validateCpusetCpus(s.limits.cpusetCpus);
+      const cap = tasksetState ?? (await checkTaskset());
+      if (platform !== "linux" || !cap.ok) {
+        const reason =
+          platform !== "linux"
+            ? `CPU pinning (--cpuset-cpus=${pinnedCpuset}) is not supported on ${platform} with ${id}`
+            : `CPU pinning (--cpuset-cpus=${pinnedCpuset}) requires 'taskset' on ${id} (${cap.detail ?? "install util-linux for taskset"})`;
+        throw new Error(
+          `CPU pinning unenforceable on ${id}: ${reason}. Use Linux with util-linux taskset, switch to wall-container with cgroup v2 Delegate=yes, or remove explicit cpuSet/cpuCoreClass pinning.`,
+        );
+      }
+    }
     validateHostNotebookMounts(s, opts?.workRoot);
     const socketMappings = prepareHostDeviceSocketFallback(s);
     const cacheMappings = await prepareHostCacheFallback(s);
     const hostMappings = [...socketMappings, ...cacheMappings];
-    const detached = createHostDetachedLauncher(s, hostMappings, opts?.allowedHostEnv);
+    const detached = createHostDetachedLauncher(
+      s,
+      hostMappings,
+      opts?.allowedHostEnv,
+      pinnedCpuset,
+    );
     return makeZone(
       s,
       (a, o) => {
@@ -1688,7 +1888,8 @@ export function createHostWallPlugin(opts?: WallHostOptions): ContainerWallPlugi
           opts?.allowedHostEnv,
         );
         const timeoutMs = o?.timeoutMs ?? s.limits.timeoutMs;
-        return spawnInProcessGroup(a, { ...o, cwd: s.workspaceDir, env, timeoutMs });
+        const argv = pinnedCpuset ? ["taskset", "-c", pinnedCpuset, ...a] : a;
+        return hostExec(argv, { ...o, cwd: s.workspaceDir, env, timeoutMs });
       },
       {
         startDetached: detached.startDetached,
@@ -1704,48 +1905,18 @@ export function createHostWallPlugin(opts?: WallHostOptions): ContainerWallPlugi
     createZone,
     selfTest: (t) =>
       runHostWallSelfTest(id, createZone, t, {
+        ...(opts?.failProbe ? { failProbe: opts.failProbe } : {}),
         ...(opts?.onWarning ? { onWarning: opts.onWarning } : {}),
         ...(opts?.gitProbe ? { gitProbe: opts.gitProbe } : {}),
+        tasksetProbe: checkTaskset,
+        platform,
       }),
   };
 }
+
+export function createHostWallPlugin(opts?: WallHostOptions): ContainerWallPlugin {
+  return makeHostWallPlugin(opts?.id ?? "wall-host", opts);
+}
 export function createHostTestWallPlugin(opts?: HostTestWallOptions): ContainerWallPlugin {
-  const [id, fp] = [opts?.id ?? "wall-host-test", opts?.failProbe];
-  const createZone = async (s: P.ZoneSpec) => {
-    validateHostNotebookMounts(s, opts?.workRoot);
-    const socketMappings = prepareHostDeviceSocketFallback(s);
-    const cacheMappings = await prepareHostCacheFallback(s);
-    const hostMappings = [...socketMappings, ...cacheMappings];
-    const detached = createHostDetachedLauncher(s, hostMappings, opts?.allowedHostEnv);
-    return makeZone(
-      s,
-      (a, o) => {
-        const rewrittenExtra = rewriteEnvForHostCacheMounts(o?.env, hostMappings);
-        const env = scrubHostEnv(
-          s.scratchDir,
-          rewrittenExtra,
-          s.envAllowlist,
-          opts?.allowedHostEnv,
-        );
-        const timeoutMs = o?.timeoutMs ?? s.limits.timeoutMs;
-        return spawnInProcessGroup(a, { ...o, cwd: s.workspaceDir, env, timeoutMs });
-      },
-      {
-        startDetached: detached.startDetached,
-        onDestroy: detached.destroyAll,
-      },
-    );
-  };
-  return {
-    id,
-    version: "1.0.0",
-    capabilities: { boundary: "app", localShell: true, externalCli: true, networkProxy: false },
-    probeAvailable: async () => ({ ok: true }),
-    createZone,
-    selfTest: (t) =>
-      runHostWallSelfTest(id, createZone, t, {
-        ...(fp ? { failProbe: fp } : {}),
-        ...(opts?.gitProbe ? { gitProbe: opts.gitProbe } : {}),
-      }),
-  };
+  return makeHostWallPlugin(opts?.id ?? "wall-host-test", opts);
 }

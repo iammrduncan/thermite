@@ -1028,6 +1028,68 @@ const DEV_LOCAL_RUNNER_VERSION = THERMITE_VERSION;
 const DEV_GPU_RUNNER_VERSION = "0.9.9";
 const cpuPlugin = createCpuDevicePlugin();
 const probedDevices = await cpuPlugin.probe();
+const DEV_HYBRID_CPU_TOPOLOGY = {
+  physicalCores: 20,
+  logicalCpus: 28,
+  smtEnabled: true,
+  hybrid: true,
+  numaNodes: 1,
+  cpusetEnforceable: true,
+  cpusetMethod: /** @type {const} */ ("cgroup_cpuset"),
+  groups: [
+    {
+      kind: /** @type {const} */ ("p_core"),
+      label: "P-cores",
+      physicalCores: 8,
+      logicalCpus: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+      primaryLogicalCpus: [0, 2, 4, 6, 8, 10, 12, 14],
+      smtSiblings: [
+        [0, 1],
+        [2, 3],
+        [4, 5],
+        [6, 7],
+        [8, 9],
+        [10, 11],
+        [12, 13],
+        [14, 15],
+      ],
+    },
+    {
+      kind: /** @type {const} */ ("e_core"),
+      label: "E-cores",
+      physicalCores: 12,
+      logicalCpus: [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
+      primaryLogicalCpus: [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
+    },
+  ],
+};
+const localWorkstationDevices = probedDevices.map((d) => {
+  const base = {
+    ...d,
+    capabilities: d.capabilities ? [...d.capabilities] : undefined,
+    ...(d.cpuTopology
+      ? {
+          cpuTopology: {
+            ...d.cpuTopology,
+            groups: d.cpuTopology.groups.map((g) => ({
+              ...g,
+              logicalCpus: [...g.logicalCpus],
+              primaryLogicalCpus: [...g.primaryLogicalCpus],
+              ...(g.smtSiblings ? { smtSiblings: g.smtSiblings.map((p) => [...p]) } : {}),
+            })),
+          },
+        }
+      : {}),
+  };
+  if (d.kind === "cpu" && !d.cpuTopology?.hybrid) {
+    return {
+      ...base,
+      cpuCores: DEV_HYBRID_CPU_TOPOLOGY.logicalCpus,
+      cpuTopology: DEV_HYBRID_CPU_TOPOLOGY,
+    };
+  }
+  return base;
+});
 const jt = await ctl.door.execute(
   "machines.token_create",
   { label: "local-workstation", ttlSeconds: 3600 },
@@ -1043,10 +1105,7 @@ const enrolled = await ctl.door.execute(
     wallPlugin: "wall-container",
     wallVersion: "1.0.0",
     runnerVersion: DEV_LOCAL_RUNNER_VERSION,
-    devices: probedDevices.map((d) => ({
-      ...d,
-      capabilities: d.capabilities ? [...d.capabilities] : undefined,
-    })),
+    devices: localWorkstationDevices,
   },
   authAt(ownerBase),
 );
@@ -1074,6 +1133,25 @@ const gpuDevices = [
     cpuCores: 32,
     memoryBytes: 128 * 1024 * 1024 * 1024,
     capabilities: ["cpu"],
+    cpuTopology: {
+      physicalCores: 16,
+      logicalCpus: 32,
+      smtEnabled: true,
+      hybrid: false,
+      numaNodes: 1,
+      cpusetEnforceable: true,
+      cpusetMethod: /** @type {const} */ ("cgroup_cpuset"),
+      groups: [
+        {
+          kind: /** @type {const} */ ("standard"),
+          label: "Cores",
+          physicalCores: 16,
+          logicalCpus: Array.from({ length: 32 }, (_, i) => i),
+          primaryLogicalCpus: Array.from({ length: 16 }, (_, i) => i),
+          smtSiblings: Array.from({ length: 16 }, (_, i) => [i, i + 16]),
+        },
+      ],
+    },
   },
   {
     id: "cuda-0:mig-0",

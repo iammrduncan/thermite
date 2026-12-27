@@ -1,0 +1,222 @@
+{
+  "id": "cpu-pinning-and-campaign-drafts",
+  "title": "CPU Core Pinning & Campaign Drafts",
+  "summary": "Physical CPU topology probing + multi-pool --cpuset-cpus pinning inside ResourceAllocationPicker (splitting one hybrid CPU host into disjoint Worker and Judge P-core pools with 1-thread/core SMT isolation), paired with persisted, resumable Campaign Studio drafts across Step 1, Guided Split Studio, Manual, and Thermy Workbench.",
+  "phaseDoc": "docs/plan/v1/phases/cpu-pinning-and-campaign-drafts.md",
+  "baseCommit": "3ce4cddf2c2cf20ccb1bad99107cd9f229fa02ee",
+  "defaultScenario": "active-lab",
+  "tabs": [
+    {
+      "id": "home-desk",
+      "label": "0. Home",
+      "hash": "#/"
+    },
+    {
+      "id": "step1-drafts",
+      "label": "1. Step 1 Drafts",
+      "hash": "#/campaigns/new"
+    },
+    {
+      "id": "guided-resume",
+      "label": "2. Guided Resume",
+      "hash": "#/campaigns/new?draft=draft_microgpt_cpu"
+    },
+    {
+      "id": "cpu-pinning",
+      "label": "3. CPU Pinning",
+      "hash": "#/campaigns/new?draft=draft_microgpt_cpu&path=manual&focus=compute"
+    },
+    {
+      "id": "run-config",
+      "label": "4. Run Config",
+      "hash": "#/runs/run_hc_matmul?config=compute"
+    },
+    {
+      "id": "workbench-resume",
+      "label": "5. Workbench",
+      "hash": "#/plugins/thermy"
+    },
+    {
+      "id": "compute-topology",
+      "label": "6. Compute",
+      "hash": "#/compute"
+    }
+  ],
+  "toggles": [
+    {
+      "id": "draftsState",
+      "label": "Drafts",
+      "options": [
+        {
+          "value": "active",
+          "label": "2 Saved"
+        },
+        {
+          "value": "empty",
+          "label": "0 Drafts"
+        }
+      ],
+      "defaultValue": "active"
+    },
+    {
+      "id": "pinningState",
+      "label": "CPU Pin",
+      "options": [
+        {
+          "value": "clean",
+          "label": "Clean P-cores"
+        },
+        {
+          "value": "overlap",
+          "label": "Overlap Error"
+        },
+        {
+          "value": "unpinned",
+          "label": "Hybrid Warn"
+        },
+        {
+          "value": "legacy",
+          "label": "No cpuset"
+        }
+      ],
+      "defaultValue": "clean"
+    },
+    {
+      "id": "surfaceStyle",
+      "label": "Style",
+      "options": [
+        {
+          "value": "cozy",
+          "label": "Cozy"
+        },
+        {
+          "value": "glass",
+          "label": "Glass"
+        },
+        {
+          "value": "crisp",
+          "label": "Crisp"
+        }
+      ],
+      "defaultValue": "cozy"
+    }
+  ],
+  "notes": [
+    {
+      "tabId": "home-desk",
+      "title": "Live v1 Morning Desk Home (Real Bundled Plugins Active)",
+      "surface": "packages/control/src/plugins/thermy/ui/client.mjs (home.main)",
+      "slots": [
+        "home.main",
+        "nav.item (Inbox, Thermy, Dashboards, Notebooks)",
+        "shell.corner (Cmd/Ctrl+J)"
+      ],
+      "whatChanges": "Unchanged baseline parity: runs real bundled Thermy Morning Desk Home, Inbox, Dashboards, Notebooks, NATS, Web, and floating Cmd/Ctrl+J hover directly from packages/control/src/plugins/*/ui/client.mjs.",
+      "why": "Every Gate 4 mockup matches real Thermite end-to-end so you can click Home, Inbox, Dashboards, Compute, or Campaigns naturally.",
+      "checks": [
+        "Verify Morning Desk Home, Inbox badge, Dashboards, and Notebooks appear in the left rail.",
+        "Click Campaigns -> + to jump into Step 1 with saved drafts."
+      ]
+    },
+    {
+      "tabId": "step1-drafts",
+      "when": {
+        "draftsState": "empty"
+      },
+      "title": "Step 1 (0 Saved Drafts) — Zero Extra Chrome",
+      "req": "REQ-167",
+      "surface": "packages/ui/src/app/CampaignsView.tsx",
+      "slots": [
+        "campaign.guided"
+      ],
+      "whatChanges": "When zero in-progress drafts exist (fresh install or after launching/deleting drafts), the 'Continue a draft' section renders zero DOM and Step 1 stays identical to the clean 3-path cards.",
+      "why": "Zero empty-state clutter on first run.",
+      "checks": [
+        "Confirm zero 'Continue a draft' heading or empty box appears.",
+        "Switch Drafts toggle to '2 Saved' to compare."
+      ]
+    },
+    {
+      "tabId": "step1-drafts",
+      "title": "Step 1 — Continue a Saved Campaign Draft",
+      "req": "REQ-167",
+      "surface": "packages/ui/src/app/CampaignsView.tsx",
+      "slots": [
+        "campaign.guided"
+      ],
+      "whatChanges": "Shows a compact 'Continue a draft' list above the 3 Path Cards (up to 3 recent drafts inline) displaying campaign title, mode badge, Guided/Manual path, target device, relative save time, one-click Resume, and quiet Delete.",
+      "why": "Lets operators leave mid-design (Guided or Manual), inspect Compute or KB, and pick up right where they left off without manually saving Markdown pages.",
+      "checks": [
+        "Click Resume on microgpt-c23-opt to jump into the restored Guided Studio with its prior chat thread and pinned CPU pools intact.",
+        "Click Delete on a draft to remove it cleanly from the list."
+      ]
+    },
+    {
+      "tabId": "guided-resume",
+      "title": "Step 2 — Resumed Guided Split Studio + Linked Session",
+      "req": "REQ-167",
+      "surface": "packages/ui/src/app/CampaignsView.tsx · thermy/ui/client.mjs",
+      "slots": [
+        "campaign.guided",
+        "shell.corner (auto-suppressed)"
+      ],
+      "whatChanges": "Opening #/campaigns/new?draft=<draftId> restores the saved YAML, pinned CPU pools, preflight state, and linked isolated campaign_setup Thermy thread without wiping history on unmount. The top bar displays a quiet 'Saved · 2m ago' status dot, and 'Edit manually' carries the exact draft ID into Step 2C.",
+      "why": "Eliminates lost campaign drafts and disconnected setup threads across browser refreshes or route switches.",
+      "checks": [
+        "Verify the restored multi-turn conversation appears on the left and pinned resources.pools YAML appears on the right.",
+        "Click 'Edit manually' in the top bar and confirm the exact pinned CPU pools carry into the Manual editor."
+      ]
+    },
+    {
+      "tabId": "cpu-pinning",
+      "title": "Multi-Pool CPU Allocation & Physical Core Pinning (--cpuset-cpus)",
+      "req": "REQ-164 · REQ-165 · REQ-166",
+      "surface": "packages/ui/src/app/ResourceAllocationPicker.tsx",
+      "slots": [],
+      "whatChanges": "Replaces the single collapsed 'CPU pool' dropdown on CPU hosts with editable multi-pool slices (Worker, Judge, Shared, Lane #N), a read-only probed topology summary ('8 P-cores + 12 E-cores · 28 threads' + 'cgroup cpuset' badge), hybrid Core Class selector, '1 thr/core' SMT isolation segmented control, inline '--cpuset-cpus' range editor, and '+ Add CPU pool' disjoint auto-suggester.",
+      "why": "Allows dedicating disjoint P-cores to Judge vs. Worker on a single hybrid CPU host so Hill-Climb benchmarks never jitter on E-cores or occupied SMT siblings.",
+      "checks": [
+        "Click '+ Add CPU pool' to watch the picker auto-assign the next disjoint free P-cores (12,14) with zero overlap.",
+        "Switch CPU Pin toggle between 'Clean P-cores', 'Overlap Error', 'Hybrid Warn', and 'No cpuset' to inspect honest flat-hairline callouts."
+      ]
+    },
+    {
+      "tabId": "run-config",
+      "title": "Live Run Config — Reconfigure CPU Pools & Core Pinning",
+      "req": "REQ-165 · REQ-166",
+      "surface": "packages/ui/src/app/RunConfigSheet.tsx · ResourceAllocationPicker.tsx",
+      "slots": [],
+      "whatChanges": "Reuses the exact same multi-pool CPU core-pinning component inside RunConfigSheet › Compute so active runs can inspect or adjust Worker/Judge core pins without editing raw YAML.",
+      "why": "Single shared Magnesium compute picker across New Campaign and Run Config.",
+      "checks": [
+        "Confirm Worker Pool (4 P-cores · 2 slots) and Judge Pool (2 P-cores · 1 slot) render cleanly inside the RunConfigSheet drawer at both 1440px and 390px."
+      ]
+    },
+    {
+      "tabId": "workbench-resume",
+      "title": "Thermy Workbench — One-Click 'Resume in Campaign Studio'",
+      "req": "REQ-167",
+      "surface": "packages/control/src/plugins/thermy/ui/client.mjs",
+      "slots": [
+        "nav.item (#/plugins/thermy)"
+      ],
+      "whatChanges": "When viewing a saved Campaign Setup thread (scope_kind='page', scope_id='campaign_setup:*') inside Thermy Workbench, the header shows a single contextual 'Resume in Campaign Studio →' button linked directly to #/campaigns/new?draft=<draftId>.",
+      "why": "Connects the durable thread visible in Workbench straight back to the interactive Draft + YAML + Preflight studio.",
+      "checks": [
+        "Click 'Resume in Campaign Studio →' in the Workbench header and confirm it jumps straight to #/campaigns/new?draft=draft_microgpt_cpu."
+      ]
+    },
+    {
+      "tabId": "compute-topology",
+      "title": "Compute — Probed Hybrid CPU Topology & Cpuset Summary",
+      "req": "REQ-164",
+      "surface": "packages/ui/src/app/ComputeView.tsx",
+      "slots": [],
+      "whatChanges": "CPU-only hosts display compact read-only probed topology ('8P + 12E · 28 thr · cpuset') in the Capacity column instead of generic 'CPU only'.",
+      "why": "Surfaces runner-probed P/E-core layout and cpuset readiness directly in the machine inventory.",
+      "checks": [
+        "Confirm cpu-bench-01 shows '8P + 12E · 28 thr · cpuset' cleanly without crowding the row at 1440px or 390px."
+      ]
+    }
+  ]
+}

@@ -26,6 +26,7 @@ import { jobMsgId } from "@thermite/core/bus";
 import * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
 import {
+  type CpusetCapability,
   createBuiltinDevicePlugins,
   normalizeDeviceAllocateOptions,
   parseLastLineHiddenFeedbackCategory,
@@ -49,11 +50,13 @@ import {
   type ContainerStepSession,
   type ContainerWallPlugin,
   type ContainerZone,
+  countCpusetCpus,
   createWallContainerPlugin,
   DEFAULT_MAX_PROCS,
   formatGitProbeResult,
   type GitProbeFn,
   probeGitBinary,
+  validateCpusetCpus,
 } from "./wall/index.ts";
 
 type R<T> = Readonly<T>;
@@ -343,6 +346,52 @@ async function stageHiddenDynamicFiles(
   return hiddenDynamicDir;
 }
 
+export function deriveCpusetCapabilityFromWallReport(
+  report: Pick<P.WallSelfTestReport, "boundary" | "probes">,
+): CpusetCapability | undefined {
+  const raw = report.probes.cpuset?.trim();
+  if (!raw) return undefined;
+  if (raw === "enforced") {
+    return { enforceable: true, method: "cgroup_cpuset" };
+  }
+  if (raw === "taskset") {
+    return { enforceable: true, method: "taskset" };
+  }
+  if (/^unavailable\b/i.test(raw)) {
+    const detail = raw.replace(/^unavailable(?::\s*)?/i, "").trim();
+    return {
+      enforceable: false,
+      method: "none",
+      ...(detail ? { detail } : {}),
+    };
+  }
+  return {
+    enforceable: false,
+    method: "none",
+    detail: raw,
+  };
+}
+
+export function applyCpusetCapabilityToDevices(
+  devices: readonly M.DeviceInfo[],
+  cap: CpusetCapability | undefined,
+): M.DeviceInfo[] {
+  if (!cap) return [...devices];
+  return devices.map((d) => {
+    if (d.kind !== "cpu" || !d.cpuTopology) return d;
+    const { cpusetDetail: _prevDetail, ...restTopo } = d.cpuTopology;
+    return {
+      ...d,
+      cpuTopology: {
+        ...restTopo,
+        cpusetEnforceable: cap.enforceable,
+        cpusetMethod: cap.method,
+        ...(cap.detail ? { cpusetDetail: cap.detail } : {}),
+      },
+    };
+  });
+}
+
 export async function runActiveWallSelfTest(
   wall: P.WallPlugin,
   override?: P.WallSelfTestTargets,
@@ -382,7 +431,7 @@ export async function runActiveWallSelfTest(
       probes: { ...report.probes, git: formatGitProbeResult(gitRes) },
     };
   }
-  const devices: M.DeviceInfo[] = [];
+  const rawDevices: M.DeviceInfo[] = [];
   const deviceProbes: M.MachineDeviceProbe[] = [];
   if (extra?.devicePlugins?.length) {
     const ctx: P.DeviceSelfTestContext = {
@@ -393,7 +442,7 @@ export async function runActiveWallSelfTest(
     for (const p of extra.devicePlugins) {
       const detected = await p.probe().catch(() => []);
       if (!detected.length) continue;
-      devices.push(...detected);
+      rawDevices.push(...detected);
       if (typeof p.selfTest !== "function") continue;
       const rep = await p.selfTest(ctx);
       deviceProbes.push({
@@ -404,6 +453,10 @@ export async function runActiveWallSelfTest(
       });
     }
   }
+  const devices = applyCpusetCapabilityToDevices(
+    rawDevices,
+    deriveCpusetCapabilityFromWallReport(report),
+  );
   const devicesOk = deviceProbes.every((d) => d.ok);
   const ok = report.ok && devicesOk;
   if (!devicesOk) report = { ...report, ok };
@@ -441,15 +494,27 @@ const toMetrics = (stdout: string, preferredMetric?: string): M.MetricSamples | 
 function positiveFinite(v: number | undefined): number | undefined {
   return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
 }
-function buildResourceEnv(
-  limits: { memoryMb: number; cpuCores?: number },
+export function buildResourceEnv(
+  limits: { memoryMb: number; cpuCores?: number; cpusetCpus?: string },
   raw?: N.RunnerJobDispatch["limits"],
 ): Record<string, string> {
   const env: Record<string, string> = {
     THERMITE_MEMORY_LIMIT_MB: String(limits.memoryMb),
     THERMITE_MEMORY_LIMIT_BYTES: String(Math.round(limits.memoryMb * 1024 * 1024)),
   };
-  if (limits.cpuCores !== undefined) {
+  if (limits.cpusetCpus !== undefined) {
+    const validCpuset = validateCpusetCpus(limits.cpusetCpus);
+    const pinnedCount = Math.max(1, countCpusetCpus(validCpuset));
+    const threads = String(pinnedCount);
+    env.THERMITE_CPUSET_CPUS = validCpuset;
+    env.THERMITE_CPU_PINNED = "1";
+    env.THERMITE_CPU_CORES = String(limits.cpuCores ?? pinnedCount);
+    env.OMP_NUM_THREADS = threads;
+    env.OPENBLAS_NUM_THREADS = threads;
+    env.MKL_NUM_THREADS = threads;
+    env.NUMEXPR_NUM_THREADS = threads;
+    env.RAYON_NUM_THREADS = threads;
+  } else if (limits.cpuCores !== undefined) {
     const threads = String(Math.max(1, Math.round(limits.cpuCores)));
     env.THERMITE_CPU_CORES = String(limits.cpuCores);
     env.OMP_NUM_THREADS = threads;
@@ -1404,10 +1469,14 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       const timeoutMs = Math.max(1, deadlineAt - now());
       const l = job.limits;
       const cpuCores = positiveFinite(l?.cpuCores ?? job.resourceLease?.cpuCores);
+      const rawCpuset = job.resourceLease?.cpusetCpus ?? l?.cpusetCpus;
+      const cpusetCpus =
+        rawCpuset !== undefined && rawCpuset !== "" ? validateCpusetCpus(rawCpuset) : undefined;
       const lim = {
         memoryMb: positiveFinite(l?.memoryMb ?? job.resourceLease?.memoryMb) ?? 1024,
         diskMb: positiveFinite(l?.diskMb ?? job.resourceLease?.diskMb) ?? 1024,
         ...(cpuCores !== undefined ? { cpuCores } : {}),
+        ...(cpusetCpus !== undefined ? { cpusetCpus } : {}),
       };
       const maxProcs = job.runtime?.maxProcs ?? l?.maxProcs ?? DEFAULT_MAX_PROCS;
       const limits = { ...lim, maxProcs, timeoutMs };

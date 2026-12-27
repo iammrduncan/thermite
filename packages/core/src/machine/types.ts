@@ -277,6 +277,27 @@ export type Verdict = R<
     decisionMeta?: Meta;
   }
 >;
+export type CpuCoreGroupKind = "p_core" | "e_core" | "standard";
+export type CpuCpusetMethod = "cgroup_cpuset" | "taskset" | "none";
+export type CpuCoreGroup = R<{
+  kind: CpuCoreGroupKind;
+  label: string;
+  physicalCores: number;
+  logicalCpus: readonly number[];
+  primaryLogicalCpus: readonly number[];
+  smtSiblings?: readonly (readonly number[])[];
+}>;
+export type CpuTopology = R<{
+  physicalCores: number;
+  logicalCpus: number;
+  smtEnabled: boolean;
+  hybrid: boolean;
+  numaNodes: number;
+  groups: readonly CpuCoreGroup[];
+  cpusetEnforceable: boolean;
+  cpusetMethod: CpuCpusetMethod;
+  cpusetDetail?: string;
+}>;
 type Dev = {
   id: string;
   kind: string;
@@ -286,6 +307,7 @@ type Dev = {
   capabilities?: Strs;
   fractionalCapabilities?: FractionalCapabilities;
   parentDeviceId?: string;
+  cpuTopology?: CpuTopology;
 };
 export type DeviceInfo = R<Dev>;
 type MachResAlloc = {

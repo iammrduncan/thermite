@@ -1,6 +1,6 @@
 ---
-title: Allocate compute, pin GPUs, and tune multi-lane pools
-description: Configure ResourceAllocationPicker, multi-machine scheduling, fractional GPU shares, exclusive GPU and physical testbench pinning, YAML-to-API field mappings, role-scoped pools, noise-free benchmarking, container wall limits, and the local host runner.
+title: Allocate compute, pin CPUs and GPUs, and tune multi-lane pools
+description: Configure ResourceAllocationPicker, physical CPU core pinning (--cpuset-cpus) on hybrid P/E hosts, multi-machine scheduling, fractional GPU shares, role-scoped pools, noise-free benchmarking, container wall limits, and the local host runner.
 diataxis: how-to
 ---
 
@@ -16,7 +16,7 @@ In **Campaigns › New campaign** (under **Compute allocation**) or on an active
 2. Choose share presets (**`25%`**, **`50%`**, **`75%`**, or **`All`**) or enter explicit CPU cores, RAM (`memoryMb`), GPU count, and VRAM (`gpuMemoryMb`).
 3. Choose a pool layout mode:
    - **Auto-balanced** *(default)*: When two or more matching GPUs are attached, Thermite assigns one GPU (preferring a MIG-capable GPU, otherwise the last GPU) exclusively to **`judge`** and the remaining GPUs to **`worker`**. On a single GPU or CPU-only machine, Thermite creates a **`shared`** pool where Judge retains non-preemptive priority over worker previews.
-   - **Custom pools**: Assign each individual device (`cuda-0`, `cuda-1`, `cuda-0:mig-0`, `cpu-0`) to **`worker`**, **`judge`**, **`shared`**, a specific lane (**`lane:<laneId>`**), or **`unassigned`**, and choose a per-device GPU share (**`1.0 whole`**, **`0.5 half`**, or **`0.25 quarter`**).
+   - **Custom pools**: Assign each individual GPU (`cuda-0`, `cuda-1`, `cuda-0:mig-0`) to **`worker`**, **`judge`**, **`shared`**, a specific lane (**`lane:<laneId>`**), or **`unassigned`** with a per-device GPU share (**`1.0 whole`**, **`0.5 half`**, or **`0.25 quarter`**). On CPU-only hosts, click **`Add CPU pool`** to slice the same machine into disjoint `worker`, `judge`, `shared`, or `lane:<laneId>` CPU pools with core-class (`P-cores` / `E-cores` / `Any`), SMT isolation (**`1 thr/core`** default), and optional explicit `--cpuset-cpus` lists.
 
 Control blocks launch if any attached machine is offline, lacks the target device pool, allocates `0` GPUs for a GPU campaign, or lacks remaining headroom across concurrent runs.
 
@@ -101,7 +101,83 @@ limits:
 - **Pin one lane to one physical device or board:** Use `role: { lane_id: lane-1 }` with `machine_id: m_arm_hil_bench` and `device_ids: ["cpu-0"]` (or a specific GPU ID) so only that lane dispatches to that testbench.
 - **Simple single-machine pin:** When you do not need separate role pools, set `resources: { machine_id: m_arm_hil_bench, cpu_cores: 4, memory_mb: 8192 }` or `resources.machines: [{ machine_id: m_gpu_1, device_ids: ["cuda-0"] }]`.
 
-## 3. Map YAML `snake_case` fields to API `camelCase` fields
+## 3. Pin physical CPU cores (`--cpuset-cpus`) and split hybrid P/E hosts
+
+On multi-core SMT boxes and hybrid Intel/ARM CPUs (P-cores + E-cores), CFS `--cpus` quota alone lets the OS scheduler migrate a Hill-Climb Judge onto slower E-cores or onto an SMT sibling busy with a concurrent worker lane. Pin CPU pools to physical cores so worker and judge jobs stay disjoint.
+
+### Inspect probed CPU topology and cpuset readiness
+
+On Linux, `device-cpu` reads sysfs directly (`/sys/devices/system/cpu/cpu*/topology/*`, `/sys/devices/cpu_core/cpus`, `/sys/devices/cpu_atom/cpus`, NUMA node layout, and ARM `cpu_capacity` fallback) with zero shell-outs, while `wall.selfTest()` probes whether hard core affinity is actually enforceable (`cgroup_cpuset` on `wall-container`, `taskset` on Linux `wall-host`, or `none`). Non-hybrid hosts, VMs without sysfs topology, and macOS fall back cleanly to uniform core counts.
+
+Inspect probed topology in **Compute** (`#/compute`, read-only summary such as `8P + 12E · 28 threads`) or from the CLI:
+
+```sh
+thermite machines list --status online --json
+```
+
+Look for `devices[].cpuTopology` (`physicalCores`, `logicalCpus`, `smtEnabled`, `hybrid`, `numaNodes`, `groups`, `cpusetEnforceable`, `cpusetMethod`, and `cpusetDetail`).
+
+### Split one hybrid CPU host into disjoint Worker and Judge pools
+
+In **ResourceAllocationPicker** (**Campaigns › New campaign** or **`⋯ → Config`**), switch to **Custom pools** and click **`Add CPU pool`** to create separate `worker`, `judge`, `shared`, or `lane:<laneId>` rows on the same machine. New pinned pools default to **`1 thr/core`** (`one_thread_per_core`, reserving each physical core's SMT sibling idle) and switch in one click to **`Allow SMT`** (`allow_smt`).
+
+The validated manifest below splits an 8 P-core / 12 E-core Linux workstation (`m_cpu_bench_01`) into disjoint P-core pools — `4` physical P-cores (`0,2,4,6`) for two concurrent worker lanes and `2` dedicated physical P-cores (`8,10`) for the Judge:
+
+```yaml thermite-validate
+name: microgpt-c23-cpu
+mode: hill_climb
+device: cpu
+editable_paths:
+  - src/train.c
+  - src/matmul.c
+build: gcc -O3 -std=c23 -march=native src/train.c -lm -o build/microgpt
+check: ./scripts/verify_parity.sh
+run: ./scripts/bench_step.sh --json
+score:
+  metric: step_ms
+  direction: min
+  max_blocks: 6
+guards:
+  - metric: max_abs_loss_diff
+    op: "<="
+    value: 1e-5
+resources:
+  pools:
+    - pool_id: worker-p-cores
+      role: worker
+      machine_id: m_cpu_bench_01
+      gpu_share: 0
+      cpu_cores: 4
+      cpu_core_class: p_core
+      cpu_smt_policy: one_thread_per_core
+      cpu_set: "0,2,4,6"
+      memory_mb: 12288
+    - pool_id: judge-p-cores
+      role: judge
+      machine_id: m_cpu_bench_01
+      gpu_share: 0
+      cpu_cores: 2
+      cpu_core_class: p_core
+      cpu_smt_policy: one_thread_per_core
+      cpu_set: "8,10"
+      memory_mb: 8192
+parallelism:
+  worker_lanes: 2
+  judge_concurrency: 1
+  experiment_demand:
+    cpu_cores: 2
+    memory_mb: 4096
+limits:
+  timeout_ms: 300000
+  max_spend_usd: 15
+```
+
+- **Declarative vs. explicit pinning:** Omit `cpu_set` and set `cpu_core_class: p_core` (or `e_core`) + `cpu_smt_policy: one_thread_per_core` to let Control's scheduler pick disjoint physical cores per job slot automatically from the probed group. Specify `cpu_set` (comma-separated CPU IDs or ascending ranges `0..4095`, such as `"0,2,4,6"` or `"16-23"`) to lock exact logical CPUs.
+- **Overlap hard error vs. hybrid Hill-Climb warning:** Overlapping `cpu_set`s — or pools sharing SMT sibling threads of the same physical core when `one_thread_per_core` is enabled — fail `campaigns.dry_run` and admission with a **hard error**. Running an unpinned Hill-Climb CPU Judge on a hybrid P/E machine emits a **non-blocking warning** recommending P-core pinning without blocking launch.
+- **Fail closed when cpuset is unavailable:** Requesting explicit `cpu_set` or `cpu_core_class` (`p_core` / `e_core`) on a runner reporting `cpusetEnforceable: false` (such as macOS, `wall-host` without `util-linux` `taskset`, rootless Podman missing systemd cgroup v2 `Delegate=yes`, or an older runner omitting `cpuTopology`) **fails closed** with an actionable remediation hint instead of silently running unpinned. Plain `cpu_cores` budgets continue working on every host.
+- **Runner wall enforcement and thread counts:** `wall-container` passes `--cpuset-cpus <list>` alongside `--cpus`; Linux `wall-host` wraps execution with `taskset -c <list>` (still honestly reporting `boundary: "app"`). For every pinned lease, the runner exports `THERMITE_CPUSET_CPUS`, `THERMITE_CPU_PINNED=1`, and sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, and `RAYON_NUM_THREADS` to the exact pinned CPU count.
+
+## 4. Map YAML `snake_case` fields to API `camelCase` fields
 
 `thermite.yaml` accepts `snake_case` (recommended) and `camelCase`, while REST, MCP, and CLI (`runs.start`, `runs.update_config`) use `camelCase`. Use this mapping when translating between manifests and API calls:
 
@@ -114,6 +190,9 @@ limits:
 | `resources.gpu_count` / `gpu_memory_mb` | `resources.gpuCount` / `gpuMemoryMb` | GPU count and VRAM cap (MiB) |
 | `resources.pools[].pool_id` | `resources.pools[].poolId` | Unique pool identifier |
 | `resources.pools[].role.lane_id` | `resources.pools[].role.laneId` | Pin pool to a single worker lane |
+| `resources.pools[].cpu_set` | `resources.pools[].cpuSet` | Explicit Linux `--cpuset-cpus` list/range (for example `"0,2,4,6"`) |
+| `resources.pools[].cpu_core_class` | `resources.pools[].cpuCoreClass` | Hybrid core filter: `any`, `p_core`, or `e_core` |
+| `resources.pools[].cpu_smt_policy` | `resources.pools[].cpuSmtPolicy` | SMT policy: `one_thread_per_core` or `allow_smt` |
 | `resources.pools[].gpu_share` | `resources.pools[].gpuShare` | Fractional GPU share (`0 < share <= 1`) |
 | `resources.pools[].isolation_preference` | `resources.pools[].isolationPreference` | `auto`, `exclusive`, `mig`, `mps`, or `time_slice` |
 | `parallelism.worker_lanes` | `parallelism.workerLanes` | Concurrent worker lanes (`1..64`) |
@@ -130,16 +209,16 @@ thermite runs start <campaignId> \
   --json
 ```
 
-## 4. Keep benchmark timings noise-free
+## 5. Keep benchmark timings noise-free
 
-Shared cloud VMs, cold caches, and co-resident jobs easily create 3–10% wall-clock jitter. Combine runner isolation with Thermite's statistical Judge:
+Shared cloud VMs, cold caches, hybrid CPU core migration, and co-resident jobs easily create 3–10% wall-clock jitter. Combine runner isolation with Thermite's statistical Judge:
 
-1. **Keep Judge devices exclusive (`isolation_preference: exclusive` or `mig`):** Leave `parallelism.allow_shared_judge_timing: false` (default). Enabling shared-GPU timing is a **Tier 3** Judge-contract edit because it changes measurement noise characteristics.
+1. **Keep Judge devices exclusive (`isolation_preference: exclusive` or `mig`) and pin hybrid CPU Judges to P-cores (`cpu_core_class: p_core`, `cpu_smt_policy: one_thread_per_core`):** Leave `parallelism.allow_shared_judge_timing: false` (default). Changing Hill-Climb Judge GPU sharing or CPU pinning is a **Tier 3** (`hillClimbJudgeTiming`) Judge-contract edit because it changes measurement noise characteristics, whereas Worker pool adjustments stay Tier 1.
 2. **Rely on runner drain checks:** Before starting an exclusive CUDA job, `device-cuda` verifies `0` active compute processes (`nvidia-smi --query-compute-apps`) and GPU utilization `<= 15%` (`drainMaxUtilPct`); `device-cpu` checks host 1-minute load average per core before exclusive CPU timing.
 3. **Use A/A noise calibration and interleaved A/B + B/A blocks:** Thermite calibrates baseline variance across `>= 3` A/A blocks and interleaves baseline and candidate runs within each block to cancel linear thermal and cloud-host drift. See [Judging and statistics](../explanation/judging-and-statistics.md) for how `score.min_effect`, `score.max_blocks`, and `score.deterministic` control false positives.
-4. **Prevent thread oversubscription:** For every allocated CPU slice, the runner automatically exports `THERMITE_CPU_CORES`, `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, and `RAYON_NUM_THREADS` matching your slice so BLAS/OpenMP/Rayon libraries do not fight across lanes.
+4. **Prevent thread oversubscription:** For every allocated CPU slice (or pinned `cpusetCpus` mask), the runner automatically exports `THERMITE_CPU_CORES`, `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, and `RAYON_NUM_THREADS` (plus `THERMITE_CPUSET_CPUS` and `THERMITE_CPU_PINNED=1` when pinned) so BLAS/OpenMP/Rayon libraries do not fight across lanes.
 
-## 5. Bound hung kernels and OOMs with wall limits
+## 6. Bound hung kernels and OOMs with wall limits
 
 Configure explicit per-job resource ceilings so a runaway kernel or memory leak fails cleanly instead of wedging a runner:
 
@@ -147,7 +226,7 @@ Configure explicit per-job resource ceilings so a runaway kernel or memory leak 
 - **`limits.memory_mb`** (Tier 2): Container memory limit (`--memory`) and `THERMITE_MEMORY_LIMIT_MB` / `THERMITE_MEMORY_LIMIT_BYTES`.
 - **`runtime.tmpfs_mb`** (default `512`, range `64..16384`) and **`runtime.max_procs`** (default `1024`, range `64..8192`): Bound scratch disk and fork-bomb PID counts inside `wall-container`. See [Configure runtimes and artifacts](configure-runtimes-and-artifacts.md).
 
-## 6. Configure the local host runner (**This machine**)
+## 7. Configure the local host runner (**This machine**)
 
 When Control runs on a Linux workstation installed with `setup.sh`, you can attach or restrict the Control host's own devices directly in **Compute** (`#/compute`) via the **This machine** card (`LocalRunnerCard`):
 
@@ -170,7 +249,7 @@ thermite machines local-host-configure --devices null --json
 ## Verify it worked
 
 - Run `thermite run thermite.yaml --dry-run` and confirm matched machines, pools, and headroom pass with zero blocking errors.
-- Open **Compute › `<machine>`** while a run is active and verify active leases show the expected `deviceIds`, isolation mode (`Exclusive`, `MIG`, or `MPS`), and allocated CPU/RAM/GPU share.
+- Open **Compute › `<machine>`** while a run is active and verify active leases show the expected `deviceIds`, isolation mode (`Exclusive`, `MIG`, or `MPS`), probed CPU topology (`8P + 12E · 28 threads`), and allocated CPU/RAM/GPU share.
 
 ## Next steps
 

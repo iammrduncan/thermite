@@ -29,6 +29,7 @@ export const DEFAULT_RUNNER_MAX_RECONNECT_ATTEMPTS = -1;
 type R<T> = Readonly<T>;
 type Limits = R<{
   cpuCores?: number;
+  cpusetCpus?: string;
   memoryMb?: number;
   diskMb?: number;
   maxProcs?: number;

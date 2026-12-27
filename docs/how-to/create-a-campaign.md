@@ -1,6 +1,6 @@
 ---
 title: Create a campaign
-description: Author, validate, and launch a campaign against your own repository using guided, template, or manual setup in the Web UI or via the CLI, including the metric-reporting contract, THERMITE_TOKEN bootstrap, and spend caps.
+description: Author, auto-save and resume drafts, validate, and launch a campaign against your own repository using guided, template, or manual setup in the Web UI or via the CLI, including the metric-reporting contract, THERMITE_TOKEN bootstrap, and spend caps.
 diataxis: how-to
 ---
 
@@ -27,7 +27,7 @@ Open **Campaigns › New campaign** (`#/campaigns/new`). Step 1 (**Choose setup 
 
 1. Click **Start with Thermy** (or **Choose a template** under **Template + Thermy setup**).
 2. In the left chat pane, provide your repository URL (plus a Git credential from **Setup › Git & Sync** `#/setup/git` if the repository is private) and state what you want to optimize, build, or investigate.
-3. Thermy calls `campaigns.inspect_repo` (read-only file tree and bounded text snippets) and inspects your enrolled machines, then updates the right-hand **Live Draft** pane via `thermite_campaign_draft_update` without writing to the database.
+3. Thermy calls `campaigns.inspect_repo` (read-only file tree and bounded text snippets) and inspects your enrolled machines, then updates the right-hand **Live Draft** pane via `thermite_campaign_draft_update` without creating a campaign or starting a run (Campaign Studio auto-saves your draft in the background).
 4. Review the parsed fields, `editable_paths`, commands, compute allocation, and dry-run status on the right. Click **Edit manually** if you want to adjust any field directly before launching.
 
 <picture>
@@ -42,8 +42,30 @@ Open **Campaigns › New campaign** (`#/campaigns/new`). Step 1 (**Choose setup 
 3. Set **`editable_paths`** to the exact files or globs agents are allowed to modify. Keep build/check/benchmark scripts and reference fixtures outside `editable_paths` so agents cannot alter their own grading harness.
 4. Configure **Commands & score** (or **Goals** for `goal` mode; **Topic & questions** for `research` mode).
 5. Expand **Runtime Environment** if your campaign needs a custom OCI image, repo `Dockerfile`, inline Dockerfile, or named `:ro` mounts. Full Manual defaults to **`runtime.bootstrap: false`** (use the runner's default runtime or your explicit `runtime:` block rather than running a Teacher bootstrap container-selection pass). See [Configure runtimes and artifacts](configure-runtimes-and-artifacts.md) for details.
-6. Under **Compute allocation**, attach one or more online machines (`+ Add machine`) and assign CPU, RAM, and GPU slices (`resources.machines[]`). Both the UI and Control block launch if an attached machine is offline, lacks the target device pool, allocates `0` GPUs for a GPU pool, or lacks remaining headroom. *(Research campaigns run on Control and skip runner pool checks.)*
+6. Under **Compute allocation**, attach one or more online machines (`+ Add machine`) and assign CPU, RAM, and GPU slices (`resources.machines[]` or role-scoped `resources.pools[]`, including physical CPU core pinning via `--cpuset-cpus` — see [Allocate compute, pin CPUs and GPUs, and tune multi-lane pools](allocate-compute-and-gpu-pools.md)). Both the UI and Control block launch if an attached machine is offline, lacks the target device pool, allocates `0` GPUs for a GPU pool, or lacks remaining headroom. *(Research campaigns run on Control and skip runner pool checks.)*
 7. Optionally select per-run models under **Model** (see [Configure models and providers](configure-models-and-providers.md)) and attach readable KB collections or a briefing under **Knowledge & briefing** (see [Use Knowledge Base and web research](use-knowledge-and-web-research.md)).
+
+## Save and resume Campaign Studio drafts
+
+In-progress drafts across all three setup paths (**Thermy guided**, **Template + Thermy**, and **Full Manual**, including `--no-thermy` deployments) persist in Control so navigating away to inspect Compute, Knowledge, or another run never discards your work.
+
+- **Lazy auto-save with zero empty clutter:** Browsing Step 1 or previewing templates writes zero database rows. After your first form edit, YAML change, or Guided chat turn, Campaign Studio auto-saves your draft to Control (`campaigns.drafts_save`) and updates the URL to `#/campaigns/new?draft=<draftId>`.
+- **Resume from Step 1:** Whenever you have one or more active drafts, Step 1 renders a compact **Continue a draft** list above the three path cards (hidden completely when zero active drafts exist) with one-click **Resume** and **Delete**.
+- **Resume a Guided thread from Thermy Workbench:** Resuming a Guided draft restores both the saved YAML/compute allocation and the linked `campaign_setup:*` conversation without resetting history on unmount. When viewing that thread later in **Thermy Workbench** (`#/plugins/thermy`), click **Resume in Campaign Studio** in the header to jump straight back to `#/campaigns/new?draft=<draftId>`.
+- **Launched draft links:** Launching from an active draft passes `draftId` to `campaigns.create` and `runs.start`, marking the draft `launched` with its `launchedRunId` and removing it from Step 1's active list. Revisiting an old `#/campaigns/new?draft=<draftId>` URL or browser history entry shows a *"This draft was launched as Run ..."* banner with a direct **Open run** link instead of a `404`.
+- **Principal isolation and limits:** Drafts are scoped per caller principal (owner browser sessions share the `owner` workspace scope; API tokens stay isolated per token principal), capped at `50` active drafts per principal and `256 KiB` YAML per draft. Drafts store only a `gitCredentialId` reference — embedded repository URL credentials and raw secret keys are rejected, and internal run workers/advisors receive `403 FORBIDDEN`.
+
+Manage drafts directly from the CLI (or equivalently via REST and MCP — see [API, MCP, and CLI reference](../reference/api-mcp-cli.md#campaigns)):
+
+```sh
+# List active drafts for your token principal (add --include-launched to inspect launched drafts)
+thermite campaigns drafts-list --json
+thermite campaigns drafts-list --include-launched --json
+
+# Inspect or delete a specific draft
+thermite campaigns drafts-get --draft-id <draftId> --json
+thermite campaigns drafts-delete --draft-id <draftId> --json
+```
 
 ## How your commands report metrics (Metric-Reporting Contract)
 

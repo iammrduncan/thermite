@@ -867,8 +867,66 @@ export function parsePoolsAndParallelismFromYaml(yaml: string): Readonly<{
   parallelism?: Api.RunParallelismConfig;
 }> {
   const parsed = parseCampaignYaml(yaml);
-  const pools = parsed.manifest?.resources?.pools;
-  const parallelism = parsed.manifest?.parallelism;
+  let pools = parsed.manifest?.resources?.pools;
+  let parallelism = parsed.manifest?.parallelism;
+  if (!pools || pools.length === 0 || !parallelism) {
+    try {
+      const raw = parseSimpleYaml(yaml);
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        const rawRes = raw.resources as Record<string, unknown> | undefined;
+        if ((!pools || pools.length === 0) && rawRes && Array.isArray(rawRes.pools)) {
+          const fallbackPools: Api.ResourcePoolEntry[] = [];
+          for (const item of rawRes.pools) {
+            if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+            const rec = item as Record<string, unknown>;
+            const poolId = String(rec.poolId ?? rec.pool_id ?? "").trim();
+            const role = rec.role as Api.ResourcePoolRole | undefined;
+            if (!poolId || !role) continue;
+            const rawCpuSet = rec.cpuSet ?? rec.cpu_set;
+            const cpuSet =
+              typeof rawCpuSet === "string"
+                ? rawCpuSet.trim()
+                : typeof rawCpuSet === "number" && Number.isInteger(rawCpuSet) && rawCpuSet >= 0
+                  ? String(rawCpuSet)
+                  : undefined;
+            const rawCoreClass = rec.cpuCoreClass ?? rec.cpu_core_class;
+            const cpuCoreClass: Api.CpuCoreClass | undefined =
+              rawCoreClass === "any" || rawCoreClass === "p_core" || rawCoreClass === "e_core"
+                ? rawCoreClass
+                : undefined;
+            const rawSmt = rec.cpuSmtPolicy ?? rec.cpu_smt_policy;
+            const cpuSmtPolicy: Api.CpuSmtPolicy | undefined =
+              rawSmt === "allow_smt" || rawSmt === "one_thread_per_core" ? rawSmt : undefined;
+            fallbackPools.push({
+              poolId,
+              role,
+              ...(typeof (rec.machineId ?? rec.machine_id) === "string"
+                ? { machineId: String(rec.machineId ?? rec.machine_id) }
+                : {}),
+              ...(typeof (rec.cpuCores ?? rec.cpu_cores) === "number"
+                ? { cpuCores: Number(rec.cpuCores ?? rec.cpu_cores) }
+                : {}),
+              ...(typeof (rec.memoryMb ?? rec.memory_mb) === "number"
+                ? { memoryMb: Number(rec.memoryMb ?? rec.memory_mb) }
+                : {}),
+              ...(typeof (rec.gpuShare ?? rec.gpu_share) === "number"
+                ? { gpuShare: Number(rec.gpuShare ?? rec.gpu_share) }
+                : {}),
+              ...(cpuSet ? { cpuSet } : {}),
+              ...(cpuCoreClass ? { cpuCoreClass } : {}),
+              ...(cpuSmtPolicy ? { cpuSmtPolicy } : {}),
+            });
+          }
+          if (fallbackPools.length > 0) pools = fallbackPools;
+        }
+        if (!parallelism && raw.parallelism && typeof raw.parallelism === "object") {
+          parallelism = raw.parallelism as Api.RunParallelismConfig;
+        }
+      }
+    } catch {
+      // Ignore incomplete YAML while editing a partial draft.
+    }
+  }
   return {
     ...(pools && pools.length > 0 ? { pools } : {}),
     ...(parallelism ? { parallelism } : {}),
@@ -1482,6 +1540,15 @@ function formatResourcePoolFlow(pool: Api.ResourcePoolEntry): string {
   const parts = [`poolId: ${yamlScalar(pool.poolId, true)}`, `role: ${roleStr}`];
   if (pool.machineId?.trim()) parts.push(`machineId: ${yamlScalar(pool.machineId.trim(), true)}`);
   if (pool.cpuCores !== undefined && pool.cpuCores > 0) parts.push(`cpuCores: ${pool.cpuCores}`);
+  if (pool.cpuCoreClass && pool.cpuCoreClass !== "any") {
+    parts.push(`cpuCoreClass: ${yamlScalar(pool.cpuCoreClass, true)}`);
+  }
+  if (pool.cpuSmtPolicy) {
+    parts.push(`cpuSmtPolicy: ${yamlScalar(pool.cpuSmtPolicy, true)}`);
+  }
+  if (pool.cpuSet?.trim()) {
+    parts.push(`cpuSet: ${yamlScalar(pool.cpuSet.trim(), true)}`);
+  }
   if (pool.memoryMb !== undefined && pool.memoryMb > 0) {
     parts.push(`memoryMb: ${Math.round(pool.memoryMb)}`);
   }
