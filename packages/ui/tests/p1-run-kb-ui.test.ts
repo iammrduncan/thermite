@@ -328,8 +328,27 @@ describe("Wave 3B P1 UI contracts — Run Workspace (Queue, Frontier, Needs, Goa
     assert.deepEqual(
       auditHold.map((a) => [a.resolution, a.label]),
       [
-        ["decline", "Decline"],
-        ["approve", "Approve"],
+        ["decline", "Decline attempt & continue"],
+        ["approve", "Override hold & allow attempt"],
+      ],
+    );
+    assert.ok(auditHold.every((a) => Boolean(a.description)));
+
+    const auditTimeout = apiMod.getNeedResolutionActions("audit_timeout");
+    assert.deepEqual(
+      auditTimeout.map((a) => [a.resolution, a.label]),
+      [
+        ["decline", "Decline attempt & continue"],
+        ["approve", "Allow attempt (skip audit)"],
+      ],
+    );
+
+    const approval = apiMod.getNeedResolutionActions("approval");
+    assert.deepEqual(
+      approval.map((a) => [a.resolution, a.label]),
+      [
+        ["decline", "Decline attempt"],
+        ["approve", "Approve attempt"],
       ],
     );
 

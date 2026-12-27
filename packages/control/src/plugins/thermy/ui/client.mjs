@@ -82,6 +82,37 @@ export function normalizeInboxActions(actions) {
   return out.length > 0 ? out : [{ resolution: "dismiss", label: "Dismiss", primary: true }];
 }
 
+function inboxActionTitle(kindLabel, resolution) {
+  const kind = String(kindLabel ?? "")
+    .trim()
+    .toLowerCase();
+  if (kind === "audit hold") {
+    if (resolution === "approve") {
+      return "Override the Auditor hold, release this attempt to judged (ready to promote), and resume the lane.";
+    }
+    if (resolution === "decline") {
+      return "Agree with the Auditor, reject this candidate attempt, and resume the lane to fix the finding.";
+    }
+  }
+  if (kind === "audit timeout") {
+    if (resolution === "approve") {
+      return "Override the Auditor timeout, release this attempt to judged (ready to promote), and resume the lane.";
+    }
+    if (resolution === "decline") {
+      return "Reject this unaudited candidate attempt and resume the lane.";
+    }
+  }
+  if (kind === "approval") {
+    if (resolution === "approve") {
+      return "Approve this candidate attempt and release it for promotion.";
+    }
+    if (resolution === "decline") {
+      return "Reject this candidate attempt so it will not be promoted.";
+    }
+  }
+  return undefined;
+}
+
 export function normalizeAttachment(file) {
   if (typeof file === "string") {
     const name = file.trim();
@@ -6483,6 +6514,7 @@ function makeInboxScreen(rt, store, ui) {
                                     type: "button",
                                     size: "sm",
                                     variant: act.primary ? "default" : "outline",
+                                    title: inboxActionTitle(selected.kindLabel, act.resolution),
                                     disabled: resolvingKey === `${selected.id}:${act.resolution}`,
                                     onClick: async () => {
                                       setResolvingKey(`${selected.id}:${act.resolution}`);

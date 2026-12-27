@@ -374,6 +374,7 @@ export function HomeView({
                               key={actSpec.resolution}
                               look={actSpec.look === "red" ? "red" : "plain"}
                               disabled={busy}
+                              title={actSpec.description}
                               data-testid={`need-action-${need.needId}-${actSpec.resolution}`}
                               onClick={resolve(need, actSpec.resolution)}
                               className="h-8 px-2.5 text-xs"

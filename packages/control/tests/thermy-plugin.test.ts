@@ -2967,7 +2967,7 @@ describe("Thermy bundled core plugin backend", () => {
       assert.equal(sent.routeContext?.campaignName, "Kernel Qualification");
       assert.match(
         sent.routeContext?.screenSummary ?? "",
-        /Approve \(approve\), Decline \(decline\)/,
+        /Override hold & allow attempt \(approve\), Decline attempt & continue \(decline\)/,
       );
       assert.match(sent.routeContext?.screenSummary ?? "", /Attempt: att_9/);
 
@@ -2980,7 +2980,10 @@ describe("Thermy bundled core plugin backend", () => {
       assert.match(prefix, /needId=need_audit_hold_3/);
       assert.match(prefix, /needKind=audit_hold/);
       assert.match(prefix, /selectedAttemptId=att_9/);
-      assert.match(prefix, /inboxActions="Approve \(approve\), Decline \(decline\)"/);
+      assert.match(
+        prefix,
+        /inboxActions="Override hold & allow attempt \(approve\), Decline attempt & continue \(decline\)"/,
+      );
       assert.match(prefix, /numbered options mapped to the available Inbox buttons/);
       assert.equal(
         stripThermyRouteContextPrefix(`${prefix}What should I do next?`),

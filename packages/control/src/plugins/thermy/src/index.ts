@@ -175,12 +175,20 @@ export function defaultInboxActions(
   need: NeedState,
 ): Array<{ resolution: NeedResolution; label: string; primary?: boolean }> {
   switch (need.kind) {
-    case "approval":
     case "audit_hold":
+      return [
+        { resolution: "approve", label: "Override hold & allow attempt", primary: true },
+        { resolution: "decline", label: "Decline attempt & continue" },
+      ];
     case "audit_timeout":
       return [
-        { resolution: "approve", label: "Approve", primary: true },
-        { resolution: "decline", label: "Decline" },
+        { resolution: "approve", label: "Allow attempt (skip audit)", primary: true },
+        { resolution: "decline", label: "Decline attempt & continue" },
+      ];
+    case "approval":
+      return [
+        { resolution: "approve", label: "Approve attempt", primary: true },
+        { resolution: "decline", label: "Decline attempt" },
       ];
     case "research_question_proposal":
       return [

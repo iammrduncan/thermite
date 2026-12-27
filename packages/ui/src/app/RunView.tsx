@@ -4213,6 +4213,7 @@ export function RunNeedCard({
           key={actSpec.resolution}
           look={actSpec.look}
           disabled={busy}
+          title={actSpec.description}
           data-testid={`need-action-${need.needId}-${actSpec.resolution}`}
           onClick={() => onResolve(actSpec.resolution)}
           className="h-7.5 px-2.5 text-xs"

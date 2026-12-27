@@ -1409,6 +1409,7 @@ export type NeedActionSpec = Readonly<{
   resolution: NeedResolution;
   label: S;
   look: NeedActionLook;
+  description?: S;
 }>;
 
 /**
@@ -1438,11 +1439,52 @@ export function getNeedResolutionActions(
         { resolution: "resume", label: "Resume lane", look: "main" },
       ];
     case "audit_hold":
+      return [
+        {
+          resolution: "decline",
+          label: "Decline attempt & continue",
+          look: "red",
+          description:
+            "Agree with the Auditor, reject this candidate attempt, and resume the lane to fix the finding.",
+        },
+        {
+          resolution: "approve",
+          label: "Override hold & allow attempt",
+          look: "main",
+          description:
+            "Override the Auditor hold, release this attempt to judged (ready to promote), and resume the lane.",
+        },
+      ];
     case "audit_timeout":
+      return [
+        {
+          resolution: "decline",
+          label: "Decline attempt & continue",
+          look: "red",
+          description: "Reject this unaudited candidate attempt and resume the lane.",
+        },
+        {
+          resolution: "approve",
+          label: "Allow attempt (skip audit)",
+          look: "main",
+          description:
+            "Override the Auditor timeout, release this attempt to judged (ready to promote), and resume the lane.",
+        },
+      ];
     case "approval":
       return [
-        { resolution: "decline", label: "Decline", look: "red" },
-        { resolution: "approve", label: "Approve", look: "main" },
+        {
+          resolution: "decline",
+          label: "Decline attempt",
+          look: "red",
+          description: "Reject this candidate attempt so it will not be promoted.",
+        },
+        {
+          resolution: "approve",
+          label: "Approve attempt",
+          look: "main",
+          description: "Approve this candidate attempt and release it for promotion.",
+        },
       ];
     case "research_question_proposal":
       return [
