@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import test from "node:test";
@@ -1023,4 +1023,89 @@ test("Wave D explorer.views_*, analytics.query, POST /v1/explorer/export, and Co
   const dash = plugs.plugins.find((p) => p.name === "dashboards");
   assert.equal(dash?.core, true);
   assert.equal(dash?.enabled, true);
+});
+
+test("bundled Control plugins stay in sync with mockup harness (scenarios, server, mock-control)", async () => {
+  const repoRoot = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
+  const bundledRoot = resolve(repoRoot, "packages/control/src/plugins");
+  const bundledPlugins: Array<{ name: string; slug: string; hasUi: boolean }> = [];
+  for (const entry of readdirSync(bundledRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const manifestPath = resolve(bundledRoot, entry.name, "plugin.json");
+    if (!existsSync(manifestPath)) continue;
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { name?: string };
+    const name = manifest.name?.trim() || entry.name;
+    const hasUi = existsSync(resolve(bundledRoot, entry.name, "ui/client.mjs"));
+    bundledPlugins.push({ name, slug: entry.name, hasUi });
+  }
+  assert.ok(bundledPlugins.length >= 6, "Expected bundled Control plugins to be discovered");
+
+  const ctrl = createMockControlHandler({ scenario: "active-lab" });
+  const client = createThermiteClient({
+    baseUrl: "http://mockup.local",
+    fetch: async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const handled = await ctrl.handleRequest(url, init);
+      assert.ok(handled, `Expected mock handler response for ${url}`);
+      return new Response(JSON.stringify(handled.body), {
+        status: handled.status ?? 200,
+        headers: { "content-type": "application/json", ...handled.headers },
+      });
+    },
+  });
+  const listed = await client.call("plugins.list", {});
+  assertMatchesActionOutput("plugins.list", listed);
+
+  for (const bp of bundledPlugins) {
+    const found = listed.plugins.find((p) => p.name === bp.name);
+    assert.ok(
+      found,
+      `Bundled Control plugin "${bp.name}" is missing from packages/ui/src/mockup/scenarios.ts defaultPlugins()`,
+    );
+    assert.equal(found.bundled, true, `Bundled plugin "${bp.name}" must set bundled: true`);
+    assert.equal(found.enabled, true, `Bundled plugin "${bp.name}" must default enabled: true`);
+    if (bp.hasUi) {
+      assert.equal(
+        found.uiEntry,
+        `/v1/plugins/${bp.name}/ui.js`,
+        `Bundled UI plugin "${bp.name}" must expose uiEntry "/v1/plugins/${bp.name}/ui.js" in scenarios.ts`,
+      );
+    } else {
+      assert.equal(
+        found.uiEntry,
+        undefined,
+        `Headless bundled plugin "${bp.name}" must not advertise a non-existent uiEntry`,
+      );
+    }
+  }
+
+  // Verify scripts/mockup-server.mjs resolves bundled plugin UI bundles and Thermy SSE stream.
+  const serverSrc = readFileSync(resolve(repoRoot, "scripts/mockup-server.mjs"), "utf8");
+  assert.match(serverSrc, /packages\/control\/src\/plugins/);
+  assert.match(serverSrc, /\/v1\/plugins\/thermy\/stream/);
+
+  // Verify primary read endpoints for bundled UI plugins return 200 in mock-control.ts.
+  const requiredMockRoutes: readonly string[] = [
+    "/v1/plugins/thermy/status",
+    "/v1/plugins/thermy/briefing",
+    "/v1/plugins/thermy/sessions",
+    "/v1/plugins/thermy/inbox",
+    "/v1/plugins/thermy/permissions",
+    "/v1/plugins/thermy/config",
+    "/v1/plugins/dashboards/items",
+    "/v1/plugins/notebooks/items",
+    "/v1/plugins/notebooks/sessions",
+    "/v1/plugins/nats/overview",
+    "/v1/plugins/nats/streams",
+    "/v1/plugins/web/providers",
+  ];
+  for (const path of requiredMockRoutes) {
+    const res = await callMock(ctrl, "GET", path);
+    assert.equal(
+      res.status ?? 200,
+      200,
+      `Expected mock-control GET ${path} to return 200 (got ${res.status})`,
+    );
+  }
 });

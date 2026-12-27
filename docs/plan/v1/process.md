@@ -109,7 +109,7 @@ Skip Gate 4 *only* for purely non-visual backend or protocol changes. Every visi
 ### Gate 5 — Owner Review & `/grill-me` Sign-Off (Hard Stop-Line)
 - **Zero production code before sign-off.** Hand the owner a short Gate 5 package containing:
   1. the phase doc (`docs/plan/v1/phases/<slug>.md`) with `Core or plugin`, `core/api` actions, LOC bound, and `Not in this phase`;
-  2. the commit-pinned real-app mockup preview (`docs/plan/v1/mockups/<slug>/` via `npm run ui:mockup` — or standalone HTML only for external non-app surfaces — verified at `1440px` & `390px`, light & dark) if visible;
+  2. the commit-pinned real-app mockup preview (`docs/plan/v1/mockups/<slug>/` via `npm run ui:mockup`, plus the live Tailscale Serve URL when previewing on a Tailscale dev host — or standalone HTML only for external non-app surfaces — verified at `1440px` & `390px`, light & dark) if visible;
   3. numbered **Open questions**, each with a recommended default.
 - Run `/grill-me` for `Phase / Architecture` work and any `Feature / Plugin` with open product, UX, or policy calls.
 - Record the owner's answers and sign-off date in the phase doc's **Owner Sign-Off** block (and in [`decisions.md`](decisions.md) when product-wide). Implementation starts only after this box is ticked.
@@ -121,7 +121,7 @@ Skip Gate 4 *only* for purely non-visual backend or protocol changes. Every visi
 | Scope | Required checks | Target |
 | --- | --- | --- |
 | **Every commit (local)** | `npm run check` (`typecheck`, Biome `lint` + `noFloatingPromises`, `check:public`, `check:design`, `check:boundaries`, `docs:check`, `registries:check`, `check:docs`, `test`, plus conditional `build:ui` / `build:website`) and `node scripts/checks/public.mjs --untracked` (`0` hits) | `< 2 min` |
-| **Visual UI changes** | `npm run build:ui`, `npm run check:design`, `npm run check:boundaries`, **real browser inspection** of every changed screen at `1440px` & `390px` in light and dark mode (zero console errors, failed requests, clipped controls, or horizontal overflow), and `npm run docs:screenshots` (or `-- --filter <target-id>`) when documented screens change | `< 2 min` + visual review |
+| **Visual UI & bundled plugins** | `npm run build:ui`, `npm run check:design`, `npm run check:boundaries`, keep `packages/ui/src/mockup/{scenarios.ts,mock-control.ts}` in sync with bundled Control plugins (`packages/ui/tests/mockup-harness.test.ts`), **real browser inspection** of every changed screen at `1440px` & `390px` in light and dark mode (zero console errors, failed requests, clipped controls, or horizontal overflow), and `npm run docs:screenshots` (or `-- --filter <target-id>`) when documented screens change | `< 2 min` + visual review |
 | **Docs, READMEs & Registries** | Update canonical `docs/` (plus `docs/manifest.json`, `packages/website/`, and affected package/plugin `README.md` files), regenerate `docs/reference/api-mcp-cli.md` (`npm run docs:generate`) and public registries (`npm run registries:generate`), pass `npm run check:docs` and `npm run build:website`, and update `CREDITS.md` in the same commit | Same commit |
 | **CI / release gate** | `npm run check -- --all`, real PostgreSQL 18 (`pgvector/pgvector:0.8.x-pg18-trixie`), live NATS JetStream, compose smoke, browser check, and `gitleaks` full-history scan | CI / tag |
 

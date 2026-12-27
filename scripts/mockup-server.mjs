@@ -108,13 +108,14 @@ function safeAssetPath(distDir, relPath) {
   return resolved;
 }
 
-const BUNDLED_PLUGIN_UI_FILES = new Map([
-  ["thermy", "packages/control/src/plugins/thermy/ui/client.mjs"],
-  ["dashboards", "packages/control/src/plugins/dashboards/ui/client.mjs"],
-  ["notebooks", "packages/control/src/plugins/notebooks/ui/client.mjs"],
-  ["nats", "packages/control/src/plugins/nats/ui/client.mjs"],
-  ["web", "packages/control/src/plugins/web/ui/client.mjs"],
-]);
+const BUNDLED_PLUGINS_ROOT = resolve(REPO_ROOT, "packages/control/src/plugins");
+
+function resolveBundledPluginUiFile(slug) {
+  if (!/^[a-z0-9-]+$/.test(slug)) return null;
+  const candidate = resolve(BUNDLED_PLUGINS_ROOT, slug, "ui", "client.mjs");
+  if (!candidate.startsWith(`${BUNDLED_PLUGINS_ROOT}/`)) return null;
+  return existsSync(candidate) && statSync(candidate).isFile() ? candidate : null;
+}
 
 const server = createServer(async (req, res) => {
   try {
@@ -126,12 +127,12 @@ const server = createServer(async (req, res) => {
       return sendJson(res, 200, toCatalogResponse(discovered));
     }
 
-    // Serve real bundled Control plugin UI ESM bundles so mockups match live Thermite (Morning Desk Home, Inbox, Thermy, Dashboards, Notebooks, NATS, Web).
+    // Auto-serve every bundled Control plugin's real UI ESM bundle (`packages/control/src/plugins/<slug>/ui/client.mjs`)
+    // so mockups always match live Thermite (Morning Desk Home, Inbox, Thermy, Dashboards, Notebooks, NATS, Web, etc.).
     const pluginUiMatch = /^\/v1\/plugins\/([a-z0-9-]+)\/ui\.js$/.exec(pathname);
     if (pluginUiMatch) {
-      const rel = BUNDLED_PLUGIN_UI_FILES.get(pluginUiMatch[1]);
-      const abs = rel ? resolve(REPO_ROOT, rel) : null;
-      if (abs && existsSync(abs)) {
+      const abs = resolveBundledPluginUiFile(pluginUiMatch[1]);
+      if (abs) {
         res.writeHead(200, {
           "content-type": "application/javascript; charset=utf-8",
           "cache-control": "no-store",
