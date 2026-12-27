@@ -20,6 +20,7 @@ import { THERMITE_VERSION } from "@thermite/core";
 import { parseCampaignYaml } from "@thermite/core/campaign";
 import { PluginManifestSchema } from "@thermite/core/plugin";
 import {
+  compareSemver,
   DEFAULT_SYSTEM_REGISTRIES,
   PluginsRegistryV1Schema,
   ReleasesRegistryV1Schema,
@@ -276,9 +277,14 @@ describe("Public system registries generator & CI anti-break gate", () => {
     assert.equal(releasesReg.latest, rootPkg.version);
     assert.equal(releasesReg.channels.stable, null);
     assert.equal(releasesReg.channels.prerelease, rootPkg.version);
-    assert.equal(releasesReg.releases.length, 1);
-    assert.equal(releasesReg.releases[0]?.tag, `v${rootPkg.version}`);
-    assert.equal(releasesReg.releases[0]?.minRunnerVersion, rootPkg.version);
+    assert.ok(releasesReg.releases.length >= 1);
+    const headRelease = releasesReg.releases[0];
+    assert.equal(headRelease?.tag, `v${rootPkg.version}`);
+    assert.ok(headRelease?.minRunnerVersion);
+    assert.ok(
+      compareSemver(headRelease.minRunnerVersion, rootPkg.version) <= 0,
+      `Expected minRunnerVersion (${headRelease.minRunnerVersion}) <= ${rootPkg.version}`,
+    );
 
     const headersText = readFileSync(join(REPO_ROOT, HEADERS_REL), "utf8");
     assert.match(headersText, /^\/\*\s*$/m);

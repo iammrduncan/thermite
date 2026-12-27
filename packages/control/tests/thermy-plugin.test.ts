@@ -3179,4 +3179,132 @@ describe("Thermy bundled core plugin backend", () => {
       await baseSql.end();
     }
   });
+
+  it("hardens Thermy Library upload/download against inline XSS and header injection", async () => {
+    const nowMs = 1_700_000_360_000;
+    const baseSql = await createTestPgSql();
+    const pluginSql = await createPluginSql(baseSql, "thermy");
+    const door = createDoorExecutor({
+      actions: [],
+      handlers: {},
+      installedPluginPrefixes: ["thermy"],
+    });
+    const host = createPluginHost({
+      thermiteVersion: "1.0.0",
+      callAction: (name, input, grant) =>
+        door.execute(name, input, { principalId: "plugin:thermy", grant, nowMs }),
+      registerPluginActions: (p, b) => door.registerPluginActions(p, b),
+      unregisterPluginActions: (p) => door.unregisterPluginActions(p),
+    });
+
+    const backend = createStubThermyBackend({ now: () => nowMs });
+    const def = createThermyPlugin({
+      getDoor: () => door,
+      getState: () => makeSampleState(),
+      backend,
+      now: () => nowMs,
+    });
+    await host.load({ manifest: def.manifest, setup: def.setup, sql: pluginSql });
+
+    try {
+      const grant = makeGrant();
+      const uploadRoute = host.routes.get("POST /v1/plugins/thermy/library/upload");
+      const downloadRoute = host.routes.get("GET /v1/plugins/thermy/library/:id");
+      assert.ok(uploadRoute);
+      assert.ok(downloadRoute);
+
+      const upload = (body: Record<string, unknown>) =>
+        uploadRoute.handler({
+          method: "POST",
+          path: "/v1/plugins/thermy/library/upload",
+          headers: {},
+          query: {},
+          params: {},
+          body,
+          signal: new AbortController().signal,
+          auth: { principalId: "owner" },
+          grant,
+        });
+      const download = (id: string) =>
+        downloadRoute.handler({
+          method: "GET",
+          path: `/v1/plugins/thermy/library/${id}`,
+          headers: {},
+          query: {},
+          params: { id },
+          signal: new AbortController().signal,
+          auth: { principalId: "owner" },
+          grant,
+        });
+
+      // 1. image/svg+xml -> forced attachment + application/octet-stream + sandbox CSP + nosniff
+      const svgUp = await upload({
+        name: "diagram.svg",
+        contentType: "image/svg+xml",
+        text: "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>",
+      });
+      assert.equal(svgUp.status, 201);
+      const svgId = (svgUp.body as { item: { id: string } }).item.id;
+      const svgDl = await download(svgId);
+      assert.equal(svgDl.status, 200);
+      assert.equal(svgDl.headers?.["content-type"], "application/octet-stream");
+      assert.equal(svgDl.headers?.["content-disposition"], 'attachment; filename="diagram.svg"');
+      assert.equal(svgDl.headers?.["content-security-policy"], "default-src 'none'; sandbox");
+      assert.equal(svgDl.headers?.["x-content-type-options"], "nosniff");
+
+      // 2. text/html & application/xhtml+xml -> forced attachment + text/plain; charset=utf-8 + sandbox CSP
+      for (const [fname, mime] of [
+        ["report.html", "text/html; charset=utf-8"],
+        ["report.xhtml", "application/xhtml+xml"],
+      ] as const) {
+        const htmlUp = await upload({
+          name: fname,
+          contentType: mime,
+          text: "<html><script>alert(1)</script></html>",
+        });
+        assert.equal(htmlUp.status, 201);
+        const htmlId = (htmlUp.body as { item: { id: string } }).item.id;
+        const htmlDl = await download(htmlId);
+        assert.equal(htmlDl.status, 200);
+        assert.equal(htmlDl.headers?.["content-type"], "text/plain; charset=utf-8");
+        assert.equal(htmlDl.headers?.["content-disposition"], `attachment; filename="${fname}"`);
+        assert.equal(htmlDl.headers?.["content-security-policy"], "default-src 'none'; sandbox");
+        assert.equal(htmlDl.headers?.["x-content-type-options"], "nosniff");
+      }
+
+      // 3. Safe allowlisted image/png -> inline + image/png + sandbox CSP
+      const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const pngUp = await upload({
+        name: "plot.png",
+        contentType: "image/png",
+        contentBase64: pngBytes.toString("base64"),
+      });
+      assert.equal(pngUp.status, 201);
+      const pngId = (pngUp.body as { item: { id: string } }).item.id;
+      const pngDl = await download(pngId);
+      assert.equal(pngDl.status, 200);
+      assert.equal(pngDl.headers?.["content-type"], "image/png");
+      assert.equal(pngDl.headers?.["content-disposition"], 'inline; filename="plot.png"');
+      assert.equal(pngDl.headers?.["content-security-policy"], "default-src 'none'; sandbox");
+      assert.equal(pngDl.headers?.["x-content-type-options"], "nosniff");
+
+      // 4. CRLF / control characters in upload name or contentType rejected with 400 VALIDATION_ERROR
+      for (const badBody of [
+        { name: "bad\r\nX-Injected: 1.txt", text: "hi" },
+        { name: "bad\nname.txt", text: "hi" },
+        { name: "bad\x00name.txt", text: "hi" },
+        { name: "ok.txt", contentType: "text/plain\r\nX-Injected: 1", text: "hi" },
+        { name: "ok.txt", contentType: "text/plain\x00", text: "hi" },
+      ]) {
+        await assert.rejects(
+          async () => upload(badBody),
+          (err: unknown) =>
+            isThermiteError(err) && err.code === "VALIDATION_ERROR" && err.status === 400,
+        );
+      }
+    } finally {
+      await host.unload("thermy");
+      await baseSql.end();
+    }
+  });
 });

@@ -133,7 +133,7 @@ export type AllocateCpuSetForJobResult =
       reservedSiblings: number[];
       cpuSmtExclusive: boolean;
     }>
-  | R<{ ok: false; reason: string }>;
+  | R<{ ok: false; reason: string; transient?: boolean; detail?: string }>;
 
 export type ExternalMachineLease = R<{
   leaseId: string;
@@ -196,6 +196,8 @@ export type DeviceLeaseSummary = R<{
 export type JobAdmissionResult = R<{
   ok: boolean;
   reason?: string;
+  transient?: boolean;
+  detail?: string;
   effectiveIsolationMode?: GpuIsolationMode;
 }>;
 
@@ -421,19 +423,59 @@ export function resolvePoolCpuSet(
   };
 }
 
+function isDeviceIdGpu(deviceId: string, devById: ReadonlyMap<string, DeviceInfo>): boolean {
+  const dev = devById.get(deviceId);
+  if (dev) return isGpuDevice(dev);
+  const lower = deviceId.trim().toLowerCase();
+  if (lower === "cpu" || lower.startsWith("cpu-") || lower.startsWith("cpu:")) {
+    return false;
+  }
+  return true;
+}
+
+function isPinnedCpuLease(lease: ResourceLease): boolean {
+  return (
+    lease.gpuMilliShare === 0 &&
+    lease.cpusetCpus !== undefined &&
+    lease.cpusetCpus.trim().length > 0
+  );
+}
+
+function isUnpinnedCpuLease(
+  lease: ResourceLease,
+  devById: ReadonlyMap<string, DeviceInfo>,
+): boolean {
+  if (lease.gpuMilliShare !== 0) return false;
+  if (lease.cpusetCpus !== undefined && lease.cpusetCpus.trim().length > 0) return false;
+  if (!lease.deviceIds?.length) return true;
+  return !lease.deviceIds.some((id) => isDeviceIdGpu(id, devById));
+}
+
 function collectActiveMachineLeases(
   machineId: string,
   opts: R<{
     state?: Pick<ControlState, "jobs">;
     activeLeases?: readonly ResourceLease[];
     externalLeases?: readonly ExternalMachineLease[];
+    devById?: ReadonlyMap<string, DeviceInfo>;
   }>,
 ): ResourceLease[] {
   const leases: ResourceLease[] = [];
+  const devMap = opts.devById ?? new Map<string, DeviceInfo>();
   if (opts.state) {
     for (const job of Object.values(opts.state.jobs)) {
       if (job.machineId !== machineId || job.status === "finished") continue;
-      if (job.resourceLease) leases.push(job.resourceLease);
+      // Control-side `rejudge:*` parent placeholders never execute on a runner; their inner
+      // dispatched `job:*` runner jobs carry the real `resourceLease`.
+      if (!job.resourceLease && job.jobId.startsWith("rejudge:")) continue;
+      if (job.resourceLease) {
+        leases.push(job.resourceLease);
+      } else if (!job.deviceIds.some((id) => isDeviceIdGpu(id, devMap))) {
+        leases.push({
+          gpuMilliShare: 0,
+          ...(job.deviceIds.length > 0 ? { deviceIds: job.deviceIds } : {}),
+        });
+      }
     }
   }
   if (opts.externalLeases?.length) {
@@ -451,10 +493,23 @@ function collectActiveMachineLeases(
 function buildBusyCpuSets(
   leases: readonly ResourceLease[],
   sibMap: ReadonlyMap<number, readonly number[]>,
-): { busyLogical: Set<number>; busyForSmtExclusive: Set<number> } {
+  devById: ReadonlyMap<string, DeviceInfo>,
+): {
+  busyLogical: Set<number>;
+  busyForSmtExclusive: Set<number>;
+  hasPinnedCpu: boolean;
+  hasUnpinnedCpu: boolean;
+} {
   const busyLogical = new Set<number>();
   const busyForSmtExclusive = new Set<number>();
+  let hasPinnedCpu = false;
+  let hasUnpinnedCpu = false;
   for (const lease of leases) {
+    if (isPinnedCpuLease(lease)) {
+      hasPinnedCpu = true;
+    } else if (isUnpinnedCpuLease(lease, devById)) {
+      hasUnpinnedCpu = true;
+    }
     if (!lease.cpusetCpus) continue;
     const parsed = tryParseCpuSet(lease.cpusetCpus);
     if (!parsed.ok) continue;
@@ -467,7 +522,7 @@ function buildBusyCpuSets(
       }
     }
   }
-  return { busyLogical, busyForSmtExclusive };
+  return { busyLogical, busyForSmtExclusive, hasPinnedCpu, hasUnpinnedCpu };
 }
 
 export function validateMachineCpuPools(
@@ -532,6 +587,19 @@ export function validateMachineCpuPools(
           `${machineLabel} (${pool.poolId}): runner did not report CPU topology (cpusetEnforceable unavailable) — upgrade runner to enforce CPU core pinning.`,
         );
       }
+    } else if (pool.cpuSmtPolicy === "one_thread_per_core" && !topo?.cpusetEnforceable) {
+      const detail = topo ? topo.cpusetDetail || topo.cpusetMethod : "CPU topology unavailable";
+      warnings.push(
+        `${machineLabel} (${pool.poolId}): cpuSmtPolicy "one_thread_per_core" requires a runner with enforceable cpuset (${detail}); jobs in this pool will run unpinned without SMT isolation.`,
+      );
+    }
+
+    const requestsPinning =
+      wantsPin || (pool.cpuSmtPolicy === "one_thread_per_core" && topo?.cpusetEnforceable === true);
+    if (requestsPinning && pool.cpuCores !== undefined && pool.cpuCores < 1) {
+      errors.push(
+        `${machineLabel} (${pool.poolId}): pinned CPU pools require at least 1 whole CPU core (cpuCores >= 1, got ${pool.cpuCores}).`,
+      );
     }
 
     if (parsedCpus) {
@@ -674,12 +742,32 @@ export function allocateCpuSetForJob(opts: AllocateCpuSetForJobInput): AllocateC
     return { ok: false, reason: "cpuset_out_of_bounds" };
   }
 
-  const activeLeases = collectActiveMachineLeases(machine.machineId, opts);
+  const devById = new Map(machine.devices.map((d) => [d.id, d]));
+  const activeLeases = collectActiveMachineLeases(machine.machineId, { ...opts, devById });
   if (pool.cpuCores !== undefined && pool.cpuCores > 0) {
     const poolCap = Math.floor(pool.cpuCores);
     if (needed > poolCap) {
       return { ok: false, reason: "insufficient_pool_cpu_cores" };
     }
+  }
+
+  const sibMap = buildCpuSiblingMap(topo);
+  const { busyLogical, busyForSmtExclusive, hasUnpinnedCpu } = buildBusyCpuSets(
+    activeLeases,
+    sibMap,
+    devById,
+  );
+  if (hasUnpinnedCpu) {
+    return {
+      ok: false,
+      transient: true,
+      reason: "cpuset_unpinned_conflict",
+      detail: `Machine "${machine.machineId}" has an active unpinned CPU workload; pinned CPU allocation must wait until it finishes.`,
+    };
+  }
+
+  if (pool.cpuCores !== undefined && pool.cpuCores > 0) {
+    const poolCap = Math.floor(pool.cpuCores);
     let usedInPool = 0;
     for (const lease of activeLeases) {
       if (lease.poolId !== pool.poolId) continue;
@@ -695,8 +783,6 @@ export function allocateCpuSetForJob(opts: AllocateCpuSetForJobInput): AllocateC
     }
   }
 
-  const sibMap = buildCpuSiblingMap(topo);
-  const { busyLogical, busyForSmtExclusive } = buildBusyCpuSets(activeLeases, sibMap);
   const blocked = new Set<number>(resolved.smtExclusive ? busyForSmtExclusive : busyLogical);
 
   const picked: number[] = [];
@@ -1151,7 +1237,9 @@ export function computePoolSlots(input: PoolSlotComputationInput): PoolSlotCompu
 
   const cpuSlots =
     demand?.cpuCores !== undefined && demand.cpuCores > 0 && availCpu !== undefined
-      ? Math.floor(availCpu / demand.cpuCores)
+      ? resolvedCpuCap !== undefined
+        ? Math.floor(Math.floor(availCpu) / Math.max(1, Math.ceil(demand.cpuCores)))
+        : Math.floor(availCpu / demand.cpuCores)
       : null;
   const memorySlots =
     demand?.memoryMb !== undefined && demand.memoryMb > 0 && availMem !== undefined
@@ -1200,12 +1288,15 @@ export function computePoolSlots(input: PoolSlotComputationInput): PoolSlotCompu
         bottleneck = name;
       }
     }
-  } else if (availCpu !== undefined && availCpu > 0) {
-    uncappedSlots = Math.max(1, Math.floor(availCpu));
-    bottleneck = "cpu";
-  } else if (availCpu === 0) {
-    uncappedSlots = 0;
-    bottleneck = "cpu";
+  } else if (availCpu !== undefined) {
+    const effectiveAvailCpu = resolvedCpuCap !== undefined ? Math.floor(availCpu) : availCpu;
+    if (effectiveAvailCpu > 0) {
+      uncappedSlots = Math.max(1, Math.floor(effectiveAvailCpu));
+      bottleneck = "cpu";
+    } else {
+      uncappedSlots = 0;
+      bottleneck = "cpu";
+    }
   }
 
   if (errors.length > 0) {
@@ -1354,6 +1445,7 @@ export function canAdmitJobOnMachine(
     return { ok: false, reason: valid.error ?? "invalid_gpu_milli_share" };
   }
 
+  const devById = new Map(machine.devices.map((d) => [d.id, d]));
   let effectiveIsolationMode: GpuIsolationMode | undefined = lease.isolationMode;
   if (lease.gpuMilliShare > 0 && lease.deviceIds?.length) {
     if (lease.gpuMilliShare > WHOLE_GPU_MILLI_SHARE) {
@@ -1362,7 +1454,6 @@ export function canAdmitJobOnMachine(
         return { ok: false, reason: "insufficient_multi_gpu_devices" };
       }
     }
-    const devById = new Map(machine.devices.map((d) => [d.id, d]));
     const perDeviceMilli = Math.min(lease.gpuMilliShare, WHOLE_GPU_MILLI_SHARE);
     for (const deviceId of lease.deviceIds) {
       const dev = devById.get(deviceId);
@@ -1418,8 +1509,24 @@ export function canAdmitJobOnMachine(
       return { ok: false, reason: "cpuset_out_of_bounds" };
     }
     const sibMap = buildCpuSiblingMap(topo);
-    const activeLeases = collectActiveMachineLeases(machine.machineId, { state, externalLeases });
-    const { busyLogical, busyForSmtExclusive } = buildBusyCpuSets(activeLeases, sibMap);
+    const activeLeases = collectActiveMachineLeases(machine.machineId, {
+      state,
+      externalLeases,
+      devById,
+    });
+    const { busyLogical, busyForSmtExclusive, hasUnpinnedCpu } = buildBusyCpuSets(
+      activeLeases,
+      sibMap,
+      devById,
+    );
+    if (lease.gpuMilliShare === 0 && hasUnpinnedCpu) {
+      return {
+        ok: false,
+        reason: "cpuset_unpinned_conflict",
+        transient: true,
+        detail: `Machine "${machine.machineId}" has an active unpinned CPU workload; pinned CPU workloads must wait until it finishes.`,
+      };
+    }
     const checkSet = lease.cpuSmtExclusive === true ? busyForSmtExclusive : busyLogical;
     for (const cpu of parsedLeaseCpus.cpus) {
       if (checkSet.has(cpu)) {
@@ -1431,6 +1538,21 @@ export function canAdmitJobOnMachine(
           return { ok: false, reason: "cpuset_smt_sibling_collision" };
         }
       }
+    }
+  } else if (isUnpinnedCpuLease(lease, devById)) {
+    const activeLeases = collectActiveMachineLeases(machine.machineId, {
+      state,
+      externalLeases,
+      devById,
+    });
+    const { hasPinnedCpu } = buildBusyCpuSets(activeLeases, new Map(), devById);
+    if (hasPinnedCpu) {
+      return {
+        ok: false,
+        reason: "cpuset_unpinned_conflict",
+        transient: true,
+        detail: `Machine "${machine.machineId}" has an active CPU-pinned workload; unpinned CPU workloads must wait until it finishes.`,
+      };
     }
   }
   if (lease.cpuCores !== undefined && lease.cpuCores > 0 && hostCap.cpuCores > 0) {

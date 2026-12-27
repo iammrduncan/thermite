@@ -773,23 +773,68 @@ const safeSid = (...ps: string[]) =>
     .slice(0, 255);
 
 export function isNonExclusiveFractionalLease(lease?: M.ResourceLease): boolean {
-  if (!lease) return false;
+  if (!lease || lease.gpuMilliShare <= 0) return false;
   if (lease.exclusive === true) return false;
   if (lease.isolationMode === "exclusive" || lease.isolationMode === "mig") return false;
-  return (
-    lease.exclusive === false ||
-    (lease.gpuMilliShare > 0 && lease.gpuMilliShare < M.WHOLE_GPU_MILLI_SHARE)
-  );
+  return lease.exclusive === false || lease.gpuMilliShare < M.WHOLE_GPU_MILLI_SHARE;
+}
+
+export function hasUnpinnedCpuWorkloadOnMachine(
+  state: M.ControlState,
+  machineId: string,
+  excludeJobId?: string,
+  externalLeases?: readonly M.ExternalMachineLease[],
+): boolean {
+  const machine = state.machines[machineId];
+  for (const job of Object.values(state.jobs)) {
+    if (job.machineId !== machineId) continue;
+    if (job.status !== "running" && job.status !== "cancelling") continue;
+    if (excludeJobId && job.jobId === excludeJobId) continue;
+    if (job.jobId.startsWith("rejudge:")) continue;
+    const lease = job.resourceLease;
+    if (lease) {
+      if (lease.gpuMilliShare === 0 && !lease.cpusetCpus) return true;
+    } else {
+      const usesCpu =
+        job.deviceIds.length === 0 ||
+        job.deviceIds.some((id) => {
+          const dev = machine?.devices.find((d) => d.id === id);
+          return dev ? M.canonicalDevicePool(dev.kind) === "cpu" : id.startsWith("cpu");
+        });
+      if (usesCpu) return true;
+    }
+  }
+  const stateExt = (
+    state as M.ControlState & {
+      readonly externalLeases?:
+        | Readonly<Record<string, M.ExternalMachineLease>>
+        | readonly M.ExternalMachineLease[];
+    }
+  ).externalLeases;
+  const extList: M.ExternalMachineLease[] = [
+    ...(externalLeases ?? []),
+    ...(Array.isArray(stateExt) ? stateExt : stateExt ? Object.values(stateExt) : []),
+  ];
+  for (const ext of extList) {
+    if (ext.machineId !== machineId) continue;
+    if (ext.resourceLease.gpuMilliShare === 0 && !ext.resourceLease.cpusetCpus) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isDisjointCpuPinnedLease(
   state: M.ControlState,
+  machineId: string,
   lease?: M.ResourceLease,
   runId?: string,
 ): boolean {
   if (!lease || lease.gpuMilliShare > 0) return false;
   if (lease.cpusetCpus !== undefined) return true;
   if (!runId || !lease.poolId) return false;
+  const m = state.machines[machineId];
+  if (M.getMachineCpuTopology(m)?.cpusetEnforceable !== true) return false;
   const pool = state.runs[runId]?.config.resources?.pools?.find((p) => p.poolId === lease.poolId);
   if (!pool) return false;
   return (
@@ -806,13 +851,23 @@ export function assertDevicesDrained(
   deviceIds: Strs,
   lease?: M.ResourceLease,
   runId?: string,
+  opts?: Readonly<{
+    excludeJobId?: string;
+    externalLeases?: readonly M.ExternalMachineLease[];
+  }>,
 ) {
   const m = state.machines[machineId];
   if (!M.isMachineEligible(m)) throw conflict(`Machine "${machineId}" is not eligible`);
-  // Skip strict device drain check for non-exclusive fractional jobs (REQ-097); keep strict drain for exclusive/MIG jobs.
+  // Skip strict device drain check for non-exclusive fractional GPU jobs (REQ-097); keep strict drain for exclusive/MIG jobs.
   if (isNonExclusiveFractionalLease(lease)) return;
-  // Skip whole-socket CPU drain check when physical-core isolation is enforced via disjoint cpusetCpus / pinned CPU pools.
-  if (isDisjointCpuPinnedLease(state, lease, runId)) return;
+  // Skip whole-socket CPU drain check when physical-core isolation is enforced via disjoint cpusetCpus / pinned CPU pools
+  // AND no unpinned CPU workload is currently active on the machine.
+  if (
+    isDisjointCpuPinnedLease(state, machineId, lease, runId) &&
+    !hasUnpinnedCpuWorkloadOnMachine(state, machineId, opts?.excludeJobId, opts?.externalLeases)
+  ) {
+    return;
+  }
   for (const id of deviceIds.length ? deviceIds : m.telemetry.map((t) => t.id)) {
     const tel = m.telemetry.find((t) => t.id === id);
     if (tel && tel.drained === false)
@@ -2963,14 +3018,20 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     }
     return Math.max(1, Math.floor(budget / concurrency));
   };
-  const isTransientAdmissionReason = (reason: string | undefined, hasActiveJobs: boolean) => {
+  const isTransientAdmissionReason = (
+    reason: string | undefined,
+    hasActiveJobs: boolean,
+    transient?: boolean,
+  ) => {
+    if (transient === true) return true;
     if (!reason) return false;
     if (
       reason.startsWith("device_exclusively_leased:") ||
       reason.startsWith("device_busy_for_exclusive_lease:") ||
       reason.startsWith("insufficient_device_milli_share:") ||
       reason === "runner_max_ack_pending_reached" ||
-      reason === "judge_concurrency_busy"
+      reason === "judge_concurrency_busy" ||
+      reason === "cpuset_unpinned_conflict"
     ) {
       return true;
     }
@@ -3146,7 +3207,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             externalLeases,
           });
           if (!alloc.ok) {
-            if (isTransientAdmissionReason(alloc.reason, hasActiveMachineJobs)) {
+            if (isTransientAdmissionReason(alloc.reason, hasActiveMachineJobs, alloc.transient)) {
               busyReason = alloc.reason;
             } else {
               const reason = `CPU core pinning rejected on "${machineId}": ${alloc.reason}`;
@@ -3162,15 +3223,17 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               return { outcome: "crash_infra" as const, passed: false, error: reason };
             }
           } else {
+            const baseLease = effectiveLease ?? {
+              gpuMilliShare: 0,
+              ...(resolvedDeviceIds.length > 0 ? { deviceIds: [...resolvedDeviceIds] } : {}),
+            };
             attemptLease = {
-              ...(effectiveLease ?? {
-                gpuMilliShare: 0,
-                ...(resolvedDeviceIds.length > 0 ? { deviceIds: [...resolvedDeviceIds] } : {}),
-              }),
+              ...baseLease,
               ...(matchedCpuPool.poolId && !effectiveLease?.poolId
                 ? { poolId: matchedCpuPool.poolId }
                 : {}),
               ...(effectiveLease?.cpuCores === undefined ? { cpuCores: alloc.cpus.length } : {}),
+              ...(baseLease.gpuMilliShare === 0 ? { exclusive: false } : {}),
               cpusetCpus: alloc.cpusetCpus,
               cpuSmtExclusive: alloc.cpuSmtExclusive,
             };
@@ -3205,7 +3268,13 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               now() < previewReconnectDeadline
             ) {
               busyReason = "machine_ineligible";
-            } else if (isTransientAdmissionReason(admission.reason, hasActiveMachineJobs)) {
+            } else if (
+              isTransientAdmissionReason(
+                admission.reason,
+                hasActiveMachineJobs,
+                admission.transient,
+              )
+            ) {
               busyReason = admission.reason;
             } else {
               const reason = `Fractional admission rejected on "${machineId}": ${admission.reason ?? "capacity_exceeded"}`;
@@ -3294,7 +3363,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         (isTransientPreviewIneligible(m) && now() < previewReconnectDeadline) ||
         (retryAdmission &&
           !retryAdmission.ok &&
-          isTransientAdmissionReason(retryAdmission.reason, retryActive) &&
+          isTransientAdmissionReason(
+            retryAdmission.reason,
+            retryActive,
+            retryAdmission.transient,
+          ) &&
           now() < slotWaitDeadline)
       ) {
         await sleepWithSignal(75, ctx.runSignal);
@@ -6193,7 +6266,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         basePrimary = cachedBase.primary;
         baseExtras = cachedBase.extras;
       } else {
-        assertDevicesDrained(st(), machineId, deviceIds, opts.resourceLease, runId);
+        assertDevicesDrained(st(), machineId, deviceIds, opts.resourceLease, runId, {
+          externalLeases: deps.pluginHost.getExternalMachineLeases?.(machineId),
+        });
         const bCtx = {
           snapshotDir,
           commitRef: opts.baselineRef,
@@ -6223,7 +6298,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         baseExtras = avgBuckets(baseExtraBuckets);
       }
 
-      assertDevicesDrained(st(), machineId, deviceIds, opts.resourceLease, runId);
+      assertDevicesDrained(st(), machineId, deviceIds, opts.resourceLease, runId, {
+        externalLeases: deps.pluginHost.getExternalMachineLeases?.(machineId),
+      });
       schedule.push("AB");
       const cCtx = {
         snapshotDir,
@@ -6300,7 +6377,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const legs: readonly ("baseline" | "candidate")[] =
         blockOrder === "AB" ? ["baseline", "candidate"] : ["candidate", "baseline"];
       for (const role of legs) {
-        assertDevicesDrained(st(), machineId, deviceIds, opts.resourceLease, runId);
+        assertDevicesDrained(st(), machineId, deviceIds, opts.resourceLease, runId, {
+          externalLeases: deps.pluginHost.getExternalMachineLeases?.(machineId),
+        });
         const commitRef = role === "baseline" ? opts.baselineRef : opts.candidateRef;
         const c = {
           snapshotDir,
@@ -6448,7 +6527,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
   });
   async function runHillClimbAttempt(req: HillClimbAttemptRequest) {
     const [judge, deviceIds] = [requireJudge(req.judgeId), req.deviceIds ?? []];
-    assertDevicesDrained(st(), req.machineId, deviceIds, req.resourceLease, req.runId);
+    assertDevicesDrained(st(), req.machineId, deviceIds, req.resourceLease, req.runId, {
+      externalLeases: deps.pluginHost.getExternalMachineLeases?.(req.machineId),
+    });
     const trial = await runWorkerTrial(req);
     if (trial.kind === "aborted_by_switch") {
       const sb = switchedBase(req.attemptId, trial.harnessEvents);
@@ -6711,6 +6792,104 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     }
     return await evaluateSubmitted();
   }
+  const resolveRejudgeLease = (
+    runId: string,
+    machineId: string,
+    fallbackDeviceIds: Strs,
+    baseLease?: M.ResourceLease,
+    excludeJobId?: string,
+  ): M.ResourceLease | undefined => {
+    if (baseLease?.cpusetCpus !== undefined || (baseLease && baseLease.gpuMilliShare > 0)) {
+      return baseLease;
+    }
+    const curState = st();
+    const curRun = curState.runs[runId];
+    const machine = curState.machines[machineId];
+    if (!curRun || !machine) return baseLease;
+    if (curRun.devicePool && M.isGpuDevicePool(curRun.devicePool)) return baseLease;
+    const { pools: runPools, pool: matchedPool } = resolveJobCpuPool(
+      curRun,
+      machineId,
+      false,
+      undefined,
+      baseLease?.poolId,
+    );
+    if (!matchedPool) return baseLease;
+    if (
+      (matchedPool.gpuShare !== undefined && matchedPool.gpuShare > 0) ||
+      matchedPool.devices?.some((d) => (d.gpuMilliShare ?? 0) > 0 || (d.gpuShare ?? 0) > 0)
+    ) {
+      return baseLease;
+    }
+    const hasExplicitCpuSet = matchedPool.cpuSet !== undefined;
+    const hasCoreClass =
+      matchedPool.cpuCoreClass === "p_core" || matchedPool.cpuCoreClass === "e_core";
+    const explicitPinRequested = hasExplicitCpuSet || hasCoreClass;
+    const machineTopo = M.getMachineCpuTopology(machine);
+    const wantsPoolCpuPin =
+      explicitPinRequested ||
+      (matchedPool.cpuSmtPolicy === "one_thread_per_core" &&
+        machineTopo?.cpusetEnforceable === true);
+    if (!wantsPoolCpuPin) return baseLease;
+    const cpuVal = M.validateMachineCpuPools(runPools, machine, { mode: curRun.mode });
+    if (cpuVal.errors.length > 0) {
+      throw conflict(`CPU core pinning rejected on "${machineId}": ${cpuVal.errors.join(" ")}`);
+    }
+    const neededCpuCores = resolveNeededCpuCoresForPool(
+      matchedPool,
+      runPools,
+      curRun,
+      machine,
+      false,
+      baseLease,
+    );
+    const externalLeases = deps.pluginHost.getExternalMachineLeases?.(machineId) ?? [];
+    const filteredState = {
+      jobs: Object.fromEntries(
+        Object.entries(curState.jobs).filter(
+          ([id]) => id !== excludeJobId && !id.startsWith("rejudge:"),
+        ),
+      ),
+    };
+    const alloc = M.allocateCpuSetForJob({
+      pool: matchedPool,
+      machine,
+      cpuCores: neededCpuCores,
+      state: filteredState,
+      externalLeases,
+    });
+    const resolvedDeviceIds = matchedPool.deviceIds?.length
+      ? [...matchedPool.deviceIds]
+      : fallbackDeviceIds.length
+        ? [...fallbackDeviceIds]
+        : machine.devices.filter((d) => M.canonicalDevicePool(d.kind) === "cpu").map((d) => d.id);
+    if (!alloc.ok) {
+      const hasActive =
+        Object.values(filteredState.jobs).some(
+          (j) => j.machineId === machineId && j.status !== "finished",
+        ) || externalLeases.length > 0;
+      if (isTransientAdmissionReason(alloc.reason, hasActive, alloc.transient)) {
+        return {
+          ...(baseLease ?? { gpuMilliShare: 0 }),
+          gpuMilliShare: 0,
+          poolId: matchedPool.poolId,
+          cpuCores: baseLease?.cpuCores ?? neededCpuCores,
+          ...(resolvedDeviceIds.length > 0 ? { deviceIds: resolvedDeviceIds } : {}),
+        };
+      }
+      throw conflict(`CPU core pinning rejected on "${machineId}": ${alloc.reason}`);
+    }
+    return {
+      ...(baseLease ?? { gpuMilliShare: 0 }),
+      gpuMilliShare: 0,
+      poolId: matchedPool.poolId,
+      cpuCores: baseLease?.cpuCores ?? alloc.cpus.length,
+      cpusetCpus: alloc.cpusetCpus,
+      cpuSmtExclusive: alloc.cpuSmtExclusive,
+      exclusive: false,
+      ...(resolvedDeviceIds.length > 0 ? { deviceIds: resolvedDeviceIds } : {}),
+    };
+  };
   async function rejudgeAttempt(req: RejudgeAttemptRequest) {
     const [judge, { runId, attemptId, reason }] = [requireJudge(req.judgeId), req];
     const prev = st().attempts[attemptId];
@@ -6718,10 +6897,20 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       throw new ThermiteError("NOT_FOUND", `Attempt "${attemptId}" not found`);
     const targetM = M.selectEligibleMachine(st(), st().runs[runId]);
     if (!targetM) throw conflict("No eligible machine to run rejudge job");
+    const targetDeviceIds = targetM.devices.map((d) => d.id);
+    const preLease = resolveRejudgeLease(
+      runId,
+      targetM.machineId,
+      targetDeviceIds,
+      req.resourceLease,
+    );
     assertDevicesDrained(
       st(),
       targetM.machineId,
-      targetM.devices.map((d) => d.id),
+      preLease?.deviceIds?.length ? preLease.deviceIds : targetDeviceIds,
+      preLease,
+      runId,
+      { externalLeases: deps.pluginHost.getExternalMachineLeases?.(targetM.machineId) },
     );
     const rEv = { type: "attempt.rejudge_requested" as const, runId, attemptId, reason };
     const res = await dispatch({ ...rEv, actor: req.actor ?? actor });
@@ -6731,10 +6920,29 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const fin = { type: "job.finished" as const, jobId: job.jobId, machineId, runId };
     let meas: Awaited<ReturnType<typeof measureInterleaved>>;
     try {
-      assertDevicesDrained(st(), machineId, job.deviceIds, job.resourceLease, runId);
+      const rejudgeLease = resolveRejudgeLease(
+        runId,
+        machineId,
+        job.deviceIds,
+        job.resourceLease ?? preLease,
+        job.jobId,
+      );
+      const rejudgeDeviceIds = rejudgeLease?.deviceIds?.length
+        ? [...rejudgeLease.deviceIds]
+        : job.deviceIds;
+      assertDevicesDrained(st(), machineId, rejudgeDeviceIds, rejudgeLease, runId, {
+        excludeJobId: job.jobId,
+        externalLeases: deps.pluginHost.getExternalMachineLeases?.(machineId),
+      });
       const pRef = prev.parentId ? st().attempts[prev.parentId]?.commitRef : undefined;
       const baselineRef = req.baselineCommitRef ?? pRef ?? prev.commitRef;
-      const m1 = { ...req, laneId: prev.laneId, machineId, deviceIds: job.deviceIds };
+      const m1 = {
+        ...req,
+        laneId: prev.laneId,
+        machineId,
+        deviceIds: rejudgeDeviceIds,
+        ...(rejudgeLease ? { resourceLease: rejudgeLease } : {}),
+      };
       const m2 = { baselineRef, candidateRef: prev.commitRef, rejudgeOf: attemptId };
       meas = await measureInterleaved({ ...m1, ...m2 });
     } catch (err) {
@@ -6798,17 +7006,30 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const steps = buildGoalStepSpecs({ build: req.build, check: req.check, goals });
       let res: JobRunResult;
       try {
-        assertDevicesDrained(st(), machineId, job.deviceIds, job.resourceLease, runId);
+        const rejudgeLease = resolveRejudgeLease(
+          runId,
+          machineId,
+          job.deviceIds,
+          job.resourceLease ?? req.resourceLease,
+          job.jobId,
+        );
+        const rejudgeDeviceIds = rejudgeLease?.deviceIds?.length
+          ? [...rejudgeLease.deviceIds]
+          : job.deviceIds;
+        assertDevicesDrained(st(), machineId, rejudgeDeviceIds, rejudgeLease, runId, {
+          excludeJobId: job.jobId,
+          externalLeases: deps.pluginHost.getExternalMachineLeases?.(machineId),
+        });
         res = await execJob(
           {
             runId,
             attemptId,
             laneId: prev.laneId,
-            deviceIds: job.deviceIds,
+            deviceIds: rejudgeDeviceIds,
             kind: "experiment",
             commitRef: prev.commitRef,
             rejudgeOf: attemptId,
-            ...(job.resourceLease ? { resourceLease: job.resourceLease } : {}),
+            ...(rejudgeLease ? { resourceLease: rejudgeLease } : {}),
           },
           machineId,
           {
@@ -6816,6 +7037,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             commitRef: prev.commitRef,
             role: "goal_check",
             rejudgeOf: attemptId,
+            ...(rejudgeLease ? { resourceLease: rejudgeLease } : {}),
             ...(steps.length ? { steps } : {}),
             ...(req.runtime ? { runtime: req.runtime } : {}),
             ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
@@ -6930,10 +7152,29 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     }
     let meas: Awaited<ReturnType<typeof measureInterleaved>>;
     try {
-      assertDevicesDrained(st(), machineId, job.deviceIds, job.resourceLease, runId);
+      const rejudgeLease = resolveRejudgeLease(
+        runId,
+        machineId,
+        job.deviceIds,
+        job.resourceLease ?? req.resourceLease,
+        job.jobId,
+      );
+      const rejudgeDeviceIds = rejudgeLease?.deviceIds?.length
+        ? [...rejudgeLease.deviceIds]
+        : job.deviceIds;
+      assertDevicesDrained(st(), machineId, rejudgeDeviceIds, rejudgeLease, runId, {
+        excludeJobId: job.jobId,
+        externalLeases: deps.pluginHost.getExternalMachineLeases?.(machineId),
+      });
       const pRef = prev.parentId ? st().attempts[prev.parentId]?.commitRef : undefined;
       const baselineRef = req.baselineCommitRef ?? pRef ?? prev.commitRef;
-      const m1 = { ...req, laneId: prev.laneId, machineId, deviceIds: job.deviceIds };
+      const m1 = {
+        ...req,
+        laneId: prev.laneId,
+        machineId,
+        deviceIds: rejudgeDeviceIds,
+        ...(rejudgeLease ? { resourceLease: rejudgeLease } : {}),
+      };
       const m2 = { baselineRef, candidateRef: prev.commitRef, rejudgeOf: attemptId };
       meas = await measureInterleaved({ ...m1, ...m2 });
     } catch (err) {
@@ -7433,9 +7674,16 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                         req.resourceLease.gpuMilliShare > 0
                           ? Math.max(M.WHOLE_GPU_MILLI_SHARE, req.resourceLease.gpuMilliShare)
                           : 0,
-                      exclusive: true,
-                      isolationMode:
-                        req.resourceLease.isolationMode === "mig" ? "mig" : "exclusive",
+                      exclusive: !(
+                        req.resourceLease.gpuMilliShare === 0 &&
+                        req.resourceLease.cpusetCpus !== undefined
+                      ),
+                      ...(req.resourceLease.gpuMilliShare > 0
+                        ? {
+                            isolationMode:
+                              req.resourceLease.isolationMode === "mig" ? "mig" : "exclusive",
+                          }
+                        : {}),
                     }
                   : undefined;
                 const crJob: JobIn = {

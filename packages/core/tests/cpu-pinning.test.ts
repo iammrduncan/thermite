@@ -9,6 +9,7 @@ import {
   CPUSET_PATTERN,
   type CpuTopology,
   canAdmitJobOnMachine,
+  canonicalizeJudgeContract,
   classifyCampaignDiff,
   compileMcpTools,
   computePoolSlots,
@@ -839,5 +840,509 @@ resources:
     });
     assert.deepEqual(compileMcpTools(CORE_ACTIONS, owner, NOW, { callerKind: "run_worker" }), []);
     assert.deepEqual(compileMcpTools(CORE_ACTIONS, owner, NOW, { callerKind: "run_advisor" }), []);
+  });
+
+  it("#12: treats explicit cpuSmtPolicy allow_smt identically to omitted in Hill-Climb Judge timing contracts", () => {
+    const baseUnpinned = parseCampaignYaml(
+      [
+        "name: smt-diff-unpinned",
+        "mode: hill_climb",
+        "device: cpu",
+        "run: ./bench.sh",
+        "resources:",
+        "  pools:",
+        "    - poolId: judge-cpu",
+        "      role: judge",
+        "      machineId: m-hybrid",
+        "      gpuShare: 0",
+        "      cpuCores: 4",
+      ].join("\n"),
+    );
+    assert.equal(baseUnpinned.valid, true);
+    assert.ok(baseUnpinned.manifest);
+
+    const allowSmtUnpinned = applyCampaignManifestPatch(baseUnpinned.manifest, {
+      resources: {
+        pools: [
+          {
+            poolId: "judge-cpu",
+            role: "judge",
+            machineId: "m-hybrid",
+            gpuShare: 0,
+            cpuCores: 4,
+            cpuSmtPolicy: "allow_smt",
+          },
+        ],
+      },
+    });
+    assert.equal(
+      canonicalizeJudgeContract(baseUnpinned.manifest),
+      canonicalizeJudgeContract(allowSmtUnpinned),
+    );
+    const diffUnpinned = classifyCampaignDiff(baseUnpinned.manifest, allowSmtUnpinned, {
+      hasCurrentEpochAttempts: true,
+    });
+    assert.equal(diffUnpinned.tier, "runtime");
+    assert.equal(diffUnpinned.epochBumped, false);
+    assert.deepEqual(diffUnpinned.judgeFields, []);
+
+    const basePinned = applyCampaignManifestPatch(baseUnpinned.manifest, {
+      resources: {
+        pools: [
+          {
+            poolId: "judge-cpu",
+            role: "judge",
+            machineId: "m-hybrid",
+            gpuShare: 0,
+            cpuCores: 2,
+            cpuSet: "0,2",
+          },
+        ],
+      },
+    });
+    const allowSmtPinned = applyCampaignManifestPatch(basePinned, {
+      resources: {
+        pools: [
+          {
+            poolId: "judge-cpu",
+            role: "judge",
+            machineId: "m-hybrid",
+            gpuShare: 0,
+            cpuCores: 2,
+            cpuSet: "0,2",
+            cpuSmtPolicy: "allow_smt",
+          },
+        ],
+      },
+    });
+    assert.equal(canonicalizeJudgeContract(basePinned), canonicalizeJudgeContract(allowSmtPinned));
+    const diffPinned = classifyCampaignDiff(basePinned, allowSmtPinned, {
+      hasCurrentEpochAttempts: true,
+    });
+    assert.equal(diffPinned.tier, "runtime");
+    assert.equal(diffPinned.epochBumped, false);
+    assert.deepEqual(diffPinned.judgeFields, []);
+
+    // Switching to one_thread_per_core MUST still bump Tier-3 judge epoch
+    const strictSmtPinned = applyCampaignManifestPatch(allowSmtPinned, {
+      resources: {
+        pools: [
+          {
+            poolId: "judge-cpu",
+            role: "judge",
+            machineId: "m-hybrid",
+            gpuShare: 0,
+            cpuCores: 2,
+            cpuSet: "0,2",
+            cpuSmtPolicy: "one_thread_per_core",
+          },
+        ],
+      },
+    });
+    assert.notEqual(
+      canonicalizeJudgeContract(allowSmtPinned),
+      canonicalizeJudgeContract(strictSmtPinned),
+    );
+    const diffStrict = classifyCampaignDiff(allowSmtPinned, strictSmtPinned, {
+      hasCurrentEpochAttempts: true,
+    });
+    assert.equal(diffStrict.tier, "judge");
+    assert.equal(diffStrict.epochBumped, true);
+    assert.ok(diffStrict.judgeFields.includes("hillClimbJudgeTiming"));
+  });
+});
+
+describe("Workstream A regressions (#6, #7, #11)", () => {
+  it("#6: enforces mutual exclusion between CPU-pinned and unpinned CPU workloads while leaving GPU workloads unaffected", () => {
+    const hybridWithGpu: MachineState & { readonly name: string } = {
+      ...makeMachine("m-mix", "bench-gpu-cpu", HYBRID_TOPOLOGY),
+      devices: [
+        ...makeMachine("m-mix", "bench-gpu-cpu", HYBRID_TOPOLOGY).devices,
+        {
+          id: "cuda-0",
+          kind: "cuda",
+          name: "Test GPU",
+          memoryBytes: 24 * 1024 * 1024 * 1024,
+          fractionalCapabilities: {
+            supported: true,
+            modes: ["mps_soft", "exclusive"],
+          },
+        },
+      ],
+    };
+    const pinnedPool: ResourcePoolEntry = {
+      poolId: "judge-p",
+      role: "judge",
+      machineId: "m-mix",
+      gpuShare: 0,
+      cpuCores: 4,
+      cpuCoreClass: "p_core",
+      cpuSmtPolicy: "one_thread_per_core",
+    };
+
+    // 1. Active unpinned CPU job (explicit resourceLease) blocks pinned allocation & admission
+    const stateWithUnpinnedJob: Pick<ControlState, "jobs"> = {
+      jobs: {
+        job_unpinned: {
+          jobId: "job_unpinned",
+          runId: "run_other",
+          machineId: "m-mix",
+          deviceIds: ["cpu-0"],
+          kind: "experiment",
+          status: "running",
+          deadlineAt: NOW + 60_000,
+          resourceLease: { gpuMilliShare: 0, cpuCores: 2, deviceIds: ["cpu-0"] },
+        },
+      },
+    };
+    const allocBlockedByJob = allocateCpuSetForJob({
+      pool: pinnedPool,
+      machine: hybridWithGpu,
+      cpuCores: 2,
+      state: stateWithUnpinnedJob,
+    });
+    assert.equal(allocBlockedByJob.ok, false);
+    if (!allocBlockedByJob.ok) {
+      assert.equal(allocBlockedByJob.reason, "cpuset_unpinned_conflict");
+      assert.equal(allocBlockedByJob.transient, true);
+      assert.ok(allocBlockedByJob.detail && allocBlockedByJob.detail.length > 0);
+    }
+
+    const admitPinnedBlocked = canAdmitJobOnMachine(stateWithUnpinnedJob, hybridWithGpu, {
+      gpuMilliShare: 0,
+      cpuCores: 2,
+      cpusetCpus: "0,2",
+      cpuSmtExclusive: true,
+      deviceIds: ["cpu-0"],
+    });
+    assert.equal(admitPinnedBlocked.ok, false);
+    assert.equal(admitPinnedBlocked.reason, "cpuset_unpinned_conflict");
+    assert.equal(admitPinnedBlocked.transient, true);
+
+    // 2. Active legacy unpinned CPU job without resourceLease also blocks pinned allocation & admission
+    const stateWithLegacyCpuJob: Pick<ControlState, "jobs"> = {
+      jobs: {
+        job_legacy_cpu: {
+          jobId: "job_legacy_cpu",
+          runId: "run_legacy",
+          machineId: "m-mix",
+          deviceIds: ["cpu-0"],
+          kind: "experiment",
+          status: "running",
+          deadlineAt: NOW + 60_000,
+        },
+      },
+    };
+    const allocBlockedLegacy = allocateCpuSetForJob({
+      pool: pinnedPool,
+      machine: hybridWithGpu,
+      cpuCores: 2,
+      state: stateWithLegacyCpuJob,
+    });
+    assert.equal(allocBlockedLegacy.ok, false);
+    if (!allocBlockedLegacy.ok) {
+      assert.equal(allocBlockedLegacy.reason, "cpuset_unpinned_conflict");
+      assert.equal(allocBlockedLegacy.transient, true);
+    }
+
+    // 3. Active unpinned external CPU lease (e.g. CPU notebook with or without deviceIds) blocks pinned workloads
+    const extUnpinnedCpu: ExternalMachineLease[] = [
+      {
+        leaseId: "nb:cpu-1",
+        machineId: "m-mix",
+        resourceLease: { gpuMilliShare: 0, cpuCores: 2 },
+      },
+    ];
+    const allocBlockedExt = allocateCpuSetForJob({
+      pool: pinnedPool,
+      machine: hybridWithGpu,
+      cpuCores: 2,
+      externalLeases: extUnpinnedCpu,
+    });
+    assert.equal(allocBlockedExt.ok, false);
+    if (!allocBlockedExt.ok) {
+      assert.equal(allocBlockedExt.reason, "cpuset_unpinned_conflict");
+      assert.equal(allocBlockedExt.transient, true);
+    }
+    const admitPinnedBlockedExt = canAdmitJobOnMachine(
+      { jobs: {} },
+      hybridWithGpu,
+      { gpuMilliShare: 0, cpuCores: 2, cpusetCpus: "0,2", cpuSmtExclusive: true },
+      extUnpinnedCpu,
+    );
+    assert.equal(admitPinnedBlockedExt.ok, false);
+    assert.equal(admitPinnedBlockedExt.reason, "cpuset_unpinned_conflict");
+    assert.equal(admitPinnedBlockedExt.transient, true);
+
+    // 4. Reverse direction: active CPU-pinned job blocks incoming unpinned CPU lease (with or without deviceIds)
+    const stateWithPinnedJob: Pick<ControlState, "jobs"> = {
+      jobs: {
+        job_pinned: {
+          jobId: "job_pinned",
+          runId: "run_pinned",
+          machineId: "m-mix",
+          deviceIds: ["cpu-0"],
+          kind: "experiment",
+          status: "running",
+          deadlineAt: NOW + 60_000,
+          resourceLease: {
+            gpuMilliShare: 0,
+            cpuCores: 2,
+            cpusetCpus: "0,2",
+            cpuSmtExclusive: true,
+            deviceIds: ["cpu-0"],
+          },
+        },
+      },
+    };
+    const admitUnpinnedBlocked = canAdmitJobOnMachine(stateWithPinnedJob, hybridWithGpu, {
+      gpuMilliShare: 0,
+      cpuCores: 2,
+      deviceIds: ["cpu-0"],
+    });
+    assert.equal(admitUnpinnedBlocked.ok, false);
+    assert.equal(admitUnpinnedBlocked.reason, "cpuset_unpinned_conflict");
+    assert.equal(admitUnpinnedBlocked.transient, true);
+
+    const admitUnpinnedNoDevBlocked = canAdmitJobOnMachine(stateWithPinnedJob, hybridWithGpu, {
+      gpuMilliShare: 0,
+      cpuCores: 2,
+    });
+    assert.equal(admitUnpinnedNoDevBlocked.ok, false);
+    assert.equal(admitUnpinnedNoDevBlocked.reason, "cpuset_unpinned_conflict");
+    assert.equal(admitUnpinnedNoDevBlocked.transient, true);
+
+    // 5. GPU jobs (gpuMilliShare > 0) are completely unaffected in both directions
+    const stateWithGpuJob: Pick<ControlState, "jobs"> = {
+      jobs: {
+        job_gpu: {
+          jobId: "job_gpu",
+          runId: "run_gpu",
+          machineId: "m-mix",
+          deviceIds: ["cuda-0"],
+          kind: "experiment",
+          status: "running",
+          deadlineAt: NOW + 60_000,
+          resourceLease: {
+            gpuMilliShare: 500,
+            cpuCores: 2,
+            deviceIds: ["cuda-0"],
+            exclusive: false,
+          },
+        },
+      },
+    };
+    const allocAlongsideGpu = allocateCpuSetForJob({
+      pool: pinnedPool,
+      machine: hybridWithGpu,
+      cpuCores: 2,
+      state: stateWithGpuJob,
+    });
+    assert.equal(allocAlongsideGpu.ok, true);
+
+    const admitPinnedAlongsideGpu = canAdmitJobOnMachine(stateWithGpuJob, hybridWithGpu, {
+      gpuMilliShare: 0,
+      cpuCores: 2,
+      cpusetCpus: "0,2",
+      cpuSmtExclusive: true,
+      deviceIds: ["cpu-0"],
+    });
+    assert.equal(admitPinnedAlongsideGpu.ok, true);
+
+    const admitGpuAlongsidePinned = canAdmitJobOnMachine(stateWithPinnedJob, hybridWithGpu, {
+      gpuMilliShare: 500,
+      cpuCores: 2,
+      deviceIds: ["cuda-0"],
+      exclusive: false,
+    });
+    assert.equal(admitGpuAlongsidePinned.ok, true);
+
+    // 6. Two unpinned CPU workloads still coexist within core budget
+    const twoUnpinned = canAdmitJobOnMachine(stateWithUnpinnedJob, hybridWithGpu, {
+      gpuMilliShare: 0,
+      cpuCores: 2,
+      deviceIds: ["cpu-0"],
+    });
+    assert.equal(twoUnpinned.ok, true);
+  });
+
+  it("#7: warns when cpuSmtPolicy one_thread_per_core is requested without explicit pin on unenforceable or legacy host", () => {
+    const unenforceable = makeMachine("m-macos", "mac-studio", {
+      ...UNIFORM_TOPOLOGY,
+      cpusetEnforceable: false,
+      cpusetMethod: "none",
+      cpusetDetail: "macOS does not support Linux cpuset pinning",
+    });
+    const legacy = makeMachine("m-legacy", "old-runner", undefined, 8);
+    const enforceable = makeMachine("m-linux", "linux-box", UNIFORM_TOPOLOGY);
+
+    for (const host of [unenforceable, legacy]) {
+      const res = validateMachineCpuPools(
+        [
+          {
+            poolId: "smt-only",
+            role: "worker",
+            machineId: host.machineId,
+            cpuSmtPolicy: "one_thread_per_core",
+            cpuCoreClass: "any",
+            cpuCores: 2,
+          },
+        ],
+        host,
+        { mode: "goal" },
+      );
+      assert.deepEqual(res.errors, []);
+      assert.equal(res.warnings.length, 1);
+      assert.match(res.warnings[0] ?? "", /one_thread_per_core/i);
+      assert.match(res.warnings[0] ?? "", /unpinned/i);
+    }
+
+    const okRes = validateMachineCpuPools(
+      [
+        {
+          poolId: "smt-only",
+          role: "worker",
+          machineId: enforceable.machineId,
+          cpuSmtPolicy: "one_thread_per_core",
+          cpuCores: 2,
+        },
+      ],
+      enforceable,
+      { mode: "goal" },
+    );
+    assert.deepEqual(okRes.errors, []);
+    assert.deepEqual(okRes.warnings, []);
+  });
+
+  it("#11: aligns fractional cpuCores slot math with allocateCpuSetForJob and rejects cpuCores < 1 on pinned pools", () => {
+    const machine = makeMachine("m-hybrid", "cpu-bench-01", HYBRID_TOPOLOGY);
+
+    // Fractional pool.cpuCores=2.5 + demand=1.5 -> floor(2.5)=2, ceil(1.5)=2 -> 1 slot
+    const poolFrac: ResourcePoolEntry = {
+      poolId: "worker-frac",
+      role: "worker",
+      machineId: "m-hybrid",
+      gpuShare: 0,
+      cpuSet: "0,2,4,6",
+      cpuSmtPolicy: "one_thread_per_core",
+      cpuCores: 2.5,
+    };
+    const slots1 = computePoolSlots({
+      pool: poolFrac,
+      machine,
+      demand: { cpuCores: 1.5 },
+    });
+    assert.equal(slots1.ok, true);
+    assert.equal(slots1.cpuSlots, 1);
+    assert.equal(slots1.effectiveSlots, 1);
+
+    const a1 = allocateCpuSetForJob({ pool: poolFrac, machine, cpuCores: 1.5 });
+    assert.equal(a1.ok, true);
+    if (!a1.ok) return;
+    assert.equal(a1.cpus.length, 2);
+    const a2 = allocateCpuSetForJob({
+      pool: poolFrac,
+      machine,
+      cpuCores: 1.5,
+      activeLeases: [
+        {
+          gpuMilliShare: 0,
+          poolId: "worker-frac",
+          cpuCores: 1.5,
+          cpusetCpus: a1.cpusetCpus,
+          cpuSmtExclusive: true,
+        },
+      ],
+    });
+    assert.equal(a2.ok, false);
+    if (!a2.ok) assert.equal(a2.reason, "pool_cpu_capacity_exhausted");
+
+    // Fractional pool.cpuCores=2.5 + demand=0.5 -> floor(2.5)=2, max(1, ceil(0.5))=1 -> 2 slots
+    const slots2 = computePoolSlots({
+      pool: poolFrac,
+      machine,
+      demand: { cpuCores: 0.5 },
+    });
+    assert.equal(slots2.ok, true);
+    assert.equal(slots2.cpuSlots, 2);
+    assert.equal(slots2.effectiveSlots, 2);
+
+    // Sub-core pinned pool.cpuCores=0.5 -> 0 slots (matches allocateCpuSetForJob) and validation error
+    const subCorePool: ResourcePoolEntry = {
+      poolId: "judge-subcore",
+      role: "judge",
+      machineId: "m-hybrid",
+      gpuShare: 0,
+      cpuSet: "0,2",
+      cpuCores: 0.5,
+    };
+    const slotsZero = computePoolSlots({
+      pool: subCorePool,
+      machine,
+      demand: { cpuCores: 0.5 },
+    });
+    assert.equal(slotsZero.cpuSlots, 0);
+    assert.equal(slotsZero.effectiveSlots, 0);
+
+    const slotsZeroNoDemand = computePoolSlots({
+      pool: subCorePool,
+      machine,
+    });
+    assert.equal(slotsZeroNoDemand.effectiveSlots, 0);
+
+    const subCoreAlloc = allocateCpuSetForJob({ pool: subCorePool, machine, cpuCores: 0.5 });
+    assert.equal(subCoreAlloc.ok, false);
+    if (!subCoreAlloc.ok) assert.equal(subCoreAlloc.reason, "insufficient_pool_cpu_cores");
+
+    const valExplicit = validateMachineCpuPools([subCorePool], machine, { mode: "goal" });
+    assert.ok(valExplicit.errors.some((e) => e.includes("cpuCores >= 1")));
+
+    const valClass = validateMachineCpuPools(
+      [
+        {
+          poolId: "j-class",
+          role: "judge",
+          machineId: "m-hybrid",
+          cpuCoreClass: "p_core",
+          cpuCores: 0.5,
+        },
+      ],
+      machine,
+      { mode: "goal" },
+    );
+    assert.ok(valClass.errors.some((e) => e.includes("cpuCores >= 1")));
+
+    const valSmt = validateMachineCpuPools(
+      [
+        {
+          poolId: "j-smt",
+          role: "judge",
+          machineId: "m-hybrid",
+          cpuSmtPolicy: "one_thread_per_core",
+          cpuCores: 0.5,
+        },
+      ],
+      machine,
+      { mode: "goal" },
+    );
+    assert.ok(valSmt.errors.some((e) => e.includes("cpuCores >= 1")));
+
+    // Unpinned fractional pool still allowed and divides fractionally
+    const unpinnedFrac: ResourcePoolEntry = {
+      poolId: "shared-frac",
+      role: "shared",
+      machineId: "m-hybrid",
+      gpuShare: 0,
+      cpuCores: 2.5,
+    };
+    const valUnpinned = validateMachineCpuPools([unpinnedFrac], machine, { mode: "goal" });
+    assert.deepEqual(valUnpinned.errors, []);
+    const unpinnedSlots = computePoolSlots({
+      pool: unpinnedFrac,
+      machine,
+      demand: { cpuCores: 0.5 },
+    });
+    assert.equal(unpinnedSlots.cpuSlots, 5);
+    assert.equal(unpinnedSlots.effectiveSlots, 5);
   });
 });

@@ -89,7 +89,7 @@ function extractHillClimbJudgeTimingContract(manifest: CampaignManifest): unknow
       const cpuPinning =
         p.cpuSet !== undefined ||
         (p.cpuCoreClass !== undefined && p.cpuCoreClass !== "any") ||
-        p.cpuSmtPolicy !== undefined;
+        p.cpuSmtPolicy === "one_thread_per_core";
       if (!fractionalPool && isoPref === "auto" && deviceTiming.length === 0 && !cpuPinning) {
         return null;
       }
@@ -103,7 +103,7 @@ function extractHillClimbJudgeTimingContract(manifest: CampaignManifest): unknow
         ...(p.cpuCoreClass !== undefined && p.cpuCoreClass !== "any"
           ? { cpuCoreClass: p.cpuCoreClass }
           : {}),
-        ...(p.cpuSmtPolicy !== undefined ? { cpuSmtPolicy: p.cpuSmtPolicy } : {}),
+        ...(p.cpuSmtPolicy === "one_thread_per_core" ? { cpuSmtPolicy: p.cpuSmtPolicy } : {}),
       };
     })
     .filter((x) => x !== null);

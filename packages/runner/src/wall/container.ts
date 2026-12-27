@@ -66,7 +66,7 @@ const SAFE_CONTAINER_DEVICE_RE =
   /^(?:[a-z0-9.-]+\/[a-z0-9._-]+=[a-zA-Z0-9._:-]+|\/dev\/[a-zA-Z0-9._/-]+)$/;
 const SAFE_CONTAINER_GROUP_RE = /^[a-zA-Z0-9_-]{1,32}$/;
 const CPUSET_UNAVAILABLE_STDERR_RE =
-  /resource limits are not supported|cpuset.*(?:not available|not supported|ignored|not delegated|failed)|cgroup.*(?:not delegated|v1.*rootless|controller.*cpuset.*not available)/i;
+  /resource limits are not supported|ignoring.*cpuset|does not support.*cpuset|cpuset.*(?:not available|not supported|not enabled|ignored|ignoring|not delegated|failed)|cgroup.*(?:not delegated|v1.*rootless|controller.*cpuset.*not available)/i;
 export const MISSING_TASKSET_PROBE_DETAIL = "unavailable: install util-linux for taskset";
 const SECRET_HOST_ENV_RE =
   /(?:SECRET|TOKEN|PASSWORD|PRIVATE_KEY|API_KEY|AUTH|CREDENTIAL|^AWS_|^OPENAI_|^ANTHROPIC_|^GITHUB_TOKEN|^NATS_)/i;
@@ -99,6 +99,7 @@ type W1 = {
   gitProbe?: GitProbeFn;
   cpusetProbe?: CpusetProbeFn;
   probeCpuId?: string;
+  platform?: NodeJS.Platform;
   workRoot?: string;
 };
 export type ContainerStepSessionOptions = R<{
@@ -194,7 +195,14 @@ export async function probeContainerCpuset(
   image: string,
   execRunner: ContainerExecRunner = spawnInProcessGroup,
   probeCpuId?: string,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<CpusetProbeResult> {
+  if (platform !== "linux") {
+    return {
+      ok: false,
+      detail: `container CPU pinning requires a Linux host (detected platform: ${platform})`,
+    };
+  }
   const cpuId = validateCpusetCpus(probeCpuId ?? (await detectFirstOnlineCpu()));
   const containerName = `thermite-cpuset-probe-${randomBytes(4).toString("hex")}`;
   try {
@@ -211,7 +219,9 @@ export async function probeContainerCpuset(
         "--cpuset-cpus",
         cpuId,
         image,
-        "true",
+        "sh",
+        "-c",
+        "awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status",
       ],
       { timeoutMs: 5_000 },
     );
@@ -219,13 +229,20 @@ export async function probeContainerCpuset(
       await execRunner([engine, "kill", containerName], { timeoutMs: 5_000 }).catch(ignErr);
     }
     const combined = `${r.stderr}\n${r.stdout}`.trim();
+    const observed = r.stdout.trim();
     if (
       r.exitCode === 0 &&
       !r.timedOut &&
       !r.cancelled &&
       !CPUSET_UNAVAILABLE_STDERR_RE.test(combined)
     ) {
-      return { ok: true };
+      if (observed === cpuId) {
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        detail: `container runtime ignored --cpuset-cpus ${cpuId} (observed Cpus_allowed_list=${observed || "empty"}); for rootless Podman/systemd configure Delegate=yes`,
+      };
     }
     const reason = r.timedOut
       ? "timed out"
@@ -1277,7 +1294,7 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
   const runCpusetProbe = async (engine: ContainerEngine): Promise<CpusetProbeResult> => {
     const res = opts?.cpusetProbe
       ? await opts.cpusetProbe(engine)
-      : await probeContainerCpuset(engine, image, exec, opts?.probeCpuId);
+      : await probeContainerCpuset(engine, image, exec, opts?.probeCpuId, opts?.platform);
     cpusetProbeState = res;
     return res;
   };

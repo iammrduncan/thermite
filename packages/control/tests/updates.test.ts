@@ -14,6 +14,7 @@ import { createThermiteClient } from "@thermite/core/client";
 import { isThermiteError } from "@thermite/core/errors";
 import { createGrantFromProfile } from "@thermite/core/policy";
 import {
+  compareSemver,
   type PluginsRegistryV1,
   type ReleasesRegistryV1,
   resolveSystemRegistriesSettings,
@@ -1088,6 +1089,14 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
     );
 
     const currentAlpha = THERMITE_VERSION;
+    const bundledReleases = JSON.parse(
+      await readFile(new URL("../../../releases.json", import.meta.url), "utf8"),
+    ) as ReleasesRegistryV1;
+    const expectedBundledMinRunnerVersion =
+      bundledReleases.releases.find((r) => r.version === currentAlpha)?.minRunnerVersion ??
+      currentAlpha;
+    const incompatibleRunnerVersion =
+      compareSemver("0.9.5", expectedBundledMinRunnerVersion) < 0 ? "0.9.5" : "0.0.1";
     const releasesFixture: ReleasesRegistryV1 = {
       schemaVersion: 1,
       generatedAt: "2026-12-08T00:00:00Z",
@@ -1102,7 +1111,7 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
           tag: `v${currentAlpha}`,
           publishedAt: "2026-12-01T00:00:00Z",
           image: `ghcr.io/thermite-ai/thermite:v${currentAlpha}`,
-          minRunnerVersion: currentAlpha,
+          minRunnerVersion: expectedBundledMinRunnerVersion,
           notesUrl: `https://github.com/thermite-ai/thermite/releases/tag/v${currentAlpha}`,
         },
         {
@@ -1227,14 +1236,14 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
       assert.equal(verEvents.length, 1);
       assert.equal(verEvents[0]?.machine_id, mBetaId);
 
-      // Update runner-alpha to 0.9.5 via persisted machine.wall_checked
+      // Update runner-alpha to an incompatible version strictly below expectedBundledMinRunnerVersion via persisted machine.wall_checked
       await ctl1.record.dispatch({
         type: "machine.wall_checked",
         machineId: mAlphaId,
         passed: true,
         proofDigest: "a".repeat(64),
         detail: "verified",
-        runnerVersion: "0.9.5",
+        runnerVersion: incompatibleRunnerVersion,
       });
 
       // Prerelease channel: currentAlpha compares against releases.latest ("1.1.0-beta.1") -> updateAvailable: true
@@ -1252,8 +1261,8 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
       assert.equal(sysPrerelease.controlUpgradeCommand, "thermite update");
 
       const rById = new Map(sysPrerelease.runners.map((r) => [r.machineId, r]));
-      assert.equal(rById.get(mAlphaId)?.runnerVersion, "0.9.5");
-      assert.equal(rById.get(mAlphaId)?.status, "incompatible"); // below minRunnerVersion currentAlpha
+      assert.equal(rById.get(mAlphaId)?.runnerVersion, incompatibleRunnerVersion);
+      assert.equal(rById.get(mAlphaId)?.status, "incompatible"); // below minRunnerVersion
       assert.equal(rById.get(mBetaId)?.runnerVersion, currentAlpha);
       assert.equal(rById.get(mBetaId)?.status, "current");
       assert.equal(rById.get(mLegacyId)?.runnerVersion, null);
@@ -1302,7 +1311,7 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
       assert.equal(sysOffline.control.updateAvailable, false);
       assert.equal(sysOffline.control.latest, null);
       assert.equal(sysOffline.control.registrySource, "offline");
-      assert.equal(sysOffline.control.minRunnerVersion, currentAlpha);
+      assert.equal(sysOffline.control.minRunnerVersion, expectedBundledMinRunnerVersion);
       assert.equal(sysOffline.runners.length, 3);
       assert.equal(
         sysOffline.runners.find((r) => r.machineId === mAlphaId)?.status,
@@ -1365,7 +1374,7 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
       const replayedList = await client2.call("machines.list", {});
       assert.equal(
         replayedList.machines.find((m) => m.machineId === mAlphaId)?.runnerVersion,
-        "0.9.5",
+        incompatibleRunnerVersion,
       );
       assert.equal(
         replayedList.machines.find((m) => m.machineId === mBetaId)?.runnerVersion,

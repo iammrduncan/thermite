@@ -74,7 +74,14 @@ type DraftDetailRow = DraftSummaryRow & {
   launched_campaign_id: string | null;
 };
 
-export type CampaignDraftSaveParsed = z.output<typeof CampaignDraftSaveInputSchema>;
+export type CampaignDraftSaveParsed = Omit<
+  z.output<typeof CampaignDraftSaveInputSchema>,
+  "mode" | "entry" | "yaml"
+> & {
+  readonly mode?: z.output<typeof CampaignDraftSaveInputSchema>["mode"];
+  readonly entry?: z.output<typeof CampaignDraftSaveInputSchema>["entry"];
+  readonly yaml?: string;
+};
 
 function qSql<T extends Record<string, unknown>>(
   sql: PluginSql,
@@ -133,7 +140,13 @@ function trimNullableStr(v: string | null | undefined): string | null | undefine
 }
 
 function assertNoDraftSecrets(val: unknown, pathLabel: string, depth = 0): void {
-  if (depth > 10 || val === null || val === undefined) return;
+  if (depth > 10) {
+    throw new ThermiteError(
+      "VALIDATION_ERROR",
+      `Draft payload "${pathLabel}" exceeds maximum nesting depth of 10.`,
+    );
+  }
+  if (val === null || val === undefined) return;
   if (typeof val === "string") {
     if (EMBEDDED_URL_CREDS_RE.test(val)) {
       throw new ThermiteError(
@@ -282,18 +295,19 @@ export async function saveCampaignDraft(
   }>,
 ): Promise<CampaignDraftDetail> {
   const { ownerPrincipalId, input, nowMs } = opts;
-  const yaml = input.yaml ?? "";
-  if (Buffer.byteLength(yaml, "utf8") > MAX_CAMPAIGN_DRAFT_YAML_BYTES) {
-    throw new ThermiteError(
-      "VALIDATION_ERROR",
-      `Draft YAML exceeds maximum size of ${MAX_CAMPAIGN_DRAFT_YAML_BYTES} bytes (256 KiB).`,
-    );
-  }
-  if (EMBEDDED_URL_CREDS_RE.test(yaml)) {
-    throw new ThermiteError(
-      "VALIDATION_ERROR",
-      "Embedded URL credentials are not allowed in campaign draft YAML. Use a saved gitCredentialId instead.",
-    );
+  if (input.yaml !== undefined) {
+    if (Buffer.byteLength(input.yaml, "utf8") > MAX_CAMPAIGN_DRAFT_YAML_BYTES) {
+      throw new ThermiteError(
+        "VALIDATION_ERROR",
+        `Draft YAML exceeds maximum size of ${MAX_CAMPAIGN_DRAFT_YAML_BYTES} bytes (256 KiB).`,
+      );
+    }
+    if (EMBEDDED_URL_CREDS_RE.test(input.yaml)) {
+      throw new ThermiteError(
+        "VALIDATION_ERROR",
+        "Embedded URL credentials are not allowed in campaign draft YAML. Use a saved gitCredentialId instead.",
+      );
+    }
   }
 
   const cleanRepoUrl = trimNullableStr(input.repoUrl);
@@ -399,9 +413,20 @@ export async function saveCampaignDraft(
       }
     }
 
+    const yaml = input.yaml ?? existing?.yaml ?? "";
     const name = input.name !== undefined ? input.name.trim() : (existing?.name ?? "");
-    const mode = input.mode;
-    const entry = input.entry;
+    const mode =
+      input.mode !== undefined
+        ? normalizeMode(input.mode)
+        : existing
+          ? normalizeMode(existing.mode)
+          : "hill_climb";
+    const entry =
+      input.entry !== undefined
+        ? normalizeEntry(input.entry)
+        : existing
+          ? normalizeEntry(existing.entry)
+          : "manual";
     const templateId =
       input.templateId !== undefined
         ? (trimNullableStr(input.templateId) ?? null)
@@ -477,6 +502,8 @@ export async function saveCampaignDraft(
          dry_run_valid = EXCLUDED.dry_run_valid,
          summary_note = EXCLUDED.summary_note,
          updated_at = EXCLUDED.updated_at
+       WHERE thermite_campaign_drafts.owner_principal_id = EXCLUDED.owner_principal_id
+         AND thermite_campaign_drafts.status = 'draft'
        RETURNING ${DETAIL_COLS}`,
       [
         draftId,
@@ -501,6 +528,28 @@ export async function saveCampaignDraft(
     );
     const saved = savedRows[0];
     if (!saved) {
+      const conflictRows = await qSql<Pick<DraftSummaryRow, "owner_principal_id" | "status">>(
+        tx,
+        `SELECT owner_principal_id, status
+         FROM thermite_campaign_drafts
+         WHERE draft_id = $1`,
+        [draftId],
+      );
+      const conflicted = conflictRows[0];
+      if (conflicted) {
+        if (conflicted.owner_principal_id !== ownerPrincipalId) {
+          throw new ThermiteError(
+            "FORBIDDEN",
+            `Campaign draft "${draftId}" belongs to another principal.`,
+          );
+        }
+        if (conflicted.status === "launched") {
+          throw new ThermiteError(
+            "CONFLICT",
+            `Campaign draft "${draftId}" has already been launched and cannot be overwritten.`,
+          );
+        }
+      }
       throw new ThermiteError("INTERNAL", `Failed to persist campaign draft "${draftId}".`);
     }
     return mapDetailRow(saved);

@@ -901,7 +901,9 @@ async function saveDedup(path: string | undefined, map: Map<string, N.RunnerJobR
 function buildDeviceAllocateOptions(job: N.RunnerJobDispatch): P.DeviceAllocateOptions | undefined {
   const lease = job.resourceLease;
   if (!lease) return undefined;
-  const perDeviceMilli =
+  const isCpuPinnedLease =
+    lease.gpuMilliShare === 0 && lease.cpusetCpus !== undefined && lease.cpusetCpus !== "";
+  const gpuPerDeviceMilli =
     lease.gpuMilliShare > M.WHOLE_GPU_MILLI_SHARE
       ? M.WHOLE_GPU_MILLI_SHARE
       : lease.gpuMilliShare > 0
@@ -910,9 +912,14 @@ function buildDeviceAllocateOptions(job: N.RunnerJobDispatch): P.DeviceAllocateO
   const exclusive =
     lease.exclusive !== undefined
       ? lease.exclusive
-      : perDeviceMilli !== undefined
-        ? perDeviceMilli >= M.WHOLE_GPU_MILLI_SHARE
-        : true;
+      : isCpuPinnedLease
+        ? false
+        : gpuPerDeviceMilli !== undefined
+          ? gpuPerDeviceMilli >= M.WHOLE_GPU_MILLI_SHARE
+          : true;
+  // Control's Sans-I/O scheduler already enforces exact disjoint physical core allocation via
+  // cpusetCpus; reserve 1 milli-share on cpu-0 so up to 1000 disjoint pinned jobs can co-execute.
+  const perDeviceMilli = gpuPerDeviceMilli ?? (isCpuPinnedLease && !exclusive ? 1 : undefined);
   const isolationPreference: P.PoolIsolationPreference | undefined =
     lease.isolationMode === "exclusive"
       ? "exclusive"

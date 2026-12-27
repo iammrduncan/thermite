@@ -106,7 +106,7 @@ describe("Bugs 1, 2, and 3: research directives, instruction byte budget, and re
     const instr = buildTurnInstructions(
       "CORE_BASE_INSTRUCTIONS: Research compiler timings.",
       run,
-      "zig_timings",
+      "hyp_alpha",
       50_000,
     );
     const bytes = Buffer.byteLength(instr, "utf8");
@@ -415,9 +415,9 @@ describe("Bugs 1, 2, and 3: research directives, instruction byte budget, and re
         runId: "run-res-e2e",
         topic: "Zig compile times",
         lane: {
-          laneId: "zig_timings",
-          hypothesisId: "zig_timings",
-          questionId: "zig_timings",
+          laneId: "hyp_alpha",
+          hypothesisId: "hyp_alpha",
+          questionId: "hyp_alpha",
           question: "What are published Zig compile times?",
         },
         archived,
@@ -465,11 +465,11 @@ describe("Bugs 1, 2, and 3: research directives, instruction byte budget, and re
       // 5) Anti-injection wall STILL blocks worker:* KB slots from Reviewer
       assert.match(reviewerWorkerKbError, /not accessible to reviewer/i);
 
-      // 6) Reviewer directives scoped to zig_timings and superseded across rounds (only round 2 remains!)
+      // 6) Reviewer directives scoped to hyp_alpha and superseded across rounds (only round 2 remains!)
       const finalRun = record.getState().runs["run-res-e2e"];
       assert.ok(finalRun);
       assert.equal(finalRun.activeDirectives.length, 1);
-      assert.equal(finalRun.activeDirectives[0]?.laneId, "zig_timings");
+      assert.equal(finalRun.activeDirectives[0]?.laneId, "hyp_alpha");
       assert.equal(finalRun.activeDirectives[0]?.instruction, "Round 2 reviewer focus directive");
     } finally {
       await sql.end();

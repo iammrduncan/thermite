@@ -74,10 +74,10 @@ describe("Bug 1: non-teacher advisor directive scoping & superseding", () => {
 
     // Simulate 30 research rounds across 2 parallel hypotheses where Reviewer emits
     // unscoped directives (with fresh timestamped IDs, matching historical persisted events)
-    const hyps = ["zig_timings", "ftlc_transfer"] as const;
+    const hyps = ["hyp_alpha", "hyp_beta"] as const;
     for (let round = 1; round <= 30; round += 1) {
       for (const hyp of hyps) {
-        const ts = 2_000 + round * 1_000 + (hyp === "ftlc_transfer" ? 500 : 0);
+        const ts = 2_000 + round * 1_000 + (hyp === "hyp_beta" ? 500 : 0);
         s = reduce(
           s,
           {
@@ -117,37 +117,37 @@ describe("Bug 1: non-teacher advisor directive scoping & superseding", () => {
     );
 
     // Each hypothesis lane only sees owner + teacher + its OWN latest round 30 reviewer directives!
-    const zigDirs = selectActiveDirectives(run, "zig_timings", 99_000);
+    const alphaDirs = selectActiveDirectives(run, "hyp_alpha", 99_000);
     assert.deepEqual(
-      zigDirs.map((d) => d.instruction),
+      alphaDirs.map((d) => d.instruction),
       [
         "Owner rule: never fabricate numbers.",
         "Teacher guidance: verify primary sources.",
-        "zig_timings round 30 focus directive: quote exact block.",
-        "zig_timings round 30 constraint directive: separate upstream vs local.",
+        "hyp_alpha round 30 focus directive: quote exact block.",
+        "hyp_alpha round 30 constraint directive: separate upstream vs local.",
       ],
     );
 
-    const ftlcDirs = selectActiveDirectives(run, "ftlc_transfer", 99_000);
+    const betaDirs = selectActiveDirectives(run, "hyp_beta", 99_000);
     assert.deepEqual(
-      ftlcDirs.map((d) => d.instruction),
+      betaDirs.map((d) => d.instruction),
       [
         "Owner rule: never fabricate numbers.",
         "Teacher guidance: verify primary sources.",
-        "ftlc_transfer round 30 focus directive: quote exact block.",
-        "ftlc_transfer round 30 constraint directive: separate upstream vs local.",
+        "hyp_beta round 30 focus directive: quote exact block.",
+        "hyp_beta round 30 constraint directive: separate upstream vs local.",
       ],
     );
 
-    // When Reviewer later grades zig_timings cleanly with directives: [], only zig_timings's
-    // reviewer directives are cleared; ftlc_transfer, teacher, and owner directives stay intact.
+    // When Reviewer later grades hyp_alpha cleanly with directives: [], only hyp_alpha's
+    // reviewer directives are cleared; hyp_beta, teacher, and owner directives stay intact.
     s = reduce(
       s,
       {
         type: "advisor.completed",
         runId: "run-res-1",
         role: "reviewer",
-        targetId: "zig_timings",
+        targetId: "hyp_alpha",
         finding: { kind: "clean", summary: "thorough evidence" },
         directives: [],
       },
@@ -158,10 +158,10 @@ describe("Bug 1: non-teacher advisor directive scoping & superseding", () => {
     assert.ok(afterClean);
     assert.equal(afterClean.activeDirectives.length, 4);
     assert.deepEqual(
-      selectActiveDirectives(afterClean, "zig_timings", 100_100).map((d) => d.id),
+      selectActiveDirectives(afterClean, "hyp_alpha", 100_100).map((d) => d.id),
       ["owner-sticky-1", "t-1"],
     );
-    assert.equal(selectActiveDirectives(afterClean, "ftlc_transfer", 100_100).length, 4);
+    assert.equal(selectActiveDirectives(afterClean, "hyp_beta", 100_100).length, 4);
   });
 
   it("supersedes prior reviewer and auditor directives in goal mode and preserves sticky owner directives", () => {
@@ -369,7 +369,7 @@ describe("Bug 3: research.round_recorded verified citation persistence", () => {
         event: {
           type: "research.round_recorded",
           runId: "run-cit",
-          hypothesisId: "zig_timings",
+          hypothesisId: "hyp_alpha",
           decision: "support",
           certainty: "high",
           summary: "Detailed ledger with verbatim benchmark blocks.",
@@ -388,7 +388,7 @@ describe("Bug 3: research.round_recorded verified citation persistence", () => {
     ];
 
     const st = replay(createInitialState(), stream);
-    const entry = st.runs["run-cit"]?.hypotheses.zig_timings?.history[0];
+    const entry = st.runs["run-cit"]?.hypotheses.hyp_alpha?.history[0];
     assert.ok(entry);
     assert.equal(entry.verifiedCitations?.length, 1);
     assert.equal(entry.verifiedCitations?.[0]?.sourceId, "src_devlog");

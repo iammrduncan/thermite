@@ -1477,6 +1477,31 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       { auth: { capability: "thermy:chat" } },
     );
 
+    const SAFE_INLINE_LIBRARY_MIMES = new Set([
+      "image/png",
+      "image/jpeg",
+      "image/gif",
+      "image/webp",
+      "text/plain",
+      "application/pdf",
+    ]);
+    const hasAsciiControlChars = (value: string): boolean => {
+      for (let i = 0; i < value.length; i += 1) {
+        const code = value.charCodeAt(i);
+        if (code <= 0x1f || code === 0x7f) return true;
+      }
+      return false;
+    };
+    const sanitizeDispositionFilename = (raw: string): string => {
+      let out = "";
+      for (let i = 0; i < raw.length; i += 1) {
+        const code = raw.charCodeAt(i);
+        if (code <= 0x1f || code === 0x7f || code === 0x22 || code === 0x5c) continue;
+        out += raw[i] ?? "";
+      }
+      return out.trim() || "download";
+    };
+
     // 3. Bounded Library binary upload route
     t.route(
       "POST",
@@ -1493,9 +1518,22 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
           contentBase64?: unknown;
           text?: unknown;
         };
-        const name = typeof body.name === "string" ? body.name.trim() : "";
+        const rawName = typeof body.name === "string" ? body.name : "";
+        if (hasAsciiControlChars(rawName)) {
+          throw new ThermiteError(
+            "VALIDATION_ERROR",
+            "File name must not contain control characters.",
+          );
+        }
+        const name = rawName.trim();
         if (!name || name.length > 255 || name.includes("/") || name.includes("\\")) {
           throw new ThermiteError("VALIDATION_ERROR", "Valid file name is required.");
+        }
+        if (typeof body.contentType === "string" && hasAsciiControlChars(body.contentType)) {
+          throw new ThermiteError(
+            "VALIDATION_ERROR",
+            "Content-Type must not contain control characters.",
+          );
         }
         const rawContentType =
           typeof body.contentType === "string" && body.contentType.trim()
@@ -1503,6 +1541,12 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             : typeof body.text === "string"
               ? "text/plain; charset=utf-8"
               : "application/octet-stream";
+        if (hasAsciiControlChars(rawContentType)) {
+          throw new ThermiteError(
+            "VALIDATION_ERROR",
+            "Content-Type must not contain control characters.",
+          );
+        }
         const baseContentType = (rawContentType.split(";")[0] ?? "").trim().toLowerCase();
         const contentType =
           baseContentType === "image/jpg"
@@ -1551,11 +1595,24 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         const id = req.params?.id?.trim() ?? "";
         if (!id) throw new ThermiteError("VALIDATION_ERROR", "Library file id is required.");
         const file = await backend.getLibraryFile(ownerPrincipalId, id);
+        const baseType = (file.type.split(";")[0] ?? "").trim().toLowerCase();
+        const isSafeInline = SAFE_INLINE_LIBRARY_MIMES.has(baseType);
+        const isHtml = baseType === "text/html" || baseType === "application/xhtml+xml";
+        const servedType = isSafeInline
+          ? baseType === "text/plain"
+            ? "text/plain; charset=utf-8"
+            : baseType
+          : isHtml
+            ? "text/plain; charset=utf-8"
+            : "application/octet-stream";
+        const disposition = isSafeInline ? "inline" : "attachment";
+        const safeFilename = sanitizeDispositionFilename(file.name);
         return {
           status: 200,
           headers: {
-            "content-type": file.type,
-            "content-disposition": `inline; filename="${file.name.replace(/"/g, "")}"`,
+            "content-type": servedType,
+            "content-disposition": `${disposition}; filename="${safeFilename}"`,
+            "content-security-policy": "default-src 'none'; sandbox",
             etag: `"${file.sha256}"`,
             "cache-control": "private, max-age=60",
             "x-content-type-options": "nosniff",

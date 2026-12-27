@@ -2465,11 +2465,11 @@ export const CampaignDraftSaveInputSchema = o({
     .optional()
     .describe("Existing campaign draft ID to update, or omit to create a new draft."),
   name: s.max(200).optional().describe("Human-readable draft name (up to 200 characters)."),
-  mode: Mode.default("hill_climb").describe(
-    "Campaign execution mode (hill_climb, goal, or research).",
+  mode: Mode.optional().describe(
+    "Campaign execution mode (hill_climb, goal, or research). Defaults to hill_climb on create; preserved on partial updates when omitted.",
   ),
-  entry: CampaignDraftEntrySchema.default("manual").describe(
-    "Campaign Studio entry path (guided, template_guided, or manual).",
+  entry: CampaignDraftEntrySchema.optional().describe(
+    "Campaign Studio entry path (guided, template_guided, or manual). Defaults to manual on create; preserved on partial updates when omitted.",
   ),
   templateId: s
     .max(128)
@@ -2498,8 +2498,10 @@ export const CampaignDraftSaveInputSchema = o({
       (v) => utf8.encode(v).length <= MAX_CAMPAIGN_DRAFT_YAML_BYTES,
       `Draft YAML exceeds maximum size of ${MAX_CAMPAIGN_DRAFT_YAML_BYTES} UTF-8 bytes (256 KiB).`,
     )
-    .default("")
-    .describe("Campaign YAML draft content (up to 256 KiB UTF-8)."),
+    .optional()
+    .describe(
+      "Campaign YAML draft content (up to 256 KiB UTF-8). Defaults to empty on create; preserved on partial updates when omitted.",
+    ),
   structuredState: rec
     .nullable()
     .optional()

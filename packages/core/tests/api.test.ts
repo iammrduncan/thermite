@@ -7,6 +7,7 @@ import {
   API_RESOURCE_GROUPS,
   actionToJsonSchema,
   assertPluginCapability,
+  CampaignDraftSaveInputSchema,
   CORE_ACTIONS,
   type CoreActionHandlers,
   type CoreActionName,
@@ -18,6 +19,7 @@ import {
   definePluginAction,
   getCoreAction,
   isCoreApiResourceGroup,
+  MAX_CAMPAIGN_DRAFT_YAML_BYTES,
   mcpToolName,
   PLUGIN_SLUG_RE,
   resolveInstallUrls,
@@ -162,9 +164,9 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       draft: {
         draftId: i.draftId ?? "draft_1",
         name: i.name ?? "",
-        mode: i.mode,
-        entry: i.entry,
-        yaml: i.yaml,
+        mode: i.mode ?? "hill_climb",
+        entry: i.entry ?? "manual",
+        yaml: i.yaml ?? "",
         status: "draft",
         createdAt: "2026-11-28T00:00:00Z",
         updatedAt: "2026-11-28T00:00:00Z",
@@ -1176,6 +1178,44 @@ describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
     assert.equal(logsQuerySchema.required, undefined);
     const llmListSchema = actionToJsonSchema(getCoreAction("llm_requests.list"));
     assert.equal(llmListSchema.required, undefined);
+  });
+
+  it("allows partial campaigns.drafts_save updates without injecting default mode/entry/yaml and keeps YAML byte-size validation", () => {
+    const partial = CampaignDraftSaveInputSchema.parse({
+      draftId: "draft_partial_1",
+      name: "Renamed Draft",
+    });
+    assert.equal(partial.draftId, "draft_partial_1");
+    assert.equal(partial.name, "Renamed Draft");
+    assert.equal(partial.mode, undefined);
+    assert.equal(partial.entry, undefined);
+    assert.equal(partial.yaml, undefined);
+
+    const validYaml = CampaignDraftSaveInputSchema.safeParse({
+      draftId: "draft_partial_1",
+      yaml: "name: ok\nmode: hill_climb\n",
+    });
+    assert.equal(validYaml.success, true);
+
+    // Multi-byte UTF-8 YAML exceeding MAX_CAMPAIGN_DRAFT_YAML_BYTES must still be rejected
+    const oversizedUtf8 = "é".repeat(Math.floor(MAX_CAMPAIGN_DRAFT_YAML_BYTES / 2) + 1);
+    assert.ok(oversizedUtf8.length <= MAX_CAMPAIGN_DRAFT_YAML_BYTES);
+    assert.equal(
+      CampaignDraftSaveInputSchema.safeParse({
+        draftId: "draft_partial_1",
+        yaml: oversizedUtf8,
+      }).success,
+      false,
+    );
+
+    const saveSchema = actionToJsonSchema(getCoreAction("campaigns.drafts_save"));
+    const props = (saveSchema.properties ?? {}) as Record<string, Record<string, unknown>>;
+    assert.equal(saveSchema.required, undefined);
+    for (const key of ["mode", "entry", "yaml"] as const) {
+      assert.equal(typeof props[key]?.description, "string");
+      assert.ok(String(props[key]?.description).length > 0);
+      assert.equal("default" in (props[key] ?? {}), false);
+    }
   });
 
   it("enforces Decision #13 & P1 REQ-096 KB defaults (include_transcripts=false, campaign|shared|private kinds)", () => {

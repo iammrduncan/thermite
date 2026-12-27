@@ -17,6 +17,7 @@ import {
   createWallContainerPlugin,
   deriveCpusetCapabilityFromWallReport,
   expandCpusetCpus,
+  probeContainerCpuset,
   probeCpuTopology,
   type RunnerBus,
   runActiveWallSelfTest,
@@ -353,7 +354,7 @@ test("(d) wall-container enforces --cpuset-cpus, rejects injection/bounds violat
 
     const targets = await createSelfTestTargets(base);
 
-    // selfTest() reports probes.cpuset = "enforced" when container runtime accepts --cpuset-cpus
+    // selfTest() reports probes.cpuset = "enforced" when container runtime enforces --cpuset-cpus
     const seenCpusetProbeCmds: string[][] = [];
     const okExec: ContainerExecRunner = async (argv) => {
       if (argv[1] === "--version") {
@@ -366,7 +367,17 @@ test("(d) wall-container enforces --cpuset-cpus, rejects injection/bounds violat
           cancelled: false,
         };
       }
-      if (argv.includes("--cpuset-cpus")) seenCpusetProbeCmds.push([...argv]);
+      if (argv.includes("--cpuset-cpus")) {
+        seenCpusetProbeCmds.push([...argv]);
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: "0\n",
+          stderr: "",
+          timedOut: false,
+          cancelled: false,
+        };
+      }
       return {
         exitCode: 0,
         signal: null,
@@ -380,6 +391,7 @@ test("(d) wall-container enforces --cpuset-cpus, rejects injection/bounds violat
       engine: "podman",
       execRunner: okExec,
       probeCpuId: "0",
+      platform: "linux",
       gitProbe: async () => ({ ok: true }),
     });
     const okReport = await enforcedWall.selfTest(targets);
@@ -429,6 +441,7 @@ test("(d) wall-container enforces --cpuset-cpus, rejects injection/bounds violat
       engine: "podman",
       execRunner: noDelegateExec,
       probeCpuId: "0",
+      platform: "linux",
       gitProbe: async () => ({ ok: true }),
     });
     const noDelReport = await noDelegateWall.selfTest(targets);
@@ -455,11 +468,17 @@ test("(d) wall-container enforces --cpuset-cpus, rejects injection/bounds violat
     const warnOnlyWall = createWallContainerPlugin({
       engine: "podman",
       probeCpuId: "0",
+      platform: "linux",
       gitProbe: async () => ({ ok: true }),
       execRunner: async (argv) => ({
         exitCode: 0,
         signal: null,
-        stdout: argv[1] === "--version" ? "podman 4.9\n" : "BLOCKED\n",
+        stdout:
+          argv[1] === "--version"
+            ? "podman 4.9\n"
+            : argv.includes("--cpuset-cpus")
+              ? "0\n"
+              : "BLOCKED\n",
         stderr: argv.includes("--cpuset-cpus")
           ? "Resource limits are not supported and ignored on cgroups V1 rootless systems\n"
           : "",
@@ -740,11 +759,17 @@ test("(f) worker propagates resourceLease.cpusetCpus, derives pinned env/thread 
     const containerWall = createWallContainerPlugin({
       engine: "podman",
       probeCpuId: "0",
+      platform: "linux",
       gitProbe: async () => ({ ok: true }),
       execRunner: async (argv) => ({
         exitCode: 0,
         signal: null,
-        stdout: argv[1] === "--version" ? "podman 5\n" : "BLOCKED\n",
+        stdout:
+          argv[1] === "--version"
+            ? "podman 5\n"
+            : argv.includes("--cpuset-cpus")
+              ? "0\n"
+              : "BLOCKED\n",
         stderr: "",
         timedOut: false,
         cancelled: false,
@@ -818,6 +843,319 @@ test("(f) worker propagates resourceLease.cpusetCpus, derives pinned env/thread 
     );
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("(g) concurrent disjoint CPU-pinned jobs allocate & execute concurrently on default device-cpu + worker without exclusive collision", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-cpu-pin-concurrent-"));
+  try {
+    // 1. Direct device-cpu fractional behavior: explicit exclusive:false without milliShare
+    //    defaults to 1m (never 1000m) and checkDrained stays true while non-exclusive jobs run.
+    const directCpu = createCpuDevicePlugin({ loadAvg: () => [0.1] });
+    const a1 = await directCpu.allocate(["cpu-0"], "direct-1", { exclusive: false });
+    assert.equal(
+      (await directCpu.checkDrained(["cpu-0"], { exclusive: false, milliShare: 1 })).drained,
+      true,
+    );
+    assert.equal((await directCpu.checkDrained(["cpu-0"], { exclusive: false })).drained, true);
+    const a2 = await directCpu.allocate(["cpu-0"], "direct-2", {
+      exclusive: false,
+      milliShare: 1,
+    });
+    const directTel = await directCpu.telemetry();
+    assert.equal(directTel[0]?.activeSlots, 2);
+    assert.equal(directTel[0]?.allocatedMilliShare, 2);
+    assert.equal(
+      (await directCpu.checkDrained(["cpu-0"], { exclusive: false, milliShare: 1 })).drained,
+      true,
+    );
+    await a1.release();
+    await a2.release();
+
+    // Empty thread_siblings_list falls through to core_cpus_list in probeCpuTopology.
+    const emptySibRoot = path.join(dir, "sysfs-empty-sib");
+    await writeFixtureFiles(emptySibRoot, {
+      "system/cpu/online": "0-1\n",
+      "system/cpu/cpu0/topology/thread_siblings_list": "\n",
+      "system/cpu/cpu0/topology/core_cpus_list": "0-1\n",
+      "system/cpu/cpu1/topology/thread_siblings_list": "\n",
+      "system/cpu/cpu1/topology/core_cpus_list": "0-1\n",
+    });
+    const fallbackTopo = await probeCpuTopology({ sysfsRoot: emptySibRoot, platform: "linux" });
+    assert.equal(fallbackTopo.physicalCores, 1);
+    assert.equal(fallbackTopo.logicalCpus, 2);
+    assert.equal(fallbackTopo.smtEnabled, true);
+    assert.deepEqual(fallbackTopo.groups[0]?.smtSiblings, [[0, 1]]);
+
+    // 2. End-to-end concurrent execution on DEFAULT createCpuDevicePlugin() + createRunnerWorker():
+    //    job 1 has exclusive:false, job 2 has exclusive:undefined — both must enter exec simultaneously.
+    const cpuPlugin = createCpuDevicePlugin({ loadAvg: () => [0.1] });
+    const seenCpusets: string[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let midFlightDrained = false;
+    let midFlightSlots = 0;
+    let midFlightMilli = 0;
+    let releaseBarrier!: () => void;
+    const bothInside = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+
+    const baseWall = createHostTestWallPlugin({
+      platform: "linux",
+      tasksetProbe: async () => ({ ok: true }),
+      execRunner: async () => ({
+        exitCode: 0,
+        signal: null,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        cancelled: false,
+      }),
+    });
+    const barrierWall: WallPlugin = {
+      ...baseWall,
+      async createZone(spec) {
+        if (spec.limits.cpusetCpus) seenCpusets.push(spec.limits.cpusetCpus);
+        const z = await baseWall.createZone(spec);
+        return {
+          ...z,
+          async exec() {
+            inFlight += 1;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            if (inFlight === 2) {
+              const dr = await cpuPlugin.checkDrained(["cpu-0"], {
+                exclusive: false,
+                milliShare: 1,
+              });
+              midFlightDrained = dr.drained;
+              const tel = await cpuPlugin.telemetry();
+              midFlightSlots = tel[0]?.activeSlots ?? 0;
+              midFlightMilli = tel[0]?.allocatedMilliShare ?? 0;
+              releaseBarrier();
+            }
+            const timedOut = await Promise.race([
+              bothInside.then(() => false),
+              new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 3_000)),
+            ]);
+            inFlight -= 1;
+            assert.equal(timedOut, false, "second CPU-pinned job never reached exec concurrently");
+            return { exitCode: 0, signal: null, stdout: "", stderr: "" };
+          },
+        };
+      },
+    };
+
+    const worker = createRunnerWorker({
+      machineId: "m-pin-concurrent",
+      bus: createNoopBus(),
+      wall: barrierWall,
+      devicePlugins: [cpuPlugin],
+      deviceAcquireWaitMs: 0,
+      workRoot: joinPath(dir, "work-concurrent"),
+    });
+
+    const [r1, r2] = await Promise.all([
+      worker.processOne({
+        job: {
+          jobId: "job-pin-a",
+          runId: "run-pin-conc",
+          kind: "measure",
+          deviceIds: ["cpu-0"],
+          deadlineAt: Date.now() + 10_000,
+          resourceLease: {
+            gpuMilliShare: 0,
+            cpuCores: 2,
+            cpusetCpus: "0,2",
+            memoryMb: 1024,
+            exclusive: false,
+          },
+          command: ["true"],
+        },
+        ack: async () => {},
+      }),
+      worker.processOne({
+        job: {
+          jobId: "job-pin-b",
+          runId: "run-pin-conc",
+          kind: "measure",
+          deviceIds: ["cpu-0"],
+          deadlineAt: Date.now() + 10_000,
+          resourceLease: {
+            gpuMilliShare: 0,
+            cpuCores: 2,
+            cpusetCpus: "4,6",
+            memoryMb: 1024,
+          },
+          command: ["true"],
+        },
+        ack: async () => {},
+      }),
+    ]);
+
+    assert.equal(r1.outcome, "ok", JSON.stringify(r1));
+    assert.equal(r2.outcome, "ok", JSON.stringify(r2));
+    assert.equal(maxInFlight, 2, "expected both CPU-pinned jobs to run simultaneously");
+    assert.equal(midFlightDrained, true);
+    assert.equal(midFlightSlots, 2);
+    assert.equal(midFlightMilli, 2);
+    assert.deepEqual([...seenCpusets].sort(), ["0,2", "4,6"]);
+    const afterTel = await cpuPlugin.telemetry();
+    assert.equal(afterTel[0]?.activeSlots, 0);
+    assert.equal(afterTel[0]?.allocatedMilliShare, 0);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("(h) probeContainerCpuset rejects non-Linux hosts without spawning and verifies kernel Cpus_allowed_list honestly on Linux", async () => {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-cpuset-probe-honest-"));
+  try {
+    // 1. macOS (darwin): returns ok:false immediately without spawning a container
+    let macSpawnCount = 0;
+    const macExec: ContainerExecRunner = async () => {
+      macSpawnCount += 1;
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: "0\n",
+        stderr: "",
+        timedOut: false,
+        cancelled: false,
+      };
+    };
+    const macRes = await probeContainerCpuset("docker", "alpine:3.20", macExec, "0", "darwin");
+    assert.equal(macRes.ok, false);
+    assert.match(macRes.detail ?? "", /Linux host.*darwin/i);
+    assert.equal(macSpawnCount, 0, "darwin probe must not spawn a container");
+
+    // WallContainer plugin on darwin also skips --cpuset-cpus probe container and fails closed on pinned zone
+    const targets = await createSelfTestTargets(base);
+    let macCpusetSpawns = 0;
+    const macWall = createWallContainerPlugin({
+      engine: "docker",
+      platform: "darwin",
+      probeCpuId: "0",
+      gitProbe: async () => ({ ok: true }),
+      execRunner: async (argv) => {
+        if (argv.includes("--cpuset-cpus")) macCpusetSpawns += 1;
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: argv[1] === "--version" ? "Docker version 27.0\n" : "BLOCKED\n",
+          stderr: "",
+          timedOut: false,
+          cancelled: false,
+        };
+      },
+    });
+    const macWallReport = await macWall.selfTest(targets);
+    assert.equal(macWallReport.ok, true);
+    assert.match(macWallReport.probes.cpuset ?? "", /^unavailable:.*Linux host.*darwin/i);
+    assert.equal(macCpusetSpawns, 0);
+    await assert.rejects(
+      () =>
+        macWall.createZone({
+          runId: "run-mac-container-pin",
+          laneId: "lane-0",
+          workspaceDir: path.join(base, "ws"),
+          scratchDir: path.join(base, "scr"),
+          limits: { memoryMb: 256, diskMb: 64, cpusetCpus: "0" },
+        }),
+      /unenforceable.*darwin/i,
+    );
+
+    // 2. Linux happy path: probes Cpus_allowed_list from /proc/self/status and succeeds only when stdout matches cpuId
+    const seenProbeArgvs: string[][] = [];
+    const okLinux = await probeContainerCpuset(
+      "podman",
+      "alpine:3.20",
+      async (argv) => {
+        seenProbeArgvs.push([...argv]);
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: "2\n",
+          stderr: "",
+          timedOut: false,
+          cancelled: false,
+        };
+      },
+      "2",
+      "linux",
+    );
+    assert.equal(okLinux.ok, true, JSON.stringify(okLinux));
+    assert.equal(seenProbeArgvs.length, 1);
+    assert.deepEqual(seenProbeArgvs[0]?.slice(-3), [
+      "sh",
+      "-c",
+      "awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status",
+    ]);
+
+    // 3. Linux silent ignore: exit 0 with unpinned Cpus_allowed_list ("0-15") or empty output fails closed
+    const silentIgnore = await probeContainerCpuset(
+      "podman",
+      "alpine:3.20",
+      async () => ({
+        exitCode: 0,
+        signal: null,
+        stdout: "0-15\n",
+        stderr: "",
+        timedOut: false,
+        cancelled: false,
+      }),
+      "0",
+      "linux",
+    );
+    assert.equal(silentIgnore.ok, false);
+    assert.match(
+      silentIgnore.detail ?? "",
+      /ignored --cpuset-cpus 0.*observed Cpus_allowed_list=0-15.*Delegate=yes/i,
+    );
+
+    const emptyObserved = await probeContainerCpuset(
+      "podman",
+      "alpine:3.20",
+      async () => ({
+        exitCode: 0,
+        signal: null,
+        stdout: "\n",
+        stderr: "",
+        timedOut: false,
+        cancelled: false,
+      }),
+      "0",
+      "linux",
+    );
+    assert.equal(emptyObserved.ok, false);
+    assert.match(emptyObserved.detail ?? "", /observed Cpus_allowed_list=empty/);
+
+    // 4. Linux stderr warnings fail closed even when exit 0 and stdout echoes cpuId
+    for (const stderrWarning of [
+      "WARNING: ignoring --cpuset-cpus because cgroup controller is unavailable\n",
+      "Your kernel does not support cpuset limits\n",
+      "cpuset controller is not enabled\n",
+      "cpuset flag ignoring requested CPU mask\n",
+    ]) {
+      const warnRes = await probeContainerCpuset(
+        "docker",
+        "alpine:3.20",
+        async () => ({
+          exitCode: 0,
+          signal: null,
+          stdout: "0\n",
+          stderr: stderrWarning,
+          timedOut: false,
+          cancelled: false,
+        }),
+        "0",
+        "linux",
+      );
+      assert.equal(warnRes.ok, false, `expected failure for stderr: ${stderrWarning}`);
+      assert.match(warnRes.detail ?? "", /Delegate=yes/);
+    }
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
   }
 });
 

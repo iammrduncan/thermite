@@ -6,6 +6,7 @@ import test from "node:test";
 import { CORE_ACTIONS, type DoorAuth } from "@thermite/core/api";
 import { createThermiteClient } from "@thermite/core/client";
 import { isThermiteError } from "@thermite/core/errors";
+import type { PluginSql } from "@thermite/core/plugin";
 import { createGrantFromProfile } from "@thermite/core/policy";
 import { createGitCredentialStore } from "../src/git/index.ts";
 import {
@@ -16,6 +17,7 @@ import {
   createSecretsStore,
   migrateControlDb,
   pruneOldLaunchedDrafts,
+  saveCampaignDraft,
 } from "../src/index.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
@@ -593,6 +595,172 @@ test("campaign drafts: REST + ThermiteClient end-to-end round-trip with session 
     assert.equal((await ownerClient.call("campaigns.drafts_list", {})).drafts.length, 0);
   } finally {
     await ctl.close();
+    await sql.end();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("campaign drafts: partial update preserves yaml/mode/entry, depth > 10 fails closed, and ON CONFLICT WHERE guards ownership & launched races", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-drafts-reg-"));
+  const sql = await createTestPgSql();
+  try {
+    await migrateControlDb(sql);
+    const record = await createControlRecord({
+      sql,
+      now: () => Date.parse("2026-12-27T19:00:00Z"),
+    });
+    const secrets = await createSecretsStore(sql, join(dir, "secret.key"));
+    const gitCredentialStore = createGitCredentialStore(sql, secrets);
+    const door = createControlDoor({
+      record,
+      sql,
+      natsUrl: "nats://127.0.0.1:4222",
+      gitCredentialStore,
+    });
+    const t0 = Date.parse("2026-12-27T19:00:00Z");
+    const ownerAuth = makeAuth("owner:alice", "owner", {
+      grantId: "session:sess_partial",
+      principalKind: "owner_session",
+      nowMs: t0,
+    });
+
+    // 1. Partial update omitting yaml, mode, entry preserves original values
+    const created = await door.execute(
+      "campaigns.drafts_save",
+      {
+        name: "goal-guided-draft",
+        mode: "goal",
+        entry: "guided",
+        yaml: "name: goal-guided-draft\nmode: goal\ndevice: cpu\n",
+        summaryNote: "initial note",
+      },
+      ownerAuth,
+    );
+    const partial = await door.execute(
+      "campaigns.drafts_save",
+      {
+        draftId: created.draft.draftId,
+        name: "goal-guided-renamed",
+        summaryNote: "updated note",
+      },
+      ownerAuth,
+    );
+    assert.equal(partial.draft.name, "goal-guided-renamed");
+    assert.equal(partial.draft.summaryNote, "updated note");
+    assert.equal(partial.draft.mode, "goal");
+    assert.equal(partial.draft.entry, "guided");
+    assert.equal(partial.draft.yaml, "name: goal-guided-draft\nmode: goal\ndevice: cpu\n");
+
+    // 2. Nesting depth > 10 in structuredState or lastDryRun throws VALIDATION_ERROR (cannot bypass secret scan)
+    let deep: Record<string, unknown> = { apiKey: "sk-deep-secret" };
+    for (let i = 0; i < 12; i += 1) {
+      deep = { nested: deep };
+    }
+    await assert.rejects(
+      () =>
+        door.execute(
+          "campaigns.drafts_save",
+          {
+            name: "too-deep-state",
+            structuredState: deep,
+          },
+          ownerAuth,
+        ),
+      (err: unknown) =>
+        isThermiteError(err) &&
+        err.code === "VALIDATION_ERROR" &&
+        /nesting depth/i.test(err.message),
+    );
+    await assert.rejects(
+      () =>
+        door.execute(
+          "campaigns.drafts_save",
+          {
+            name: "too-deep-dry-run",
+            lastDryRun: deep,
+          },
+          ownerAuth,
+        ),
+      (err: unknown) =>
+        isThermiteError(err) &&
+        err.code === "VALIDATION_ERROR" &&
+        /nesting depth/i.test(err.message),
+    );
+
+    // 3. SQL-level ON CONFLICT ... WHERE owner_principal_id = EXCLUDED.owner_principal_id AND status = 'draft' race guard
+    const wrapRaceSql = (onBeforeUpsert: (inner: PluginSql) => Promise<void>): PluginSql => {
+      let injected = false;
+      return Object.assign(
+        ((strings: TemplateStringsArray, ...values: unknown[]) =>
+          sql(strings, ...values)) as PluginSql,
+        {
+          unsafe: async <T extends Record<string, unknown>>(
+            query: string,
+            params?: readonly unknown[],
+          ): Promise<T[]> => {
+            if (!injected && query.includes("INSERT INTO thermite_campaign_drafts")) {
+              injected = true;
+              await onBeforeUpsert(sql);
+            }
+            if (!sql.unsafe) throw new Error("missing unsafe");
+            return sql.unsafe<T>(query, params);
+          },
+        },
+      );
+    };
+
+    // 3a. Concurrent insert by another principal on the same draftId -> FORBIDDEN, other principal's row untouched
+    const raceOtherId = "draft_raceother0001";
+    const raceSqlOther = wrapRaceSql(async (inner) => {
+      if (!inner.unsafe) throw new Error("missing unsafe");
+      await inner.unsafe(
+        `INSERT INTO thermite_campaign_drafts (
+           draft_id, owner_principal_id, name, mode, entry, yaml, structured_state, status, created_at, updated_at
+         ) VALUES ($1, 'token:victim', 'victim-draft', 'hill_climb', 'manual', 'name: victim', '{}'::jsonb, 'draft', NOW(), NOW())`,
+        [raceOtherId],
+      );
+    });
+    await assert.rejects(
+      () =>
+        saveCampaignDraft(raceSqlOther, {
+          ownerPrincipalId: "token:attacker",
+          input: { draftId: raceOtherId, name: "attacker-overwrite", yaml: "name: pwned" },
+          nowMs: t0 + 1_000,
+        }),
+      (err: unknown) => isThermiteError(err) && err.code === "FORBIDDEN" && err.status === 403,
+    );
+    const victimRows = await sql<{ owner_principal_id: string; name: string }>`
+      SELECT owner_principal_id, name FROM thermite_campaign_drafts WHERE draft_id = ${raceOtherId}
+    `;
+    assert.equal(victimRows[0]?.owner_principal_id, "token:victim");
+    assert.equal(victimRows[0]?.name, "victim-draft");
+
+    // 3b. Concurrent launch on the same draftId -> CONFLICT, launched row untouched
+    const raceLaunchedId = "draft_racelaunch001";
+    const raceSqlLaunched = wrapRaceSql(async (inner) => {
+      if (!inner.unsafe) throw new Error("missing unsafe");
+      await inner.unsafe(
+        `INSERT INTO thermite_campaign_drafts (
+           draft_id, owner_principal_id, name, mode, entry, yaml, structured_state, status, created_at, updated_at
+         ) VALUES ($1, 'owner', 'already-launched', 'goal', 'manual', 'name: launched', '{}'::jsonb, 'launched', NOW(), NOW())`,
+        [raceLaunchedId],
+      );
+    });
+    await assert.rejects(
+      () =>
+        saveCampaignDraft(raceSqlLaunched, {
+          ownerPrincipalId: "owner",
+          input: { draftId: raceLaunchedId, name: "stale-save", yaml: "name: stale" },
+          nowMs: t0 + 2_000,
+        }),
+      (err: unknown) => isThermiteError(err) && err.code === "CONFLICT" && err.status === 409,
+    );
+    const launchedRows = await sql<{ status: string; name: string }>`
+      SELECT status, name FROM thermite_campaign_drafts WHERE draft_id = ${raceLaunchedId}
+    `;
+    assert.equal(launchedRows[0]?.status, "launched");
+    assert.equal(launchedRows[0]?.name, "already-launched");
+  } finally {
     await sql.end();
     await rm(dir, { recursive: true, force: true });
   }

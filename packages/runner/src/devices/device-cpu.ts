@@ -175,7 +175,7 @@ export async function probeCpuTopology(opts?: ProbeCpuTopologyOptions): Promise<
           readSysfsNonNegInt(path.join(cpuDir, "cpu_capacity")),
           fs.readdir(cpuDir).catch(() => [] as string[]),
         ]);
-      const siblings = parseSysfsCpuList(siblingsRaw ?? coreCpusRaw).filter((s) =>
+      const siblings = parseSysfsCpuList(siblingsRaw || coreCpusRaw).filter((s) =>
         onlineSet.has(s),
       );
       const numaNodes = entries
@@ -444,9 +444,7 @@ export function createCpuDevicePlugin(opts?: CpuDeviceOptions): DevicePluginWith
     Number.isFinite(opts.maxConcurrent) &&
     opts.maxConcurrent > 1
       ? Math.max(1, Math.floor(WHOLE_GPU_MILLI_SHARE / opts.maxConcurrent))
-      : opts?.exclusive === false
-        ? 1
-        : WHOLE_GPU_MILLI_SHARE;
+      : 1;
   const tr = createFractionalAllocationTracker({
     maxMilliPerDevice: WHOLE_GPU_MILLI_SHARE,
     minMilliShare: 1,
@@ -459,7 +457,7 @@ export function createCpuDevicePlugin(opts?: CpuDeviceOptions): DevicePluginWith
     const target = idsOr(ids);
     if (allocOpts?.exclusive === false && allowFractional) {
       const check = tr.canAcquire(target, "__drain_check__", {
-        milliShare: allocOpts.milliShare ?? MIN_GPU_MILLI_SHARE,
+        milliShare: allocOpts.milliShare ?? defaultFracMilli,
         exclusive: false,
       });
       if (!check.ok) return { drained: false, detail: check.reason ?? "device allocated" };

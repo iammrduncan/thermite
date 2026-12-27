@@ -59,7 +59,7 @@ describe("Bug 2: harness-libfx instruction byte ceiling", () => {
     const spec: HarnessSessionSpec = {
       sessionId: "sess-over-64k",
       role: "research",
-      laneId: "zig_timings",
+      laneId: "hyp_alpha",
       model: { id: "mock-model" },
       provider: {
         id: "prov-mock",

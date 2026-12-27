@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
+import { createUser } from "@nats-io/nkeys";
 import { parseCampaignYaml } from "@thermite/core/campaign";
 import { createThermiteClient } from "@thermite/core/client";
 import {
@@ -18,7 +20,11 @@ import {
   type ResourcePoolEntry,
 } from "@thermite/core/machine";
 import { createPluginHost, type HarnessEvent, type HarnessPlugin } from "@thermite/core/plugin";
-import { createCampaignEngine } from "../src/engine/scheduler.ts";
+import {
+  assertDevicesDrained,
+  createCampaignEngine,
+  hasUnpinnedCpuWorkloadOnMachine,
+} from "../src/engine/scheduler.ts";
 import {
   bootControlRuntime,
   type ControlBus,
@@ -1674,5 +1680,640 @@ test("campaigns.dry_run, runs.start, runs.update_config & runs.update_campaign e
     await ctl.close();
     await sql.end();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("alpha.3 regressions: #2 CPU-pinned exclusive:false, #6 unpinned CPU drain guard, #7 unenforceable one_thread_per_core drain guard", () => {
+  const hybridMachine = makeMachineState("mach_hybrid", HYBRID_TOPOLOGY);
+  const macMachine = makeMachineState("mach_mac", UNENFORCEABLE_TOPOLOGY);
+  const gpuMachine: MachineState = {
+    ...makeMachineState("mach_gpu", HYBRID_TOPOLOGY),
+    devices: [
+      ...makeCpuDevices(HYBRID_TOPOLOGY),
+      {
+        id: "cuda-0",
+        kind: "cuda",
+        name: "GPU 0",
+        memoryBytes: 24 * 1024 * 1024 * 1024,
+        capabilities: ["cuda", "gpu"],
+      },
+    ],
+  };
+
+  // #2: buildJobResourceLeaseResult sets exclusive: false on CPU-pinned worker, judge, AND clean_room leases,
+  // while keeping exclusive: true for GPU clean_room and unpinned CPU clean_room.
+  const cpuParsed = parseCampaignYaml(
+    [
+      "name: cpu-excl-test",
+      "mode: hill_climb",
+      "device: cpu",
+      'run: "true"',
+      "parallelism:",
+      "  worker_lanes: 2",
+      "  judge_concurrency: 1",
+      "  experiment_demand:",
+      "    cpu_cores: 2",
+    ].join("\n"),
+  );
+  assert.ok(cpuParsed.manifest);
+  const pinnedManifest = {
+    ...cpuParsed.manifest,
+    resources: {
+      pools: [
+        {
+          poolId: "worker-p",
+          role: "worker" as const,
+          machineId: "mach_hybrid",
+          gpuShare: 0,
+          cpuCores: 4,
+          cpuSet: "0,2,4,6",
+          cpuSmtPolicy: "one_thread_per_core" as const,
+        },
+        {
+          poolId: "judge-p",
+          role: "judge" as const,
+          machineId: "mach_hybrid",
+          gpuShare: 0,
+          cpuCores: 2,
+          cpuSet: "8,10",
+          cpuSmtPolicy: "one_thread_per_core" as const,
+        },
+      ],
+    },
+  };
+
+  const wLease = buildJobResourceLeaseResult({
+    run: undefined,
+    manifest: pinnedManifest,
+    machine: hybridMachine,
+    deviceIds: ["cpu-0"],
+    executionRole: "worker_preview",
+    laneId: "lane-1",
+    state: { jobs: {} },
+  });
+  assert.equal(wLease.ok, true);
+  if (wLease.ok) {
+    assert.equal(wLease.lease.cpusetCpus, "0,2");
+    assert.equal(wLease.lease.exclusive, false);
+  }
+
+  const jLease = buildJobResourceLeaseResult({
+    run: undefined,
+    manifest: pinnedManifest,
+    machine: hybridMachine,
+    deviceIds: ["cpu-0"],
+    executionRole: "judge",
+    laneId: "lane-1",
+    state: { jobs: {} },
+  });
+  assert.equal(jLease.ok, true);
+  if (jLease.ok) {
+    assert.equal(jLease.lease.cpusetCpus, "8,10");
+    assert.equal(jLease.lease.exclusive, false);
+  }
+
+  const pinnedCleanRoom = buildJobResourceLeaseResult({
+    run: undefined,
+    manifest: pinnedManifest,
+    machine: hybridMachine,
+    deviceIds: ["cpu-0"],
+    executionRole: "clean_room",
+    laneId: "lane-1",
+    state: { jobs: {} },
+  });
+  assert.equal(pinnedCleanRoom.ok, true);
+  if (pinnedCleanRoom.ok) {
+    assert.equal(pinnedCleanRoom.lease.cpusetCpus, "8,10");
+    assert.equal(pinnedCleanRoom.lease.exclusive, false);
+  }
+
+  const unpinnedCleanRoom = buildJobResourceLeaseResult({
+    run: undefined,
+    manifest: cpuParsed.manifest,
+    machine: hybridMachine,
+    deviceIds: ["cpu-0"],
+    executionRole: "clean_room",
+    laneId: "lane-1",
+    state: { jobs: {} },
+  });
+  assert.equal(unpinnedCleanRoom.ok, true);
+  if (unpinnedCleanRoom.ok) {
+    assert.equal(unpinnedCleanRoom.lease.cpusetCpus, undefined);
+    assert.equal(unpinnedCleanRoom.lease.exclusive, true);
+  }
+
+  const gpuParsed = parseCampaignYaml(
+    ["name: gpu-excl-test", "mode: hill_climb", "device: cuda", 'run: "true"'].join("\n"),
+  );
+  assert.ok(gpuParsed.manifest);
+  const gpuCleanRoom = buildJobResourceLeaseResult({
+    run: undefined,
+    manifest: gpuParsed.manifest,
+    machine: gpuMachine,
+    deviceIds: ["cuda-0"],
+    executionRole: "clean_room",
+    laneId: "lane-1",
+    state: { jobs: {} },
+  });
+  assert.equal(gpuCleanRoom.ok, true);
+  if (gpuCleanRoom.ok) {
+    assert.equal(gpuCleanRoom.lease.gpuMilliShare, 1000);
+    assert.equal(gpuCleanRoom.lease.exclusive, true);
+  }
+
+  // #6 & #7: Drain checks block pinned bypass when unpinned CPU job/notebook is active OR when one_thread_per_core is unenforceable
+  const baseState: ControlState = {
+    seq: 1,
+    lastNow: Date.now(),
+    runs: {
+      run_mac: {
+        runId: "run_mac",
+        campaignId: "cmp_mac",
+        mode: "hill_climb",
+        status: "running",
+        config: {
+          mode: "hill_climb",
+          live: true,
+          gitPolicy: { onChampion: "none" },
+          resources: {
+            pools: [
+              {
+                poolId: "mac-smt",
+                role: "judge",
+                machineId: "mach_mac",
+                gpuShare: 0,
+                cpuCores: 2,
+                cpuSmtPolicy: "one_thread_per_core",
+              },
+            ],
+          },
+        },
+        infraCrashStreak: 0,
+        advisorsPaused: false,
+        advisorLastAt: {},
+        activeDirectives: [],
+        pendingAudits: {},
+        pendingRejudges: [],
+        lanes: {},
+        hypotheses: {},
+      },
+    },
+    machines: {
+      mach_hybrid: { ...hybridMachine, telemetry: [{ id: "cpu-0", drained: false }] },
+      mach_mac: { ...macMachine, telemetry: [{ id: "cpu-0", drained: false }] },
+    },
+    jobs: {
+      job_pinned_worker: {
+        jobId: "job_pinned_worker",
+        runId: "run_1",
+        machineId: "mach_hybrid",
+        deviceIds: ["cpu-0"],
+        kind: "worker_preview",
+        status: "running",
+        deadlineAt: Date.now() + 60_000,
+        resourceLease: {
+          gpuMilliShare: 0,
+          cpuCores: 2,
+          cpusetCpus: "0,2",
+          cpuSmtExclusive: true,
+          exclusive: false,
+          poolId: "worker-p",
+          deviceIds: ["cpu-0"],
+        },
+      },
+    },
+    attempts: {},
+    needs: {},
+    ideas: {},
+  };
+
+  const pinnedJudgeLease = {
+    gpuMilliShare: 0,
+    cpuCores: 2,
+    cpusetCpus: "8,10",
+    cpuSmtExclusive: true,
+    exclusive: false,
+    poolId: "judge-p",
+    deviceIds: ["cpu-0"],
+  };
+
+  // Only a pinned worker is active -> drain bypass succeeds
+  assert.equal(hasUnpinnedCpuWorkloadOnMachine(baseState, "mach_hybrid"), false);
+  assert.doesNotThrow(() =>
+    assertDevicesDrained(baseState, "mach_hybrid", ["cpu-0"], pinnedJudgeLease, "run_1"),
+  );
+
+  // Active unpinned CPU job -> blocks pinned drain bypass
+  const stateWithUnpinnedJob: ControlState = {
+    ...baseState,
+    jobs: {
+      ...baseState.jobs,
+      job_unpinned: {
+        jobId: "job_unpinned",
+        runId: "run_other",
+        machineId: "mach_hybrid",
+        deviceIds: ["cpu-0"],
+        kind: "experiment",
+        status: "running",
+        deadlineAt: Date.now() + 60_000,
+        resourceLease: { gpuMilliShare: 0, cpuCores: 2, deviceIds: ["cpu-0"] },
+      },
+    },
+  };
+  assert.equal(hasUnpinnedCpuWorkloadOnMachine(stateWithUnpinnedJob, "mach_hybrid"), true);
+  assert.equal(
+    hasUnpinnedCpuWorkloadOnMachine(stateWithUnpinnedJob, "mach_hybrid", "job_unpinned"),
+    false,
+  );
+  assert.throws(
+    () =>
+      assertDevicesDrained(
+        stateWithUnpinnedJob,
+        "mach_hybrid",
+        ["cpu-0"],
+        pinnedJudgeLease,
+        "run_1",
+      ),
+    /not drained/i,
+  );
+
+  // Active unpinned CPU Notebook (external lease) -> blocks pinned drain bypass
+  const unpinnedNotebook: ExternalMachineLease = {
+    leaseId: "nb_unpinned_cpu",
+    machineId: "mach_hybrid",
+    resourceLease: { gpuMilliShare: 0, cpuCores: 2, deviceIds: ["cpu-0"] },
+  };
+  assert.equal(
+    hasUnpinnedCpuWorkloadOnMachine(baseState, "mach_hybrid", undefined, [unpinnedNotebook]),
+    true,
+  );
+  assert.throws(
+    () =>
+      assertDevicesDrained(baseState, "mach_hybrid", ["cpu-0"], pinnedJudgeLease, "run_1", {
+        externalLeases: [unpinnedNotebook],
+      }),
+    /not drained/i,
+  );
+
+  // #7: Unenforceable one_thread_per_core pool on mach_mac MUST NOT bypass drain check
+  assert.throws(
+    () =>
+      assertDevicesDrained(
+        baseState,
+        "mach_mac",
+        ["cpu-0"],
+        { gpuMilliShare: 0, poolId: "mac-smt", deviceIds: ["cpu-0"] },
+        "run_mac",
+      ),
+    /not drained/i,
+  );
+});
+
+test("alpha.3 regression #4: heartbeat with upgraded runnerVersion auto-reprobes cpuTopology without probe-spamming", async () => {
+  const baseDir = await mkdtemp(join(tmpdir(), "thermite-reprobe-upgrade-"));
+  const dataDir = join(baseDir, "data");
+  await mkdir(dataDir, { recursive: true });
+  const sql = await createTestPgSql();
+  const bus = createTestBus();
+
+  const rt = await bootControlRuntime({
+    dataDir,
+    sql,
+    bus,
+    port: 0,
+    noAuthLoopback: true,
+    connectRetries: 1,
+    retryDelayMs: 10,
+    enablePlugins: [],
+  });
+
+  try {
+    const client = createThermiteClient({ baseUrl: rt.url });
+    const jt = await client.call("machines.token_create", {
+      label: "upgrade-node",
+      ttlSeconds: 300,
+    });
+    const enrolled = await client.call("machines.enroll", {
+      token: jt.token,
+      publicKey: createUser().getPublicKey(),
+      name: "upgrade-node",
+      wallPlugin: "wall-container",
+      wallVersion: "1.0.0",
+      runnerVersion: "1.0.0-alpha.2",
+      devices: [
+        { id: "cpu-0", kind: "cpu", name: "CPU (28 cores)", cpuCores: 28, capabilities: ["cpu"] },
+      ],
+    });
+    const machineId = enrolled.machineId;
+    await rt.server.record.dispatch({
+      type: "machine.wall_checked",
+      machineId,
+      passed: true,
+      proofDigest: createHash("sha256").update("initial-pass").digest("hex"),
+      runnerVersion: "1.0.0-alpha.2",
+    });
+
+    const port = bus.createRunnerPort(machineId);
+    try {
+      // 1. First heartbeat on alpha.2 (no cpuTopology) triggers ONE probe for machineId:1.0.0-alpha.2
+      await port.publishHeartbeat({
+        bootId: "boot-old",
+        runnerVersion: "1.0.0-alpha.2",
+        devices: [{ id: "cpu-0", drained: true }],
+        activeJobs: [],
+      });
+      const probeOld = await port.pullJob(1_500);
+      assert.ok(
+        probeOld && probeOld.job.kind === "self_test",
+        "expected initial missing-topology probe",
+      );
+      await port.publishJobResult({
+        jobId: probeOld.job.jobId,
+        runId: probeOld.job.runId,
+        machineId,
+        outcome: "ok",
+        artifactsDigest: createHash("sha256").update("old-pass").digest("hex"),
+        selfTestNonce: probeOld.job.selfTestNonce,
+        runnerVersion: "1.0.0-alpha.2",
+      });
+      await probeOld.ack();
+      await new Promise((r) => setTimeout(r, 40));
+
+      // 2. Subsequent heartbeat on SAME runnerVersion + bootId must NOT spam self_test probes
+      await port.publishHeartbeat({
+        bootId: "boot-old",
+        runnerVersion: "1.0.0-alpha.2",
+        devices: [{ id: "cpu-0", drained: true }],
+        activeJobs: [],
+      });
+      assert.equal(
+        await port.pullJob(150),
+        null,
+        "must not spam self_test on repeated heartbeats with same runnerVersion & bootId",
+      );
+
+      // 3. Upgraded runner heartbeat (1.0.0-alpha.3) immediately auto-reprobes and populates cpuTopology
+      await port.publishHeartbeat({
+        bootId: "boot-new",
+        runnerVersion: "1.0.0-alpha.3",
+        devices: [{ id: "cpu-0", drained: true }],
+        activeJobs: [],
+      });
+      const probeUpgraded = await port.pullJob(1_500);
+      assert.ok(
+        probeUpgraded && probeUpgraded.job.kind === "self_test",
+        "upgraded runnerVersion heartbeat must trigger immediate self_test reprobe",
+      );
+      await port.publishJobResult({
+        jobId: probeUpgraded.job.jobId,
+        runId: probeUpgraded.job.runId,
+        machineId,
+        outcome: "ok",
+        artifactsDigest: createHash("sha256").update("new-pass").digest("hex"),
+        selfTestNonce: probeUpgraded.job.selfTestNonce,
+        runnerVersion: "1.0.0-alpha.3",
+        devices: makeCpuDevices(HYBRID_TOPOLOGY),
+      });
+      await probeUpgraded.ack();
+
+      await waitUntil(
+        () =>
+          rt.server.record.getState().machines[machineId]?.devices[0]?.cpuTopology?.hybrid === true,
+        3_000,
+        "upgraded runner cpuTopology persisted",
+      );
+
+      // 4. Subsequent heartbeat after upgrade must NOT re-probe
+      await port.publishHeartbeat({
+        bootId: "boot-new",
+        runnerVersion: "1.0.0-alpha.3",
+        devices: [{ id: "cpu-0", drained: true }],
+        activeJobs: [],
+      });
+      assert.equal(await port.pullJob(150), null, "must not re-probe once topology is up to date");
+    } finally {
+      await port.close();
+    }
+  } finally {
+    await rt.close();
+    await sql.end();
+    await rm(baseDir, { recursive: true, force: true });
+  }
+});
+
+test("alpha.3 regression #8: rejudge resolves CPU-pinned judge lease and succeeds while another pinned job is active on cpu-0", async () => {
+  const baseDir = await mkdtemp(join(tmpdir(), "thermite-rejudge-pin-"));
+  const sql = await createTestPgSql();
+  const bareRepo = await createLocalBareRepo(baseDir, "rejudge-repo", {
+    "app.c": "int f(void) { return 1; }\n",
+  });
+  const reposDir = join(baseDir, "repos");
+  const worktreesDir = join(baseDir, "worktrees");
+  const scratchDir = join(baseDir, "scratch");
+  const snapshotDir = join(baseDir, "snapshot");
+  await mkdir(reposDir, { recursive: true });
+  await mkdir(worktreesDir, { recursive: true });
+  await mkdir(scratchDir, { recursive: true });
+  await mkdir(snapshotDir, { recursive: true });
+
+  try {
+    await migrateControlDb(sql);
+    const worktrees = createWorktreeManager({ mirrorsDir: reposDir, worktreesDir });
+    await worktrees.ensureBareMirror("repo_rj", bareRepo);
+    const headSha = await worktrees.resolveCommitSha("repo_rj", "HEAD");
+    assert.ok(headSha);
+    const record = await createControlRecord({ sql });
+    const pluginHost = createPluginHost({
+      thermiteVersion: "1.0.0",
+      callAction: async () => {
+        throw new Error("Unexpected callAction in rejudge test");
+      },
+    });
+    await registerDefaultJudge(pluginHost, {
+      aaBlocks: [
+        { a1: [10, 10.1, 9.9, 10], a2: [10, 10.05, 9.95, 10] },
+        { a1: [10, 10.05, 9.95, 10], a2: [10, 10.1, 9.9, 10] },
+        { a1: [10, 10.02, 9.98, 10], a2: [10, 10.03, 9.97, 10] },
+      ],
+    });
+
+    await enrollMachineDirect(record, sql, {
+      machineId: "mach_hybrid",
+      name: "cpu-bench-01",
+      devices: makeCpuDevices(HYBRID_TOPOLOGY),
+    });
+
+    const runId = "run_rj_pin";
+    await record.dispatch({
+      type: "run.created",
+      runId,
+      campaignId: "cmp_rj_pin",
+      mode: "hill_climb",
+      devicePool: "cpu",
+      config: {
+        mode: "hill_climb",
+        live: true,
+        gitPolicy: { onChampion: "none" },
+        resources: {
+          pools: [
+            {
+              poolId: "worker-p",
+              role: "worker",
+              machineId: "mach_hybrid",
+              gpuShare: 0,
+              cpuCores: 4,
+              cpuSet: "0,2,4,6",
+              cpuSmtPolicy: "one_thread_per_core",
+            },
+            {
+              poolId: "judge-p",
+              role: "judge",
+              machineId: "mach_hybrid",
+              gpuShare: 0,
+              cpuCores: 2,
+              cpuSet: "8,10",
+              cpuSmtPolicy: "one_thread_per_core",
+            },
+          ],
+        },
+        parallelism: {
+          workerLanes: 2,
+          judgeConcurrency: 1,
+          experimentDemand: { cpuCores: 2 },
+        },
+      },
+      actor: { principalId: "owner", principalKind: "owner_session" },
+    });
+
+    // Submit an attempt to rejudge
+    await record.dispatch({
+      type: "attempt.submitted",
+      runId,
+      attemptId: "att_rj_1",
+      laneId: "lane-1",
+      commitRef: headSha,
+      summary: "candidate for pinned rejudge",
+    });
+
+    // Simulate an active pinned worker job holding CPUs 0,2 while cpu-0 reports drained:false!
+    await record.dispatch({
+      type: "job.dispatched",
+      jobId: "job:worker_active_1",
+      runId,
+      laneId: "lane-1",
+      machineId: "mach_hybrid",
+      deviceIds: ["cpu-0"],
+      kind: "worker_preview",
+      executionRole: "worker_preview",
+      deadlineAt: Date.now() + 60_000,
+      resourceLease: {
+        gpuMilliShare: 0,
+        cpuCores: 2,
+        cpusetCpus: "0,2",
+        cpuSmtExclusive: true,
+        exclusive: false,
+        poolId: "worker-p",
+        deviceIds: ["cpu-0"],
+      },
+    });
+    await record.dispatch({
+      type: "machine.heartbeat",
+      machineId: "mach_hybrid",
+      devices: [{ id: "cpu-0", drained: false }],
+      activeJobs: ["job:worker_active_1"],
+    });
+
+    const seenRejudgeLeases: Array<{
+      poolId?: string;
+      cpusetCpus?: string;
+      cpuSmtExclusive?: boolean;
+      exclusive?: boolean;
+    }> = [];
+
+    const noopHarness: HarnessPlugin = {
+      id: "rj-noop",
+      name: "RJ Noop",
+      version: "1.0.0",
+      capabilities: {
+        tools: "host_fn",
+        steering: "none",
+        durableResume: false,
+        interactiveTerminal: false,
+        compactionControl: "native_only",
+        supportsResearch: false,
+      },
+      supportsAuth: () => true,
+      async openSession(spec) {
+        return {
+          sessionId: spec.sessionId,
+          async *runTurn() {
+            yield { type: "turn_end", stopReason: "end_turn" } as HarnessEvent;
+          },
+          async steer(_t, id) {
+            return { id: id ?? "s", mode: "queued" };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+    };
+
+    const engine = createCampaignEngine({
+      record,
+      pluginHost,
+      harness: noopHarness,
+      wall: createWallToolsPlugin(),
+      worktrees,
+      scratchRoot: scratchDir,
+      modelConfig: {
+        model: { id: "mock-model" },
+        provider: {
+          id: "mock-ollama",
+          authKind: "local_http" as const,
+          apiShape: "openai_chat" as const,
+          baseUrl: "http://127.0.0.1:11434/v1",
+        },
+        credentials: async () => ({}),
+      },
+      runJob: async (job, ctx) => {
+        seenRejudgeLeases.push({
+          poolId: job.resourceLease?.poolId,
+          cpusetCpus: job.resourceLease?.cpusetCpus,
+          cpuSmtExclusive: job.resourceLease?.cpuSmtExclusive,
+          exclusive: job.resourceLease?.exclusive,
+        });
+        return {
+          outcome: "ok",
+          passed: true,
+          metrics: { primary: ctx.role === "baseline" ? 10.0 : 5.0 },
+        };
+      },
+    });
+
+    const rjRes = await engine.rejudgeAttempt({
+      runId,
+      attemptId: "att_rj_1",
+      reason: "verify_pinned_rejudge",
+      snapshotDir,
+      blocks: 2,
+      direction: "min",
+    });
+    assert.ok(
+      rjRes.verdict,
+      "expected rejudge to complete with a verdict while pinned worker is active",
+    );
+    assert.ok(
+      seenRejudgeLeases.length >= 4,
+      `expected interleaved rejudge legs, got ${seenRejudgeLeases.length}`,
+    );
+    for (const lease of seenRejudgeLeases) {
+      assert.equal(lease.poolId, "judge-p");
+      assert.equal(lease.cpusetCpus, "8,10");
+      assert.equal(lease.cpuSmtExclusive, true);
+      assert.equal(lease.exclusive, false);
+    }
+  } finally {
+    await sql.end();
+    await rm(baseDir, { recursive: true, force: true });
   }
 });
