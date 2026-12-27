@@ -2755,6 +2755,482 @@ function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRout
       body: { ok: true, branch: str(b.branch, "thermite/frontier"), commit: "a82f4e1" },
     };
   }
+  if (pathname.startsWith("/v1/plugins/thermy/")) {
+    const sub = pathname.slice("/v1/plugins/thermy/".length);
+    const nowMs = Date.parse(nowIso) || Date.now();
+    const activeRuns = Object.values(state.runs).filter(
+      (r) => r.status === "running" || r.status === "paused",
+    );
+    const openNeeds = state.needs.filter((n) => n.status === "open");
+    const defaultProvider = state.providers.find((p) => p.enabled !== false);
+    const ready = Boolean(defaultProvider);
+    const inboxItems = openNeeds.map((n, idx) => {
+      const run = state.runs[n.runId];
+      const campName = run?.campaignName ?? n.runId;
+      const summary = n.summary || `${campName}: ${n.kind.replace(/_/g, " ")}`;
+      return {
+        id: `inbox_${n.needId}`,
+        needId: n.needId,
+        runId: n.runId,
+        campaignName: campName,
+        kindLabel: n.kind === "audit_hold" ? "Audit hold" : n.kind.replace(/_/g, " "),
+        subject: summary,
+        preview: summary.slice(0, 140),
+        body: summary,
+        footnote: `${campName} · ${n.kind}`,
+        createdAt: new Date(nowMs - (idx + 1) * 18 * 60_000).toISOString(),
+        unread: true,
+        starred: idx === 0,
+        archived: false,
+        status: "open",
+        actions:
+          n.kind === "audit_hold"
+            ? [
+                { resolution: "approve", label: "Promote anyway", primary: true },
+                { resolution: "decline", label: "Reject candidate" },
+              ]
+            : [{ resolution: "resume", label: "Resume run", primary: true }],
+      };
+    });
+    const baseSessions =
+      state.scenario === "fresh-install"
+        ? []
+        : [
+            {
+              id: "sess_morning_01",
+              title: "Morning lab check-in",
+              updatedAt: new Date(nowMs - 14 * 60_000).toISOString(),
+              current: true,
+              scopeKind: "general",
+              turnCount: 2,
+              lastPreview:
+                "matmul-cpu is up +66.7% vs baseline; cuda-kernel-port has 1 audit hold awaiting your decision.",
+              turns: [
+                {
+                  id: "t_m1",
+                  userText: "Give me a quick status on overnight campaigns.",
+                  reply:
+                    "Two runs made clean progress overnight:\n\n- **matmul-cpu** reached **6.12 time_ms** (+66.7% vs baseline) with all guards passing.\n- **cuda-kernel-port** passed 3 of 4 goals and has 1 **Audit hold** waiting in your Inbox.\n- **kv-cache-quant-survey** finished 2 research rounds on Control.",
+                  done: true,
+                  createdAt: new Date(nowMs - 14 * 60_000).toISOString(),
+                },
+              ],
+            },
+            {
+              id: "sess_cuda_01",
+              title: "cuda-kernel-port",
+              updatedAt: new Date(nowMs - 48 * 60_000).toISOString(),
+              current: false,
+              scopeKind: "campaign",
+              scopeId: "cmp_goal_cuda",
+              campaignName: "cuda-kernel-port",
+              runId: "run_goal_cuda",
+              turnCount: 1,
+              lastPreview: "Checked g_accuracy hold diff on kernels/fp8_gemm.cu.",
+              turns: [
+                {
+                  id: "t_c1",
+                  userText: "Why is cuda-kernel-port held?",
+                  reply:
+                    "The auditor flagged a small rounding tolerance note on `g_accuracy` (`max_rel_err = 0.0008 <= 0.001`). Deterministic tests and accuracy bounds passed cleanly.",
+                  done: true,
+                  createdAt: new Date(nowMs - 48 * 60_000).toISOString(),
+                },
+              ],
+            },
+          ];
+
+    if (method === "GET" && sub === "status") {
+      return {
+        body: {
+          enabled: true,
+          backend: "fxbot",
+          ready,
+          ...(!ready ? { degradedReason: "Connect a model provider in Setup › Providers." } : {}),
+          ...(defaultProvider
+            ? {
+                providerId: defaultProvider.id,
+                model: defaultProvider.defaultModel || "claude-sonnet-4-6",
+                effort: "medium",
+              }
+            : {}),
+          permissionMode: "ask",
+          pendingAsksCount: 0,
+          unreadInboxCount: inboxItems.length,
+          activeSessionId: baseSessions[0]?.id,
+          commands: [
+            { name: "compact", description: "Compact this conversation thread" },
+            { name: "fresh", description: "Start a fresh thread in this scope" },
+          ],
+        },
+      };
+    }
+    if (method === "GET" && sub === "briefing") {
+      return {
+        body: {
+          generatedAt: nowIso,
+          headline:
+            state.scenario === "fresh-install"
+              ? "Your workspace is ready — connect a provider or launch your first campaign."
+              : openNeeds.length > 0
+                ? `${activeRuns.length} active runs · ${openNeeds.length} item${openNeeds.length === 1 ? "" : "s"} waiting in Inbox.`
+                : `${activeRuns.length} active runs making steady progress.`,
+          summary:
+            state.scenario === "fresh-install"
+              ? "Ask Thermy anything about setting up a campaign, attaching runners, or picking a template."
+              : "matmul-cpu improved +66.7% vs baseline on CPU; cuda-kernel-port cleared 3/4 goals and has an audit hold ready for review.",
+          activeRunsCount: activeRuns.length,
+          openNeedsCount: openNeeds.length,
+          unreadInboxCount: inboxItems.length,
+          pendingAsksCount: 0,
+          highlights: [
+            ...openNeeds.slice(0, 2).map((n) => ({
+              kind: "need" as const,
+              id: n.needId,
+              title: n.summary,
+              detail: `${state.runs[n.runId]?.campaignName ?? n.runId} · ${n.kind.replace(/_/g, " ")}`,
+              href: "#/plugins/inbox",
+            })),
+            ...activeRuns.slice(0, 2).map((r) => ({
+              kind: "run" as const,
+              id: r.runId,
+              title: r.campaignName ?? r.runId,
+              detail: `${r.mode} · ${r.status}`,
+              href: `#/runs/${encodeURIComponent(r.runId)}`,
+            })),
+          ],
+        },
+      };
+    }
+    if (method === "GET" && sub === "sessions") {
+      return {
+        body: {
+          sessions: baseSessions.map(({ turns: _t, ...summary }) => summary),
+          next: null,
+        },
+      };
+    }
+    if (method === "GET" && sub.startsWith("sessions/")) {
+      const sid = decodeURIComponent(sub.slice("sessions/".length));
+      const found = baseSessions.find((s) => s.id === sid) ?? baseSessions[0];
+      if (!found) {
+        return {
+          body: {
+            id: sid,
+            title: "New chat",
+            updatedAt: nowIso,
+            current: true,
+            turns: [],
+          },
+        };
+      }
+      return { body: found };
+    }
+    if (method === "POST" && sub === "sessions/new") {
+      return {
+        body: {
+          id: `sess_${nowMs.toString(36)}`,
+          title: str(b.title, "New chat"),
+          updatedAt: nowIso,
+          current: true,
+          ...(typeof b.scopeKind === "string" ? { scopeKind: b.scopeKind } : {}),
+          ...(typeof b.scopeId === "string" ? { scopeId: b.scopeId } : {}),
+          turns: [],
+        },
+      };
+    }
+    if (method === "POST" && (sub === "send" || sub === "stop")) {
+      return {
+        body: {
+          ok: true,
+          sessionId: str(b.sessionId, baseSessions[0]?.id ?? "sess_morning_01"),
+          turnId: `turn_${nowMs.toString(36)}`,
+        },
+      };
+    }
+    if (method === "GET" && sub === "inbox") {
+      return { body: { items: inboxItems, unreadCount: inboxItems.length } };
+    }
+    if (method === "POST" && (sub === "inbox/update" || sub.endsWith("/reply"))) {
+      return { body: { ok: true, items: inboxItems } };
+    }
+    if (method === "GET" && sub === "permissions") {
+      return { body: { mode: "ask", asks: [], rules: [] } };
+    }
+    if (method === "PATCH" && sub === "permissions/mode") {
+      return { body: { mode: str(b.mode, "ask"), asks: [], rules: [] } };
+    }
+    if (method === "GET" && sub === "config") {
+      return {
+        body: {
+          ...(defaultProvider
+            ? {
+                providerId: defaultProvider.id,
+                model: defaultProvider.defaultModel || "claude-sonnet-4-6",
+                effort: "medium",
+              }
+            : {}),
+          instructions: "",
+          dailySpendCapUsd: null,
+          soulOverride: null,
+          idleCompactMinutes: 30,
+          idleCompactTokens: 30_000,
+          effectiveSoulSource: "default",
+          soulCustomized: false,
+          bundledSkillsCount: 7,
+          docsCount: 65,
+        },
+      };
+    }
+    if (method === "PATCH" && sub === "config") {
+      return { body: { ...b } };
+    }
+    if (method === "GET" && sub === "memories") {
+      return { body: { memories: [] } };
+    }
+    if (method === "GET" && sub === "library") {
+      return { body: { items: [] } };
+    }
+    if (method === "GET" && sub === "bot-plugins") {
+      return {
+        body: {
+          plugins: [
+            {
+              id: "thermite-skill:campaign-setup",
+              name: "campaign-setup",
+              kind: "skill",
+              summary: "Inspect a repository, check lab hardware, and draft thermite.yaml.",
+              enabled: true,
+              core: false,
+              installed: true,
+              allowed: true,
+              status: "active",
+            },
+            {
+              id: "thermite-skill:inspect-run",
+              name: "inspect-run",
+              kind: "skill",
+              summary: "Inspect run progress, frontier attempts, diffs, and logs.",
+              enabled: true,
+              core: false,
+              installed: true,
+              allowed: true,
+              status: "active",
+            },
+            {
+              id: "routines",
+              name: "Routines",
+              kind: "code",
+              summary: "Scheduled check-ins and morning briefs.",
+              enabled: true,
+              core: false,
+              installed: true,
+              allowed: true,
+              status: "active",
+            },
+          ],
+        },
+      };
+    }
+    if (method === "POST" && (sub === "ui/context" || sub === "ui/command-result")) {
+      return { body: { ok: true } };
+    }
+  }
+  if (method === "GET" && pathname === "/v1/plugins/dashboards/items") {
+    return {
+      body: {
+        editable: false,
+        dashboards: [
+          {
+            id: "builtin-token-llm-analytics",
+            name: "Token & LLM Request Analytics",
+            description: "LLM spend, token volume over time, and p95 latency across runs.",
+            builtin: true,
+            scope: "workspace",
+            scopeId: null,
+            scopeRunIds: null,
+            scopeCampaignIds: null,
+            version: 4,
+            defaultWindow: "24h",
+            createdBy: "system",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+            widgets: [
+              {
+                id: "w-llm-total-cost",
+                title: "Total LLM Spend",
+                subtitle: "Estimated spend & request volume",
+                type: "stat",
+                colSpan: 4,
+                dataset: "llm_requests",
+                measures: [
+                  { agg: "sum", field: "cost_usd", alias: "cost_usd" },
+                  { agg: "count", alias: "requests" },
+                ],
+                groupBy: [],
+                filters: [],
+                orderBy: [],
+                limit: 1,
+                unit: "usd",
+              },
+              {
+                id: "w-llm-total-tokens",
+                title: "Total Tokens",
+                subtitle: "Prompt + completion & cache reads",
+                type: "stat",
+                colSpan: 4,
+                dataset: "llm_requests",
+                measures: [
+                  { agg: "sum", field: "total_tokens", alias: "total_tokens" },
+                  { agg: "sum", field: "cache_read_tokens", alias: "cache_read_tokens" },
+                ],
+                groupBy: [],
+                filters: [],
+                orderBy: [],
+                limit: 1,
+                unit: "tokens",
+              },
+              {
+                id: "w-llm-p95-latency",
+                title: "p95 Request Latency",
+                subtitle: "End-to-end model response duration",
+                type: "stat",
+                colSpan: 4,
+                dataset: "llm_requests",
+                measures: [{ agg: "p95", field: "duration_ms", alias: "p95_ms" }],
+                groupBy: [],
+                filters: [],
+                orderBy: [],
+                limit: 1,
+                unit: "ms",
+              },
+              {
+                id: "w-llm-tokens-over-time",
+                title: "Token Usage Over Time",
+                subtitle: "Token volume over time grouped by model",
+                type: "line",
+                colSpan: 12,
+                dataset: "llm_requests",
+                measures: [{ agg: "sum", field: "total_tokens", alias: "total_tokens" }],
+                groupBy: ["model"],
+                timeBucketSec: 3600,
+                filters: [],
+                orderBy: [{ field: "bucket_ms", dir: "asc" }],
+                limit: 500,
+                unit: "tokens",
+              },
+            ],
+          },
+        ],
+      },
+    };
+  }
+  if (method === "GET" && pathname === "/v1/plugins/notebooks/items") {
+    return { body: { notebooks: [] } };
+  }
+  if (method === "GET" && pathname === "/v1/plugins/notebooks/sessions") {
+    return { body: { sessions: [] } };
+  }
+  if (method === "GET" && pathname === "/v1/plugins/nats/overview") {
+    return {
+      body: {
+        collectedAt: nowIso,
+        mode: "live",
+        degradedReason: null,
+        server: {
+          serverId: "nats_mock_01",
+          version: "2.15.1",
+          uptime: "4d 11h",
+          connections: Math.max(1, state.machines.length + 1),
+          totalConnections: 18,
+          subscriptions: 24,
+          inMsgs: 14_820,
+          outMsgs: 19_410,
+          inBytes: 8_420_000,
+          outBytes: 11_900_000,
+          memBytes: 42_000_000,
+          cpuPct: 0.4,
+          slowConsumers: 0,
+        },
+        jetstream: {
+          enabled: true,
+          streams: 3,
+          consumers: 6,
+          messages: 1_240,
+          bytes: 4_850_000,
+          maxMemoryBytes: 268_435_456,
+          maxStorageBytes: 10_737_418_240,
+        },
+      },
+    };
+  }
+  if (method === "GET" && pathname === "/v1/plugins/nats/streams") {
+    return {
+      body: {
+        collectedAt: nowIso,
+        mode: "live",
+        degradedReason: null,
+        streams: [
+          {
+            name: "THERMITE_JOBS",
+            subjects: ["thermite.jobs.>"],
+            messages: 642,
+            bytes: 2_410_000,
+            consumerCount: 3,
+            retention: "workqueue",
+            storage: "file",
+          },
+          {
+            name: "THERMITE_EVENTS",
+            subjects: ["thermite.events.>"],
+            messages: 598,
+            bytes: 2_440_000,
+            consumerCount: 3,
+            retention: "limits",
+            storage: "file",
+          },
+        ],
+      },
+    };
+  }
+  if (method === "GET" && pathname === "/v1/plugins/web/providers") {
+    return {
+      body: {
+        offlineMode: state.settings.registries.offlineMode,
+        searchOrder: ["parallel-free"],
+        fetchOrder: ["direct-fetch"],
+        parallelFreeEnabled: false,
+        allowNonAirGappedWorkers: false,
+        maxCallsPerTurn: 20,
+        requestTimeoutMs: 15_000,
+        maxBodyBytes: 2_097_152,
+        allowDomains: [],
+        blockDomains: [],
+        providers: [
+          {
+            id: "direct-fetch",
+            name: "Direct Fetch",
+            category: "builtin",
+            capabilities: ["fetch"],
+            authKind: "none",
+            summary: "SSRF-safe built-in HTTP(S) reader with zero external API keys.",
+            requiresSecret: false,
+            allowHttpLan: false,
+            alwaysEnabled: true,
+            configured: true,
+            enabled: true,
+            baseUrl: "",
+            hasSecret: false,
+            secretHint: "",
+            health: "ready",
+            healthDetail: "Ready",
+            lastTestedAt: nowIso,
+            options: {},
+          },
+        ],
+      },
+    };
+  }
   if (method === "POST" && pathname === "/v1/explorer/export") {
     const parsed = ExplorerExportRequestSchema.safeParse(b);
     if (!parsed.success) {

@@ -234,6 +234,16 @@ function defaultPlugins(): { plugins: MockPlugin[]; available: MockPluginCatalog
   return {
     plugins: [
       {
+        name: "thermy",
+        version: "1.0.0",
+        description:
+          "Built-in Thermy research copilot, Morning Desk Home, Gmail-style Inbox, and Guided Campaign Studio.",
+        enabled: true,
+        core: true,
+        bundled: true,
+        uiEntry: "/v1/plugins/thermy/ui.js",
+      },
+      {
         name: "dashboards",
         version: "1.0.0",
         description: "Built-in telemetry and run analytics dashboards.",
@@ -241,6 +251,41 @@ function defaultPlugins(): { plugins: MockPlugin[]; available: MockPluginCatalog
         core: true,
         bundled: true,
         uiEntry: "/v1/plugins/dashboards/ui.js",
+      },
+      {
+        name: "notebooks",
+        version: "1.0.0",
+        description: "Built-in remote Jupyter notebooks over NATS JetStream.",
+        enabled: true,
+        core: true,
+        bundled: true,
+        uiEntry: "/v1/plugins/notebooks/ui.js",
+      },
+      {
+        name: "web",
+        version: "1.0.0",
+        description: "Built-in web search and SSRF-safe fetch tools for Teacher & Research.",
+        enabled: true,
+        core: false,
+        bundled: true,
+        uiEntry: "/v1/plugins/web/ui.js",
+      },
+      {
+        name: "nats",
+        version: "1.0.0",
+        description: "Built-in NATS JetStream stream & connection inspector.",
+        enabled: true,
+        core: true,
+        bundled: true,
+        uiEntry: "/v1/plugins/nats/ui.js",
+      },
+      {
+        name: "git-sync",
+        version: "1.0.0",
+        description: "Built-in Git mirror sync, champion delivery, and pull bundle helpers.",
+        enabled: true,
+        core: true,
+        bundled: true,
       },
       {
         name: "p2p-webrtc",

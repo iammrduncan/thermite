@@ -108,6 +108,14 @@ function safeAssetPath(distDir, relPath) {
   return resolved;
 }
 
+const BUNDLED_PLUGIN_UI_FILES = new Map([
+  ["thermy", "packages/control/src/plugins/thermy/ui/client.mjs"],
+  ["dashboards", "packages/control/src/plugins/dashboards/ui/client.mjs"],
+  ["notebooks", "packages/control/src/plugins/notebooks/ui/client.mjs"],
+  ["nats", "packages/control/src/plugins/nats/ui/client.mjs"],
+  ["web", "packages/control/src/plugins/web/ui/client.mjs"],
+]);
+
 const server = createServer(async (req, res) => {
   try {
     const reqUrl = new URL(req.url || "/", `http://${HOST}:${PORT}`);
@@ -116,6 +124,38 @@ const server = createServer(async (req, res) => {
     if (pathname === "/__mockup/phases") {
       const discovered = discoverPreviews();
       return sendJson(res, 200, toCatalogResponse(discovered));
+    }
+
+    // Serve real bundled Control plugin UI ESM bundles so mockups match live Thermite (Morning Desk Home, Inbox, Thermy, Dashboards, Notebooks, NATS, Web).
+    const pluginUiMatch = /^\/v1\/plugins\/([a-z0-9-]+)\/ui\.js$/.exec(pathname);
+    if (pluginUiMatch) {
+      const rel = BUNDLED_PLUGIN_UI_FILES.get(pluginUiMatch[1]);
+      const abs = rel ? resolve(REPO_ROOT, rel) : null;
+      if (abs && existsSync(abs)) {
+        res.writeHead(200, {
+          "content-type": "application/javascript; charset=utf-8",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        });
+        res.end(readFileSync(abs));
+        return;
+      }
+    }
+
+    // Lightweight keep-alive SSE stub for Thermy's live EventSource in mockup mode.
+    if (pathname === "/v1/plugins/thermy/stream") {
+      res.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-store",
+        connection: "keep-alive",
+      });
+      res.write('event: ready\ndata: {"ok":true}\n\n');
+      const timer = setInterval(() => {
+        if (!res.writableEnded) res.write(": ping\n\n");
+      }, 25_000);
+      timer.unref?.();
+      req.on("close", () => clearInterval(timer));
+      return;
     }
 
     if (pathname === "/" || pathname === "/mockup.html") {
