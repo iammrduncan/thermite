@@ -5,8 +5,8 @@
 # pushed image by digest (non-root user, version parity, built UI/Notebooks assets, CLI/runner
 # entrypoints, and zero leaked repo/website/secret paths), promotes the verified digest to v<version>
 # (plus :latest for stable releases without a prerelease hyphen), and attaches a digest-pinned
-# compose.yaml + SHA256SUMS.txt + release notes to a draft GitHub Release (--prerelease when the
-# version contains a hyphen).
+# compose.yaml + SHA256SUMS.txt + release notes to a draft GitHub Release (always as a regular
+# non-prerelease GitHub Release).
 #
 # On push to main / v* branches touching container/package files, or manual workflow_dispatch
 # without publish=true, runs a dry-run amd64 build and executes the same container smoke checks
@@ -461,18 +461,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
-          PRERELEASE: ${{ needs.version.outputs.prerelease }}
         run: |
           set -eu
-          PRERELEASE_FLAG=""
-          if [ "$PRERELEASE" = "true" ]; then
-            PRERELEASE_FLAG="--prerelease"
-          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" bundle/compose.yaml bundle/SHA256SUMS.txt --clobber
-            gh release edit "$TAG" --notes-file bundle/RELEASE_NOTES.md $PRERELEASE_FLAG
+            gh release edit "$TAG" --notes-file bundle/RELEASE_NOTES.md --prerelease=false
           else
-            gh release create "$TAG" --draft --verify-tag $PRERELEASE_FLAG \
+            gh release create "$TAG" --draft --verify-tag \
               --title "Thermite ${TAG}" \
               --notes-file bundle/RELEASE_NOTES.md \
               bundle/compose.yaml bundle/SHA256SUMS.txt
