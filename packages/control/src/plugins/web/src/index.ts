@@ -207,9 +207,36 @@ function serializeProviderSummary(
 
 function serializeToolOutput(payload: unknown): string {
   const scrubbed = redactWebSecrets(JSON.stringify(payload));
-  return utf8ByteLength(scrubbed) > MAX_EXTENSION_TOOL_OUTPUT_BYTES
-    ? sliceUtf8HeadTail(scrubbed, MAX_EXTENSION_TOOL_OUTPUT_BYTES)
-    : scrubbed;
+  if (utf8ByteLength(scrubbed) <= MAX_EXTENSION_TOOL_OUTPUT_BYTES) return scrubbed;
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const obj = payload as Record<string, unknown>;
+    const shrinkField =
+      typeof obj.markdown === "string"
+        ? "markdown"
+        : typeof obj.dossier === "string"
+          ? "dossier"
+          : null;
+    if (shrinkField) {
+      const emptyEncoded = redactWebSecrets(
+        JSON.stringify({ ...obj, [shrinkField]: "", truncated: true }),
+      );
+      const overhead = utf8ByteLength(emptyEncoded);
+      let budget = Math.max(0, MAX_EXTENSION_TOOL_OUTPUT_BYTES - overhead - 32);
+      let candidate = obj[shrinkField] as string;
+      let encoded = scrubbed;
+      for (let i = 0; i < 6 && utf8ByteLength(encoded) > MAX_EXTENSION_TOOL_OUTPUT_BYTES; i += 1) {
+        candidate = budget > 0 ? sliceUtf8HeadTail(candidate, budget) : "";
+        encoded = redactWebSecrets(
+          JSON.stringify({ ...obj, [shrinkField]: candidate, truncated: true }),
+        );
+        const over = utf8ByteLength(encoded) - MAX_EXTENSION_TOOL_OUTPUT_BYTES;
+        if (over <= 0) return encoded;
+        budget = Math.max(0, Math.floor(utf8ByteLength(candidate) - over - 64));
+      }
+      if (utf8ByteLength(encoded) <= MAX_EXTENSION_TOOL_OUTPUT_BYTES) return encoded;
+    }
+  }
+  return sliceUtf8HeadTail(scrubbed, MAX_EXTENSION_TOOL_OUTPUT_BYTES);
 }
 
 export function createWebPlugin(deps?: WebPluginDeps): {

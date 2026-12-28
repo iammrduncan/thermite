@@ -11,6 +11,8 @@ import type {
   RunConfig,
   RunState,
 } from "@thermite/core/machine";
+import { type HarnessTool, MAX_EXTENSION_TOOL_OUTPUT_BYTES } from "@thermite/core/plugin";
+import { sliceUtf8HeadTail, utf8ByteLength } from "@thermite/core/telemetry";
 import { createSsrfSafeFetch, type ResolveHost } from "../walls/index.ts";
 
 type R<T> = Readonly<T>;
@@ -25,6 +27,15 @@ type Src1 = {
 };
 export type ArchivedSource = R<Src1 & { sha256: string; fetchedAt: number; bytes: number }>;
 export type BlockedSeed = R<{ url: string; reason: string }>;
+export type ResearchArchiveOrigin = "seed" | "web_fetch" | "web_research";
+export type ResearchArchiveSourceResult =
+  | R<{ sourceId: string; added: boolean; capacityReached?: false }>
+  | R<{ capacityReached: true; sourceId?: undefined; added?: false }>;
+export type ResearchArchiveSourceFn = (
+  source: ArchivedSource,
+  origin: "web_fetch" | "web_research",
+) => Promise<ResearchArchiveSourceResult> | ResearchArchiveSourceResult;
+export const MAX_ARCHIVED_SOURCES_PER_RUN = 200;
 type F1 = { fetch?: typeof fetch; resolveHost?: ResolveHost; allowHosts?: readonly string[] };
 type F2 = { maxBytes?: number; maxRedirects?: number; timeoutMs?: number; signal?: AbortSignal };
 export type FetchSeedsOptions = R<F1 & F2 & { now?: () => number }>;
@@ -261,13 +272,268 @@ async function readBoundedText(res: Response, maxBytes: number, signal?: AbortSi
   if (signal?.aborted) throw signal.reason ?? new Error("Seed fetch timed out");
   return { text: Buffer.concat(chunks).toString("utf8"), bytes: total };
 }
+const HTML_SNIFF_RE = /^\s*<(?:!doctype|html|head|body|article|div|p)\b/i;
+const WEB_FETCH_TRUNC_TRAILER_RE = /\n\n\.\.\.\[truncated at \d+ chars\]\.\.\.$/;
+
+export function createArchivedSourceFromContent(
+  input: R<{
+    url: string;
+    title?: string;
+    rawText: string;
+    contentType?: string;
+    fetchedAt: number;
+    bytes?: number;
+  }>,
+): ArchivedSource {
+  const url = input.url.trim();
+  const contentType = input.contentType?.trim() ?? "";
+  const raw = input.rawText;
+  const isHtml = contentType.toLowerCase().includes("html") || HTML_SNIFF_RE.test(raw);
+  const explicitTitle = input.title?.trim();
+  const parsed = isHtml
+    ? stripHtmlToText(raw, explicitTitle || url)
+    : { title: explicitTitle || url, text: normWs(raw) };
+  const title = (explicitTitle || parsed.title || url).slice(0, 300);
+  const sha256 = createHash("sha256").update(parsed.text, "utf8").digest("hex");
+  const ext = inferSourceExt(contentType, isHtml, url);
+  const bytes = input.bytes ?? Buffer.byteLength(raw, "utf8");
+  return {
+    sourceId: `src_${sha256.slice(0, 12)}`,
+    url,
+    title,
+    text: parsed.text,
+    rawText: raw,
+    ...(contentType ? { contentType } : {}),
+    ext,
+    sha256,
+    fetchedAt: input.fetchedAt,
+    bytes,
+  };
+}
+
+export function serializeArchivedSourceForKb(source: ArchivedSource): string {
+  return `URL: ${source.url}\nSHA-256: ${source.sha256}\n\n${source.text}`;
+}
+
+export function parseArchivedSourceFromKb(
+  row: R<{
+    ref?: unknown;
+    title?: unknown;
+    content?: unknown;
+    meta?: unknown;
+    updatedAt?: unknown;
+  }>,
+): ArchivedSource | null {
+  const meta =
+    typeof row.meta === "string"
+      ? (() => {
+          try {
+            const p: unknown = JSON.parse(row.meta);
+            return p && typeof p === "object" && !Array.isArray(p)
+              ? (p as Record<string, unknown>)
+              : {};
+          } catch {
+            return {};
+          }
+        })()
+      : row.meta && typeof row.meta === "object" && !Array.isArray(row.meta)
+        ? (row.meta as Record<string, unknown>)
+        : {};
+  const url = typeof meta.url === "string" ? meta.url.trim() : "";
+  const expectedSha = typeof meta.sha256 === "string" ? meta.sha256.trim() : "";
+  const rawContent = typeof row.content === "string" ? row.content : "";
+  if (!url || !expectedSha || !rawContent) return null;
+  const headerPrefix = `URL: ${url}\nSHA-256: ${expectedSha}\n\n`;
+  let body = rawContent;
+  if (rawContent.startsWith(headerPrefix)) {
+    body = rawContent.slice(headerPrefix.length);
+  } else {
+    const sepIdx = rawContent.indexOf("\n\n");
+    if (rawContent.startsWith("URL: ") && sepIdx >= 0) {
+      body = rawContent.slice(sepIdx + 2);
+    }
+  }
+  const actualSha = createHash("sha256").update(body, "utf8").digest("hex");
+  if (actualSha !== expectedSha) return null;
+  const refStr = typeof row.ref === "string" ? row.ref.trim() : "";
+  const sourceId =
+    (typeof meta.sourceId === "string" && meta.sourceId.trim()) ||
+    (refStr.startsWith("source:") ? refStr.slice(7).trim() : "") ||
+    `src_${expectedSha.slice(0, 12)}`;
+  const title =
+    (typeof row.title === "string" && row.title.trim()) ||
+    (typeof meta.title === "string" && meta.title.trim()) ||
+    url;
+  const fetchedAt =
+    typeof meta.fetchedAt === "number" && Number.isFinite(meta.fetchedAt)
+      ? Math.trunc(meta.fetchedAt)
+      : typeof row.updatedAt === "string" && Number.isFinite(Date.parse(row.updatedAt))
+        ? Date.parse(row.updatedAt)
+        : 0;
+  const bytes =
+    typeof meta.bytes === "number" && Number.isFinite(meta.bytes) && meta.bytes >= 0
+      ? Math.trunc(meta.bytes)
+      : Buffer.byteLength(body, "utf8");
+  const contentType = typeof meta.contentType === "string" ? meta.contentType.trim() : "";
+  const ext = typeof meta.ext === "string" && meta.ext.trim() ? meta.ext.trim() : "txt";
+  return {
+    sourceId,
+    url,
+    title: title.slice(0, 300),
+    text: body,
+    ...(contentType ? { contentType } : {}),
+    ext,
+    sha256: expectedSha,
+    fetchedAt,
+    bytes,
+  };
+}
+
+function stringifyBoundedResearchToolPayload(
+  obj: Record<string, unknown>,
+  shrinkField: "markdown" | "dossier",
+): string {
+  let encoded = JSON.stringify(obj);
+  if (utf8ByteLength(encoded) <= MAX_EXTENSION_TOOL_OUTPUT_BYTES) return encoded;
+  const rawVal = obj[shrinkField];
+  if (typeof rawVal !== "string" || rawVal.length === 0) {
+    return sliceUtf8HeadTail(encoded, MAX_EXTENSION_TOOL_OUTPUT_BYTES);
+  }
+  const emptyObj: Record<string, unknown> = { ...obj, [shrinkField]: "", truncated: true };
+  const overhead = utf8ByteLength(JSON.stringify(emptyObj));
+  let budget = Math.max(0, MAX_EXTENSION_TOOL_OUTPUT_BYTES - overhead - 32);
+  let candidate = rawVal;
+  for (let i = 0; i < 6 && utf8ByteLength(encoded) > MAX_EXTENSION_TOOL_OUTPUT_BYTES; i += 1) {
+    candidate = budget > 0 ? sliceUtf8HeadTail(candidate, budget) : "";
+    encoded = JSON.stringify({ ...obj, [shrinkField]: candidate, truncated: true });
+    const over = utf8ByteLength(encoded) - MAX_EXTENSION_TOOL_OUTPUT_BYTES;
+    if (over <= 0) return encoded;
+    budget = Math.max(0, Math.floor(utf8ByteLength(candidate) - over - 64));
+  }
+  return utf8ByteLength(encoded) <= MAX_EXTENSION_TOOL_OUTPUT_BYTES
+    ? encoded
+    : sliceUtf8HeadTail(encoded, MAX_EXTENSION_TOOL_OUTPUT_BYTES);
+}
+
+function isPublicHttpUrlString(raw: unknown): raw is string {
+  return typeof raw === "string" && /^https?:\/\//i.test(raw.trim());
+}
+
+/**
+ * Wraps `web_fetch` and `web_research` tools in Research mode so pages fetched over Control's
+ * SSRF-safe web plugin are automatically admitted into Control's research source archive and
+ * returned with `archivedSourceId` for `read_source` / `record_citation` and air-gapped Reviewer.
+ */
+export function wrapResearchWebTools(
+  tools: readonly HarnessTool[],
+  opts: R<{
+    archiveSource?: ResearchArchiveSourceFn;
+    now?: () => number;
+  }>,
+): readonly HarnessTool[] {
+  const archiveSource = opts.archiveSource;
+  if (!archiveSource) return tools;
+  const now = opts.now ?? (() => Date.now());
+  return tools.map((tool) => {
+    if (tool.name !== "web_fetch" && tool.name !== "web_research") return tool;
+    return {
+      ...tool,
+      async execute(input, ctx) {
+        const rawOut = await tool.execute(input, ctx);
+        if (typeof rawOut !== "string") return rawOut;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawOut);
+        } catch {
+          return rawOut;
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return rawOut;
+        const obj = { ...(parsed as Record<string, unknown>) };
+
+        if (tool.name === "web_fetch") {
+          const url = isPublicHttpUrlString(obj.finalUrl)
+            ? obj.finalUrl.trim()
+            : isPublicHttpUrlString(obj.url)
+              ? obj.url.trim()
+              : "";
+          const rawMarkdown = typeof obj.markdown === "string" ? obj.markdown : "";
+          const cleanMarkdown = rawMarkdown.replace(WEB_FETCH_TRUNC_TRAILER_RE, "").trim();
+          if (!url || !cleanMarkdown) return rawOut;
+          const src = createArchivedSourceFromContent({
+            url,
+            ...(typeof obj.title === "string" && obj.title.trim() ? { title: obj.title } : {}),
+            rawText: cleanMarkdown,
+            contentType:
+              typeof obj.contentType === "string" && obj.contentType.trim()
+                ? obj.contentType
+                : "text/markdown",
+            fetchedAt: now(),
+          });
+          const res = await archiveSource(src, "web_fetch");
+          if (res.capacityReached) {
+            obj.archiveNotice = `Research source archive capacity reached (${MAX_ARCHIVED_SOURCES_PER_RUN} sources); page not admitted to archive.`;
+          } else {
+            obj.archivedSourceId = res.sourceId;
+            obj.archiveNotice =
+              "Archived in Control research archive; you and Reviewer can inspect it via list_sources/read_source and cite verbatim quotes via record_citation.";
+          }
+          return stringifyBoundedResearchToolPayload(obj, "markdown");
+        }
+
+        // web_research: archive every fetched source in `sources[]`
+        if (Array.isArray(obj.sources)) {
+          let capacityHit = false;
+          const nextSources: unknown[] = [];
+          for (const entry of obj.sources) {
+            if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+              nextSources.push(entry);
+              continue;
+            }
+            const item = { ...(entry as Record<string, unknown>) };
+            const url = isPublicHttpUrlString(item.finalUrl)
+              ? item.finalUrl.trim()
+              : isPublicHttpUrlString(item.url)
+                ? item.url.trim()
+                : "";
+            const rawExcerpt = typeof item.excerpt === "string" ? item.excerpt : "";
+            const cleanExcerpt = rawExcerpt.replace(WEB_FETCH_TRUNC_TRAILER_RE, "").trim();
+            if (url && cleanExcerpt) {
+              const src = createArchivedSourceFromContent({
+                url,
+                ...(typeof item.title === "string" && item.title.trim()
+                  ? { title: item.title }
+                  : {}),
+                rawText: cleanExcerpt,
+                contentType: "text/markdown",
+                fetchedAt: now(),
+              });
+              const res = await archiveSource(src, "web_research");
+              if (res.capacityReached) {
+                capacityHit = true;
+              } else {
+                item.archivedSourceId = res.sourceId;
+              }
+            }
+            nextSources.push(item);
+          }
+          obj.sources = nextSources;
+          obj.archiveNotice = capacityHit
+            ? `Research source archive capacity reached (${MAX_ARCHIVED_SOURCES_PER_RUN} sources); some pages were not admitted.`
+            : "Fetched sources archived in Control research archive; cite verbatim excerpts via record_citation using each source's archivedSourceId.";
+          return stringifyBoundedResearchToolPayload(obj, "dossier");
+        }
+        return rawOut;
+      },
+    };
+  });
+}
+
 export async function fetchAndArchiveSeeds(seeds: readonly string[], opts?: FetchSeedsOptions) {
   const { fetch: baseFetch, resolveHost, allowHosts, maxRedirects } = opts ?? {};
   const safeFetch = createSsrfSafeFetch({ baseFetch, resolveHost, allowHosts, maxRedirects });
   const [maxBytes, now] = [opts?.maxBytes ?? 512 * 1024, opts?.now ?? (() => Date.now())];
   const timeoutMs = opts?.timeoutMs ?? 15_000;
   const [archived, blocked]: [ArchivedSource[], BlockedSeed[]] = [[], []];
-  const htmlRe = /^\s*<(?:!doctype|html|head|body|article|div|p)\b/i;
   for (const url of seeds) {
     const ac = new AbortController();
     const msg = `Seed fetch timed out (${timeoutMs}ms)`;
@@ -282,19 +548,15 @@ export async function fetchAndArchiveSeeds(seeds: readonly string[], opts?: Fetc
       }
       const { text: raw, bytes } = await readBoundedText(res, maxBytes, sig);
       const contentType = res.headers.get("content-type") ?? "";
-      const isHtml = contentType.toLowerCase().includes("html") || htmlRe.test(raw);
-      const parsed = isHtml ? stripHtmlToText(raw, url) : { title: url, text: normWs(raw) };
-      const sha256 = createHash("sha256").update(parsed.text, "utf8").digest("hex");
-      const ext = inferSourceExt(contentType, isHtml, url);
-      const meta = {
-        sourceId: `src_${sha256.slice(0, 12)}`,
-        url,
-        ...parsed,
-        rawText: raw,
-        ...(contentType ? { contentType } : {}),
-        ext,
-      };
-      archived.push({ ...meta, sha256, fetchedAt: now(), bytes });
+      archived.push(
+        createArchivedSourceFromContent({
+          url,
+          rawText: raw,
+          contentType,
+          fetchedAt: now(),
+          bytes,
+        }),
+      );
     } catch (e) {
       blocked.push({ url, reason: e instanceof Error ? e.message : String(e) });
     } finally {

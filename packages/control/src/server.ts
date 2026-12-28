@@ -54,6 +54,7 @@ import {
   type GetActiveCampaignRevision,
   type GetActiveWorkerLaneIds,
   type GetBootstrapLog,
+  type GetResearchSources,
   type OnPluginInstall,
   type OnPluginSetEnabled,
   type OnPluginUninstall,
@@ -169,6 +170,7 @@ type O5 = {
   getBootstrapLog?: GetBootstrapLog;
   getActiveCampaignRevision?: GetActiveCampaignRevision;
   getActiveWorkerLaneIds?: GetActiveWorkerLaneIds;
+  getResearchSources?: GetResearchSources;
   liveBuffer?: RunLiveBuffer;
   installUrl?: S;
   appTarballUrl?: S;
@@ -1284,6 +1286,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     getBootstrapLog: opts.getBootstrapLog,
     getActiveCampaignRevision: opts.getActiveCampaignRevision,
     getActiveWorkerLaneIds: opts.getActiveWorkerLaneIds,
+    getResearchSources: opts.getResearchSources,
     now,
     installUrl: opts.installUrl,
     appTarballUrl: opts.appTarballUrl,

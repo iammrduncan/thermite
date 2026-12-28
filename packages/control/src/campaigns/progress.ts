@@ -5,6 +5,16 @@ import type * as P from "@thermite/core/plugin";
 
 type Obj = Record<string, unknown>;
 type RevSt = "passed" | "failed" | "pending" | "skipped";
+export type LiveResearchSources = Readonly<{
+  archived: readonly Readonly<{
+    sourceId: string;
+    title: string;
+    url: string;
+    sha256?: string;
+    sha256Short?: string;
+  }>[];
+  blocked: readonly Readonly<{ url: string; reason: string }>[];
+}>;
 type BaseCtx = Readonly<{
   run: M.RunState;
   state: M.ControlState;
@@ -20,6 +30,8 @@ type ListCtx = BaseCtx &
     championDeltaPct?: number;
     pluginProgress?: Api.CampaignProgressOut;
     pluginProgressResolved?: boolean;
+    liveResearchSources?: LiveResearchSources;
+    kbResearchArchivedCount?: number;
   }>;
 
 const OPS = new Set<M.GuardOp>(["<", "<=", ">", ">=", "=="]);
@@ -586,17 +598,33 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
   };
 }
 
+function parseRowMeta(raw: unknown): Obj {
+  if (typeof raw === "string") {
+    try {
+      return asObj(JSON.parse(raw));
+    } catch {
+      return {};
+    }
+  }
+  return asObj(raw);
+}
+
 function buildResearchProgress(
   run: M.RunState,
   state: M.ControlState,
   mf?: CampaignManifest,
   kbRows: readonly Obj[] = [],
+  opts?: Readonly<{
+    liveResearchSources?: LiveResearchSources;
+    kbResearchArchivedCount?: number;
+  }>,
 ): Api.ResearchProgress {
   const all = attsOf(state, run.runId);
   const ep = epAtts(run, all);
   const latest = [...(ep.length ? ep : all)].reverse().find((a) => a.verdict);
   const res = asObj(asObj(latest?.verdict?.details).research);
   const extra = latest?.verdict?.metrics?.extra;
+  const currentEpoch = run.judgeEpoch ?? 1;
   const rawOsc = run.config.oscillationRounds;
   const oscWindow =
     rawOsc !== undefined && Number.isFinite(rawOsc) && Math.trunc(rawOsc) >= 1
@@ -620,25 +648,69 @@ function buildResearchProgress(
         oscillating: isOscillating ? true : undefined,
       });
     });
+
   const qBySrc = new Map<string, number>();
+  const citedMeta = new Map<string, { url: string; title: string }>();
+  const seenCiteKeys = new Set<string>();
+  let totalVerifiedQuotes = 0;
   const quotes: NonNullable<Api.ResearchProgress["quotes"]> = [];
-  for (const raw of asArr(res.verifiedCitations)) {
-    const o = asObj(raw);
-    const sourceId = clip(o.sourceId, 80);
-    const quote = clip(o.quote, 300);
-    if (quotes.length >= 20 || !sourceId || !quote) continue;
-    const url = clip(o.url, 500) ?? "";
+  const recordQuote = (raw: {
+    sourceId?: unknown;
+    quote?: unknown;
+    url?: unknown;
+    title?: unknown;
+    claim?: unknown;
+  }) => {
+    const sourceId = clip(raw.sourceId, 80);
+    const quoteRaw = typeof raw.quote === "string" ? raw.quote.replace(/\s+/g, " ").trim() : "";
+    const quote = quoteRaw ? quoteRaw.slice(0, 300) : undefined;
+    if (!sourceId || !quote) return;
+    const key = `${sourceId}\0${quoteRaw}`;
+    if (seenCiteKeys.has(key)) return;
+    seenCiteKeys.add(key);
+    totalVerifiedQuotes += 1;
+    const url = clip(raw.url, 500) ?? "";
+    const title = clip(raw.title, 200) ?? url;
+    if (!citedMeta.has(sourceId) && (url || title)) {
+      citedMeta.set(sourceId, { url, title: title || sourceId });
+    }
     qBySrc.set(sourceId, (qBySrc.get(sourceId) ?? 0) + 1);
-    quotes.push(
-      clean({ sourceId, title: clip(o.title, 200) ?? url, url, quote, claim: clip(o.claim, 200) }),
-    );
+    if (quotes.length < 20) {
+      quotes.push(clean({ sourceId, title, url, quote, claim: clip(raw.claim, 200) }));
+    }
+  };
+
+  for (const raw of asArr(res.verifiedCitations)) {
+    recordQuote(asObj(raw));
   }
+  let roundRejectedTotal = 0;
+  for (const h of Object.values(run.hypotheses)) {
+    for (const entry of h.history) {
+      if (entry.verifiedCitations?.length) {
+        for (const vc of entry.verifiedCitations) recordQuote(vc);
+      }
+      if (entry.rejectedCitationsCount && entry.rejectedCitationsCount > 0) {
+        roundRejectedTotal += entry.rejectedCitationsCount;
+      }
+    }
+  }
+
   type ResSrc = NonNullable<Api.ResearchProgress["sources"]>[number];
   const sources: ResSrc[] = [];
   const rawArch = asArr(res.archived);
   const rawBlk = asArr(res.blocked);
   const srcKb = new Map<string, number>();
-  const seen = new Set<string>();
+  const kbSources: {
+    id: number;
+    sourceId: string;
+    title: string;
+    url: string;
+    sha256Short?: string;
+  }[] = [];
+  const seenArchivedIds = new Set<string>();
+  const seenUrls = new Set<string>();
+  let archivedTotal = 0;
+  let blockedTotal = 0;
   const addSrc = (s: ResSrc) => {
     if (sources.length < 40) sources.push(clean(s));
   };
@@ -651,56 +723,129 @@ function buildResearchProgress(
     const ref = String(r.ref ?? "");
     if (id === undefined) continue;
     if (kind === "source") {
-      const sid = (ref.startsWith("source:") ? ref.slice(7) : ref).slice(0, 80);
-      if (sid && !srcKb.has(sid)) srcKb.set(sid, id);
-      if (sid && !rawArch.length)
-        addSrc({
-          sourceId: sid,
-          title: String(r.title ?? "").slice(0, 200),
-          url: "",
-          status: "archived",
-          verifiedQuotes: qBySrc.get(sid) ?? 0,
-          kbItemId: id,
-        });
+      const meta = parseRowMeta(r.meta);
+      const rowEpoch = nn(meta.judgeEpoch);
+      if (rowEpoch !== undefined && rowEpoch !== currentEpoch) continue;
+      if (rowEpoch === undefined && currentEpoch !== 1 && rawArch.length === 0) continue;
+      const sid = (
+        clip(meta.sourceId, 80) ?? (ref.startsWith("source:") ? ref.slice(7) : ref)
+      ).slice(0, 80);
+      if (!sid) continue;
+      if (!srcKb.has(sid)) srcKb.set(sid, id);
+      const url = clip(meta.url, 500) ?? "";
+      const sha256Short =
+        clip(meta.sha256Short, 32) ??
+        (typeof meta.sha256 === "string" && meta.sha256.trim()
+          ? meta.sha256.trim().slice(0, 12)
+          : undefined);
+      kbSources.push({
+        id,
+        sourceId: sid,
+        title: clip(r.title, 200) ?? (url || sid),
+        url,
+        ...(sha256Short ? { sha256Short } : {}),
+      });
     } else if (kind === "doc") {
       anyDoc ??= id;
       if ((wantRef && ref === wantRef) || (reportItemId === undefined && ref.startsWith("report:")))
         reportItemId = id;
     }
   }
+  kbSources.sort((a, b) => a.id - b.id);
+
+  const registerArchived = (entry: {
+    sourceId: string;
+    title: string;
+    url: string;
+    sha256Short?: string;
+    kbItemId?: number;
+  }) => {
+    if (seenArchivedIds.has(entry.sourceId)) return;
+    seenArchivedIds.add(entry.sourceId);
+    if (entry.url) seenUrls.add(entry.url);
+    archivedTotal += 1;
+    addSrc({
+      sourceId: entry.sourceId,
+      title: entry.title || entry.url || entry.sourceId,
+      url: entry.url,
+      status: "archived",
+      verifiedQuotes: qBySrc.get(entry.sourceId) ?? 0,
+      ...(entry.sha256Short ? { sha256Short: entry.sha256Short } : {}),
+      kbItemId: entry.kbItemId ?? srcKb.get(entry.sourceId),
+    });
+  };
+
   for (const raw of rawArch) {
     const o = asObj(raw);
     const sourceId = clip(o.sourceId, 80);
     const url = clip(o.url, 500);
     if (!sourceId || !url) continue;
-    seen.add(url);
-    addSrc({
+    registerArchived({
       sourceId,
       title: clip(o.title, 200) ?? url,
       url,
-      status: "archived",
-      verifiedQuotes: qBySrc.get(sourceId) ?? 0,
       sha256Short: clip(o.sha256Short, 32),
-      kbItemId: srcKb.get(sourceId),
     });
   }
-  rawBlk.forEach((raw, i) => {
-    const o = asObj(raw);
-    const url = clip(o.url, 500);
-    if (!url) return;
-    seen.add(url);
+  for (const live of opts?.liveResearchSources?.archived ?? []) {
+    const sourceId = clip(live.sourceId, 80);
+    const url = clip(live.url, 500) ?? "";
+    if (!sourceId) continue;
+    const sha256Short =
+      clip(live.sha256Short, 32) ??
+      (typeof live.sha256 === "string" && live.sha256.trim()
+        ? live.sha256.trim().slice(0, 12)
+        : undefined);
+    registerArchived({
+      sourceId,
+      title: clip(live.title, 200) ?? (url || sourceId),
+      url,
+      sha256Short,
+    });
+  }
+  for (const ks of kbSources) {
+    registerArchived({
+      sourceId: ks.sourceId,
+      title: ks.title,
+      url: ks.url,
+      sha256Short: ks.sha256Short,
+      kbItemId: ks.id,
+    });
+  }
+  for (const [sourceId, meta] of citedMeta) {
+    if (seenArchivedIds.has(sourceId)) continue;
+    if (meta.url && seenUrls.has(meta.url)) continue;
+    registerArchived({
+      sourceId,
+      title: meta.title,
+      url: meta.url,
+    });
+  }
+
+  const registerBlocked = (urlRaw: unknown, reasonRaw: unknown) => {
+    const url = clip(urlRaw, 500);
+    if (!url || seenUrls.has(url)) return;
+    seenUrls.add(url);
+    blockedTotal += 1;
     addSrc({
-      sourceId: `blocked_${i + 1}`,
+      sourceId: `blocked_${blockedTotal}`,
       title: url.slice(0, 200),
       url,
       status: "blocked",
       verifiedQuotes: 0,
-      reason: clip(o.reason, 200),
+      reason: clip(reasonRaw, 200),
     });
-  });
+  };
+  for (const raw of rawBlk) {
+    const o = asObj(raw);
+    registerBlocked(o.url, o.reason);
+  }
+  for (const liveBlk of opts?.liveResearchSources?.blocked ?? []) {
+    registerBlocked(liveBlk.url, liveBlk.reason);
+  }
   (mf?.seeds ?? []).forEach((url, i) => {
-    if (seen.has(url)) return;
-    seen.add(url);
+    if (seenUrls.has(url)) return;
+    seenUrls.add(url);
     addSrc({
       sourceId: `seed_${i + 1}`,
       title: url.slice(0, 200),
@@ -710,13 +855,18 @@ function buildResearchProgress(
     });
   });
   const evidence = clean({
-    sourcesArchived:
-      rawArch.length ||
-      nn(extra?.sourcesArchived) ||
-      sources.filter((s) => s.status === "archived").length,
-    seedsBlocked: rawBlk.length,
-    verifiedQuotes: Math.max(quotes.length, nn(extra?.verifiedQuotes) ?? 0),
-    rejectedQuotes: Math.max(asArr(res.rejectedCitations).length, nn(extra?.fabricatedQuotes) ?? 0),
+    sourcesArchived: Math.max(
+      archivedTotal,
+      nn(extra?.sourcesArchived) ?? 0,
+      opts?.kbResearchArchivedCount ?? 0,
+    ),
+    seedsBlocked: Math.max(blockedTotal, rawBlk.length),
+    verifiedQuotes: Math.max(totalVerifiedQuotes, nn(extra?.verifiedQuotes) ?? 0),
+    rejectedQuotes: Math.max(
+      asArr(res.rejectedCitations).length,
+      nn(extra?.fabricatedQuotes) ?? 0,
+      roundRejectedTotal,
+    ),
     reportItemId: reportItemId ?? anyDoc,
   });
   const normalizedQuestions = run.researchQuestions?.length
@@ -781,7 +931,12 @@ export function summarizeRunForList(ctx: ListCtx) {
                     ? `${base} · pending`
                     : base;
   } else if (run.mode === "research") {
-    const rp = buildResearchProgress(run, state, mf);
+    const rp = buildResearchProgress(run, state, mf, [], {
+      ...(ctx.liveResearchSources ? { liveResearchSources: ctx.liveResearchSources } : {}),
+      ...(ctx.kbResearchArchivedCount !== undefined
+        ? { kbResearchArchivedCount: ctx.kbResearchArchivedCount }
+        : {}),
+    });
     const { verifiedQuotes: vq, sourcesArchived: sa } = rp.evidence;
     const [h, qs, sn] = [rp.hypotheses.length, rp.questions.length, mf?.seeds?.length ?? 0];
     sum =
@@ -813,8 +968,14 @@ export function summarizeRunForList(ctx: ListCtx) {
   });
 }
 
-export async function buildRunDetailProgress(ctx: BaseCtx & Readonly<{ kbRows?: readonly Obj[] }>) {
-  const { run, state, manifest: mf, kbRows } = ctx;
+export async function buildRunDetailProgress(
+  ctx: BaseCtx &
+    Readonly<{
+      kbRows?: readonly Obj[];
+      liveResearchSources?: LiveResearchSources;
+    }>,
+) {
+  const { run, state, manifest: mf, kbRows, liveResearchSources } = ctx;
   const campaignProgress = await resolveCampaignPluginProgress(ctx);
   return clean({
     objective: mf?.objective?.trim() || undefined,
@@ -825,7 +986,12 @@ export async function buildRunDetailProgress(ctx: BaseCtx & Readonly<{ kbRows?: 
       : undefined,
     goals: run.mode === "goal" ? buildGoalProgress(run, state, mf).goals : undefined,
     goalFrontier: run.mode === "goal" ? buildGoalFrontierSummary(run) : undefined,
-    research: run.mode === "research" ? buildResearchProgress(run, state, mf, kbRows) : undefined,
+    research:
+      run.mode === "research"
+        ? buildResearchProgress(run, state, mf, kbRows, {
+            ...(liveResearchSources ? { liveResearchSources } : {}),
+          })
+        : undefined,
     campaignProgress,
   });
 }

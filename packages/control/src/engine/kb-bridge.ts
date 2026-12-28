@@ -79,6 +79,7 @@ type WritePolicy = R<{
 const JUDGE_READ_ROLES = new Set<KbBridgeRole>(["auditor", "reviewer"]);
 const MAX_TITLE_CHARS = 200;
 const MAX_CONTENT_CHARS = 16_000;
+const MAX_SOURCE_CONTENT_CHARS = 512 * 1024 + 1_024;
 const MAX_READ_CHARS = 24_000;
 const MAX_BRIEF_CHARS = 8_000;
 const MAX_REF_CHARS = 120;
@@ -560,6 +561,7 @@ export function createKbBridge(kb: KnowledgeStore) {
         const recent = res.hits
           .filter((h) => {
             if (h.virtual || isAttemptLogPath(h.path)) return false;
+            if (h.kind === "source") return false;
             if (excludeWorkerSlots && isWorkerSlot(h.slot)) return false;
             return true;
           })
@@ -662,6 +664,7 @@ export function createKbBridge(kb: KnowledgeStore) {
         if (!checked.ok) return null;
         artifactPath = checked.path;
       }
+      const contentLimit = input.kind === "source" ? MAX_SOURCE_CONTENT_CHARS : MAX_CONTENT_CHARS;
       return await kb.writeItem({
         collectionId,
         runId: input.runId,
@@ -670,7 +673,7 @@ export function createKbBridge(kb: KnowledgeStore) {
         path: artifactPath,
         ref: input.ref.slice(0, MAX_REF_CHARS),
         title: input.title.trim().slice(0, MAX_TITLE_CHARS) || input.ref,
-        content: truncateText(input.content, MAX_CONTENT_CHARS),
+        content: truncateText(input.content, contentLimit),
         outcome: input.outcome ?? null,
         meta: input.meta,
         by: "control-engine",

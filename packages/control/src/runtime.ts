@@ -186,11 +186,15 @@ import {
   type KbBridgeRole,
   loadAgentExtensionApprovals,
   loadOfflineMode,
+  MAX_ARCHIVED_SOURCES_PER_RUN,
+  parseArchivedSourceFromKb,
   planResearchLanes,
   type ReadAttemptDiffInput,
   type ReadAttemptLogsInput,
   type RecordAdvisorHookInput,
   type RecordResearchHookInput,
+  type ResearchArchiveOrigin,
+  type ResearchArchiveSourceResult,
   type ResearchCitation,
   type ResolvedAttemptModel,
   RunLiveBuffer,
@@ -201,6 +205,7 @@ import {
   STATISTICAL_JUDGE_ID,
   type StatisticalJudgeOptions,
   sanitizeJobStepResults,
+  serializeArchivedSourceForKb,
   sleepWithAbort,
   type TransientRetryConfig,
 } from "./engine/index.ts";
@@ -2407,12 +2412,47 @@ export async function bootControlRuntime(
     const researchEpochCache = new Map<
       string,
       {
+        judgeEpoch: number;
+        seedsHydrated: boolean;
         archived: ArchivedSource[];
         blocked: BlockedSeed[];
         citations: ResearchCitation[];
         citationsByHypothesis: Map<string, ResearchCitation[]>;
       }
     >();
+    const findResearchEpochEntry = (runId: string, judgeEpoch?: number, digest?: string) => {
+      if (judgeEpoch !== undefined) {
+        const exactKey = `${runId}:${judgeEpoch}:${digest ?? ""}`;
+        const exact = researchEpochCache.get(exactKey);
+        if (exact) return exact;
+        const epPrefix = `${runId}:${judgeEpoch}:`;
+        for (const [k, v] of researchEpochCache.entries()) {
+          if (k.startsWith(epPrefix)) return v;
+        }
+        return undefined;
+      }
+      const runPrefix = `${runId}:`;
+      for (const [k, v] of researchEpochCache.entries()) {
+        if (k.startsWith(runPrefix)) return v;
+      }
+      return undefined;
+    };
+    const getOrCreateResearchEpochEntry = (runId: string, judgeEpoch: number, digest?: string) => {
+      const exactKey = `${runId}:${judgeEpoch}:${digest ?? ""}`;
+      let entry = researchEpochCache.get(exactKey);
+      if (!entry) {
+        entry = {
+          judgeEpoch,
+          seedsHydrated: false,
+          archived: [],
+          blocked: [],
+          citations: [],
+          citationsByHypothesis: new Map(),
+        };
+        researchEpochCache.set(exactKey, entry);
+      }
+      return entry;
+    };
     const clearResearchEpochCache = (runId: string) => {
       const prefix = `${runId}:`;
       for (const key of [...researchEpochCache.keys()]) {
@@ -3800,6 +3840,113 @@ export async function bootControlRuntime(
       dataDir,
     });
     const kbBridge = createKbBridge(kb);
+    const persistArchivedResearchSource = async (
+      run: RunState,
+      source: ArchivedSource,
+      judgeEpoch: number,
+      origin: ResearchArchiveOrigin,
+    ) => {
+      await kbBridge.recordResearchArtifact({
+        collectionId: run.config.kb?.collectionId,
+        campaignId: run.campaignId,
+        runId: run.runId,
+        kind: "source",
+        ref: `source:${source.sourceId}`,
+        title: source.title || source.url,
+        content: serializeArchivedSourceForKb(source),
+        meta: {
+          sourceId: source.sourceId,
+          url: source.url,
+          sha256: source.sha256,
+          bytes: source.bytes,
+          fetchedAt: source.fetchedAt,
+          judgeEpoch,
+          origin,
+          ...(source.contentType ? { contentType: source.contentType } : {}),
+          ...(source.ext ? { ext: source.ext } : {}),
+        },
+      });
+    };
+    const admitArchivedResearchSource = async (
+      run: RunState,
+      source: ArchivedSource,
+      origin: "web_fetch" | "web_research",
+    ): Promise<ResearchArchiveSourceResult> => {
+      const judgeEpoch = run.judgeEpoch ?? 1;
+      const entry = getOrCreateResearchEpochEntry(run.runId, judgeEpoch, run.judgeContractDigest);
+      if (entry.archived.some((s) => s.sourceId === source.sourceId)) {
+        return { sourceId: source.sourceId, added: false };
+      }
+      if (entry.archived.length >= MAX_ARCHIVED_SOURCES_PER_RUN) {
+        return { capacityReached: true };
+      }
+      entry.archived.push(source);
+      const blockedIdx = entry.blocked.findIndex((b) => b.url === source.url);
+      if (blockedIdx >= 0) entry.blocked.splice(blockedIdx, 1);
+      await persistArchivedResearchSource(run, source, judgeEpoch, origin);
+      return { sourceId: source.sourceId, added: true };
+    };
+    const hydrateArchivedResearchSourcesFromKb = async (
+      runId: string,
+      judgeEpoch: number,
+    ): Promise<ArchivedSource[]> => {
+      try {
+        const rows = await sql<{
+          ref: string;
+          title: string;
+          meta: unknown;
+          updated_at: unknown;
+          content: string;
+        }>`
+          SELECT i.ref, i.title, i.meta, i.updated_at, COALESCE(b.content, v.body, '') AS content
+          FROM kb_items i
+          LEFT JOIN kb_versions v ON v.item_id = i.id AND v.version = i.version
+          LEFT JOIN kb_blobs b ON b.sha256 = i.blob_sha256
+          WHERE i.run_id = ${runId} AND i.slot = 'records' AND i.kind = 'source'
+          ORDER BY i.id ASC
+          LIMIT ${MAX_ARCHIVED_SOURCES_PER_RUN}
+        `;
+        const out: ArchivedSource[] = [];
+        const seenIds = new Set<string>();
+        for (const row of rows) {
+          const metaObj =
+            typeof row.meta === "string"
+              ? (() => {
+                  try {
+                    const p: unknown = JSON.parse(row.meta);
+                    return p && typeof p === "object" && !Array.isArray(p)
+                      ? (p as Record<string, unknown>)
+                      : {};
+                  } catch {
+                    return {};
+                  }
+                })()
+              : row.meta && typeof row.meta === "object" && !Array.isArray(row.meta)
+                ? (row.meta as Record<string, unknown>)
+                : {};
+          const rowEpoch =
+            typeof metaObj.judgeEpoch === "number" && Number.isFinite(metaObj.judgeEpoch)
+              ? Math.trunc(metaObj.judgeEpoch)
+              : undefined;
+          if (rowEpoch !== undefined && rowEpoch !== judgeEpoch) continue;
+          if (rowEpoch === undefined && judgeEpoch !== 1) continue;
+          const parsed = parseArchivedSourceFromKb({
+            ref: row.ref,
+            title: row.title,
+            content: row.content,
+            meta: metaObj,
+            updatedAt: row.updated_at,
+          });
+          if (!parsed || seenIds.has(parsed.sourceId)) continue;
+          seenIds.add(parsed.sourceId);
+          out.push(parsed);
+        }
+        return out;
+      } catch {
+        // Hydrating prior archived sources is best-effort; fallback re-fetches configured seeds.
+        return [];
+      }
+    };
     const bootstrapLogBuffer = new BootstrapLogBuffer();
     const bootstrapSlots = new Map<string, BootstrapSlot>();
     const laneSessionGen = new Map<string, number>();
@@ -3931,23 +4078,22 @@ export async function bootControlRuntime(
         readAttemptDiff: attemptRead.readAttemptDiff,
         readAttemptLogs: attemptRead.readAttemptLogs,
         getResearchEvidence: (run: RunState, hypothesisId: string) => {
-          const exactKey = `${run.runId}:${run.judgeEpoch ?? 1}:${run.judgeContractDigest ?? ""}`;
-          let entry = researchEpochCache.get(exactKey);
-          if (!entry) {
-            const prefix = `${run.runId}:${run.judgeEpoch ?? 1}:`;
-            for (const [k, v] of researchEpochCache.entries()) {
-              if (k.startsWith(prefix)) {
-                entry = v;
-                break;
-              }
-            }
-          }
+          const entry = findResearchEpochEntry(
+            run.runId,
+            run.judgeEpoch ?? 1,
+            run.judgeContractDigest,
+          );
           if (!entry) return null;
           return {
             archived: entry.archived,
             citations: entry.citationsByHypothesis.get(hypothesisId) ?? [],
           };
         },
+        archiveResearchSource: (
+          run: RunState,
+          source: ArchivedSource,
+          origin: "web_fetch" | "web_research",
+        ) => admitArchivedResearchSource(rec.getState().runs[run.runId] ?? run, source, origin),
         buildWorkspaceTools: async (
           run: RunState,
           targetAttempt: ControlState["attempts"][string] | undefined,
@@ -4825,6 +4971,7 @@ export async function bootControlRuntime(
         const curRun = rec.getState().runs[input.runId];
         if (!curRun) return;
         const collectionId = curRun.config.kb?.collectionId;
+        const curEpoch = curRun.judgeEpoch ?? 1;
         for (const s of input.archived) {
           await kbBridge.recordResearchArtifact({
             collectionId,
@@ -4833,8 +4980,17 @@ export async function bootControlRuntime(
             kind: "source",
             ref: `source:${s.sourceId}`,
             title: s.title || s.url,
-            content: `URL: ${s.url}\nSHA-256: ${s.sha256}\n\n${s.text}`,
-            meta: { sourceId: s.sourceId, url: s.url, sha256: s.sha256, bytes: s.bytes },
+            content: serializeArchivedSourceForKb(s),
+            meta: {
+              sourceId: s.sourceId,
+              url: s.url,
+              sha256: s.sha256,
+              bytes: s.bytes,
+              fetchedAt: s.fetchedAt,
+              judgeEpoch: curEpoch,
+              ...(s.contentType ? { contentType: s.contentType } : {}),
+              ...(s.ext ? { ext: s.ext } : {}),
+            },
           });
         }
         await kbBridge.recordResearchArtifact({
@@ -4924,15 +5080,18 @@ export async function bootControlRuntime(
           scratchRoot: scratchDir,
         });
         publishLive(runId, { type: "control.started", mode: "research" });
-        const cacheKey = `${runId}:${coordinatorEpoch}:${coordinatorDigest ?? ""}`;
         const pendingResBase = rec.getState().runs[runId]?.epochBaseline;
         const needsResBase = Boolean(
           pendingResBase &&
             (pendingResBase.status === "pending" || pendingResBase.status === "failed") &&
             pendingResBase.judgeEpoch === coordinatorEpoch,
         );
-        let epochSeeds = researchEpochCache.get(cacheKey);
-        if (!epochSeeds) {
+        const epochSeeds = getOrCreateResearchEpochEntry(
+          runId,
+          coordinatorEpoch,
+          coordinatorDigest,
+        );
+        if (!epochSeeds.seedsHydrated) {
           if ((activeManifest.seeds?.length ?? 0) > 0 || needsResBase) {
             await emitStartupStage(
               "running_baseline",
@@ -4940,19 +5099,41 @@ export async function bootControlRuntime(
             );
           }
           try {
-            const fetched = await fetchAndArchiveSeeds(activeManifest.seeds ?? [], {
-              ...(opts.fetch ? { fetch: opts.fetch } : {}),
-              ...(opts.resolveHost ? { resolveHost: opts.resolveHost } : {}),
-              signal,
-              now: () => clock.now(),
-            });
-            epochSeeds = {
-              archived: [...fetched.archived],
-              blocked: [...fetched.blocked],
-              citations: [],
-              citationsByHypothesis: new Map(),
-            };
-            researchEpochCache.set(cacheKey, epochSeeds);
+            const persisted = await hydrateArchivedResearchSourcesFromKb(runId, coordinatorEpoch);
+            for (const ps of persisted) {
+              if (
+                epochSeeds.archived.length < MAX_ARCHIVED_SOURCES_PER_RUN &&
+                !epochSeeds.archived.some((existing) => existing.sourceId === ps.sourceId)
+              ) {
+                epochSeeds.archived.push(ps);
+              }
+            }
+            const alreadyArchivedUrls = new Set(epochSeeds.archived.map((s) => s.url));
+            const missingSeeds = (activeManifest.seeds ?? []).filter(
+              (u) => !alreadyArchivedUrls.has(u),
+            );
+            const fetched =
+              missingSeeds.length > 0
+                ? await fetchAndArchiveSeeds(missingSeeds, {
+                    ...(opts.fetch ? { fetch: opts.fetch } : {}),
+                    ...(opts.resolveHost ? { resolveHost: opts.resolveHost } : {}),
+                    signal,
+                    now: () => clock.now(),
+                  })
+                : { archived: [] as ArchivedSource[], blocked: [] as BlockedSeed[] };
+            const curRunForPersist = rec.getState().runs[runId] ?? initialRun;
+            for (const s of fetched.archived) {
+              if (
+                epochSeeds.archived.length < MAX_ARCHIVED_SOURCES_PER_RUN &&
+                !epochSeeds.archived.some((existing) => existing.sourceId === s.sourceId)
+              ) {
+                epochSeeds.archived.push(s);
+              }
+              await persistArchivedResearchSource(curRunForPersist, s, coordinatorEpoch, "seed");
+            }
+            const finalArchivedUrls = new Set(epochSeeds.archived.map((s) => s.url));
+            epochSeeds.blocked = fetched.blocked.filter((b) => !finalArchivedUrls.has(b.url));
+            epochSeeds.seedsHydrated = true;
             if (needsResBase && pendingResBase) {
               await rec.dispatch({
                 type: "run.epoch_baseline_recorded",
@@ -5178,6 +5359,8 @@ export async function bootControlRuntime(
                 topic: curTopic,
                 lane: picked,
                 archived: epochSeeds.archived,
+                archiveSource: (source, origin) =>
+                  admitArchivedResearchSource(rec.getState().runs[runId] ?? curRun, source, origin),
                 instructions: `Research "${curTopic}" using archived sources and record verbatim citations.`,
                 allowAgentProposedQuestions: curManifest.research?.allowAgentProposedQuestions,
                 runSignal: laneSignal,
@@ -5422,6 +5605,8 @@ export async function bootControlRuntime(
             archived: epochSeeds.archived,
             blocked: epochSeeds.blocked,
             citations: epochSeeds.citations,
+            archiveSource: (source, origin) =>
+              admitArchivedResearchSource(rec.getState().runs[runId] ?? postRun, source, origin),
             runSignal: signal,
             campaignRevision: activeRevision,
             judgeEpoch: coordinatorEpoch,
@@ -10415,6 +10600,24 @@ export async function bootControlRuntime(
           if (!handle.draining) ids.push(laneId);
         }
         return ids;
+      },
+      getResearchSources: (runId: string, judgeEpoch?: number) => {
+        const curRun = recordRef?.getState().runs[runId];
+        const entry = findResearchEpochEntry(
+          runId,
+          judgeEpoch ?? curRun?.judgeEpoch ?? 1,
+          curRun?.judgeContractDigest,
+        );
+        if (!entry) return null;
+        return {
+          archived: entry.archived.map((s) => ({
+            sourceId: s.sourceId,
+            title: s.title || s.url,
+            url: s.url,
+            sha256Short: s.sha256.slice(0, 12),
+          })),
+          blocked: entry.blocked.map((b) => ({ url: b.url, reason: b.reason })),
+        };
       },
       liveBuffer: runLiveBuffer,
     });

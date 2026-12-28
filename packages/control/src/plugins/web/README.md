@@ -60,7 +60,7 @@ extensions:
         enabled: false
 ```
 
-By default, **`teacher`** and **`worker_research`** roles receive `web_fetch` (and `web_search`/`web_research` once a search backend is configured), while **`reviewer`**, **`auditor`**, and **`combiner`** never receive web tools. Air-gapped code workers (`worker_code`) can still ask Teacher for external verification asynchronously via `request_research`, or receive direct web tools only when **both** workspace `allowNonAirGappedWorkers: true` and a campaign `roleOverrides.worker_code` opt-in are enabled.
+By default, **`teacher`** and **`worker_research`** roles receive `web_fetch` (and `web_search`/`web_research` once a search backend is configured), while **`reviewer`**, **`auditor`**, and **`combiner`** never receive web tools. In `research` mode, pages fetched by `worker_research` or `teacher` via `web_fetch` or `web_research` are automatically admitted into Control's research source archive (returning `archivedSourceId`) so workers can cite them via `record_citation` and air-gapped `reviewer` can inspect them read-only via `list_sources`/`read_source`. Air-gapped code workers (`worker_code`) can still ask Teacher for external verification asynchronously via `request_research`, or receive direct web tools only when **both** workspace `allowNonAirGappedWorkers: true` and a campaign `roleOverrides.worker_code` opt-in are enabled.
 
 See [Use Knowledge Base and web research](../../../../../docs/how-to/use-knowledge-and-web-research.md) for research workflows.
 

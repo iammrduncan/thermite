@@ -692,6 +692,7 @@ type RS3 = {
   runSignal?: AbortSignal;
   specOverride?: M.ModelSpec;
   campaignExtensions?: P.CampaignExtensions;
+  archiveSource?: Res.ResearchArchiveSourceFn;
 };
 export type ResearchSessionRequest = R<RS1 & RS2 & RS3 & EpochProv & { judgeId?: string }>;
 export type ResearchLaneRequest = R<
@@ -708,6 +709,7 @@ export type ResearchLaneRequest = R<
     runSignal?: AbortSignal;
     specOverride?: M.ModelSpec;
     campaignExtensions?: P.CampaignExtensions;
+    archiveSource?: Res.ResearchArchiveSourceFn;
     onCitation?: (citation: Res.ResearchCitation, hypothesisId: string) => void;
     shouldStop?: () => Promise<boolean> | boolean;
   } & EpochProv
@@ -727,6 +729,7 @@ export type ResearchSynthesisRequest = R<
     runSignal?: AbortSignal;
     specOverride?: M.ModelSpec;
     campaignExtensions?: P.CampaignExtensions;
+    archiveSource?: Res.ResearchArchiveSourceFn;
     judgeId?: string;
     handoff?: M.CampaignHandoffV1;
     commitFilesToRunRepo?: (
@@ -1988,11 +1991,12 @@ export function buildIdeaQueueTools(opts: BuildIdeaQueueToolsOptions): P.Harness
 export function buildReadOnlyResearchSourceTools(
   sources: readonly Res.ArchivedSource[],
 ): readonly P.HarnessTool[] {
-  const byId = new Map(sources.map((s) => [s.sourceId, s]));
+  const findById = (id: string) => sources.find((s) => s.sourceId === id);
   const sid = ["sourceId"];
   const read: P.HarnessTool["execute"] = async (i) => {
-    const s = byId.get(str(of(i).sourceId));
-    if (!s) throw new ThermiteError("NOT_FOUND", `Unknown sourceId: ${str(of(i).sourceId)}`);
+    const targetId = str(of(i).sourceId);
+    const s = findById(targetId);
+    if (!s) throw new ThermiteError("NOT_FOUND", `Unknown sourceId: ${targetId}`);
     return s.text;
   };
   const list = async () => sources.map(({ sourceId, title, url }) => ({ sourceId, title, url }));
@@ -2008,7 +2012,7 @@ function buildResearchTools(
   out: Res.ResearchCitation[],
   opts?: R<{ onCitation?: (citation: Res.ResearchCitation) => void }>,
 ) {
-  const byId = new Map(sources.map((s) => [s.sourceId, s]));
+  const findById = (id: string) => sources.find((s) => s.sourceId === id);
   const [ck, cr] = [
     ["sourceId", "quote", "claim"],
     ["sourceId", "quote"],
@@ -2019,7 +2023,7 @@ function buildResearchTools(
     const c: Res.ResearchCitation = { sourceId: str(o.sourceId), quote: str(o.quote), claim };
     out.push(c);
     opts?.onCitation?.(c);
-    const s = byId.get(c.sourceId);
+    const s = findById(c.sourceId);
     if (!s) {
       return {
         verified: false,
@@ -8112,6 +8116,13 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         explicitCampaignExtensions: req.campaignExtensions,
         baseTools: baseResearchTools,
       });
+      const extTools = Res.wrapResearchWebTools(resolvedExt.allSessionTools, {
+        archiveSource: req.archiveSource,
+        now,
+      });
+      const hasWebArchiveTools =
+        Boolean(req.archiveSource) &&
+        extTools.some((t) => t.name === "web_fetch" || t.name === "web_research");
       const baseInstr = buildTurnInstructions(req.instructions, curRun, lane.laneId, now());
       const stanceBlock = lane.stance ? `\n\nAssigned Perspective:\n${lane.stance}` : "";
       const thesisBlock = req.thesis?.trim() ? `\n\nWorking Thesis:\n${req.thesis.trim()}` : "";
@@ -8138,7 +8149,10 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const gradeLine = qSpec
         ? `\nCurrent Judge grade: ${qSpec.grade ?? "unanswered"} (target=${qSpec.targetGrade ?? curRun.researchTargetGrade ?? "solid"})`
         : "";
-      const prompt = `Objective / Topic: ${topic}\nQuestion (${lane.hypothesisId}, round ${roundIdx}): ${lane.question}${gradeLine}${priorSummary}\n\nUse list_sources/read_source/record_citation to gather exact contiguous verbatim quotes (no "..." ellipses — split disjoint excerpts into separate record_citation calls)${proposeQuestionTool ? " and propose_research_question if a key sub-question emerges" : ""}, then call record_hypothesis_round with your decision, certainty, and self-contained summary (up to 8,000 chars). Independent Reviewer grades your record_hypothesis_round summary and Control-verified record_citation quotes directly (Reviewer does not read worker KB slots).`;
+      const webArchiveHint = hasWebArchiveTools
+        ? " When additional primary sources are needed beyond initial seeds, web_fetch/web_research automatically archive Control-fetched pages into the research archive and return archivedSourceId for read_source and record_citation."
+        : "";
+      const prompt = `Objective / Topic: ${topic}\nQuestion (${lane.hypothesisId}, round ${roundIdx}): ${lane.question}${gradeLine}${priorSummary}\n\nUse list_sources/read_source/record_citation to gather exact contiguous verbatim quotes (no "..." ellipses — split disjoint excerpts into separate record_citation calls)${proposeQuestionTool ? " and propose_research_question if a key sub-question emerges" : ""}, then call record_hypothesis_round with your decision, certainty, and self-contained summary (up to 8,000 chars).${webArchiveHint} Independent Reviewer grades your record_hypothesis_round summary and Control-verified record_citation quotes directly (Reviewer does not read worker KB slots).`;
       const turn = await runTurn({
         runId,
         attemptId: `${runId}:${lane.hypothesisId}:r${roundIdx}`,
@@ -8147,7 +8161,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         role: "research",
         instr,
         prompt,
-        tools: [...baseResearchTools, ...resolvedExt.allSessionTools],
+        tools: [...baseResearchTools, ...extTools],
         turnSignal: req.turnSignal,
         runSignal: req.runSignal,
         ...(req.specOverride ? { specOverride: req.specOverride } : {}),
@@ -8353,6 +8367,10 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       explicitCampaignExtensions: req.campaignExtensions,
       baseTools: baseSynthTools,
     });
+    const synthExtTools = Res.wrapResearchWebTools(resolvedExt.allSessionTools, {
+      archiveSource: req.archiveSource,
+      now,
+    });
     const baseInstr = buildTurnInstructions(
       req.instructions ??
         `Synthesize verified findings across all research hypotheses for "${topic}" using verbatim quotes from archived sources.`,
@@ -8387,7 +8405,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       role: "research",
       instr,
       prompt,
-      tools: [...baseSynthTools, ...resolvedExt.allSessionTools],
+      tools: [...baseSynthTools, ...synthExtTools],
       turnSignal: req.turnSignal,
       runSignal: req.runSignal,
       ...(req.specOverride ? { specOverride: req.specOverride } : {}),
@@ -8572,8 +8590,21 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const judge = requireJudge(req.judgeId);
     const { runId, topic, questions, seeds, rounds } = req;
     const run = requireActiveRun(runId);
-    const { archived, blocked } =
+    const { archived: rawArchived, blocked } =
       req.preArchivedSeeds ?? (await Res.fetchAndArchiveSeeds(seeds, req.fetchOptions));
+    const archived: Res.ArchivedSource[] = [...rawArchived];
+    const sessionArchiveSource: Res.ResearchArchiveSourceFn =
+      req.archiveSource ??
+      ((source) => {
+        if (archived.some((s) => s.sourceId === source.sourceId)) {
+          return { sourceId: source.sourceId, added: false };
+        }
+        if (archived.length >= Res.MAX_ARCHIVED_SOURCES_PER_RUN) {
+          return { capacityReached: true };
+        }
+        archived.push(source);
+        return { sourceId: source.sourceId, added: true };
+      });
     const collected: Res.ResearchCitation[] = [];
     const baseAid = `${runId}:report`;
     let aid = req.attemptId ?? baseAid;
@@ -8607,6 +8638,10 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       explicitCampaignExtensions: req.campaignExtensions,
       baseTools: baseSessionTools,
     });
+    const sessionExtTools = Res.wrapResearchWebTools(resolvedExt.allSessionTools, {
+      archiveSource: sessionArchiveSource,
+      now,
+    });
     const baseInstr = buildTurnInstructions(req.instructions, run, laneId, now());
     const instr = composeBoundedInstructions({
       core: baseInstr,
@@ -8618,7 +8653,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const turn = await runTurn({
       ...t1,
       ...t2,
-      tools: [...baseSessionTools, ...resolvedExt.allSessionTools],
+      tools: [...baseSessionTools, ...sessionExtTools],
       turnSignal: req.turnSignal,
       runSignal: req.runSignal,
       ...(req.specOverride ? { specOverride: req.specOverride } : {}),

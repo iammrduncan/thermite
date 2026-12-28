@@ -234,6 +234,7 @@ export type BootstrapLogResponse = Readonly<{ entries: readonly Row[] }>;
 export type GetBootstrapLog = (runId: S) => BootstrapLogResponse | Promise<BootstrapLogResponse>;
 export type GetActiveCampaignRevision = (runId: S) => number | undefined;
 export type GetActiveWorkerLaneIds = (runId: S) => readonly S[] | undefined;
+export type GetResearchSources = (runId: S, judgeEpoch?: number) => Prog.LiveResearchSources | null;
 export type PluginInstallHookResult = Readonly<{
   name: S;
   version: S;
@@ -303,6 +304,7 @@ type D3 = {
   getBootstrapLog?: GetBootstrapLog;
   getActiveCampaignRevision?: GetActiveCampaignRevision;
   getActiveWorkerLaneIds?: GetActiveWorkerLaneIds;
+  getResearchSources?: GetResearchSources;
   now?: () => number;
   installUrl?: S;
   appTarballUrl?: S;
@@ -1691,6 +1693,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       modelSubscriptionCostWithApiPricing?: boolean;
       pluginProgress?: CampaignProgressOut;
       pluginProgressResolved?: boolean;
+      kbResearchArchivedCountByRunId?: ReadonlyMap<S, number>;
     },
   ) => {
     const { runId, campaignId, mode, status } = r;
@@ -1766,6 +1769,10 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           ? Number(rawDelta.toFixed(2))
           : undefined;
     }
+    const liveResearchSources =
+      mode === "research"
+        ? (deps.getResearchSources?.(runId, currentEpoch) ?? undefined)
+        : undefined;
     const listProg = Prog.summarizeRunForList({
       run: r,
       state: curState,
@@ -1778,6 +1785,10 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       championDeltaPct,
       pluginProgress: ctx.pluginProgress,
       pluginProgressResolved: ctx.pluginProgressResolved,
+      ...(liveResearchSources ? { liveResearchSources } : {}),
+      ...(ctx.kbResearchArchivedCountByRunId?.has(runId)
+        ? { kbResearchArchivedCount: ctx.kbResearchArchivedCountByRunId.get(runId) }
+        : {}),
     });
 
     const targetDevice = manifest?.device ?? "cpu";
@@ -3907,11 +3918,25 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const pricingSettings = await loadPricingSettings();
       const modelSubCost = pricingSettings.modelSubscriptionCostWithApiPricing;
       const runIds = runs.map((r) => r.runId);
-      const [machineNames, providersById, effectiveCostByRunId] = await Promise.all([
+      const researchRunIds = runs.filter((r) => r.mode === "research").map((r) => r.runId);
+      const [machineNames, providersById, effectiveCostByRunId, kbResCounts] = await Promise.all([
         loadMachineNames(),
         loadProvidersById(),
         loadEffectiveRunCostByRunId(runIds, modelSubCost),
+        researchRunIds.length > 0
+          ? q<{ run_id: S; cnt: number }>`
+              SELECT run_id, COUNT(*)::int AS cnt
+              FROM kb_items
+              WHERE run_id = ANY(${researchRunIds}::text[])
+                AND slot = 'records'
+                AND kind = 'source'
+              GROUP BY run_id
+            `.catch(() => [])
+          : Promise.resolve([]),
       ]);
+      const kbResearchArchivedCountByRunId = new Map<S, number>(
+        kbResCounts.map((row) => [String(row.run_id), Number(row.cnt) || 0]),
+      );
       const pluginProg = await Prog.resolvePluginProgressMap(
         runs,
         curState,
@@ -3926,6 +3951,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         effectiveCostByRunId,
         modelSubscriptionCostWithApiPricing: modelSubCost,
         pluginProgressResolved: true,
+        kbResearchArchivedCountByRunId,
       };
       return {
         runs: runs.map((r) => toRun(r, { ...baseCtx, pluginProgress: pluginProg.get(r.runId) })),
@@ -3943,7 +3969,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           loadProvidersById(),
           loadEffectiveRunCostByRunId([runId], modelSubCost),
           r.mode === "research"
-            ? q`SELECT id,kind,ref,title FROM kb_items WHERE run_id=${runId} AND slot='records' AND kind IN ('source','doc') ORDER BY id DESC LIMIT 80`
+            ? q`SELECT id,kind,ref,title,meta FROM kb_items WHERE run_id=${runId} AND slot='records' AND kind IN ('source','doc') ORDER BY (CASE WHEN kind='doc' THEN 0 ELSE 1 END), id DESC LIMIT 220`
             : Promise.resolve([]),
           hydrateRunCreatedAt([runId]),
         ]);
@@ -3953,11 +3979,16 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           activeJobByLane.set(j.laneId, j.jobId);
       }
       const effMf = effManifest(r, campaigns);
+      const liveResearchSources =
+        r.mode === "research"
+          ? (deps.getResearchSources?.(runId, r.judgeEpoch ?? 1) ?? undefined)
+          : undefined;
       const detailProg = await Prog.buildRunDetailProgress({
         run: r,
         state: curState,
         manifest: effMf,
         kbRows,
+        ...(liveResearchSources ? { liveResearchSources } : {}),
         pluginHost,
       });
       const openWorkerBlockedNeeds = Object.values(curState.needs)
@@ -4187,6 +4218,13 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           modelSubscriptionCostWithApiPricing: modelSubCost,
           pluginProgress: detailProg.campaignProgress,
           pluginProgressResolved: true,
+          ...(detailProg.research
+            ? {
+                kbResearchArchivedCountByRunId: new Map([
+                  [runId, detailProg.research.evidence.sourcesArchived],
+                ]),
+              }
+            : {}),
         }),
         config: { ...r.config },
         ...(r.championAttemptId !== undefined ? { championAttemptId: r.championAttemptId } : {}),

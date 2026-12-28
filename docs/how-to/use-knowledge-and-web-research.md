@@ -148,7 +148,7 @@ Before Thermite forwards any target URL to `firecrawl-local`, Control runs its o
 
 ## Run the Teacher research loop (and keep coding workers air-gapped)
 
-By default, only `teacher` and `worker_research` receive `web_search`, `web_fetch`, and `web_research` tools. Judge roles (`reviewer`, `auditor`, `combiner`) are structurally air-gapped from external web tools, and `worker_code` stays air-gapped by default.
+By default, only `teacher` and `worker_research` receive `web_search`, `web_fetch`, and `web_research` tools. Judge roles (`reviewer`, `auditor`, `combiner`) are structurally air-gapped from external web tools, and `worker_code` stays air-gapped by default. In `research` mode, pages fetched by `worker_research` or `teacher` via `web_fetch` or `web_research` are automatically admitted into Control's research source archive (returning `archivedSourceId` and persisting immediately to `kb_items`) so workers, air-gapped Reviewer, and the Run summary see archived sources and verified quotes live before final synthesis.
 
 When coding workers need external specs or papers:
 
