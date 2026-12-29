@@ -560,7 +560,23 @@ export function formatThermyRouteContextPrefix(routeContext?: ThermyRouteContext
           .slice(0, 240)
       : undefined;
 
-  const parts: string[] = [`path=${routeContext.path}`];
+  const sanitizeContextPath = (rawPath: string): string => {
+    const qIdx = rawPath.indexOf("?");
+    if (qIdx < 0) return rawPath;
+    const base = rawPath.slice(0, qIdx) || "#/";
+    try {
+      const params = new URLSearchParams(rawPath.slice(qIdx + 1));
+      params.delete("prompt");
+      params.delete("repo");
+      params.delete("repoUrl");
+      const qs = params.toString();
+      return qs ? `${base}?${qs}` : base;
+    } catch {
+      return base;
+    }
+  };
+
+  const parts: string[] = [`path=${sanitizeContextPath(routeContext.path)}`];
   if (routeContext.surface) parts.push(`surface=${routeContext.surface}`);
   if (campaignName) parts.push(`campaign=${JSON.stringify(campaignName)}`);
   if (runId) parts.push(`runId=${runId}`);

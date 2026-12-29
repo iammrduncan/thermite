@@ -849,6 +849,51 @@ export function resolveOverlayScope(routeContext, uiView) {
 // Campaign Setup Helpers (URL Builder + Deterministic Zero-Token Briefings)
 // =============================================================================
 
+const THERMY_ROUTE_PATH_MAX_LEN = 512;
+const THERMY_EPHEMERAL_QUERY_KEYS = ["prompt", "repo", "repoUrl"];
+
+export function normalizeThermyRoutePath(rawHashOrPath, fallback = "#/") {
+  const safeFallback =
+    typeof fallback === "string" && fallback.trim()
+      ? fallback.trim().slice(0, THERMY_ROUTE_PATH_MAX_LEN)
+      : "#/";
+  const raw = typeof rawHashOrPath === "string" ? rawHashOrPath.trim() : "";
+  if (!raw) return safeFallback;
+  const qIdx = raw.indexOf("?");
+  if (qIdx < 0) {
+    return raw.length <= THERMY_ROUTE_PATH_MAX_LEN ? raw : raw.slice(0, THERMY_ROUTE_PATH_MAX_LEN);
+  }
+  const base = raw.slice(0, qIdx) || safeFallback;
+  let cleaned = raw;
+  try {
+    const params = new URLSearchParams(raw.slice(qIdx + 1));
+    for (const key of THERMY_EPHEMERAL_QUERY_KEYS) {
+      params.delete(key);
+    }
+    const qs = params.toString();
+    cleaned = qs ? `${base}?${qs}` : base;
+  } catch {
+    cleaned = base;
+  }
+  if (cleaned.length <= THERMY_ROUTE_PATH_MAX_LEN) return cleaned;
+  return base.length <= THERMY_ROUTE_PATH_MAX_LEN ? base : base.slice(0, THERMY_ROUTE_PATH_MAX_LEN);
+}
+
+function sanitizeUiViewForThermy(view) {
+  if (!view || typeof view !== "object") return view;
+  const route = view.route;
+  if (!route || typeof route !== "object" || typeof route.path !== "string") return view;
+  const nextPath = normalizeThermyRoutePath(route.path);
+  if (nextPath === route.path) return view;
+  return {
+    ...view,
+    route: {
+      ...route,
+      path: nextPath,
+    },
+  };
+}
+
 export function buildCampaignSetupHash(cmd) {
   const rawPath = String(cmd?.path ?? "").trim();
   const normPath =
@@ -2153,7 +2198,9 @@ export function createThermyStore(rt) {
       await waitForUiSettle(600);
     }
 
-    const latestView = typeof rt?.getUiView === "function" ? rt.getUiView() : navResult?.view;
+    const latestView = sanitizeUiViewForThermy(
+      typeof rt?.getUiView === "function" ? rt.getUiView() : navResult?.view,
+    );
     const snap = captureActiveScreenSnapshot();
     try {
       await api.uiCommandResult({
@@ -2171,7 +2218,7 @@ export function createThermyStore(rt) {
 
   async function pushUiContextNow(opts) {
     if (disposed || typeof rt?.getUiView !== "function") return false;
-    const view = rt.getUiView();
+    const view = sanitizeUiViewForThermy(rt.getUiView());
     if (!view || typeof view !== "object") return false;
     const snap = captureActiveScreenSnapshot();
     const payload = {
@@ -2798,7 +2845,7 @@ export function createThermyStore(rt) {
       const liveView = typeof rt?.getUiView === "function" ? rt.getUiView() : undefined;
       const captured = opts?.routeContext ? captureActiveScreenSnapshot() : null;
       const rawLabel = opts?.routeContext?.label?.trim();
-      const viewObj = opts?.routeContext?.view ?? liveView;
+      const viewObj = sanitizeUiViewForThermy(opts?.routeContext?.view ?? liveView);
       const effectiveRunId =
         opts?.routeContext?.runId ?? liveView?.run?.runId ?? liveView?.route?.runId;
       const effectiveCampaignId =
@@ -2808,20 +2855,26 @@ export function createThermyStore(rt) {
         liveView?.run?.campaignName ||
         liveView?.route?.campaignName ||
         (effectiveRunId && rawLabel ? rawLabel.split(" · ")[0]?.trim() : undefined);
+      const effectiveActiveTab = opts?.routeContext?.activeTab || captured?.activeTab;
+      const effectiveScreenSummary = opts?.routeContext?.screenSummary || captured?.screenSummary;
       const routeCtx = opts?.routeContext
         ? {
-            path: opts.routeContext.hash || opts.routeContext.path || "#/",
-            ...(rawLabel ? { label: rawLabel } : {}),
+            path: normalizeThermyRoutePath(opts.routeContext.hash || opts.routeContext.path, "#/"),
+            ...(rawLabel ? { label: rawLabel.slice(0, 160) } : {}),
             ...(opts.routeContext.surface ? { surface: opts.routeContext.surface } : {}),
-            ...(effectiveRunId ? { runId: effectiveRunId } : {}),
-            ...(effectiveCampaignId ? { campaignId: effectiveCampaignId } : {}),
-            ...(inferredCampaignName ? { campaignName: inferredCampaignName } : {}),
-            ...(opts.routeContext.machineId ? { machineId: opts.routeContext.machineId } : {}),
-            ...(opts.routeContext.activeTab || captured?.activeTab
-              ? { activeTab: opts.routeContext.activeTab || captured?.activeTab }
+            ...(effectiveRunId ? { runId: String(effectiveRunId).slice(0, 128) } : {}),
+            ...(effectiveCampaignId
+              ? { campaignId: String(effectiveCampaignId).slice(0, 128) }
               : {}),
-            ...(opts.routeContext.screenSummary || captured?.screenSummary
-              ? { screenSummary: opts.routeContext.screenSummary || captured?.screenSummary }
+            ...(inferredCampaignName
+              ? { campaignName: String(inferredCampaignName).slice(0, 160) }
+              : {}),
+            ...(opts.routeContext.machineId
+              ? { machineId: String(opts.routeContext.machineId).slice(0, 128) }
+              : {}),
+            ...(effectiveActiveTab ? { activeTab: String(effectiveActiveTab).slice(0, 80) } : {}),
+            ...(effectiveScreenSummary
+              ? { screenSummary: String(effectiveScreenSummary).slice(0, 4500) }
               : {}),
             ...(viewObj && typeof viewObj === "object" ? { view: viewObj } : {}),
             ...(opts.routeContext.campaignSetup &&
@@ -2834,8 +2887,8 @@ export function createThermyStore(rt) {
         text: text || `Attached ${fileNames.join(", ")}`,
         ...(targetSessionId ? { sessionId: targetSessionId } : {}),
         ...(resolvedScopeKind ? { scopeKind: resolvedScopeKind } : {}),
-        ...(resolvedScopeId ? { scopeId: resolvedScopeId } : {}),
-        ...(clientId ? { clientId } : {}),
+        ...(resolvedScopeId ? { scopeId: String(resolvedScopeId).slice(0, 160) } : {}),
+        ...(clientId ? { clientId: String(clientId).slice(0, 128) } : {}),
         ...(files.length > 0 ? { files } : {}),
         ...(routeCtx ? { routeContext: routeCtx } : {}),
       });
@@ -9284,18 +9337,21 @@ function makeGuidedCampaignSurface(rt, store, ui) {
       const draftRepoTrimmed = typeof ctx.draftRepoUrl === "string" ? ctx.draftRepoUrl.trim() : "";
       const draftNameTrimmed = typeof ctx.draftName === "string" ? ctx.draftName.trim() : "";
       const draftDeviceTrimmed = typeof ctx.draftDevice === "string" ? ctx.draftDevice.trim() : "";
+      const fallbackHash =
+        ctx.entry === "template_guided"
+          ? "#/campaigns/new?path=template-guided"
+          : "#/campaigns/new?path=guided";
+      const guidedLabel = ctx.template?.name
+        ? `Campaign Setup · ${ctx.template.name}`
+        : "Campaign Setup · Build with Thermy";
       return {
-        hash:
-          typeof window !== "undefined" && window.location?.hash
-            ? window.location.hash
-            : ctx.entry === "template_guided"
-              ? "#/campaigns/new?path=template-guided"
-              : "#/campaigns/new?path=guided",
-        label: ctx.template?.name
-          ? `Campaign Setup · ${ctx.template.name}`
-          : "Campaign Setup · Build with Thermy",
+        hash: normalizeThermyRoutePath(
+          typeof window !== "undefined" ? window.location?.hash : "",
+          fallbackHash,
+        ),
+        label: guidedLabel.slice(0, 160),
         surface: "campaign_setup",
-        ...(liveView ? { view: liveView } : {}),
+        ...(liveView ? { view: sanitizeUiViewForThermy(liveView) } : {}),
         campaignSetup: {
           entry: ctx.entry,
           ...(ctx.template?.id ? { templateId: ctx.template.id.slice(0, 128) } : {}),

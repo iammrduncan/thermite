@@ -192,6 +192,10 @@ export declare function resolveOverlayScope(
   routeContext?: Record<string, unknown> | null,
   uiView?: unknown,
 ): ThermyOverlayScope;
+export declare function normalizeThermyRoutePath(
+  rawHashOrPath?: unknown,
+  fallback?: string,
+): string;
 export declare function buildCampaignSetupHash(cmd: {
   path?: string;
   templateId?: string;
