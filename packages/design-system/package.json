@@ -38,7 +38,7 @@
     "typecheck": "tsc -p tsconfig.json"
   },
   "peerDependencies": {
-    "@fontsource-variable/geist": "^5.3.1",
+    "@fontsource-variable/geist": "^6.0.0",
     "@fontsource-variable/geist-mono": "^5.3.1",
     "@shadcn/react": "^0.3.1",
     "@streamdown/mermaid": "^2.0.0",
@@ -111,7 +111,7 @@
     }
   },
   "devDependencies": {
-    "@fontsource-variable/geist": "^5.3.1",
+    "@fontsource-variable/geist": "^6.0.0",
     "@fontsource-variable/geist-mono": "^5.3.1",
     "@shadcn/react": "^0.3.1",
     "@streamdown/mermaid": "^2.0.0",
