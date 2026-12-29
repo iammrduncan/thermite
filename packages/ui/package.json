@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.1",
-    "@fontsource-variable/geist-mono": "^5.3.1",
+    "@fontsource-variable/geist-mono": "^6.0.0",
     "@iammrduncan/magnesium": "*",
     "@shadcn/react": "^0.3.1",
     "@streamdown/mermaid": "^2.0.0",
