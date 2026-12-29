@@ -3623,10 +3623,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         if (resolved) {
           summary = `${summary} Verified base_ref "${manifest.baseRef}" in cache (${resolved.commitSha.slice(0, 12)}).`;
         } else {
-          ok = false;
-          const msg = `Base ref "${manifest.baseRef}" was not found in cached mirror for "${effectiveRepoUrl}".`;
-          summary = msg;
-          if (!errors.includes(msg)) errors.push(msg);
+          const warn = `base_ref "${manifest.baseRef}" not found in local mirror cache yet — will fetch and verify fail-closed at launch.`;
+          if (!gitWarnings.includes(warn)) gitWarnings.push(warn);
+          summary = `${summary} ${warn}`;
         }
       } else {
         summary = `${summary} base_ref "${manifest.baseRef}" will be verified on mirror sync at launch.`;

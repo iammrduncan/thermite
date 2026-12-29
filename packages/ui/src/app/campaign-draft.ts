@@ -1,4 +1,5 @@
 import {
+  explainTeacherBootstrap,
   normalizeCampaignRuntime,
   parseCampaignYaml,
   parseSimpleYaml,
@@ -1669,40 +1670,35 @@ export function explainYamlBootstrap(
   fallbackDraft?: StructuredDraft,
 ): BootstrapExplanation {
   const m = yaml.trim() ? parseCampaignYaml(yaml.trim()).manifest : undefined;
-  if (!m && !fallbackDraft) return EMPTY_BOOTSTRAP_EXPLANATION;
-  const mode: CampaignMode = m?.mode ?? fallbackDraft?.mode ?? "hill_climb";
-  const modeReqs = Api.resolveModeRuntimeRequirements(mode);
-  const hasObjective = Boolean((m ? m.objective : fallbackDraft?.objective)?.trim());
+  const target: Parameters<typeof explainTeacherBootstrap>[0] | undefined =
+    m ??
+    (fallbackDraft
+      ? {
+          mode: fallbackDraft.mode,
+          objective: fallbackDraft.objective,
+          run: fallbackDraft.run,
+          goals: fallbackDraft.goals
+            .filter((g) => Boolean(g.id.trim() && g.run.trim()))
+            .map((g) => ({ id: g.id.trim(), run: g.run.trim() })),
+          ...(fallbackDraft.runtime.bootstrap ? { runtime: { bootstrap: true } } : {}),
+        }
+      : undefined);
+  if (!target) return EMPTY_BOOTSTRAP_EXPLANATION;
+  const { willBootstrap, reasons } = explainTeacherBootstrap(target);
+  const modeReqs = Api.resolveModeRuntimeRequirements(target.mode);
+  const missingGoals = target.mode === "goal" && !target.goals?.length;
+  const missingRun = target.mode === "hill_climb" && !target.run?.trim();
   const hasBootstrapRuntime = Boolean(
-    modeReqs.supportsBootstrapRuntime &&
-      (m ? m.runtime?.bootstrap === true : fallbackDraft?.runtime.bootstrap),
+    modeReqs.supportsBootstrapRuntime && target.runtime?.bootstrap === true,
   );
-  const hasGoals = m
-    ? Boolean(m.goals?.length)
-    : Boolean(fallbackDraft?.goals.some((g) => Boolean(g.id.trim() && g.run.trim())));
-  const hasRun = Boolean((m ? m.run : fallbackDraft?.run)?.trim());
-  const missingGoals = mode === "goal" && !hasGoals;
-  const missingRun = mode === "hill_climb" && !hasRun;
-  const reasons: string[] = [];
   const setupBlockers: string[] = [];
-  if (missingGoals) {
-    setupBlockers.push('Add at least one concrete goal milestone in "goals:"');
-    if (hasObjective) {
-      reasons.push('Goal campaign has an objective but no "goals" milestones defined');
-    }
-  }
-  if (missingRun) {
-    setupBlockers.push('Add a concrete measure/run command in "run:"');
-    if (hasObjective) {
-      reasons.push('Hill-Climb campaign has an objective but no "run" command defined');
-    }
-  }
+  if (missingGoals) setupBlockers.push('Add at least one concrete goal milestone in "goals:"');
+  if (missingRun) setupBlockers.push('Add a concrete measure/run command in "run:"');
   if (hasBootstrapRuntime) {
-    reasons.unshift("runtime.bootstrap: true is set");
     setupBlockers.push('Remove "runtime.bootstrap: true" and set an explicit runtime');
   }
   return {
-    willBootstrap: reasons.length > 0,
+    willBootstrap,
     reasons,
     setupIncomplete: setupBlockers.length > 0,
     setupBlockers,

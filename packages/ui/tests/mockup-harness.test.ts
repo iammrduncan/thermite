@@ -1203,6 +1203,8 @@ test("mock-control campaigns.dry_run passes ThermiteClient Zod output validation
   assertMatchesActionOutput("campaigns.dry_run", withRepo);
   assert.equal(withRepo.valid, true);
   assert.equal(withRepo.mode, "hill_climb");
+  assert.equal(withRepo.willBootstrap, false);
+  assert.equal(withRepo.bootstrapReasons, undefined);
   assert.equal(withRepo.modeRequirements?.devicePolicy, "optional");
   assert.equal(withRepo.modeRequirements?.wallPolicy, "required");
   assert.equal(withRepo.modeRequirements?.supportsRuntimeConfig, true);
@@ -1232,6 +1234,8 @@ test("mock-control campaigns.dry_run passes ThermiteClient Zod output validation
   assertMatchesActionOutput("campaigns.dry_run", withoutRepo);
   assert.equal(withoutRepo.valid, true);
   assert.equal(withoutRepo.mode, "goal");
+  assert.equal(withoutRepo.willBootstrap, false);
+  assert.equal(withoutRepo.bootstrapReasons, undefined);
   assert.equal(withoutRepo.gitCheck?.ok, true);
   assert.equal(withoutRepo.gitCheck?.resolvedGitMode, "internal_managed");
   assert.ok(withoutRepo.gitCheck?.summary.includes("internal managed repository"));
@@ -1262,4 +1266,25 @@ test("mock-control campaigns.dry_run passes ThermiteClient Zod output validation
   assert.equal(researchRes.modelCheck?.ok, false);
   assert.equal(researchRes.modelCheck?.source, "none");
   assert.ok(researchRes.modelCheck?.summary.length);
+  assert.equal(researchRes.willBootstrap, false);
+  assert.equal(researchRes.bootstrapReasons, undefined);
+
+  // 5. Objective-only Goal draft with runtime.bootstrap -> willBootstrap: true + bootstrapReasons
+  const bootRes = await activeClient.call("campaigns.dry_run", {
+    yaml: [
+      "name: boot-goal",
+      "mode: goal",
+      "device: cpu",
+      "objective: Build a fast tokenizer with unit tests.",
+      "runtime:",
+      "  bootstrap: true",
+    ].join("\n"),
+  });
+  assertMatchesActionOutput("campaigns.dry_run", bootRes);
+  assert.equal(bootRes.valid, true);
+  assert.equal(bootRes.willBootstrap, true);
+  assert.deepEqual(bootRes.bootstrapReasons, [
+    "runtime.bootstrap: true is set",
+    'Goal campaign has an objective but no "goals" milestones defined',
+  ]);
 });

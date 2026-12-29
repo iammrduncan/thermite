@@ -740,16 +740,31 @@ describe("W1 + W2: Door campaigns.dry_run & runs.start base_ref enforcement", ()
       assert.equal(cachedOkDry.gitCheck?.ok, true);
       assert.match(cachedOkDry.gitCheck?.summary ?? "", /Verified base_ref "v1\.0\.0" in cache/);
 
-      const cachedBadDry = await exec<{
+      const cachedStaleDry = await exec<{
         valid: boolean;
         errors?: string[];
-        gitCheck?: { ok: boolean; summary: string };
+        warnings: string[];
+        gitCheck?: { ok: boolean; summary: string; warnings?: string[] };
       }>("campaigns.dry_run", {
-        yaml: `name: g-remote-bad\nmode: goal\nrepo: ${remoteUrl}\nbase_ref: missing-in-cache\ngoals:\n  - { id: smoke, run: ./smoke.sh }\n`,
+        yaml: `name: g-remote-stale\nmode: goal\nrepo: ${remoteUrl}\nbase_ref: freshly-pushed-ref\ngoals:\n  - { id: smoke, run: ./smoke.sh }\n`,
       });
-      assert.equal(cachedBadDry.valid, false);
-      assert.equal(cachedBadDry.gitCheck?.ok, false);
-      assert.ok(cachedBadDry.errors?.some((e) => e.includes("missing-in-cache")));
+      assert.equal(cachedStaleDry.valid, true);
+      assert.equal(cachedStaleDry.errors, undefined);
+      assert.equal(cachedStaleDry.gitCheck?.ok, true);
+      assert.match(
+        cachedStaleDry.gitCheck?.summary ?? "",
+        /base_ref "freshly-pushed-ref" not found in local mirror cache yet — will fetch and verify fail-closed at launch/,
+      );
+      assert.ok(
+        cachedStaleDry.warnings.some((w) =>
+          w.includes('base_ref "freshly-pushed-ref" not found in local mirror cache yet'),
+        ),
+      );
+      assert.ok(
+        cachedStaleDry.gitCheck?.warnings?.some((w) =>
+          w.includes('base_ref "freshly-pushed-ref" not found in local mirror cache yet'),
+        ),
+      );
 
       // 6. runs.start fails closed (400 VALIDATION_ERROR) if stored campaign has invalid base_ref syntax
       await sql`

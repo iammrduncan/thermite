@@ -10,7 +10,7 @@ import {
   type TemplateSource,
   type TemplateSummary,
 } from "@thermite/core/api";
-import { parseCampaignYaml } from "@thermite/core/campaign";
+import { explainTeacherBootstrap, parseCampaignYaml } from "@thermite/core/campaign";
 import {
   type GitCredentialSummary,
   parseGitRemoteUrl,
@@ -1179,6 +1179,10 @@ function handleCoreAction(
         })),
         issues: readinessIssues,
       };
+      const boot =
+        res.valid && res.manifest
+          ? explainTeacherBootstrap(res.manifest)
+          : { willBootstrap: false, reasons: [] as string[] };
       return {
         body: {
           valid: res.valid && errors.length === 0 && gitValid,
@@ -1186,6 +1190,8 @@ function handleCoreAction(
           planSummary: `Mockup dry-run (${mode}): ${matchedMachines.length} online machine(s) matched.`,
           matchedMachines,
           warnings,
+          willBootstrap: boot.willBootstrap,
+          ...(boot.reasons.length ? { bootstrapReasons: boot.reasons } : {}),
           errors,
           modelCheck,
           gitCheck,

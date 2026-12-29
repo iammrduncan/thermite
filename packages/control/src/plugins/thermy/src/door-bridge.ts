@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { type ActionDef, type DoorExecutor, sanitizeJsonSchema } from "@thermite/core/api";
 import {
   type CampaignManifest,
-  needsTeacherBootstrap,
+  explainTeacherBootstrap,
   parseCampaignYaml,
 } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
@@ -234,17 +234,9 @@ const GUIDED_BOOTSTRAP_RUNTIME_ERROR =
   "Do not set runtime.bootstrap: true in Guided Campaign Studio — draft concrete runtime, goals, or run commands directly with the owner.";
 
 function explainGuidedDraftBootstrap(manifest: CampaignManifest) {
-  const willBootstrap = needsTeacherBootstrap(manifest);
+  const { willBootstrap, reasons: bootstrapReasons } = explainTeacherBootstrap(manifest);
   const missingGoals = manifest.mode === "goal" && !manifest.goals?.length;
   const missingRun = manifest.mode === "hill_climb" && !manifest.run?.trim();
-  const bootstrapReasons: string[] = [];
-  if (manifest.runtime?.bootstrap === true) bootstrapReasons.push("runtime.bootstrap: true is set");
-  if (missingGoals && manifest.objective?.trim()) {
-    bootstrapReasons.push('Goal campaign has an objective but no "goals" milestones defined');
-  }
-  if (missingRun && manifest.objective?.trim()) {
-    bootstrapReasons.push('Hill-Climb campaign has an objective but no "run" command defined');
-  }
   const incompleteWarning = missingGoals
     ? 'Draft preview applied, but Launch is blocked in Guided Campaign Studio until concrete "goals:" milestones are defined — finish drafting concrete goals with the owner before inviting launch.'
     : missingRun

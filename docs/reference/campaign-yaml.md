@@ -74,7 +74,7 @@ questions:
     target_grade: thorough
 ```
 
-> Objective-first bootstrap: in `hill_climb` (when `objective` is set and `run` is omitted) or `goal` (when `objective` is set and `goals` is omitted), or whenever `runtime.bootstrap: true` is set, Control starts in `bootstrapping` and lets Teacher inspect the mirrored repo to propose a complete manifest for owner confirmation.
+> Objective-first Teacher bootstrap (headless CLI/MCP and `--no-thermy`): in `hill_climb` (when `objective` is set and `run` is omitted) or `goal` (when `objective` is set and `goals` is omitted), or whenever `runtime.bootstrap: true` is set, Control starts in `bootstrapping` and lets Teacher inspect the mirrored repo to propose a complete manifest for owner confirmation. When a guided assistant (`campaign.guided`, Thermy by default) is enabled in the Web UI, Campaign Studio blocks launching incomplete or `runtime.bootstrap: true` drafts and routes back to the assistant to finish concrete commands, goals, and runtime settings directly.
 
 ## Top-level fields
 
@@ -83,6 +83,7 @@ questions:
 | `name` | `string` (required) | — | Campaign display name. |
 | `mode` | `"hill_climb" \| "goal" \| "research"` | `"hill_climb"` | Evaluation and completion rule. See [Campaign modes](../explanation/campaign-modes.md). |
 | `repo` | `string` | *(optional)* | Git repository URL (`https://`, `ssh://`, or local path). |
+| `base_ref` (`baseRef`) | `string` (1–256 chars) | *(upstream `HEAD`)* | Git commit SHA, tag, or branch pinned as the starting commit for run worktrees, read-only Judge snapshots, baselines, and Teacher bootstrap. Fails closed at launch if the ref cannot be resolved in the mirrored repository. |
 | `device` (`target`) | `string` | `"cpu"` | Target runner hardware pool (e.g. `cpu`, `cuda`, `metal`, `rocm`, `vulkan-gpu`). Unused in `research` mode. |
 | `objective` | `string` | *(optional)* | Plain-English campaign objective (required for `research` if `topic` is omitted; triggers bootstrap when `run`/`goals` are omitted in code modes). |
 | `editable_paths` | `string[]` | `["**"]` | Repo-relative paths or globs workers may modify. Rejects `/`, `..`, `.git`, `.thermite`, and `runtime.dockerfile`. |
@@ -194,7 +195,7 @@ Supported only in code execution modes (`hill_climb` and `goal`; rejected in `re
 | `dockerfile_inline` | `string` | *(unset)* | Max `16,384` UTF-8 bytes; must contain `FROM`. |
 | `context` | `string` | `"."` | Repo-relative build context (valid only with `dockerfile` or `dockerfile_inline`). |
 | `build_args` | `Record<string, string>` | *(unset)* | Max `32` entries; secret-shaped key names rejected. |
-| `bootstrap` | `boolean` | `false` | Let Teacher propose runtime during bootstrap confirmation. |
+| `bootstrap` | `boolean` | `false` | Headless CLI/MCP and `--no-thermy` Teacher bootstrap toggle: let Teacher propose the runtime during bootstrap confirmation (hidden and rejected in Guided Campaign Studio when a guided assistant is enabled). |
 | `guidance` | `string` | *(unset)* | Max `2,000` chars; requires `runtime.bootstrap: true`. |
 | `tmpfs_mb` | `integer` | `512` | Range `64..16384`. |
 | `tmpfs_exec` | `boolean` | `false` | Marks `/tmp` executable inside the container wall (emits warning). |

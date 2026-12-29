@@ -1368,8 +1368,12 @@ export function normalizeManifestResearchQuestions(
   return out;
 }
 
+type TeacherBootstrapInput = Pick<CampaignManifest, "mode" | "objective" | "run" | "goals"> & {
+  runtime?: Partial<NonNullable<CampaignManifest["runtime"]>>;
+};
+
 export function explainTeacherBootstrap(
-  manifest: Pick<CampaignManifest, "mode" | "objective" | "run" | "goals" | "runtime">,
+  manifest: TeacherBootstrapInput,
   plugin?: Pick<CampaignPlugin, "runtimeRequirements"> | null,
 ): { willBootstrap: boolean; reasons: string[] } {
   const modeReqs = resolveModeRuntimeRequirements(manifest.mode, plugin);
@@ -1387,7 +1391,7 @@ export function explainTeacherBootstrap(
 }
 
 export function needsTeacherBootstrap(
-  manifest: Pick<CampaignManifest, "mode" | "objective" | "run" | "goals" | "runtime">,
+  manifest: TeacherBootstrapInput,
   plugin?: Pick<CampaignPlugin, "runtimeRequirements"> | null,
 ): boolean {
   return explainTeacherBootstrap(manifest, plugin).willBootstrap;
