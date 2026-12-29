@@ -6,14 +6,14 @@ Theme CSS imports `@iammrduncan/magnesium/theme/base.css` and `@iammrduncan/magn
 
 ## Client and transport boundary
 
-- [`src/app/api.ts`](src/app/api.ts) creates a single `ThermiteClient` (`@thermite/core/client`) configured with `credentials: "same-origin"` for every `CORE_ACTIONS` call.
+- [`src/app/api.ts`](src/app/api.ts) (backed by [`src/app/shell-api.ts`](src/app/shell-api.ts) and [`src/app/query-cache.ts`](src/app/query-cache.ts)) wraps a singleton `ThermiteClient` (`@thermite/core/client`, default 30 s `AbortSignal.timeout`) with SWR caching, in-flight promise deduplication, per-caller `AbortController` isolation, and transient `502`/`503`/`504` GET retry backoff for every `CORE_ACTIONS` call.
 - Non-action owner-session, health, provider credential/OAuth, Git credential, and streaming Explorer export routes use same-origin JSON/stream `fetch`.
-- Live run traces open an `EventSource` on `/v1/runs/:runId/live` (`useRunLiveStream.ts`), and Explorer live tail connects to `/v1/logs/live`.
+- Live run traces open an `EventSource` on `/v1/runs/:runId/live` (`useRunLiveStream.ts`), and Explorer live tail connects to `/v1/logs/live`; hidden tabs pause SSE after a 25 s grace window and resume incrementally via `?sinceSeq=` / `Last-Event-ID`.
 - In dev mode ([`vite.config.ts`](vite.config.ts)), Vite proxies `/v1`, `/mcp`, and WebSocket `/nats` (`ws: true`) to `THERMITE_CONTROL_URL` (default `http://127.0.0.1:8800`).
 
 ## Navigation and screens
 
-After authentication, [`src/App.tsx`](src/App.tsx) renders either the resumable 3-step **Onboarding** flow (`#/onboarding`: owner account bootstrap/sign-in, provider catalog + live connectivity test, and **Launch matmul-cpu sample** or custom repo) or the main `Frame` with Core screens plus plugin-registered views:
+After an atomic shell bootstrap wave settles (`auth/status` → `auth/me`, onboarding, theme, batched enabled plugin UI modules, filtered non-archived sidebar runs, and open needs — preventing sidebar/plugin/theme/badge flicker on fresh load), [`src/App.tsx`](src/App.tsx) mounts either the resumable 3-step **Onboarding** flow (`#/onboarding`) or the main `Frame` with selectively `React.lazy`-split heavy views wrapped in `React.startTransition` and Core screens plus plugin-registered views:
 
 | View | Hash route | Source | Responsibility |
 | --- | --- | --- | --- |

@@ -7,6 +7,7 @@
  */
 
 export * from "./hooks/use-mobile.ts";
+export * from "./hooks/use-virtual-list.ts";
 export * from "./lib/nonce.ts";
 export * from "./lib/utils.ts";
 export * from "./parts/index.ts";

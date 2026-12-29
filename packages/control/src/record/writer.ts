@@ -4,6 +4,86 @@ import type * as M from "@thermite/core/machine";
 import { createInitialState, reduce, replay } from "@thermite/core/machine";
 import type { PluginSql } from "@thermite/core/plugin";
 import type { ControlBus } from "../bus/index.ts";
+import { invalidateRunCostCache } from "../telemetry/analytics.ts";
+
+export type ControlStateIndex = Readonly<{
+  attemptsByRun: ReadonlyMap<string, readonly M.AttemptState[]>;
+  jobsByRun: ReadonlyMap<string, readonly M.JobState[]>;
+  activeJobsByMachine: ReadonlyMap<string, readonly M.JobState[]>;
+  activeJobsRecordByMachine: ReadonlyMap<string, Readonly<Record<string, M.JobState>>>;
+  needsByRun: ReadonlyMap<string, readonly M.NeedState[]>;
+  openNeedsByRun: ReadonlyMap<string, readonly M.NeedState[]>;
+  ideasByRun: ReadonlyMap<string, readonly M.IdeaState[]>;
+  queuedIdeasCountByRun: ReadonlyMap<string, number>;
+}>;
+
+const stateIndexCache = new WeakMap<M.ControlState, ControlStateIndex>();
+
+function pushBucket<V>(map: Map<string, V[]>, key: string, item: V): void {
+  const list = map.get(key);
+  if (list) list.push(item);
+  else map.set(key, [item]);
+}
+
+/**
+ * Computes and memoizes secondary indices per immutable `ControlState` reference so
+ * `runs.list`, `runs.get`, `attempts.list`, `needs.list`, and `machines.list` avoid
+ * repeated `O(runs × attempts)` / `O(machines × devices × jobs)` full scans.
+ */
+export function getControlStateIndex(state: M.ControlState): ControlStateIndex {
+  const cached = stateIndexCache.get(state);
+  if (cached) return cached;
+
+  const attemptsByRun = new Map<string, M.AttemptState[]>();
+  for (const a of Object.values(state.attempts)) {
+    pushBucket(attemptsByRun, a.runId, a);
+  }
+
+  const jobsByRun = new Map<string, M.JobState[]>();
+  const activeJobsByMachine = new Map<string, M.JobState[]>();
+  const activeJobsRecordByMachine = new Map<string, Record<string, M.JobState>>();
+  for (const j of Object.values(state.jobs)) {
+    pushBucket(jobsByRun, j.runId, j);
+    if (j.status !== "finished") {
+      pushBucket(activeJobsByMachine, j.machineId, j);
+      let rec = activeJobsRecordByMachine.get(j.machineId);
+      if (!rec) {
+        rec = {};
+        activeJobsRecordByMachine.set(j.machineId, rec);
+      }
+      rec[j.jobId] = j;
+    }
+  }
+
+  const needsByRun = new Map<string, M.NeedState[]>();
+  const openNeedsByRun = new Map<string, M.NeedState[]>();
+  for (const n of Object.values(state.needs)) {
+    pushBucket(needsByRun, n.runId, n);
+    if (n.status === "open") pushBucket(openNeedsByRun, n.runId, n);
+  }
+
+  const ideasByRun = new Map<string, M.IdeaState[]>();
+  const queuedIdeasCountByRun = new Map<string, number>();
+  for (const idea of Object.values(state.ideas)) {
+    pushBucket(ideasByRun, idea.runId, idea);
+    if (idea.status === "queued") {
+      queuedIdeasCountByRun.set(idea.runId, (queuedIdeasCountByRun.get(idea.runId) ?? 0) + 1);
+    }
+  }
+
+  const built: ControlStateIndex = {
+    attemptsByRun,
+    jobsByRun,
+    activeJobsByMachine,
+    activeJobsRecordByMachine,
+    needsByRun,
+    openNeedsByRun,
+    ideasByRun,
+    queuedIdeasCountByRun,
+  };
+  stateIndexCache.set(state, built);
+  return built;
+}
 
 export type ControlRecordOptions = Readonly<{
   sql: PluginSql;
@@ -88,6 +168,12 @@ export async function persistPg(
     }
   };
   await (sql.begin ? sql.begin(write) : write(sql));
+  for (const s of events) {
+    if (s.event.type === "usage.recorded") {
+      const rid = "runId" in s.event ? s.event.runId : undefined;
+      invalidateRunCostCache(sql, typeof rid === "string" && rid ? rid : undefined);
+    }
+  }
 }
 
 async function forwardBusEffect(bus: ControlBus, ef: M.Effect): Promise<void> {

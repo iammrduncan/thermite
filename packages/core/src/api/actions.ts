@@ -2610,6 +2610,9 @@ const rlI = o({
     "Include archived runs when true; omit or false to show active navigation runs.",
   ),
   limit: lim.describe("Maximum number of runs to return (1–200)."),
+  includeCost: ob.describe(
+    "Include effective model cost rollups when true (default true); pass false for fast label and navigation lookups.",
+  ),
 });
 const rO = Run.extend({
   config: rec.describe("Effective merged run configuration map."),
@@ -3329,8 +3332,15 @@ const alI = o({
     "Filter by attempt status (submitted, judged, held, promoted, declined, invalidated, aborted).",
   ),
   epoch: pInt.describe("Filter attempts to a specific positive judge epoch number."),
+  compact: ob.describe(
+    "Omit verbose stepResults and extra metric payloads for fast table pagination when true.",
+  ),
 });
-const alO = o({ attempts: arr(Att).describe("Matching attempts for the run.") });
+const alO = o({
+  attempts: arr(Att).describe("Matching attempts for the run."),
+  total: uInt.describe("Total matching attempts before limit and offset pagination."),
+  hasMore: ob.describe("True when additional matching attempts exist after this page."),
+});
 const aW = o({
   runId: id.describe("Run ID owning the attempt."),
   attemptId: id.describe("Target attempt identifier."),
@@ -3359,6 +3369,8 @@ const pmO = o({
 const nlI = o({
   runId: opt.describe("Restrict Needs to a specific run ID."),
   status: NeedSt.optional().describe("Filter by Need status (open or resolved)."),
+  limit: lim.describe("Maximum number of needs to return (1–200)."),
+  offset: uInt.describe("Zero-based pagination offset."),
 });
 const nlO = o({ needs: arr(Need).describe("Matching operator Needs.") });
 const nrI = o({
@@ -4877,7 +4889,16 @@ const PP = "/plugins/:pluginName" as const;
 const PR = "/providers/:providerId" as const;
 
 export const CORE_ACTIONS = [
-  roScoped("campaigns.list", "GET /campaigns|runs:read|List stored campaigns.", o({}), clO),
+  roScoped(
+    "campaigns.list",
+    "GET /campaigns|runs:read|List stored campaigns.",
+    o({
+      includeYaml: ob.describe(
+        "Include stored campaign YAML definitions when true (default true); pass false for lightweight metadata listings.",
+      ),
+    }),
+    clO,
+  ),
   ro(
     "campaigns.validate",
     "POST /campaigns/validate|runs:read|Validate campaign yaml.",
@@ -5009,7 +5030,14 @@ export const CORE_ACTIONS = [
   roScoped(
     "runs.get",
     "GET /runs/:runId|runs:read|Get run details and config.",
-    o({ runId: id.describe("Unique run identifier.") }),
+    o({
+      runId: id.describe("Unique run identifier."),
+      view: e(["summary", "full"])
+        .optional()
+        .describe(
+          "Response detail level: full (default) or summary (omits heavy briefing and inline Dockerfile blobs).",
+        ),
+    }),
     rO,
   ),
   act(

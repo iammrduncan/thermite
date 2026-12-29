@@ -10,7 +10,14 @@ export type GitLabRepoPath = R<{
   encodedProjectPath: string;
 }>;
 export type GitLabMrSyncInput = R<
-  Mr1 & { token: string; apiBase?: string; allowedHosts?: readonly string[]; fetch?: typeof fetch }
+  Mr1 & {
+    token: string;
+    apiBase?: string;
+    allowedHosts?: readonly string[];
+    fetch?: typeof fetch;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }
 >;
 export type GitLabMrSyncResult = R<{ prUrl: string; number: number; created: boolean }>;
 
@@ -127,12 +134,29 @@ function errorDetail(parsed: unknown, rawText: string, statusText: string, token
   return scrubGl(detail, token).slice(0, 200);
 }
 
+const FORGE_TIMEOUT_MS = 15_000;
+
+function composeForgeSignal(
+  callerSignal?: AbortSignal,
+  timeoutMs = FORGE_TIMEOUT_MS,
+): AbortSignal | undefined {
+  const timeoutSignal =
+    typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined;
+  if (callerSignal && timeoutSignal) {
+    return typeof AbortSignal.any === "function"
+      ? AbortSignal.any([callerSignal, timeoutSignal])
+      : callerSignal;
+  }
+  return callerSignal ?? timeoutSignal;
+}
+
 async function glReq(
   fetchFn: typeof fetch,
   method: "GET" | "POST" | "PUT",
   url: string,
   token: string,
   payload?: Record<string, string>,
+  reqOpts?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<unknown> {
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -143,7 +167,14 @@ async function glReq(
   let res: Response;
   try {
     const body = payload ? JSON.stringify(payload) : undefined;
-    res = await fetchFn(url, { method, headers, redirect: "manual", ...(body ? { body } : {}) });
+    const signal = composeForgeSignal(reqOpts?.signal, reqOpts?.timeoutMs ?? FORGE_TIMEOUT_MS);
+    res = await fetchFn(url, {
+      method,
+      headers,
+      redirect: "manual",
+      ...(body ? { body } : {}),
+      ...(signal ? { signal } : {}),
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw intE(`GitLab API ${method} request failed: ${scrubGl(msg, token)}`);
@@ -173,7 +204,11 @@ export async function syncGitLabMergeRequest(opts: GitLabMrSyncInput): Promise<G
   const fetchFn = opts.fetch ?? fetch;
   const mrsUrl = `${apiBase}/projects/${repo.encodedProjectPath}/merge_requests`;
   const q = new URLSearchParams({ state: "opened", source_branch: head, target_branch: base });
-  const list = await glReq(fetchFn, "GET", `${mrsUrl}?${q.toString()}`, token);
+  const reqOpts = {
+    ...(opts.signal ? { signal: opts.signal } : {}),
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+  };
+  const list = await glReq(fetchFn, "GET", `${mrsUrl}?${q.toString()}`, token, undefined, reqOpts);
   const existing = Array.isArray(list)
     ? (list.map((item) => parseMr(item, { head, base })).find((m) => m !== null) ?? null)
     : null;
@@ -182,7 +217,7 @@ export async function syncGitLabMergeRequest(opts: GitLabMrSyncInput): Promise<G
   const payload: Record<string, string> = existing
     ? { title, description: opts.body }
     : { source_branch: head, target_branch: base, title, description: opts.body };
-  const mr = parseMr(await glReq(fetchFn, method, target, token, payload));
+  const mr = parseMr(await glReq(fetchFn, method, target, token, payload, reqOpts));
   if (!mr) throw intE(`Unexpected GitLab MR ${existing ? "update" : "create"} response`);
   return { prUrl: mr.prUrl, number: mr.number, created: !existing };
 }

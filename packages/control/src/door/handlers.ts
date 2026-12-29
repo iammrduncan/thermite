@@ -128,6 +128,7 @@ import {
   derivePluginSlugFromSource,
   getLoadedPluginCssEntry,
   getManifestSecretSettingKeys,
+  getPluginUiAssetHash,
   isBundledPluginSlug,
   isMinThermiteCompatible,
   PLUGIN_SLUG_STRICT_RE,
@@ -159,6 +160,7 @@ import {
   type ControlRecord,
   deleteCampaignDraft,
   getCampaignDraft,
+  getControlStateIndex,
   listCampaignDrafts,
   markCampaignDraftLaunched,
   resolveDraftOwnerPrincipalId,
@@ -182,20 +184,23 @@ import {
 import type { SecretsStore } from "../secrets.ts";
 import {
   assertRequestedScopeAllowed,
-  buildEffectiveLlmCostSqlExpr,
   buildTelemetryScopeContext,
+  type CostRollup,
   createTelemetryQueryStore,
   deleteExplorerView,
-  LLM_REQUESTS_AND_USAGE_FROM_SQL,
+  getRunCostCache,
+  invalidateRunCostCache,
   listExplorerViews,
+  loadEffectiveAttemptCosts,
+  loadEffectiveRunCosts,
   runAnalyticsQuery,
-  SUBSCRIPTION_LLM_ROW_SQL,
   saveExplorerView,
   type TelemetryQueryStore,
   type TelemetryScopeContext,
 } from "../telemetry/index.ts";
 import { createWorktreeManager } from "../walls/worktree.ts";
 import * as LH from "./local-host.ts";
+import { invalidateActiveThemeCache } from "./portal.ts";
 import * as RD from "./run-data.ts";
 
 type S = string;
@@ -1019,6 +1024,43 @@ function sanitizeParallelism(raw: unknown): M.RunParallelismConfig | undefined {
   }
   return Object.keys(parsed.data).length > 0 ? parsed.data : undefined;
 }
+const PARSE_YAML_LRU_MAX = 256;
+const PARSE_YAML_MAX_CACHE_CHARS = 512_000;
+const parseYamlLru = new Map<S, ReturnType<typeof parseCampaignYaml>>();
+
+function parseCampaignYamlCached(
+  yaml: S,
+  opts?: Parameters<typeof parseCampaignYaml>[1],
+): ReturnType<typeof parseCampaignYaml> {
+  if (yaml.length > PARSE_YAML_MAX_CACHE_CHARS) {
+    return parseCampaignYaml(yaml, opts);
+  }
+  const key = `${opts?.strict ? "1:" : "0:"}${yaml}`;
+  const hit = parseYamlLru.get(key);
+  if (hit) {
+    parseYamlLru.delete(key);
+    parseYamlLru.set(key, hit);
+    return hit;
+  }
+  const parsed = parseCampaignYaml(yaml, opts);
+  parseYamlLru.set(key, parsed);
+  while (parseYamlLru.size > PARSE_YAML_LRU_MAX) {
+    const oldest = parseYamlLru.keys().next().value;
+    if (oldest === undefined) break;
+    parseYamlLru.delete(oldest);
+  }
+  return parsed;
+}
+
+const EMPTY_ATTEMPTS: readonly M.AttemptState[] = [];
+const EMPTY_JOBS_LIST: readonly M.JobState[] = [];
+const EMPTY_NEEDS_LIST: readonly M.NeedState[] = [];
+const EMPTY_JOBS_RECORD: Readonly<Record<S, M.JobState>> = Object.freeze({});
+
+function plCount(n: number, singular: S, plural = `${singular}s`): S {
+  return `${n} ${n === 1 ? singular : plural}`;
+}
+
 export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   const { record, sql: q, bus, pluginHost, natsUrl } = deps;
   const st = () => record.getState();
@@ -1355,10 +1397,20 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         : {}),
       ...(l
         ? (() => {
+            const curState = st();
+            const activeJobsForMachine =
+              getControlStateIndex(curState).activeJobsRecordByMachine.get(machineId) ??
+              EMPTY_JOBS_RECORD;
+            const machineLeaseState = { jobs: activeJobsForMachine };
             const externalLeases = deps.pluginHost?.getExternalMachineLeases?.(machineId);
             return {
               telemetry: l.telemetry.map((t) => {
-                const leaseSum = M.deriveDeviceLeaseSummary(st(), machineId, t.id, externalLeases);
+                const leaseSum = M.deriveDeviceLeaseSummary(
+                  machineLeaseState,
+                  machineId,
+                  t.id,
+                  externalLeases,
+                );
                 const allocatedMilliShare = t.allocatedMilliShare ?? leaseSum.allocatedMilli;
                 const activeSlots = t.activeSlots ?? leaseSum.activeJobIds.length;
                 return {
@@ -1491,16 +1543,29 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         : {}),
     };
   };
-  const loadCampaignMeta = async (campaignId?: S): Promise<Map<S, CampaignMeta>> => {
-    const rows = campaignId
-      ? await q`SELECT campaign_id,name,mode,yaml,repo_url FROM thermite_campaigns WHERE campaign_id=${campaignId}`
-      : await q`SELECT campaign_id,name,mode,yaml,repo_url FROM thermite_campaigns`;
+  const loadCampaignMeta = async (
+    campaignIds?: S | readonly S[],
+  ): Promise<Map<S, CampaignMeta>> => {
+    let rows: Row[];
+    if (typeof campaignIds === "string") {
+      rows =
+        await q`SELECT campaign_id,name,mode,yaml,repo_url FROM thermite_campaigns WHERE campaign_id=${campaignIds}`;
+    } else if (Array.isArray(campaignIds)) {
+      const uniqIds = [...new Set(campaignIds.filter(Boolean))];
+      if (uniqIds.length === 0) return new Map();
+      rows =
+        uniqIds.length === 1
+          ? await q`SELECT campaign_id,name,mode,yaml,repo_url FROM thermite_campaigns WHERE campaign_id=${uniqIds[0] ?? ""}`
+          : await q`SELECT campaign_id,name,mode,yaml,repo_url FROM thermite_campaigns WHERE campaign_id = ANY(${uniqIds}::text[])`;
+    } else {
+      rows = await q`SELECT campaign_id,name,mode,yaml,repo_url FROM thermite_campaigns`;
+    }
     const map = new Map<S, CampaignMeta>();
     for (const row of rows) {
       const cid = str(row.campaign_id);
       let manifest: CampaignManifest | undefined;
       try {
-        manifest = parseCampaignYaml(str(row.yaml ?? "")).manifest;
+        manifest = parseCampaignYamlCached(str(row.yaml ?? "")).manifest;
       } catch {
         manifest = undefined;
       }
@@ -1518,13 +1583,19 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     const rows = await q`SELECT machine_id,name FROM thermite_machines`;
     return new Map(rows.map((r) => [str(r.machine_id), str(r.name)]));
   };
-  const hydrateRunCreatedAt = async (runIds: readonly S[]) => {
-    const missing = runIds.filter((id) => !runAt.has(id));
+  const hydrateRunCreatedAt = async (runIds: readonly S[], curState?: M.ControlState) => {
+    const missing = runIds.filter((id) => {
+      const sRun = curState?.runs[id];
+      if (sRun && typeof sRun.createdAt === "number" && Number.isFinite(sRun.createdAt)) {
+        return false;
+      }
+      return !runAt.has(id);
+    });
     if (!missing.length) return;
     const rows =
       missing.length === 1
         ? await q`SELECT run_id,at FROM thermite_events WHERE type='run.created' AND run_id=${missing[0] ?? ""}`
-        : await q`SELECT run_id,at FROM thermite_events WHERE type='run.created'`;
+        : await q`SELECT run_id,at FROM thermite_events WHERE type='run.created' AND run_id = ANY(${missing}::text[])`;
     for (const row of rows) {
       const rid = row.run_id == null ? "" : str(row.run_id);
       const at = Number(row.at);
@@ -1536,7 +1607,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     campaigns: ReadonlyMap<S, CampaignMeta>,
   ): S | undefined => {
     const cmp = campaigns.get(r.campaignId);
-    const runParsed = r.campaignYaml !== undefined ? parseCampaignYaml(r.campaignYaml) : undefined;
+    const runParsed =
+      r.campaignYaml !== undefined ? parseCampaignYamlCached(r.campaignYaml) : undefined;
     const manifest = runParsed?.manifest ?? cmp?.manifest;
     return (
       (r.campaignRevision && r.campaignRevision > 0 && runParsed?.manifest?.name) ||
@@ -1546,47 +1618,57 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     );
   };
   const effManifest = (r: M.RunState, campaigns: ReadonlyMap<S, CampaignMeta>) =>
-    (r.campaignYaml !== undefined ? parseCampaignYaml(r.campaignYaml).manifest : undefined) ??
+    (r.campaignYaml !== undefined ? parseCampaignYamlCached(r.campaignYaml).manifest : undefined) ??
     campaigns.get(r.campaignId)?.manifest;
-  type CostRollup = Readonly<{
-    effectiveCostUsd: number | null;
-    hasSubscriptionRows: boolean;
-  }>;
+  const buildProvidersAuthSig = (providersById: ReadonlyMap<S, ProviderRecord>): S => {
+    const parts: S[] = [];
+    for (const [id, prov] of providersById.entries()) {
+      if (
+        isSubscriptionPlanProvider({
+          authKind: prov.authKind,
+          apiShape: prov.apiShape,
+          providerKind: prov.kind,
+        })
+      ) {
+        parts.push(`${id}:${prov.authKind}:${prov.apiShape}`);
+      }
+    }
+    parts.sort();
+    return parts.join("|");
+  };
+  const buildUsageSig = (u: M.UsageTotals | undefined): S =>
+    u ? `${u.calls}:${u.inputTokens}:${u.outputTokens}:${u.costUsd ?? "n"}` : "none";
+  const costCache = getRunCostCache(q);
   const loadEffectiveRunCostByRunId = async (
     runIds: readonly S[],
     modelSubCost: boolean,
+    curState?: M.ControlState,
+    providersById?: ReadonlyMap<S, ProviderRecord>,
   ): Promise<ReadonlyMap<S, CostRollup>> => {
     const out = new Map<S, CostRollup>();
     if (runIds.length === 0 || !q.unsafe) return out;
-    const costExpr = buildEffectiveLlmCostSqlExpr(modelSubCost);
-    const rows = await q
-      .unsafe<{
-        run_id: string;
-        effective_cost_usd: string | number | null;
-        priced_count: string | number;
-        has_sub: boolean | null;
-      }>(
-        `SELECT t.run_id,
-                SUM(${costExpr})::DOUBLE PRECISION AS effective_cost_usd,
-                COUNT(*) FILTER (WHERE ${costExpr} IS NOT NULL)::INT AS priced_count,
-                BOOL_OR(${SUBSCRIPTION_LLM_ROW_SQL}) AS has_sub
-           FROM ${LLM_REQUESTS_AND_USAGE_FROM_SQL}
-          WHERE t.run_id = ANY($1::text[])
-          GROUP BY t.run_id`,
-        [[...runIds]],
-      )
-      .catch(() => []);
-    for (const row of rows) {
-      const priced = Number(row.priced_count) > 0;
-      const raw = row.effective_cost_usd === null ? null : Number(row.effective_cost_usd);
-      const effectiveCostUsd =
-        priced && raw !== null && Number.isFinite(raw) && raw >= 0
-          ? Math.round(raw * 1e6) / 1e6
-          : null;
-      out.set(String(row.run_id), {
-        effectiveCostUsd,
-        hasSubscriptionRows: Boolean(row.has_sub),
-      });
+    const provSig = providersById ? buildProvidersAuthSig(providersById) : "";
+    const missingIds: S[] = [];
+    const keyByRun = new Map<S, S>();
+    for (const rid of runIds) {
+      const uSig = buildUsageSig(curState?.runs[rid]?.usage);
+      const cacheKey = `r:${rid}\0${modelSubCost ? 1 : 0}\0${provSig}\0${uSig}`;
+      keyByRun.set(rid, cacheKey);
+      const cached = costCache.get(cacheKey);
+      if (cached.hit) {
+        if (cached.value) out.set(rid, cached.value);
+      } else {
+        missingIds.push(rid);
+      }
+    }
+    if (missingIds.length > 0) {
+      const fresh = await loadEffectiveRunCosts(q, missingIds, modelSubCost);
+      for (const rid of missingIds) {
+        const rollup = fresh.get(rid) ?? null;
+        const cacheKey = keyByRun.get(rid);
+        if (cacheKey) costCache.set(cacheKey, rid, rollup);
+        if (rollup) out.set(rid, rollup);
+      }
     }
     return out;
   };
@@ -1594,39 +1676,33 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     runId: S,
     attemptIds: readonly S[],
     modelSubCost: boolean,
+    curState?: M.ControlState,
+    providersById?: ReadonlyMap<S, ProviderRecord>,
   ): Promise<ReadonlyMap<S, CostRollup>> => {
     const out = new Map<S, CostRollup>();
     if (attemptIds.length === 0 || !q.unsafe) return out;
-    const costExpr = buildEffectiveLlmCostSqlExpr(modelSubCost);
-    const rows = await q
-      .unsafe<{
-        attempt_id: string;
-        effective_cost_usd: string | number | null;
-        priced_count: string | number;
-        has_sub: boolean | null;
-      }>(
-        `SELECT t.attempt_id,
-                SUM(${costExpr})::DOUBLE PRECISION AS effective_cost_usd,
-                COUNT(*) FILTER (WHERE ${costExpr} IS NOT NULL)::INT AS priced_count,
-                BOOL_OR(${SUBSCRIPTION_LLM_ROW_SQL}) AS has_sub
-           FROM ${LLM_REQUESTS_AND_USAGE_FROM_SQL}
-          WHERE t.run_id = $1
-            AND t.attempt_id = ANY($2::text[])
-          GROUP BY t.attempt_id`,
-        [runId, [...attemptIds]],
-      )
-      .catch(() => []);
-    for (const row of rows) {
-      const priced = Number(row.priced_count) > 0;
-      const raw = row.effective_cost_usd === null ? null : Number(row.effective_cost_usd);
-      const effectiveCostUsd =
-        priced && raw !== null && Number.isFinite(raw) && raw >= 0
-          ? Math.round(raw * 1e6) / 1e6
-          : null;
-      out.set(String(row.attempt_id), {
-        effectiveCostUsd,
-        hasSubscriptionRows: Boolean(row.has_sub),
-      });
+    const provSig = providersById ? buildProvidersAuthSig(providersById) : "";
+    const missingIds: S[] = [];
+    const keyByAtt = new Map<S, S>();
+    for (const aid of attemptIds) {
+      const uSig = buildUsageSig(curState?.attempts[aid]?.usage);
+      const cacheKey = `a:${runId}\0${aid}\0${modelSubCost ? 1 : 0}\0${provSig}\0${uSig}`;
+      keyByAtt.set(aid, cacheKey);
+      const cached = costCache.get(cacheKey);
+      if (cached.hit) {
+        if (cached.value) out.set(aid, cached.value);
+      } else {
+        missingIds.push(aid);
+      }
+    }
+    if (missingIds.length > 0) {
+      const fresh = await loadEffectiveAttemptCosts(q, runId, missingIds, modelSubCost);
+      for (const aid of missingIds) {
+        const rollup = fresh.get(aid) ?? null;
+        const cacheKey = keyByAtt.get(aid);
+        if (cacheKey) costCache.set(cacheKey, runId, rollup);
+        if (rollup) out.set(aid, rollup);
+      }
     }
     return out;
   };
@@ -1690,16 +1766,20 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       machineNames: ReadonlyMap<S, S>;
       providersById: ReadonlyMap<S, ProviderRecord>;
       effectiveCostByRunId?: ReadonlyMap<S, CostRollup>;
+      skipCostRollup?: boolean;
       modelSubscriptionCostWithApiPricing?: boolean;
       pluginProgress?: CampaignProgressOut;
       pluginProgressResolved?: boolean;
+      detailProgress?: Awaited<ReturnType<typeof Prog.buildRunDetailProgress>>;
       kbResearchArchivedCountByRunId?: ReadonlyMap<S, number>;
     },
   ) => {
     const { runId, campaignId, mode, status } = r;
     const { curState, campaigns, machineNames, providersById } = ctx;
+    const stateIdx = getControlStateIndex(curState);
     const cmp = campaigns.get(campaignId);
-    const runParsed = r.campaignYaml !== undefined ? parseCampaignYaml(r.campaignYaml) : undefined;
+    const runParsed =
+      r.campaignYaml !== undefined ? parseCampaignYamlCached(r.campaignYaml) : undefined;
     const manifest = runParsed?.manifest ?? cmp?.manifest;
     const campaignName =
       (r.campaignRevision && r.campaignRevision > 0 && runParsed?.manifest?.name) ||
@@ -1713,20 +1793,20 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     const gitBranch = r.config.gitPolicy?.branch ?? manifest?.git?.branch;
     const currentEpoch = r.judgeEpoch ?? 1;
 
-    const runAttempts = filt(curState.attempts, (a) => a.runId === runId);
+    const runAttempts = stateIdx.attemptsByRun.get(runId) ?? EMPTY_ATTEMPTS;
     const epochAttempts = runAttempts.filter(
       (a) => (a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1) === currentEpoch,
     );
     const attemptsCount = runAttempts.length;
-    const promotedCount = runAttempts.filter((a) => a.status === "promoted").length;
-    const heldCount = runAttempts.filter((a) => a.status === "held").length;
-    const invalidCount = runAttempts.filter(
-      (a) => a.status === "invalidated" || a.verdict?.outcome === "invalid",
-    ).length;
-    const openNeedsCount = filt(
-      curState.needs,
-      (n) => n.runId === runId && n.status === "open",
-    ).length;
+    let promotedCount = 0;
+    let heldCount = 0;
+    let invalidCount = 0;
+    for (const a of runAttempts) {
+      if (a.status === "promoted") promotedCount += 1;
+      else if (a.status === "held") heldCount += 1;
+      if (a.status === "invalidated" || a.verdict?.outcome === "invalid") invalidCount += 1;
+    }
+    const openNeedsCount = (stateIdx.openNeedsByRun.get(runId) ?? EMPTY_NEEDS_LIST).length;
 
     let [baselineMetric, championMetric, championDeltaPct, sparkline] = [
       undefined as number | undefined,
@@ -1769,27 +1849,114 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           ? Number(rawDelta.toFixed(2))
           : undefined;
     }
-    const liveResearchSources =
-      mode === "research"
-        ? (deps.getResearchSources?.(runId, currentEpoch) ?? undefined)
-        : undefined;
-    const listProg = Prog.summarizeRunForList({
-      run: r,
-      state: curState,
-      manifest,
-      repoUrl: cmp?.repoUrl ?? null,
-      pluginHost,
-      metricName,
-      baselineMetric,
-      championMetric,
-      championDeltaPct,
-      pluginProgress: ctx.pluginProgress,
-      pluginProgressResolved: ctx.pluginProgressResolved,
-      ...(liveResearchSources ? { liveResearchSources } : {}),
-      ...(ctx.kbResearchArchivedCountByRunId?.has(runId)
-        ? { kbResearchArchivedCount: ctx.kbResearchArchivedCountByRunId.get(runId) }
-        : {}),
-    });
+    const listProg = ctx.detailProgress
+      ? (() => {
+          const dp = ctx.detailProgress;
+          const plugin = pluginHost?.campaigns.get(mode);
+          const hasRepository =
+            plugin?.hasRepository ??
+            (mode === "research" ? Boolean(manifest?.repo?.trim() || cmp?.repoUrl?.trim()) : true);
+          let goalSummary:
+            | {
+                met: number;
+                total: number;
+                failing: number;
+                measuring: number;
+                reviewPending: boolean;
+              }
+            | undefined;
+          let sum = plCount(attemptsCount, "attempt");
+          if (mode === "goal" && dp.goals) {
+            const goals = dp.goals;
+            const countSt = (stVal: string) => goals.filter((g) => g.status === stVal).length;
+            const building = countSt("building");
+            const checking = countSt("checking");
+            const blockedByBuild = countSt("blocked_by_build");
+            const met = countSt("met") + countSt("carried_forward");
+            const total = goals.length;
+            const failing = countSt("failing");
+            const measuring = countSt("measuring");
+            const reviewPending = goals.some(
+              (g) => g.status === "pending_validation" || g.reviewStatus === "pending",
+            );
+            goalSummary = { met, total, failing, measuring, reviewPending };
+            const base = `${met} / ${total} goals met`;
+            sum = !total
+              ? attemptsCount
+                ? plCount(attemptsCount, "attempt")
+                : "No goals configured"
+              : building
+                ? `${base} · building`
+                : checking
+                  ? `${base} · checking`
+                  : measuring
+                    ? `${base} · ${measuring} measuring`
+                    : blockedByBuild && met < total
+                      ? `${base} · blocked by build`
+                      : reviewPending
+                        ? `${base} · review pending`
+                        : failing && met < total
+                          ? `${base} · ${failing} failing`
+                          : !met && !epochAttempts.length
+                            ? `${base} · pending`
+                            : base;
+          } else if (mode === "research" && dp.research) {
+            const { verifiedQuotes: vq, sourcesArchived: sa } = dp.research.evidence;
+            const [h, qs, sn] = [
+              dp.research.hypotheses.length,
+              dp.research.questions.length,
+              manifest?.seeds?.length ?? 0,
+            ];
+            sum =
+              vq || sa
+                ? `${plCount(vq, "verified quote")} · ${plCount(sa, "source")}${h ? ` · ${h} hyp` : ""}`
+                : h
+                  ? `${plCount(h, "hypothesis", "hypotheses")} active`
+                  : qs
+                    ? `${plCount(qs, "question")}${sn ? ` · ${plCount(sn, "seed")}` : ""}`
+                    : manifest?.objective?.trim() || manifest?.topic?.trim() || "Research queued";
+          } else if (primaryEnabled) {
+            const mn = metricName ?? manifest?.score?.metric ?? "time_s";
+            sum =
+              championDeltaPct !== undefined
+                ? `${mn}: ${championMetric !== undefined ? `${championMetric} ` : ""}(${championDeltaPct >= 0 ? "+" : ""}${championDeltaPct.toFixed(1)}%)`
+                : championMetric !== undefined
+                  ? `${mn}: ${championMetric}`
+                  : baselineMetric !== undefined
+                    ? `Baseline ${mn}: ${baselineMetric}`
+                    : attemptsCount
+                      ? `${plCount(attemptsCount, "attempt")} · no champion yet`
+                      : `Awaiting baseline (${mn})`;
+          }
+          return {
+            progressSummary: (dp.campaignProgress?.summary ?? sum).slice(0, 160),
+            hasRepository,
+            ...(goalSummary !== undefined ? { goalSummary } : {}),
+          };
+        })()
+      : (() => {
+          const liveResearchSources =
+            mode === "research"
+              ? (deps.getResearchSources?.(runId, currentEpoch) ?? undefined)
+              : undefined;
+          return Prog.summarizeRunForList({
+            run: r,
+            state: curState,
+            manifest,
+            repoUrl: cmp?.repoUrl ?? null,
+            pluginHost,
+            metricName,
+            baselineMetric,
+            championMetric,
+            championDeltaPct,
+            pluginProgress: ctx.pluginProgress,
+            pluginProgressResolved: ctx.pluginProgressResolved,
+            ...(liveResearchSources ? { liveResearchSources } : {}),
+            ...(ctx.kbResearchArchivedCountByRunId?.has(runId)
+              ? { kbResearchArchivedCount: ctx.kbResearchArchivedCountByRunId.get(runId) }
+              : {}),
+          });
+        })();
 
     const targetDevice = manifest?.device ?? "cpu";
     const allocs = M.getMachineAllocations(r.config.resources);
@@ -1807,7 +1974,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     } else {
       let assignedId = allocs[0]?.machineId;
       if (!assignedId) {
-        const runJobs = Object.values(curState.jobs).filter((j) => j.runId === runId);
+        const runJobs = stateIdx.jobsByRun.get(runId) ?? EMPTY_JOBS_LIST;
         const activeJob =
           runJobs.find((j) => j.status === "running" || j.status === "cancelling") ??
           runJobs[runJobs.length - 1];
@@ -1826,19 +1993,26 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         : undefined;
     }
     const activeModel = resolveActiveModel(r, runAttempts, providersById);
-    const effectiveUsage = applyEffectiveUsageCost(
-      r.usage,
-      ctx.effectiveCostByRunId?.get(runId),
-      ctx.modelSubscriptionCostWithApiPricing ?? true,
-      activeModel
-        ? {
-            modelId: activeModel.modelId,
-            providerId: activeModel.providerId,
-            providerKind: activeModel.providerKind,
-          }
-        : undefined,
-      providersById,
-    );
+    const effectiveUsage = ctx.skipCostRollup
+      ? r.usage
+      : applyEffectiveUsageCost(
+          r.usage,
+          ctx.effectiveCostByRunId?.get(runId),
+          ctx.modelSubscriptionCostWithApiPricing ?? true,
+          activeModel
+            ? {
+                modelId: activeModel.modelId,
+                providerId: activeModel.providerId,
+                providerKind: activeModel.providerKind,
+              }
+            : undefined,
+          providersById,
+        );
+
+    const createdAtStr =
+      typeof r.createdAt === "number" && Number.isFinite(r.createdAt)
+        ? iso(r.createdAt)
+        : (runAt.get(runId) ?? iso(0));
 
     return {
       runId,
@@ -1847,7 +2021,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       mode,
       status,
       live: r.config.live,
-      createdAt: runAt.get(runId) ?? iso(0),
+      createdAt: createdAtStr,
       ...(r.archivedAt !== undefined ? { archivedAt: iso(r.archivedAt) } : {}),
       ...(r.config.resources ? { resources: { ...r.config.resources } } : {}),
       ...(metricName ? { metricName } : {}),
@@ -2245,11 +2419,45 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     }
     return gCamps ?? runCamps ?? [];
   };
+  const resolveScopedReadableCollectionsForGrant = async (
+    grant: PolicyGrant,
+  ): Promise<ReadonlySet<S> | null> => {
+    const gCamps = grant.scope?.campaignIds;
+    const gRuns = grant.scope?.runIds;
+    const hasCamp = gCamps !== undefined;
+    const hasRun = gRuns !== undefined;
+    if (!hasCamp && !hasRun) return null;
+    const effCamps = resolveEffectiveCampaignScope(grant) ?? [];
+    const allowed = new Set<S>();
+    if (hasRun && gRuns) {
+      const campSet = hasCamp && gCamps ? new Set(gCamps) : null;
+      const curRuns = st().runs;
+      const targetRuns = gRuns
+        .map((rid) => curRuns[rid])
+        .filter((r): r is M.RunState => Boolean(r && (!campSet || campSet.has(r.campaignId))));
+      const resolvedRuns = await Promise.all(
+        targetRuns.map(async (run) => {
+          const byRun = await kb.resolveReadableCollections({ runId: run.runId });
+          if (byRun.collectionIds.length > 0) return byRun.collectionIds;
+          const byCamp = await kb.resolveReadableCollections({ campaignId: run.campaignId });
+          return byCamp.collectionIds;
+        }),
+      );
+      for (const list of resolvedRuns) {
+        for (const cid of list) allowed.add(cid);
+      }
+    } else if (effCamps.length > 0) {
+      const byCamps = await kb.resolveReadableCollections({ campaignIds: effCamps });
+      for (const cid of byCamps.collectionIds) allowed.add(cid);
+    }
+    return allowed;
+  };
   const authorizeKbCollection = async (
     grant: PolicyGrant,
     col: KbCollection,
     mode: "read" | "write",
     auth: DoorAuth,
+    precomputedScopedReadSet?: ReadonlySet<S> | null,
   ): Promise<boolean> => {
     if (col.kind === "private") {
       if (isOwnerSessionAuth(auth)) return true;
@@ -2270,26 +2478,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     if (mode === "write") {
       return col.campaignId !== undefined && effCamps.includes(col.campaignId);
     }
-    const allowed = new Set<S>();
-    if (hasRun && gRuns) {
-      const campSet = hasCamp && gCamps ? new Set(gCamps) : null;
-      for (const rid of gRuns) {
-        const run = st().runs[rid];
-        if (!run) continue;
-        if (campSet && !campSet.has(run.campaignId)) continue;
-        const byRun = await kb.resolveReadableCollections({ runId: rid });
-        if (byRun.collectionIds.length > 0) {
-          for (const cid of byRun.collectionIds) allowed.add(cid);
-        } else {
-          const byCamp = await kb.resolveReadableCollections({ campaignId: run.campaignId });
-          for (const cid of byCamp.collectionIds) allowed.add(cid);
-        }
-      }
-    } else if (effCamps.length > 0) {
-      const byCamps = await kb.resolveReadableCollections({ campaignIds: effCamps });
-      for (const cid of byCamps.collectionIds) allowed.add(cid);
-    }
-    return allowed.has(col.collectionId);
+    const allowed =
+      precomputedScopedReadSet !== undefined
+        ? precomputedScopedReadSet
+        : await resolveScopedReadableCollectionsForGrant(grant);
+    return allowed ? allowed.has(col.collectionId) : false;
   };
   const writeKbAudit = async (
     action: S,
@@ -2356,13 +2549,16 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     if (val && typeof val === "object" && !Array.isArray(val) && val.plugin === pluginName) {
       const nextTheme = { ...val, plugin: null };
       await q`INSERT INTO thermite_settings (section,value,updated_at) VALUES ('theme',${JSON.stringify(nextTheme)}::jsonb,NOW()) ON CONFLICT (section) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()`;
+      invalidateActiveThemeCache(q);
     }
   };
   const pluginUiEntryOf = (name: S, version?: S): S | undefined => {
     const live = pluginHost?.getPlugin(name);
     const u = live?.extensions["com.usethermite"].uiEntry;
     if (!u?.startsWith(`/v1/plugins/${name}/`)) return undefined;
-    const ver = version ?? live?.version;
+    const routePath = u.slice(`/v1/plugins/${name}`.length);
+    const assetHash = getPluginUiAssetHash(name, pluginHost, routePath);
+    const ver = assetHash ?? version ?? live?.version;
     return ver ? `${u}?v=${encodeURIComponent(ver)}` : u;
   };
   const collectPluginListState = async (
@@ -3392,11 +3588,12 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   };
   let door!: DoorExecutor;
   const handlers: CoreActionHandlers = {
-    "campaigns.list": (_i, { grant, nowMs, auth }) => {
+    "campaigns.list": ({ includeYaml }, { grant, nowMs, auth }) => {
       const scopeCtx = buildTelemetryScope(grant, nowMs, auth.callerKind);
-      if (scopeCtx.unrestricted) return RD.listCampaigns(q);
+      const listOpts = includeYaml !== undefined ? { includeYaml } : undefined;
+      if (scopeCtx.unrestricted) return RD.listCampaigns(q, undefined, listOpts);
       const allowedCampaigns = resolveEffectiveCampaignScope(grant) ?? [];
-      return RD.listCampaigns(q, allowedCampaigns);
+      return RD.listCampaigns(q, allowedCampaigns, listOpts);
     },
     "campaigns.validate": ({ yaml, repoUrl }) => {
       const parsed = parseCampaignYaml(yaml);
@@ -3863,7 +4060,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       return res.data;
     },
     "runs.list": async (
-      { campaignId: c, status: s, mode, q: qText, archived, limit },
+      { campaignId: c, status: s, mode, q: qText, archived, limit, includeCost },
       { grant, actor, auth, nowMs },
     ) => {
       const curState = st();
@@ -3885,9 +4082,10 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         return { runs: [] };
       }
       const matchedRunIds = matched.map((r) => r.runId);
+      const matchedCampaignIds = c ? [c] : [...new Set(matched.map((r) => r.campaignId))];
       const [campaigns] = await Promise.all([
-        loadCampaignMeta(c),
-        hydrateRunCreatedAt(matchedRunIds),
+        loadCampaignMeta(matchedCampaignIds),
+        hydrateRunCreatedAt(matchedRunIds, curState),
       ]);
       const qNorm = qText?.trim().toLowerCase() ?? "";
       const indexed = matched
@@ -3899,30 +4097,33 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           const name = resolveRunCampaignName(r, campaigns);
           return name ? name.toLowerCase().includes(qNorm) : false;
         });
-      const createdMs = (runId: S): number => {
-        const raw = runAt.get(runId);
+      const createdMs = (run: M.RunState): number => {
+        if (typeof run.createdAt === "number" && Number.isFinite(run.createdAt)) {
+          return run.createdAt;
+        }
+        const raw = runAt.get(run.runId);
         if (!raw) return 0;
         const ts = Date.parse(raw);
         return Number.isFinite(ts) ? ts : 0;
       };
       indexed.sort(
         (a, b) =>
-          createdMs(b.r.runId) - createdMs(a.r.runId) ||
-          b.idx - a.idx ||
-          b.r.runId.localeCompare(a.r.runId),
+          createdMs(b.r) - createdMs(a.r) || b.idx - a.idx || b.r.runId.localeCompare(a.r.runId),
       );
       const runs = indexed.slice(0, limit ?? 1e9).map((x) => x.r);
       if (runs.length === 0) {
         return { runs: [] };
       }
-      const pricingSettings = await loadPricingSettings();
+      const shouldIncludeCost = includeCost !== false;
+      const pricingSettings = shouldIncludeCost
+        ? await loadPricingSettings()
+        : DEFAULT_PRICING_SETTINGS;
       const modelSubCost = pricingSettings.modelSubscriptionCostWithApiPricing;
       const runIds = runs.map((r) => r.runId);
       const researchRunIds = runs.filter((r) => r.mode === "research").map((r) => r.runId);
-      const [machineNames, providersById, effectiveCostByRunId, kbResCounts] = await Promise.all([
+      const [machineNames, providersById, kbResCounts] = await Promise.all([
         loadMachineNames(),
         loadProvidersById(),
-        loadEffectiveRunCostByRunId(runIds, modelSubCost),
         researchRunIds.length > 0
           ? q<{ run_id: S; cnt: number }>`
               SELECT run_id, COUNT(*)::int AS cnt
@@ -3934,6 +4135,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             `.catch(() => [])
           : Promise.resolve([]),
       ]);
+      const effectiveCostByRunId = shouldIncludeCost
+        ? await loadEffectiveRunCostByRunId(runIds, modelSubCost, curState, providersById)
+        : undefined;
       const kbResearchArchivedCountByRunId = new Map<S, number>(
         kbResCounts.map((row) => [String(row.run_id), Number(row.cnt) || 0]),
       );
@@ -3948,7 +4152,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         campaigns,
         machineNames,
         providersById,
-        effectiveCostByRunId,
+        ...(effectiveCostByRunId ? { effectiveCostByRunId } : {}),
+        ...(shouldIncludeCost ? {} : { skipCostRollup: true }),
         modelSubscriptionCostWithApiPricing: modelSubCost,
         pluginProgressResolved: true,
         kbResearchArchivedCountByRunId,
@@ -3957,25 +4162,30 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         runs: runs.map((r) => toRun(r, { ...baseCtx, pluginProgress: pluginProg.get(r.runId) })),
       };
     },
-    "runs.get": async ({ runId }, { grant, actor, auth, nowMs }) => {
+    "runs.get": async ({ runId, view }, { grant, actor, auth, nowMs }) => {
       const curState = st();
+      const stateIdx = getControlStateIndex(curState);
       const r = requireScopedRun(curState, runId, grant, actor, auth.callerKind, nowMs);
       const pricingSettings = await loadPricingSettings();
       const modelSubCost = pricingSettings.modelSubscriptionCostWithApiPricing;
-      const [campaigns, machineNames, providersById, effectiveCostByRunId, kbRows] =
-        await Promise.all([
-          loadCampaignMeta(r.campaignId),
-          loadMachineNames(),
-          loadProvidersById(),
-          loadEffectiveRunCostByRunId([runId], modelSubCost),
-          r.mode === "research"
-            ? q`SELECT id,kind,ref,title,meta FROM kb_items WHERE run_id=${runId} AND slot='records' AND kind IN ('source','doc') ORDER BY (CASE WHEN kind='doc' THEN 0 ELSE 1 END), id DESC LIMIT 220`
-            : Promise.resolve([]),
-          hydrateRunCreatedAt([runId]),
-        ]);
+      const [campaigns, machineNames, providersById, kbRows] = await Promise.all([
+        loadCampaignMeta(r.campaignId),
+        loadMachineNames(),
+        loadProvidersById(),
+        r.mode === "research"
+          ? q`SELECT id,kind,ref,title,meta FROM kb_items WHERE run_id=${runId} AND slot='records' AND kind IN ('source','doc') ORDER BY (CASE WHEN kind='doc' THEN 0 ELSE 1 END), id DESC LIMIT 220`
+          : Promise.resolve([]),
+        hydrateRunCreatedAt([runId], curState),
+      ]);
+      const effectiveCostByRunId = await loadEffectiveRunCostByRunId(
+        [runId],
+        modelSubCost,
+        curState,
+        providersById,
+      );
       const activeJobByLane = new Map<S, S>();
-      for (const j of Object.values(curState.jobs)) {
-        if (j.runId === runId && j.laneId && (j.status === "running" || j.status === "cancelling"))
+      for (const j of stateIdx.jobsByRun.get(runId) ?? EMPTY_JOBS_LIST) {
+        if (j.laneId && (j.status === "running" || j.status === "cancelling"))
           activeJobByLane.set(j.laneId, j.jobId);
       }
       const effMf = effManifest(r, campaigns);
@@ -3991,8 +4201,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ...(liveResearchSources ? { liveResearchSources } : {}),
         pluginHost,
       });
-      const openWorkerBlockedNeeds = Object.values(curState.needs)
-        .filter((n) => n.runId === runId && n.status === "open" && n.kind === "worker_blocked")
+      const openWorkerBlockedNeeds = (stateIdx.openNeedsByRun.get(runId) ?? EMPTY_NEEDS_LIST)
+        .filter((n) => n.kind === "worker_blocked")
         .sort((a, b) => a.openedAt - b.openedAt || a.needId.localeCompare(b.needId));
       const runPools = r.config.resources?.pools ?? effMf?.resources?.pools ?? [];
       const judgePool =
@@ -4195,9 +4405,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           ? rawActiveRev
           : undefined;
       const teacherIntervalMs = M.resolveBreakerConfig(r.config).teacherIntervalMs;
-      const queuedIdeasCount = Object.values(curState.ideas).filter(
-        (idea) => idea.runId === runId && idea.status === "queued",
-      ).length;
+      const queuedIdeasCount = stateIdx.queuedIdeasCountByRun.get(runId) ?? 0;
       const poolUtilization = buildRunPoolUtilization(r, curState, effMf);
       const gitPreflight = r.gitPreflight
         ? (() => {
@@ -4208,6 +4416,18 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             };
           })()
         : undefined;
+      const isSummaryView = view === "summary";
+      const outConfig: Record<S, unknown> = (() => {
+        if (!isSummaryView || !r.config.kb?.briefing) return { ...r.config };
+        const { briefing: _omitBriefing, ...kbRest } = r.config.kb;
+        return { ...r.config, kb: kbRest };
+      })();
+      const outRuntime = (() => {
+        if (!effMf?.runtime) return undefined;
+        if (!isSummaryView || effMf.runtime.dockerfileInline === undefined) return effMf.runtime;
+        const { dockerfileInline: _omitInline, ...rtRest } = effMf.runtime;
+        return rtRest;
+      })();
       return {
         ...toRun(r, {
           curState,
@@ -4218,6 +4438,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           modelSubscriptionCostWithApiPricing: modelSubCost,
           pluginProgress: detailProg.campaignProgress,
           pluginProgressResolved: true,
+          detailProgress: detailProg,
           ...(detailProg.research
             ? {
                 kbResearchArchivedCountByRunId: new Map([
@@ -4226,14 +4447,14 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
               }
             : {}),
         }),
-        config: { ...r.config },
+        config: outConfig,
         ...(r.championAttemptId !== undefined ? { championAttemptId: r.championAttemptId } : {}),
         infraCrashStreak: Math.max(0, Math.trunc(r.infraCrashStreak)),
         lanes,
         directives,
         ...(gitSync ? { gitSync } : {}),
         ...detailProg,
-        ...(effMf?.runtime ? { runtime: effMf.runtime } : {}),
+        ...(outRuntime ? { runtime: outRuntime } : {}),
         ...(effMf?.extensions ? { extensions: effMf.extensions } : {}),
         modeRequirements: modeReqsFor(r.mode),
         ...(activeCampaignRevision !== undefined ? { activeCampaignRevision } : {}),
@@ -6061,35 +6282,80 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       return { idea: toIdeaOut(after) };
     },
     "attempts.list": async (
-      { runId, limit, offset, order, status, epoch },
+      { runId, limit, offset, order, status, epoch, compact },
       { grant, actor, auth, nowMs },
     ) => {
       const curState = st();
+      const stateIdx = getControlStateIndex(curState);
       const run = requireScopedRun(curState, runId, grant, actor, auth.callerKind, nowMs);
-      let list = filt(curState.attempts, (a) => a.runId === runId);
+      let list: readonly M.AttemptState[] = stateIdx.attemptsByRun.get(runId) ?? EMPTY_ATTEMPTS;
       if (status !== undefined) {
         list = list.filter((a) => a.status === status);
       }
       if (epoch !== undefined) {
         list = list.filter((a) => (a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1) === epoch);
       }
-      if (order === "desc") {
-        list = [...list].reverse();
-      }
+      const total = list.length;
+      const ordered = order === "desc" ? [...list].reverse() : list;
       const start = offset ?? 0;
-      const arr = limit !== undefined ? list.slice(start, start + limit) : list.slice(start);
+      const arr = limit !== undefined ? ordered.slice(start, start + limit) : ordered.slice(start);
+      const hasMore = start + arr.length < total;
+      const isCompact = compact === true;
+
+      const jobsByAtt = new Map<S, M.JobState[]>();
+      for (const j of stateIdx.jobsByRun.get(runId) ?? EMPTY_JOBS_LIST) {
+        if (!j.attemptId || j.kind === "worker_preview") continue;
+        const bucket = jobsByAtt.get(j.attemptId);
+        if (bucket) bucket.push(j);
+        else jobsByAtt.set(j.attemptId, [j]);
+      }
+
+      // Only scan `thermite_events` when legacy pre-timestamp attempts/jobs in this page lack
+      // reducer-stamped `submittedAt` or `dispatchedAt`/`finishedAt`.
+      let needsLegacyEventScan = false;
+      for (const a of arr) {
+        if (a.submittedAt === undefined) {
+          needsLegacyEventScan = true;
+          break;
+        }
+        const attJobs = jobsByAtt.get(a.attemptId) ?? EMPTY_JOBS_LIST;
+        const stepJob = [...attJobs].reverse().find((j) => j.stepResults?.length);
+        const latestJob = stepJob ?? attJobs.at(-1);
+        const hasStepDurs = Boolean(
+          latestJob?.stepResults?.some(
+            (sr) =>
+              typeof sr.durationMs === "number" &&
+              Number.isFinite(sr.durationMs) &&
+              sr.durationMs >= 0,
+          ),
+        );
+        if (
+          latestJob &&
+          !hasStepDurs &&
+          (latestJob.dispatchedAt === undefined ||
+            (latestJob.status === "finished" && latestJob.finishedAt === undefined))
+        ) {
+          needsLegacyEventScan = true;
+          break;
+        }
+      }
+
       const pricingSettings = await loadPricingSettings();
       const modelSubCost = pricingSettings.modelSubscriptionCostWithApiPricing;
-      const [campaigns, evRows, providersById, effectiveCostByAtt] = await Promise.all([
+      const [campaigns, evRows, providersById] = await Promise.all([
         loadCampaignMeta(run.campaignId),
-        q`SELECT type, payload->>'attemptId' AS attempt_id, payload->>'jobId' AS job_id, at FROM thermite_events WHERE run_id=${runId} AND type IN ('attempt.submitted','job.dispatched','job.finished')`,
+        needsLegacyEventScan
+          ? q`SELECT type, payload->>'attemptId' AS attempt_id, payload->>'jobId' AS job_id, at FROM thermite_events WHERE run_id=${runId} AND type IN ('attempt.submitted','job.dispatched','job.finished')`
+          : Promise.resolve<Row[]>([]),
         loadProvidersById(),
-        loadEffectiveAttemptCostByRun(
-          runId,
-          arr.map((a) => a.attemptId),
-          modelSubCost,
-        ),
       ]);
+      const effectiveCostByAtt = await loadEffectiveAttemptCostByRun(
+        runId,
+        arr.map((a) => a.attemptId),
+        modelSubCost,
+        curState,
+        providersById,
+      );
       const createdAtMsByAtt = new Map<S, number>();
       const jobDispatchedAt = new Map<S, number>();
       const jobFinishedAt = new Map<S, number>();
@@ -6107,13 +6373,6 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           const jid = row.job_id == null ? "" : str(row.job_id);
           if (jid) jobFinishedAt.set(jid, at);
         }
-      }
-      const jobsByAtt = new Map<S, M.JobState[]>();
-      for (const j of Object.values(curState.jobs)) {
-        if (j.runId !== runId || !j.attemptId || j.kind === "worker_preview") continue;
-        const bucket = jobsByAtt.get(j.attemptId);
-        if (bucket) bucket.push(j);
-        else jobsByAtt.set(j.attemptId, [j]);
       }
       const pickStepMetrics = (
         raw: M.MetricSamples | undefined,
@@ -6172,9 +6431,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       return {
         attempts: arr.map((a) => {
           const m = extractAttemptMetrics(a, direction, run.mode);
-          const extraMetrics = Prog.extractAttemptExtraMetrics(a);
+          const extraMetrics = isCompact ? undefined : Prog.extractAttemptExtraMetrics(a);
           const goalChecks = Prog.extractAttemptGoalChecks(a);
-          const submittedMs = createdAtMsByAtt.get(a.attemptId);
+          const submittedMs = a.submittedAt ?? createdAtMsByAtt.get(a.attemptId);
           const createdAt =
             submittedMs !== undefined
               ? iso(submittedMs)
@@ -6185,7 +6444,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           const attJobs = jobsByAtt.get(a.attemptId) ?? [];
           const stepJob = [...attJobs].reverse().find((j) => j.stepResults?.length);
           const latestJob = stepJob ?? attJobs.at(-1);
-          const stepResults = mapStepResults(latestJob?.stepResults);
+          const stepResults = isCompact ? undefined : mapStepResults(latestJob?.stepResults);
           let durationMs: number | undefined;
           const stepDurs = (latestJob?.stepResults ?? [])
             .map((sr) => sr.durationMs)
@@ -6193,8 +6452,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           if (stepDurs.length > 0) {
             durationMs = Math.trunc(stepDurs.reduce((sum, d) => sum + d, 0));
           } else if (latestJob) {
-            const jStart = jobDispatchedAt.get(latestJob.jobId);
-            const jEnd = jobFinishedAt.get(latestJob.jobId);
+            const jStart = latestJob.dispatchedAt ?? jobDispatchedAt.get(latestJob.jobId);
+            const jEnd = latestJob.finishedAt ?? jobFinishedAt.get(latestJob.jobId);
             if (jStart !== undefined && jEnd !== undefined && jEnd >= jStart) {
               durationMs = Math.trunc(jEnd - jStart);
             }
@@ -6271,6 +6530,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             ...(frontierStage !== undefined ? { frontierStage } : {}),
           };
         }),
+        total,
+        hasMore,
       };
     },
     "attempts.diff": async ({ runId, attemptId, compareTo }, { grant, actor, auth, nowMs }) => {
@@ -6399,8 +6660,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       check(promoted, "CONFLICT", `Attempt "${attemptId}" cannot be promoted.`);
       return { attemptId, runId, promoted: true as const };
     },
-    "needs.list": async ({ runId: r, status: s }, { grant, actor, auth, nowMs }) => {
+    "needs.list": async ({ runId: r, status: s, limit, offset }, { grant, actor, auth, nowMs }) => {
       const state = st();
+      const stateIdx = getControlStateIndex(state);
       if (r) {
         const targetRun = state.runs[r];
         const dec = targetRun
@@ -6417,7 +6679,12 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             );
         if (!dec.ok) fail(dec.code, dec.reason);
       }
-      const visibleNeeds = filt(state.needs, (n) => {
+      const candidateNeeds = r
+        ? s === "open"
+          ? (stateIdx.openNeedsByRun.get(r) ?? EMPTY_NEEDS_LIST)
+          : (stateIdx.needsByRun.get(r) ?? EMPTY_NEEDS_LIST)
+        : Object.values(state.needs);
+      const visibleAll = candidateNeeds.filter((n) => {
         if (r && n.runId !== r) return false;
         if (s && n.status !== s) return false;
         if (!grant.scope?.runIds && !grant.scope?.campaignIds) return true;
@@ -6436,20 +6703,23 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             );
         return dec.ok;
       });
+      const start = offset ?? 0;
+      const visibleNeeds =
+        limit !== undefined ? visibleAll.slice(start, start + limit) : visibleAll.slice(start);
       const manifestByRun = new Map<S, CampaignManifest | undefined>();
-      let needsCampaignFallback = false;
+      const fallbackCampaignIds = new Set<S>();
       for (const n of visibleNeeds) {
         if (!n.blocker) continue;
         const run = state.runs[n.runId];
         if (run?.mode !== "goal" || manifestByRun.has(run.runId)) continue;
         if (run.campaignYaml !== undefined) {
-          manifestByRun.set(run.runId, parseCampaignYaml(run.campaignYaml).manifest);
+          manifestByRun.set(run.runId, parseCampaignYamlCached(run.campaignYaml).manifest);
         } else {
-          needsCampaignFallback = true;
+          fallbackCampaignIds.add(run.campaignId);
         }
       }
-      if (needsCampaignFallback) {
-        const campaigns = await loadCampaignMeta();
+      if (fallbackCampaignIds.size > 0) {
+        const campaigns = await loadCampaignMeta([...fallbackCampaignIds]);
         for (const n of visibleNeeds) {
           if (!n.blocker) continue;
           const run = state.runs[n.runId];
@@ -6826,13 +7096,14 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     },
     "machines.retire": (i) => setMach(i.machineId, "retired"),
     "kb.collections_list": async ({ kind, campaignId }, { grant, auth }) => {
-      const cols = await kb.listCollections({ kind, campaignId });
-      const visible: KbCollection[] = [];
-      for (const col of cols) {
-        if (await authorizeKbCollection(grant, col, "read", auth)) {
-          visible.push(col);
-        }
-      }
+      const [cols, scopedReadSet] = await Promise.all([
+        kb.listCollections({ kind, campaignId }),
+        resolveScopedReadableCollectionsForGrant(grant),
+      ]);
+      const checks = await Promise.all(
+        cols.map((col) => authorizeKbCollection(grant, col, "read", auth, scopedReadSet)),
+      );
+      const visible = cols.filter((_c, idx) => checks[idx]);
       return { collections: visible.map(toKbCol) };
     },
     "kb.collection_create": async (i, { grant, auth, actor, nowMs }) => {
@@ -6968,17 +7239,26 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       if (runId !== undefined && grant.scope?.runIds && !grant.scope.runIds.includes(runId)) {
         return { hits: [] };
       }
-      const allCols = await kb.listCollections();
+      const [allCols, scopedReadSet] = await Promise.all([
+        kb.listCollections(),
+        resolveScopedReadableCollectionsForGrant(grant),
+      ]);
       const authorizedSet = new Set<S>();
       const campaignByCollectionId = new Map<S, S>();
+      const candidateCols: KbCollection[] = [];
       for (const col of allCols) {
         if (col.kind === "campaign" && col.campaignId) {
           campaignByCollectionId.set(col.collectionId, col.campaignId);
         }
         if (collectionKind && col.kind !== collectionKind) continue;
-        if (await authorizeKbCollection(grant, col, "read", auth)) {
-          authorizedSet.add(col.collectionId);
-        }
+        candidateCols.push(col);
+      }
+      const authFlags = await Promise.all(
+        candidateCols.map((col) => authorizeKbCollection(grant, col, "read", auth, scopedReadSet)),
+      );
+      for (let i = 0; i < candidateCols.length; i += 1) {
+        const col = candidateCols[i];
+        if (col && authFlags[i]) authorizedSet.add(col.collectionId);
       }
       let targetCollectionIds: S[];
       let effectiveRunId: S | undefined = runId;
@@ -7740,6 +8020,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       }
       if (nextPricing) {
         localPricingSettings = nextPricing;
+        invalidateRunCostCache(q);
         deps.onPricingSettingsUpdated?.(nextPricing);
         if (pricingAuditScope) {
           await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,scope) VALUES (${iso(nowMs)},'settings.pricing_updated','settings:write',${actor.principalId},${actor.principalKind},${actor.grantId ?? null},TRUE,${JSON.stringify(pricingAuditScope)}::jsonb)`;
@@ -7751,6 +8032,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       }
       if (nextApprovals !== null && approvalsAuditScope) {
         await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,scope) VALUES (${iso(nowMs)},'agent_extension_approvals.updated','settings:write',${actor.principalId},${actor.principalKind},${actor.grantId ?? null},TRUE,${JSON.stringify(approvalsAuditScope)}::jsonb)`;
+      }
+      if (nextTheme !== null) {
+        invalidateActiveThemeCache(q);
       }
       return getSet();
     },
@@ -7823,6 +8107,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       )
         await store.setWorkspaceDefaultProviderId(null);
       modelCache.invalidate(providerId);
+      invalidateRunCostCache(q);
       const ps = await loadProviders();
       const authSummary = authCoord ? await authCoord.summarizeAuth(updated) : undefined;
       return { provider: toProviderSummary(updated, ps?.defId ?? null, authSummary) };
@@ -8071,6 +8356,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             await deps.onPluginSetEnabled(name, true);
           }
           await q`UPDATE thermite_plugins SET enabled=TRUE WHERE name=${name}`;
+          invalidateActiveThemeCache(q);
           return { name, enabled: true };
         }
         await q`UPDATE thermite_plugins SET enabled=FALSE WHERE name=${name}`;
@@ -8080,6 +8366,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           await pluginHost.unload(name);
         }
         await resetActiveThemeIfMatches(name);
+        invalidateActiveThemeCache(q);
         return { name, enabled: false };
       });
     },

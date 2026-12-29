@@ -52,9 +52,9 @@ function splitDomains(raw) {
     .filter((d) => /^[a-z0-9][a-z0-9.-]{0,120}$/.test(d));
 }
 
-async function callWeb(rt, method, path, body) {
+async function callWeb(rt, method, path, body, opts) {
   if (typeof rt?.client?.callPlugin === "function") {
-    return rt.client.callPlugin(method, path, body);
+    return rt.client.callPlugin(method, path, body, opts);
   }
   const res = await fetch(path, {
     method,
@@ -64,6 +64,7 @@ async function callWeb(rt, method, path, body) {
       ...(body !== undefined ? { "content-type": "application/json" } : {}),
     },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
   });
   const text = await res.text();
   let data = {};
@@ -292,20 +293,32 @@ function makeSetupWebSection(rt) {
     const [detectNote, setDetectNote] = useState(null);
     const [auditNote, setAuditNote] = useState(null);
 
-    const loadAll = useCallback(async () => {
+    const loadAll = useCallback(async (signal) => {
       try {
-        const res = await callWeb(rt, "GET", "/v1/plugins/web/providers");
+        const res = await callWeb(
+          rt,
+          "GET",
+          "/v1/plugins/web/providers",
+          undefined,
+          signal ? { signal } : undefined,
+        );
+        if (signal?.aborted) return;
         setData(res);
         setError("");
       } catch (e) {
+        if (signal?.aborted || e?.name === "AbortError") return;
         setError(errMsg(e));
       } finally {
-        setLoading(false);
+        if (!signal?.aborted) setLoading(false);
       }
     }, []);
 
     useEffect(() => {
-      void loadAll();
+      const ac = typeof AbortController === "function" ? new AbortController() : null;
+      void loadAll(ac?.signal);
+      return () => {
+        ac?.abort();
+      };
     }, [loadAll]);
 
     const providers = data?.providers ?? [];
@@ -1245,16 +1258,25 @@ function makeCampaignWebAdvancedSection(rt) {
 
     useEffect(() => {
       let alive = true;
+      const ac = typeof AbortController === "function" ? new AbortController() : null;
       void (async () => {
         try {
-          const res = await callWeb(rt, "GET", "/v1/plugins/web/providers");
-          if (alive) setWorkspace(res);
-        } catch {
+          const res = await callWeb(
+            rt,
+            "GET",
+            "/v1/plugins/web/providers",
+            undefined,
+            ac ? { signal: ac.signal } : undefined,
+          );
+          if (alive && !ac?.signal?.aborted) setWorkspace(res);
+        } catch (e) {
+          if (ac?.signal?.aborted || e?.name === "AbortError") return;
           if (alive) setWorkspace(null);
         }
       })();
       return () => {
         alive = false;
+        ac?.abort();
       };
     }, []);
 

@@ -304,6 +304,7 @@ import {
 import { createSecretsStore } from "./secrets.ts";
 import { type ControlServer, createControlServer } from "./server.ts";
 import {
+  backfillLlmPerfColumns,
   createLlmExchangeStore,
   createLogIngestWriter,
   createMetricRollupWriter,
@@ -2264,7 +2265,7 @@ export async function mintLocalJoinToken(
     sql = ownedSql;
   }
   try {
-    await migrateControlDb(sql);
+    await migrateControlDb(sql, { useLedger: true });
     const label = opts.label?.trim() || "local-host";
     const ttlSeconds = opts.ttlSeconds ?? 300;
     const actorId = opts.actorId?.trim() || "local-setup";
@@ -2389,7 +2390,7 @@ export async function bootControlRuntime(
 
   try {
     await retryStartup("PostgreSQL", () => sql`SELECT 1 AS ok`, connectRetries, retryDelayMs);
-    await migrateControlDb(sql);
+    await migrateControlDb(sql, { useLedger: true });
 
     // 4. Write initial users.conf BEFORE connecting to NATS (preserving enrolled runners)
     const runnerRows = await sql<{ machine_id: string; public_key: string }>`
@@ -12257,6 +12258,22 @@ export async function bootControlRuntime(
         if (!closed) log(`telemetry-gc error: ${errMsg(err)}`);
       },
     });
+    void rootScope.spawn(
+      "llm-perf-backfill",
+      async (sig) => {
+        const res = await backfillLlmPerfColumns(sql, { signal: sig });
+        if (!closed && res.updated > 0) {
+          log(
+            `llm-perf-backfill: updated ${res.updated} rows in ${res.batches} batch(es)${res.completed ? "" : " (interrupted)"}`,
+          );
+        }
+      },
+      {
+        onError: (err) => {
+          if (!closed) log(`llm-perf-backfill error: ${errMsg(err)}`);
+        },
+      },
+    );
 
     if (opts.autoResumeRuns !== false) {
       const bootNowState = server.record.getState();

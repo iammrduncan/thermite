@@ -14,17 +14,22 @@ import {
   PlusIcon,
   SettingsIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import * as Api from "./app/api.ts";
-import { CampaignsView } from "./app/CampaignsView.tsx";
-import { ComputeView } from "./app/ComputeView.tsx";
-import { ExplorerView } from "./app/ExplorerView.tsx";
-import { HomeView, type SidebarSnapshot } from "./app/HomeView.tsx";
-import { KnowledgeView } from "./app/KnowledgeView.tsx";
-import { MachineDetailView } from "./app/MachineDetailView.tsx";
-import { Onboarding } from "./app/Onboarding.tsx";
-import { ProfileView } from "./app/ProfileView.tsx";
 import {
+  lazy,
+  Suspense,
+  startTransition,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { canGrantEditRun } from "./app/grant-helpers.ts";
+import type { SidebarSnapshot } from "./app/HomeView.tsx";
+import {
+  beginPluginBatch,
+  endPluginBatch,
   getUiView,
   installPluginRuntimeBridge,
   isPluginTabVisibleInNav,
@@ -41,12 +46,73 @@ import {
   usePluginSlots,
   usePluginTabs,
 } from "./app/plugin-bridge.ts";
-import { RunView } from "./app/RunView.tsx";
-import { canGrantEditRun } from "./app/run-config-errors.ts";
-import { SetupView } from "./app/SetupView.tsx";
-import { formatRunSidebarWord, notifyRunsChanged, sortRunsActiveFirst } from "./app/ui.tsx";
-import { Mark, setThermyAvatarLook } from "./brand/index.ts";
+import * as Api from "./app/shell-api.ts";
+import {
+  formatRunSidebarWord,
+  notifyRunsChanged,
+  sortRunsActiveFirst,
+} from "./app/sidebar-helpers.ts";
+import { setThermyAvatarLook } from "./brand/avatar-look.ts";
+import { Mark, preloadBrandMark } from "./brand/mark.tsx";
 import "./portal/theme.css";
+
+const loadCampaignsView = () => import("./app/CampaignsView.tsx");
+const loadComputeView = () => import("./app/ComputeView.tsx");
+const loadExplorerView = () => import("./app/ExplorerView.tsx");
+const loadHomeView = () => import("./app/HomeView.tsx");
+const loadKnowledgeView = () => import("./app/KnowledgeView.tsx");
+const loadMachineDetailView = () => import("./app/MachineDetailView.tsx");
+const loadOnboarding = () => import("./app/Onboarding.tsx");
+const loadProfileView = () => import("./app/ProfileView.tsx");
+const loadRunView = () => import("./app/RunView.tsx");
+const loadSetupView = () => import("./app/SetupView.tsx");
+
+const CampaignsView = lazy(() => loadCampaignsView().then((m) => ({ default: m.CampaignsView })));
+const ComputeView = lazy(() => loadComputeView().then((m) => ({ default: m.ComputeView })));
+const ExplorerView = lazy(() => loadExplorerView().then((m) => ({ default: m.ExplorerView })));
+const HomeView = lazy(() => loadHomeView().then((m) => ({ default: m.HomeView })));
+const KnowledgeView = lazy(() => loadKnowledgeView().then((m) => ({ default: m.KnowledgeView })));
+const MachineDetailView = lazy(() =>
+  loadMachineDetailView().then((m) => ({ default: m.MachineDetailView })),
+);
+const Onboarding = lazy(() => loadOnboarding().then((m) => ({ default: m.Onboarding })));
+const ProfileView = lazy(() => loadProfileView().then((m) => ({ default: m.ProfileView })));
+const RunView = lazy(() => loadRunView().then((m) => ({ default: m.RunView })));
+const SetupView = lazy(() => loadSetupView().then((m) => ({ default: m.SetupView })));
+
+const PLUGIN_BOOT_TIMEOUT_MS = 1_500;
+
+/** Single canonical selector for sidebar runs: excludes archived runs, sorts active-first, caps at 8. */
+export function selectSidebarRuns(runs: readonly Api.RunSummary[]): Api.RunSummary[] {
+  return sortRunsActiveFirst(runs.filter((r) => !r.archivedAt)).slice(0, 8);
+}
+
+function prefetchRouteChunk(route: Route): Promise<unknown> | undefined {
+  switch (route.kind) {
+    case "home":
+      return loadHomeView();
+    case "run":
+      return loadRunView();
+    case "compute":
+      return loadComputeView();
+    case "machine":
+      return loadMachineDetailView();
+    case "explorer":
+      return loadExplorerView();
+    case "campaigns":
+      return loadCampaignsView();
+    case "knowledge":
+      return loadKnowledgeView();
+    case "setup":
+      return loadSetupView();
+    case "profile":
+      return loadProfileView();
+    case "onboarding":
+      return loadOnboarding();
+    default:
+      return;
+  }
+}
 
 const THEME_KEY = "thermite-theme";
 const LEGACY_PORTAL_THEME_KEY = "thermite-portal-theme";
@@ -67,6 +133,11 @@ export function normalizeUiSurface(raw: unknown): UiSurfaceStyle {
 
 export function readCachedUiSurface(): UiSurfaceStyle {
   if (typeof window === "undefined") return DEFAULT_UI_SURFACE;
+  const bootSurface = (window as { __THERMITE_BOOT_THEME__?: { surface?: unknown } })
+    .__THERMITE_BOOT_THEME__?.surface;
+  if (bootSurface === "crisp" || bootSurface === "glass" || bootSurface === "cozy") {
+    return bootSurface;
+  }
   try {
     const raw =
       window.localStorage.getItem(THEME_SURFACE_CACHE_KEY) ||
@@ -410,14 +481,23 @@ export function PluginTabHost({
   navigate,
   query,
   grant,
+  pluginsReady = true,
 }: {
   tab: PluginTabSpec | undefined;
   client: ThermiteClient;
   navigate: (hash: string) => void;
   query?: string;
   grant?: Api.CorePolicyGrant | null;
+  pluginsReady?: boolean;
 }) {
-  if (!tab)
+  if (!tab) {
+    if (!pluginsReady) {
+      return (
+        <M.Screen kind="tool" title="Plugin">
+          <M.Loading what="Loading plugin" />
+        </M.Screen>
+      );
+    }
     return (
       <M.Screen kind="tool" title="Plugin">
         <M.Empty
@@ -431,6 +511,7 @@ export function PluginTabHost({
         </M.Empty>
       </M.Screen>
     );
+  }
   if (tab.layout === "workbench") {
     return (
       <div
@@ -538,6 +619,8 @@ export function App() {
   const [auth, setAuth] = useState<Api.AuthStatus | null>(null);
   const [authMe, setAuthMe] = useState<Api.AuthMe | null>(null);
   const [onboarding, setOnboarding] = useState<Api.OnboardingState>({});
+  const [bootReady, setBootReady] = useState(false);
+  const [pluginsReady, setPluginsReady] = useState(false);
   const [bootErr, setBootErr] = useState("");
   const [openNeeds, setOpenNeeds] = useState(0);
   const [recentRuns, setRecentRuns] = useState<Api.RunSummary[]>([]);
@@ -546,8 +629,15 @@ export function App() {
   const everLoadedEntries = useRef(new Set<string>());
   const pluginLoadGen = useRef(0);
   const sidebarSyncSeq = useRef(0);
+  const sidebarInFlightRef = useRef(false);
+  const sidebarPendingRef = useRef(false);
   const themeSwapSeq = useRef(0);
   const pendingThemeLink = useRef<HTMLLinkElement | null>(null);
+  const sessionGenRef = useRef(0);
+  const bootHydratedGenRef = useRef(0);
+  const sidebarHydratedGenRef = useRef(0);
+  const pluginUiHydratedGenRef = useRef(0);
+  const pluginThemeHydratedGenRef = useRef(0);
 
   const applyPluginTheme = useCallback((next: ActiveThemePlugin | null, mirrorCache = true) => {
     const swapSeq = ++themeSwapSeq.current;
@@ -607,25 +697,126 @@ export function App() {
     document.head.appendChild(nextLink);
   }, []);
 
+  const applyThemeFromSettings = useCallback(
+    (rawThemeSetting: unknown, plugins: readonly Api.PluginSummary[]) => {
+      const themeSetting = (rawThemeSetting ?? {}) as {
+        plugin?: unknown;
+        surface?: unknown;
+        avatar?: unknown;
+      };
+      applyUiSurfaceDom(normalizeUiSurface(themeSetting.surface), true);
+      if (
+        themeSetting.avatar &&
+        typeof themeSetting.avatar === "object" &&
+        !Array.isArray(themeSetting.avatar)
+      ) {
+        setThermyAvatarLook(themeSetting.avatar as Partial<AvatarLook>);
+      } else {
+        setThermyAvatarLook(null);
+      }
+      const activeName =
+        typeof themeSetting.plugin === "string" && themeSetting.plugin ? themeSetting.plugin : null;
+      if (!activeName) {
+        applyPluginTheme(null);
+        return;
+      }
+      const match = plugins.find(
+        (p) => p.name === activeName && p.enabled && isSafePluginCssHref(p.cssEntry),
+      );
+      if (match?.cssEntry) {
+        applyPluginTheme({ plugin: match.name, cssEntry: match.cssEntry });
+      } else {
+        applyPluginTheme(null);
+      }
+    },
+    [applyPluginTheme],
+  );
+
+  const loadPluginUiModules = useCallback(
+    async (plugins: readonly Api.PluginSummary[], timeoutMs?: number) => {
+      const enabled = new Map<string, string>();
+      for (const p of plugins) {
+        const entry = p.uiEntry;
+        if (p.enabled && entry?.startsWith("/v1/plugins/")) {
+          enabled.set(p.name, entry);
+        }
+      }
+      beginPluginBatch();
+      let timerId: ReturnType<typeof setTimeout> | undefined;
+      try {
+        for (const [name, prevEntry] of [...activePluginUi.current.entries()]) {
+          if (enabled.get(name) !== prevEntry) {
+            unregisterPlugin(name);
+            activePluginUi.current.delete(name);
+          }
+        }
+        const loads: Promise<unknown>[] = [];
+        for (const [name, entry] of enabled) {
+          if (activePluginUi.current.get(name) === entry) continue;
+          activePluginUi.current.set(name, entry);
+          const sep = entry.includes("?") ? "&" : "?";
+          const moduleUrl = everLoadedEntries.current.has(entry)
+            ? `${entry}${sep}reload=${++pluginLoadGen.current}`
+            : entry;
+          everLoadedEntries.current.add(entry);
+          loads.push(
+            loadModule(moduleUrl).catch((err) => {
+              if (activePluginUi.current.get(name) === entry) {
+                activePluginUi.current.delete(name);
+              }
+              console.error(`Failed to load plugin UI "${name}" (${moduleUrl}):`, err);
+            }),
+          );
+        }
+        if (loads.length > 0) {
+          const allSettled = Promise.allSettled(loads);
+          if (timeoutMs && timeoutMs > 0) {
+            await Promise.race([
+              allSettled,
+              new Promise<void>((resolve) => {
+                timerId = setTimeout(resolve, timeoutMs);
+              }),
+            ]);
+          } else {
+            await allSettled;
+          }
+        }
+      } finally {
+        if (timerId !== undefined) clearTimeout(timerId);
+        endPluginBatch();
+      }
+    },
+    [],
+  );
+
   const syncSidebar = useCallback(() => {
+    if (sidebarInFlightRef.current) {
+      sidebarPendingRef.current = true;
+      return;
+    }
+    sidebarInFlightRef.current = true;
     const seq = ++sidebarSyncSeq.current;
     void Promise.all([
-      Api.listRuns(client, { archived: false }).catch(() => null),
-      client.call("needs.list", { status: "open" }).catch(() => null),
-    ]).then(([runsRes, needsRes]) => {
-      if (seq !== sidebarSyncSeq.current) return;
-      if (runsRes) {
-        const visible = runsRes.runs.filter((r) => !r.archivedAt);
-        setRecentRuns(sortRunsActiveFirst(visible).slice(0, 8));
-      }
-      if (needsRes) setOpenNeeds(needsRes.needs.length);
-    });
+      Api.listRuns(client, { archived: false, includeCost: false }).catch(() => null),
+      Api.listNeeds(client, { status: "open" }).catch(() => null),
+    ])
+      .then(([runsRes, needsRes]) => {
+        if (seq !== sidebarSyncSeq.current) return;
+        if (runsRes) setRecentRuns(selectSidebarRuns(runsRes.runs));
+        if (needsRes) setOpenNeeds(needsRes.needs.length);
+      })
+      .finally(() => {
+        sidebarInFlightRef.current = false;
+        if (sidebarPendingRef.current) {
+          sidebarPendingRef.current = false;
+          syncSidebar();
+        }
+      });
   }, [client]);
 
   const applySidebarSnapshot = useCallback((snap: SidebarSnapshot) => {
     setOpenNeeds(snap.openNeeds);
-    const visible = snap.runs.filter((r) => !r.archivedAt);
-    setRecentRuns(sortRunsActiveFirst(visible).slice(0, 8));
+    setRecentRuns(selectSidebarRuns(snap.runs));
   }, []);
 
   const handleArchiveFromNav = useCallback(
@@ -648,7 +839,11 @@ export function App() {
 
   useEffect(() => {
     if (!auth?.authenticated) return;
-    syncSidebar();
+    if (sidebarHydratedGenRef.current !== bootHydratedGenRef.current) {
+      sidebarHydratedGenRef.current = bootHydratedGenRef.current;
+    } else if (bootHydratedGenRef.current === 0) {
+      syncSidebar();
+    }
     const onChanged = () => syncSidebar();
     window.addEventListener("thermite:runs-changed", onChanged);
     const timer = window.setInterval(() => {
@@ -662,69 +857,34 @@ export function App() {
 
   useEffect(() => {
     if (!auth?.authenticated) return;
-    if (
-      route.kind === "run" ||
-      route.kind === "campaigns" ||
-      route.kind === "compute" ||
-      route.kind === "machine"
-    ) {
-      syncSidebar();
-    }
-  }, [auth?.authenticated, route, syncSidebar]);
-
-  useEffect(() => {
-    if (!auth?.authenticated) return;
     installPluginRuntimeBridge(client);
     let cancelled = false;
     let syncSeq = 0;
 
-    const syncPluginUi = () => {
+    const syncPluginUi = (force = false) => {
       const seq = ++syncSeq;
-      void client
-        .call("plugins.list", {})
+      void Api.listPlugins(client, {}, force ? { force: true } : undefined)
         .then(({ plugins }) => {
           if (cancelled || seq !== syncSeq) return;
-          const enabled = new Map<string, string>();
-          for (const p of plugins) {
-            const entry = p.uiEntry;
-            if (p.enabled && entry?.startsWith("/v1/plugins/")) {
-              enabled.set(p.name, entry);
-            }
-          }
-          for (const [name, prevEntry] of [...activePluginUi.current.entries()]) {
-            if (enabled.get(name) !== prevEntry) {
-              unregisterPlugin(name);
-              activePluginUi.current.delete(name);
-            }
-          }
-          for (const [name, entry] of enabled) {
-            if (activePluginUi.current.get(name) === entry) continue;
-            activePluginUi.current.set(name, entry);
-            const sep = entry.includes("?") ? "&" : "?";
-            const moduleUrl = everLoadedEntries.current.has(entry)
-              ? `${entry}${sep}reload=${++pluginLoadGen.current}`
-              : entry;
-            everLoadedEntries.current.add(entry);
-            void loadModule(moduleUrl).catch((err) => {
-              if (activePluginUi.current.get(name) === entry) {
-                activePluginUi.current.delete(name);
-              }
-              console.error(`Failed to load plugin UI "${name}" (${moduleUrl}):`, err);
-            });
-          }
+          return loadPluginUiModules(plugins, PLUGIN_BOOT_TIMEOUT_MS);
         })
         .catch((err) => {
           if (!cancelled && seq === syncSeq) console.error("Failed to list plugins:", err);
         });
     };
 
-    syncPluginUi();
-    window.addEventListener("thermite:plugins-changed", syncPluginUi);
+    if (pluginUiHydratedGenRef.current !== bootHydratedGenRef.current) {
+      pluginUiHydratedGenRef.current = bootHydratedGenRef.current;
+    } else if (bootHydratedGenRef.current === 0) {
+      syncPluginUi(false);
+    }
+    const onPluginsChanged = () => syncPluginUi(true);
+    window.addEventListener("thermite:plugins-changed", onPluginsChanged);
     return () => {
       cancelled = true;
-      window.removeEventListener("thermite:plugins-changed", syncPluginUi);
+      window.removeEventListener("thermite:plugins-changed", onPluginsChanged);
     };
-  }, [client, auth?.authenticated]);
+  }, [client, auth?.authenticated, loadPluginUiModules]);
 
   useEffect(() => {
     applyUiSurfaceDom(readCachedUiSurface(), false);
@@ -744,45 +904,15 @@ export function App() {
     let cancelled = false;
     let syncSeq = 0;
 
-    const syncPluginTheme = () => {
+    const syncPluginTheme = (force = false) => {
       const seq = ++syncSeq;
       void Promise.all([
-        client.call("settings.get", { section: "theme" }),
-        client.call("plugins.list", {}),
+        Api.getSettings("theme", client, force ? { force: true } : undefined),
+        Api.listPlugins(client, {}, force ? { force: true } : undefined),
       ])
         .then(([settingsRes, pluginsRes]) => {
           if (cancelled || seq !== syncSeq) return;
-          const themeSetting = (settingsRes.settings.theme ?? {}) as {
-            plugin?: unknown;
-            surface?: unknown;
-            avatar?: unknown;
-          };
-          applyUiSurfaceDom(normalizeUiSurface(themeSetting.surface), true);
-          if (
-            themeSetting.avatar &&
-            typeof themeSetting.avatar === "object" &&
-            !Array.isArray(themeSetting.avatar)
-          ) {
-            setThermyAvatarLook(themeSetting.avatar as Partial<AvatarLook>);
-          } else {
-            setThermyAvatarLook(null);
-          }
-          const activeName =
-            typeof themeSetting.plugin === "string" && themeSetting.plugin
-              ? themeSetting.plugin
-              : null;
-          if (!activeName) {
-            applyPluginTheme(null);
-            return;
-          }
-          const match = pluginsRes.plugins.find(
-            (p) => p.name === activeName && p.enabled && isSafePluginCssHref(p.cssEntry),
-          );
-          if (match?.cssEntry) {
-            applyPluginTheme({ plugin: match.name, cssEntry: match.cssEntry });
-          } else {
-            applyPluginTheme(null);
-          }
+          applyThemeFromSettings(settingsRes.settings.theme, pluginsRes.plugins);
         })
         .catch(() => {
           // Keep existing stylesheet intact on transient network failure.
@@ -799,7 +929,7 @@ export function App() {
         }>
       ).detail;
       if (!detail) {
-        syncPluginTheme();
+        syncPluginTheme(true);
         return;
       }
       let handled = false;
@@ -819,18 +949,22 @@ export function App() {
           applyPluginTheme({ plugin: detail.plugin, cssEntry: detail.cssEntry });
           handled = true;
         } else {
-          syncPluginTheme();
+          syncPluginTheme(true);
           return;
         }
       }
       if (!handled) {
-        syncPluginTheme();
+        syncPluginTheme(true);
       }
     };
 
-    const onPluginsChanged = () => syncPluginTheme();
+    const onPluginsChanged = () => syncPluginTheme(true);
 
-    syncPluginTheme();
+    if (pluginThemeHydratedGenRef.current !== bootHydratedGenRef.current) {
+      pluginThemeHydratedGenRef.current = bootHydratedGenRef.current;
+    } else if (bootHydratedGenRef.current === 0) {
+      syncPluginTheme(false);
+    }
     window.addEventListener("thermite:theme-changed", onThemeChanged);
     window.addEventListener("thermite:plugins-changed", onPluginsChanged);
     return () => {
@@ -838,7 +972,7 @@ export function App() {
       window.removeEventListener("thermite:theme-changed", onThemeChanged);
       window.removeEventListener("thermite:plugins-changed", onPluginsChanged);
     };
-  }, [client, auth?.authenticated, applyPluginTheme]);
+  }, [client, auth?.authenticated, applyPluginTheme, applyThemeFromSettings]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -890,10 +1024,42 @@ export function App() {
   }, [applyPluginTheme]);
 
   useEffect(() => {
-    const sync = () => setRoute(parseHash(window.location.hash));
+    const sync = () => {
+      const next = parseHash(window.location.hash);
+      void prefetchRouteChunk(next);
+      startTransition(() => setRoute(next));
+    };
     window.addEventListener("hashchange", sync);
     return () => window.removeEventListener("hashchange", sync);
   }, []);
+
+  useEffect(() => {
+    if (!bootReady || !auth?.authenticated) return;
+    const warm = () => {
+      void loadRunView();
+      void loadCampaignsView();
+      void loadExplorerView();
+      void loadKnowledgeView();
+      void loadSetupView();
+    };
+    const ric = (
+      window as Window & {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+        cancelIdleCallback?: (id: number) => void;
+      }
+    ).requestIdleCallback;
+    const cic = (
+      window as Window & {
+        cancelIdleCallback?: (id: number) => void;
+      }
+    ).cancelIdleCallback;
+    if (typeof ric === "function") {
+      const id = ric(warm, { timeout: 2_000 });
+      return () => cic?.(id);
+    }
+    const timer = window.setTimeout(warm, 1_200);
+    return () => window.clearTimeout(timer);
+  }, [bootReady, auth?.authenticated]);
 
   const cornerSuppression = useMemo(
     () => resolveCornerSuppression(route, homeSlots, pluginTabs, guidedCampaignSlots),
@@ -925,7 +1091,9 @@ export function App() {
 
   const navigate = useCallback((hash: string) => {
     window.location.hash = hash;
-    setRoute(parseHash(hash));
+    const next = parseHash(hash);
+    void prefetchRouteChunk(next);
+    startTransition(() => setRoute(next));
   }, []);
 
   const loadSession = useCallback(
@@ -933,26 +1101,57 @@ export function App() {
       setBootErr("");
       try {
         const status = await Api.getAuthStatus();
-        setAuth(status);
         if (!status.authenticated) {
+          await loadOnboarding().catch(() => {});
+          setAuth(status);
           setAuthMe(null);
           setOnboarding({});
+          setOpenNeeds(0);
+          setRecentRuns([]);
+          setPluginsReady(true);
+          setBootReady(true);
           return;
         }
-        const [meRes, setRes, needsRes, runsRes, providersRes] = await Promise.all([
-          Api.getAuthMe().catch(() => null),
-          client
-            .call("settings.get", { section: "onboarding" })
-            .catch(() => ({ settings: {} as Record<string, unknown> })),
-          client.call("needs.list", { status: "open" }).catch(() => ({ needs: [] })),
-          client.call("runs.list", {}).catch(() => ({ runs: [] })),
-          client.call("providers.list", {}).catch(() => ({ providers: [] })),
-        ]);
-        setAuthMe(meRes);
+        installPluginRuntimeBridge(client);
+        const initialRoute = parseHash(window.location.hash);
+        const initialRouteChunkPromise = Promise.resolve(prefetchRouteChunk(initialRoute)).catch(
+          () => {},
+        );
+        const pluginsPromise = Api.listPlugins(
+          client,
+          {},
+          fromAuth ? { force: true } : undefined,
+        ).catch(() => ({ plugins: [] as Api.PluginSummary[] }));
+        const pluginModulesPromise = pluginsPromise.then(({ plugins }) =>
+          loadPluginUiModules(plugins, PLUGIN_BOOT_TIMEOUT_MS),
+        );
+        const [meRes, setRes, themeRes, pluginsRes, needsRes, runsRes, providersRes] =
+          await Promise.all([
+            Api.getAuthMe().catch(() => null),
+            Api.getSettings("onboarding", client, fromAuth ? { force: true } : undefined).catch(
+              () => ({ settings: {} as Record<string, unknown> }),
+            ),
+            Api.getSettings("theme", client, fromAuth ? { force: true } : undefined).catch(() => ({
+              settings: {} as Record<string, unknown>,
+            })),
+            pluginsPromise,
+            Api.listNeeds(client, { status: "open" }, fromAuth ? { force: true } : undefined).catch(
+              () => ({ needs: [] as Api.NeedSummary[] }),
+            ),
+            Api.listRuns(
+              client,
+              { archived: false, includeCost: false },
+              fromAuth ? { force: true } : undefined,
+            ).catch(() => ({ runs: [] as Api.RunSummary[] })),
+            Api.listProviders(fromAuth ? { force: true } : undefined, client).catch(() => ({
+              providers: [] as Api.ProviderRecord[],
+            })),
+            pluginModulesPromise,
+            initialRouteChunkPromise,
+            preloadBrandMark().catch(() => {}),
+          ]);
+        applyThemeFromSettings(themeRes.settings.theme, pluginsRes.plugins);
         const ob = (setRes.settings.onboarding ?? {}) as Api.OnboardingState;
-        setOnboarding(ob);
-        setOpenNeeds(needsRes.needs.length);
-        setRecentRuns(sortRunsActiveFirst(runsRes.runs).slice(0, 8));
         const nextRoute = resolvePostAuthRoute({
           auth: status,
           onboarding: ob,
@@ -961,12 +1160,25 @@ export function App() {
           fromAuth,
           currentHash: window.location.hash,
         });
-        if (nextRoute) navigate(nextRoute);
+        if (nextRoute) {
+          window.location.hash = nextRoute;
+          const parsedNext = parseHash(nextRoute);
+          await Promise.resolve(prefetchRouteChunk(parsedNext)).catch(() => {});
+          setRoute(parsedNext);
+        }
+        bootHydratedGenRef.current = ++sessionGenRef.current;
+        setAuth(status);
+        setAuthMe(meRes);
+        setOnboarding(ob);
+        setOpenNeeds(needsRes.needs.length);
+        setRecentRuns(selectSidebarRuns(runsRes.runs));
+        setPluginsReady(true);
+        setBootReady(true);
       } catch (e) {
         setBootErr(Api.errMsg(e));
       }
     },
-    [client, navigate],
+    [client, loadPluginUiModules, applyThemeFromSettings],
   );
 
   useEffect(() => void loadSession(false), [loadSession]);
@@ -1048,22 +1260,32 @@ export function App() {
         <M.Failure said={bootErr} again={() => void loadSession(false)} />
       </M.Alone>
     );
-  if (!auth)
+  if (!bootReady || !auth)
     return (
-      <M.Alone>
-        <M.Loading what="Connecting to Thermite Control" />
-      </M.Alone>
+      <div className="thermite-splash" role="status" aria-label="Loading Thermite">
+        <Mark size={40} still />
+        <span className="thermite-splash-label">Thermite</span>
+      </div>
     );
   if (!auth.authenticated || route.kind === "onboarding") {
     return (
-      <Onboarding
-        auth={auth}
-        onboarding={onboarding}
-        client={client}
-        onAuthenticated={() => loadSession(true)}
-        onOnboardingChange={setOnboarding}
-        onComplete={navigate}
-      />
+      <Suspense
+        fallback={
+          <div className="thermite-splash" role="status" aria-label="Loading Thermite">
+            <Mark size={40} still />
+            <span className="thermite-splash-label">Thermite</span>
+          </div>
+        }
+      >
+        <Onboarding
+          auth={auth}
+          onboarding={onboarding}
+          client={client}
+          onAuthenticated={() => loadSession(true)}
+          onOnboardingChange={setOnboarding}
+          onComplete={navigate}
+        />
+      </Suspense>
     );
   }
 
@@ -1145,8 +1367,9 @@ export function App() {
           {recentRuns.length > 0 && (
             <M.NavList>
               {recentRuns.map((r) => {
-                const canArchive =
-                  !authMe?.grant || canGrantEditRun(authMe.grant, r.runId, r.campaignId);
+                const canArchive = authMe
+                  ? !authMe.grant || canGrantEditRun(authMe.grant, r.runId, r.campaignId)
+                  : false;
                 return (
                   <M.NavItem
                     key={r.runId}
@@ -1211,76 +1434,87 @@ export function App() {
         </>
       }
     >
-      {route.kind === "home" && (
-        <HomeView
-          client={client}
-          grant={authMe?.grant ?? null}
-          onNavigate={navigate}
-          onNeedsCount={setOpenNeeds}
-          onSidebarSync={applySidebarSnapshot}
-        />
-      )}
-      {route.kind === "compute" && <ComputeView client={client} onNavigate={navigate} />}
-      {route.kind === "machine" && (
-        <MachineDetailView
-          key={route.machineId}
-          machineId={route.machineId}
-          client={client}
-          onNavigate={navigate}
-        />
-      )}
-      {route.kind === "knowledge" && <KnowledgeView client={client} />}
-      {route.kind === "explorer" && (
-        <ExplorerView
-          client={client}
-          initialRunId={route.runId}
-          initialQuery={route.query}
-          grant={authMe?.grant ?? null}
-          onNavigate={navigate}
-        />
-      )}
-      {route.kind === "campaigns" && (
-        <CampaignsView
-          client={client}
-          grant={authMe?.grant ?? null}
-          onNavigate={navigate}
-          isNew={route.isNew}
-          routeQuery={route.query}
-          onOpenCorner={cornerSlots.length > 0 ? () => setCornerOpen(true) : undefined}
-        />
-      )}
-      {route.kind === "run" && (
-        <RunView
-          runId={route.runId}
-          client={client}
-          grant={authMe?.grant ?? null}
-          initialConfigSection={route.configSection}
-          initialAttemptId={route.attemptId}
-          initialTab={route.tab}
-          onNavigate={navigate}
-          onRunsChanged={syncSidebar}
-        />
-      )}
-      {route.kind === "profile" && (
-        <ProfileView auth={auth} onProfileUpdated={handleProfileUpdated} onSignOut={signOut} />
-      )}
-      {route.kind === "setup" && (
-        <SetupView
-          key={route.section ?? "setup"}
-          client={client}
-          colorMode={theme.mode}
-          onColorModeChange={setColorMode}
-        />
-      )}
-      {route.kind === "plugin" && (
-        <PluginTabHost
-          tab={pluginTabs.find((t) => t.id === route.pluginId)}
-          client={client}
-          navigate={navigate}
-          query={route.query}
-          grant={authMe?.grant ?? null}
-        />
-      )}
+      <Suspense
+        fallback={
+          <div className="flex min-h-0 flex-1 flex-col gap-3 p-6">
+            <P.Skeleton className="h-8 w-56" />
+            <P.Skeleton className="h-28 w-full" />
+            <P.Skeleton className="h-44 w-full" />
+          </div>
+        }
+      >
+        {route.kind === "home" && (
+          <HomeView
+            client={client}
+            grant={authMe?.grant ?? null}
+            onNavigate={navigate}
+            onNeedsCount={setOpenNeeds}
+            onSidebarSync={applySidebarSnapshot}
+          />
+        )}
+        {route.kind === "compute" && <ComputeView client={client} onNavigate={navigate} />}
+        {route.kind === "machine" && (
+          <MachineDetailView
+            key={route.machineId}
+            machineId={route.machineId}
+            client={client}
+            onNavigate={navigate}
+          />
+        )}
+        {route.kind === "knowledge" && <KnowledgeView client={client} />}
+        {route.kind === "explorer" && (
+          <ExplorerView
+            client={client}
+            initialRunId={route.runId}
+            initialQuery={route.query}
+            grant={authMe?.grant ?? null}
+            onNavigate={navigate}
+          />
+        )}
+        {route.kind === "campaigns" && (
+          <CampaignsView
+            client={client}
+            grant={authMe?.grant ?? null}
+            onNavigate={navigate}
+            isNew={route.isNew}
+            routeQuery={route.query}
+            onOpenCorner={cornerSlots.length > 0 ? () => setCornerOpen(true) : undefined}
+          />
+        )}
+        {route.kind === "run" && (
+          <RunView
+            runId={route.runId}
+            client={client}
+            grant={authMe?.grant ?? null}
+            initialConfigSection={route.configSection}
+            initialAttemptId={route.attemptId}
+            initialTab={route.tab}
+            onNavigate={navigate}
+            onRunsChanged={syncSidebar}
+          />
+        )}
+        {route.kind === "profile" && (
+          <ProfileView auth={auth} onProfileUpdated={handleProfileUpdated} onSignOut={signOut} />
+        )}
+        {route.kind === "setup" && (
+          <SetupView
+            key={route.section ?? "setup"}
+            client={client}
+            colorMode={theme.mode}
+            onColorModeChange={setColorMode}
+          />
+        )}
+        {route.kind === "plugin" && (
+          <PluginTabHost
+            tab={pluginTabs.find((t) => t.id === route.pluginId)}
+            client={client}
+            navigate={navigate}
+            query={route.query}
+            grant={authMe?.grant ?? null}
+            pluginsReady={pluginsReady}
+          />
+        )}
+      </Suspense>
       {!cornerSuppression.suppressed &&
         cornerSlots.length > 0 &&
         cornerSlots.map((spec) => (

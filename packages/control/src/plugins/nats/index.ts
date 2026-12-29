@@ -1,11 +1,11 @@
 import { readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { definePluginAction } from "@thermite/core/api";
 import * as B from "@thermite/core/bus";
 import { ThermiteError } from "@thermite/core/errors";
 import * as P from "@thermite/core/plugin";
 import { checkPolicyAccess } from "@thermite/core/policy";
 import type { ControlBus } from "../../bus/control-bus.ts";
+import { mountPluginUiAssetRoute } from "../loader.ts";
 import { NATS_PLUGIN_ACTIONS, type NatsAuditEntry, StreamOverridePatchSchema } from "./actions.ts";
 import { createNatsMonitor, type NatsPrincipalEntry, streamInfoToNormalized } from "./monitor.ts";
 
@@ -228,26 +228,10 @@ export function createNatsPlugin(deps?: NatsPluginDeps): {
       }
     }
 
-    let cachedUiJs: string | null = null;
-    t.route(
-      "GET",
-      "/ui.js",
-      async () => {
-        if (cachedUiJs === null) {
-          cachedUiJs = await readFile(UI_CLIENT_URL, "utf8");
-        }
-        return {
-          status: 200,
-          headers: {
-            "content-type": "text/javascript; charset=utf-8",
-            "cache-control": "no-store",
-            "x-content-type-options": "nosniff",
-          },
-          body: cachedUiJs,
-        };
-      },
-      { auth: "public" },
-    );
+    await mountPluginUiAssetRoute(t, {
+      pluginName: "nats",
+      filePath: UI_CLIENT_URL,
+    });
 
     t.registerActions([
       definePluginAction(NATS_PLUGIN_ACTIONS.overview, async (input) =>
@@ -373,6 +357,7 @@ export function createNatsPlugin(deps?: NatsPluginDeps): {
           );
           return auditRow ? String(auditRow.id) : null;
         });
+        monitor.invalidateStreamsCache();
         return {
           stream: input.stream,
           dryRun: false,
@@ -439,6 +424,7 @@ export function createNatsPlugin(deps?: NatsPluginDeps): {
           );
           return auditRow ? String(auditRow.id) : null;
         });
+        monitor.invalidateStreamsCache();
         return {
           stream: input.stream,
           dryRun: false,

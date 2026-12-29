@@ -35,18 +35,25 @@ import {
 import {
   type FormEvent,
   Fragment,
+  lazy,
+  memo,
   type ReactNode,
   type RefObject,
+  Suspense,
   useCallback,
   useEffect,
   useId,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
-import { formatAgentRoleLabel, shouldTriggerRunRefresh } from "./agentThreadReducer.ts";
+import {
+  classifyRunRefreshDomain,
+  formatAgentRoleLabel,
+  type RunRefreshDomain,
+} from "./agentThreadReducer.ts";
 import * as Api from "./api.ts";
-import { BootstrapView } from "./BootstrapView.tsx";
 import {
   isActiveRuntimePrepareStatus,
   runStartupKey,
@@ -69,7 +76,7 @@ import {
   updateRunViewSnapshot,
   usePluginSlots,
 } from "./plugin-bridge.ts";
-import { type RunConfigFocusSection, RunConfigSheet } from "./RunConfigSheet.tsx";
+import type { RunConfigFocusSection } from "./RunConfigSheet.tsx";
 import {
   formatGoalFrontierStage,
   GenericRunSummaryFallback,
@@ -90,6 +97,7 @@ import {
 import {
   capitalizeStatus,
   deltaTone,
+  ElapsedTime,
   formatCostUsd,
   formatDeltaPct,
   formatMetricValue,
@@ -102,7 +110,84 @@ import {
   shortId,
   useAsync,
 } from "./ui.tsx";
-import { useRunLiveStore } from "./useRunLiveStream.ts";
+import { type RunLiveStore, useRunLiveStore } from "./useRunLiveStream.ts";
+
+const BootstrapView = lazy(() =>
+  import("./BootstrapView.tsx").then((m) => ({ default: m.BootstrapView })),
+);
+const RunConfigSheet = lazy(() =>
+  import("./RunConfigSheet.tsx").then((m) => ({ default: m.RunConfigSheet })),
+);
+
+const ATTEMPTS_PAGE_LIMIT = 50;
+const SSE_REFRESH_COALESCE_MS = 1_800;
+
+interface SteeringDraftState {
+  laneId: string;
+  ruleKind: DirectiveKind;
+  text: string;
+  keepAsRule: boolean;
+  sending: boolean;
+  statusBadge: M.SteeringStatusBadge | null;
+  error: string | null;
+  sessionSteers: readonly SteerLogEntry[];
+}
+
+const INITIAL_STEERING_DRAFT: SteeringDraftState = Object.freeze({
+  laneId: "",
+  ruleKind: "focus",
+  text: "",
+  keepAsRule: false,
+  sending: false,
+  statusBadge: null,
+  error: null,
+  sessionSteers: Object.freeze([]),
+});
+
+interface SteeringDraftStore {
+  getSnapshot: () => SteeringDraftState;
+  subscribe: (fn: () => void) => () => void;
+  patch: (partial: Partial<SteeringDraftState>) => void;
+  update: (fn: (prev: SteeringDraftState) => SteeringDraftState) => void;
+  reset: () => void;
+}
+
+function createSteeringDraftStore(): SteeringDraftStore {
+  let state: SteeringDraftState = INITIAL_STEERING_DRAFT;
+  const listeners = new Set<() => void>();
+  const emit = () => {
+    for (const fn of listeners) fn();
+  };
+  return {
+    getSnapshot: () => state,
+    subscribe: (fn) => {
+      listeners.add(fn);
+      return () => {
+        listeners.delete(fn);
+      };
+    },
+    patch: (partial) => {
+      state = { ...state, ...partial };
+      emit();
+    },
+    update: (fn) => {
+      const next = fn(state);
+      if (next !== state) {
+        state = next;
+        emit();
+      }
+    },
+    reset: () => {
+      if (state === INITIAL_STEERING_DRAFT) return;
+      state = INITIAL_STEERING_DRAFT;
+      emit();
+    },
+  };
+}
+
+function useSteeringDraftStore(store: SteeringDraftStore): SteeringDraftState {
+  return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+}
 
 const RUN_TABS = [
   { id: "summary", label: "Summary" },
@@ -809,25 +894,7 @@ export function dispatchRunViewNavigation(
   }
 }
 
-export function AttemptsGridCard({
-  attempts,
-  selectedAttemptId,
-  championAttemptId,
-  frontierAttemptId,
-  seqById,
-  mode,
-  metricDirection,
-  totalGoals,
-  maxEpoch = 1,
-  maxVisible,
-  onViewAll,
-  onSelect,
-  title = "Champion lineage & recent attempts",
-  hint = "Select row to inspect diff & verdict",
-  scrollable = false,
-  statusFilter: controlledStatusFilter,
-  onStatusFilterChange,
-}: {
+export interface AttemptsGridCardProps {
   attempts: readonly IndexedAttempt[];
   selectedAttemptId?: string;
   championAttemptId?: string;
@@ -838,6 +905,10 @@ export function AttemptsGridCard({
   totalGoals?: number;
   maxEpoch?: number;
   maxVisible?: number;
+  totalCount?: number;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
   onViewAll?: () => void;
   onSelect: (attemptId: string) => void;
   title?: string;
@@ -845,7 +916,31 @@ export function AttemptsGridCard({
   scrollable?: boolean;
   statusFilter?: AttemptStatusFilter;
   onStatusFilterChange?: (next: AttemptStatusFilter) => void;
-}) {
+}
+
+const AttemptsGridCardInner = memo(function AttemptsGridCardInner({
+  attempts,
+  selectedAttemptId,
+  championAttemptId,
+  frontierAttemptId,
+  seqById,
+  mode,
+  metricDirection,
+  totalGoals,
+  maxEpoch = 1,
+  maxVisible,
+  totalCount,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
+  onViewAll,
+  onSelect,
+  title = "Champion lineage & recent attempts",
+  hint = "Select row to inspect diff & verdict",
+  scrollable = false,
+  statusFilter: controlledStatusFilter,
+  onStatusFilterChange,
+}: AttemptsGridCardProps) {
   const [localStatusFilter, setLocalStatusFilter] = useState<AttemptStatusFilter>("all");
   const statusFilter = controlledStatusFilter ?? localStatusFilter;
   const setStatusFilter = onStatusFilterChange ?? setLocalStatusFilter;
@@ -865,10 +960,31 @@ export function AttemptsGridCard({
       }),
     [attempts, statusFilter, championAttemptId, frontierAttemptId, metricDirection],
   );
-  const visibleAttempts =
-    maxVisible && maxVisible > 0 ? filteredAttempts.slice(0, maxVisible) : filteredAttempts;
-  const hasMoreAttempts = Boolean(maxVisible && filteredAttempts.length > maxVisible);
-  const distinctModels = new Set(visibleAttempts.map((a) => a.model?.modelId).filter(Boolean));
+  const visibleAttempts = useMemo(
+    () => (maxVisible && maxVisible > 0 ? filteredAttempts.slice(0, maxVisible) : filteredAttempts),
+    [filteredAttempts, maxVisible],
+  );
+  const effectiveTotal = Math.max(totalCount ?? attempts.length, attempts.length);
+  const hasMoreAttempts = Boolean(
+    maxVisible && (filteredAttempts.length > maxVisible || (hasMore && statusFilter === "all")),
+  );
+  const distinctModels = useMemo(
+    () => new Set(visibleAttempts.map((a) => a.model?.modelId).filter(Boolean)),
+    [visibleAttempts],
+  );
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const shouldVirtualize = scrollable && visibleAttempts.length > 50;
+  const virt = M.useVirtualList(listScrollRef, {
+    count: visibleAttempts.length,
+    estimateSize: 54,
+    overscan: 10,
+    enabled: shouldVirtualize,
+  });
+  const renderedAttempts = shouldVirtualize
+    ? visibleAttempts.slice(virt.startIndex, virt.endIndex + 1)
+    : visibleAttempts;
+  const indexOffset = shouldVirtualize ? virt.startIndex : 0;
+
   return (
     <section
       aria-label={title}
@@ -885,7 +1001,7 @@ export function AttemptsGridCard({
             onClick={onViewAll}
             className="cursor-pointer text-xs font-medium text-brand-accent hover:underline"
           >
-            View all {attempts.length} →
+            View all {effectiveTotal} →
           </button>
         ) : (
           attempts.length > 0 && (
@@ -923,6 +1039,8 @@ export function AttemptsGridCard({
         </div>
       ) : (
         <div
+          ref={shouldVirtualize ? listScrollRef : undefined}
+          onScroll={shouldVirtualize ? virt.onScroll : undefined}
           className={
             scrollable
               ? "min-h-0 flex-1 md:max-h-[calc(100vh-230px)] md:overflow-y-auto"
@@ -944,7 +1062,11 @@ export function AttemptsGridCard({
           </div>
 
           <div className="divide-y">
-            {visibleAttempts.map((a, idx) => {
+            {shouldVirtualize && virt.offsetTop > 0 && (
+              <div aria-hidden="true" style={{ height: `${virt.offsetTop}px` }} />
+            )}
+            {renderedAttempts.map((a, localIdx) => {
+              const idx = indexOffset + localIdx;
               const vis = attemptVisual(a, championAttemptId, mode, frontierAttemptId);
               const selected = a.attemptId === selectedAttemptId;
               const isFrontier = Boolean(
@@ -1067,6 +1189,9 @@ export function AttemptsGridCard({
                 </Fragment>
               );
             })}
+            {shouldVirtualize && virt.offsetBottom > 0 && (
+              <div aria-hidden="true" style={{ height: `${virt.offsetBottom}px` }} />
+            )}
           </div>
           {hasMoreAttempts && onViewAll && (
             <div className="border-t bg-surface-header/60 px-3.5 py-2 text-center">
@@ -1075,14 +1200,35 @@ export function AttemptsGridCard({
                 onClick={onViewAll}
                 className="cursor-pointer text-xs font-medium text-brand-accent hover:underline"
               >
-                Show all {filteredAttempts.length} attempts in Attempts tab →
+                Show all {Math.max(filteredAttempts.length, effectiveTotal)} attempts in Attempts
+                tab →
               </button>
+            </div>
+          )}
+          {!maxVisible && hasMore && onLoadMore && (
+            <div className="border-t bg-surface-header/60 px-3.5 py-2 text-center">
+              <P.Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-testid="btn-load-more-attempts"
+                disabled={loadingMore}
+                onClick={onLoadMore}
+              >
+                {loadingMore
+                  ? "Loading older attempts…"
+                  : `Load older attempts (${attempts.length} of ${effectiveTotal})`}
+              </P.Button>
             </div>
           )}
         </div>
       )}
     </section>
   );
+});
+
+export function AttemptsGridCard(props: AttemptsGridCardProps) {
+  return <AttemptsGridCardInner {...props} />;
 }
 
 function shortDigest(digest?: string): string {
@@ -1147,13 +1293,6 @@ function artifactStageMeta(stage: Api.RuntimePrepareArtifactStage): {
     default:
       return { tone: "none", label: "Pending" };
   }
-}
-
-function formatElapsedMmSs(startedAtMs: number, nowMs: number): string {
-  const sec = Math.max(0, Math.floor((nowMs - startedAtMs) / 1000));
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
 interface PrepareLogLine {
@@ -1444,7 +1583,7 @@ export function RunInitializingView({
 }) {
   const prep = run.runtimePrepare;
   const startup = run.startup;
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [fallbackStartMs] = useState(() => Date.now());
   const [liveStatus, setLiveStatus] = useState<Api.LiveStatus>("connecting");
   const [logLines, setLogLines] = useState<PrepareLogLine[]>([]);
   const [copiedLog, setCopiedLog] = useState(false);
@@ -1459,13 +1598,6 @@ export function RunInitializingView({
   const stage = prep?.stage ?? (prepArtifacts.length > 0 ? "prepare_artifacts" : "prepare_image");
   const isPrepFailed = prep?.status === "failed";
   const allReady = startup?.stage === "ready" && !isPrepFailed;
-
-  useEffect(() => {
-    if (isPrepFailed || allReady) return;
-    setNowMs(Date.now());
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [isPrepFailed, allReady]);
 
   useEffect(() => {
     let active = true;
@@ -1583,9 +1715,14 @@ export function RunInitializingView({
       },
     );
 
+    let pollInFlight = false;
     const poll = window.setInterval(() => {
+      if (document.hidden || pollInFlight) return;
+      pollInFlight = true;
       lastRefreshAt = Date.now();
-      onRefreshRef.current();
+      void Promise.resolve(onRefreshRef.current()).finally(() => {
+        pollInFlight = false;
+      });
     }, 4000);
     return () => {
       active = false;
@@ -1612,7 +1749,8 @@ export function RunInitializingView({
     }
   }, [logCount]);
 
-  const startedAtMs = startup?.startedAt ?? prep?.startedAt ?? (Date.parse(run.createdAt) || nowMs);
+  const startedAtMs =
+    startup?.startedAt ?? prep?.startedAt ?? (Date.parse(run.createdAt) || fallbackStartMs);
   const showArtifactStage =
     stage === "prepare_artifacts" || prepArtifacts.length > 0 || mounts.length > 0;
   const artifactRows: readonly Api.RuntimePrepareArtifactProgress[] =
@@ -1656,8 +1794,14 @@ export function RunInitializingView({
     artifactRows.find((a) => a.stage === "downloading" && (a.rateBps ?? 0) > 0)?.rateBps,
   );
   const elapsedEndMs =
-    isPrepFailed || allReady ? (prep?.updatedAt ?? startup?.updatedAt ?? nowMs) : nowMs;
-  const elapsedLabel = formatElapsedMmSs(startedAtMs, elapsedEndMs);
+    isPrepFailed || allReady ? (prep?.updatedAt ?? startup?.updatedAt) : undefined;
+  const elapsedNode = (
+    <ElapsedTime
+      startedAtMs={startedAtMs}
+      active={!isPrepFailed && !allReady}
+      endAtMs={elapsedEndMs}
+    />
+  );
   const prepareBlockingNeed = openNeeds.find(
     (n) => (!n.status || n.status === "open") && isPrepareBlockingNeed(n),
   );
@@ -1744,7 +1888,7 @@ export function RunInitializingView({
       detail,
       meta:
         status === "active"
-          ? elapsedLabel
+          ? elapsedNode
           : status === "failed"
             ? "ERR"
             : status === "done"
@@ -1810,7 +1954,7 @@ export function RunInitializingView({
                   data-testid="runtime-prepare-elapsed"
                   className="font-mono text-xs tabular-nums"
                 >
-                  {elapsedLabel}
+                  {elapsedNode}
                 </P.Badge>
                 {storageTargetLabel && (
                   <P.Badge
@@ -4473,6 +4617,130 @@ export function ResultsDatasetExportRow({ distillSftEnabled }: { distillSftEnabl
   );
 }
 
+const LiveTraceSteeringHost = memo(function LiveTraceSteeringHost({
+  runId,
+  runStatus,
+  isBlocked,
+  knownLanes,
+  activeRulesCount,
+  liveStore,
+  steeringStore,
+  steerInputRef,
+  onSubmitSteering,
+  onOpenDiff,
+  onOpenRules,
+  onTriggerTeacher,
+}: {
+  runId: string;
+  runStatus: Api.RunStatus;
+  isBlocked: boolean;
+  knownLanes: readonly string[];
+  activeRulesCount: number;
+  liveStore: RunLiveStore;
+  steeringStore: SteeringDraftStore;
+  steerInputRef: RefObject<HTMLTextAreaElement | null>;
+  onSubmitSteering: () => Promise<void>;
+  onOpenDiff: (attemptId: string) => void;
+  onOpenRules: () => void;
+  onTriggerTeacher?: (topic?: string) => Promise<Api.TriggerTeacherResult>;
+}) {
+  const draft = useSteeringDraftStore(steeringStore);
+  const steeringDraft = useMemo<SteeringDraftProps>(
+    () => ({
+      text: draft.text,
+      onTextChange: (next) =>
+        steeringStore.patch({ text: next, ...(draft.error ? { error: null } : {}) }),
+      laneId: draft.laneId,
+      onLaneChange: (laneId) => steeringStore.patch({ laneId }),
+      keepAsRule: draft.keepAsRule,
+      onKeepAsRuleChange: (keepAsRule) => steeringStore.patch({ keepAsRule }),
+      ruleKind: draft.ruleKind,
+      onRuleKindChange: (ruleKind) => steeringStore.patch({ ruleKind }),
+      sending: draft.sending,
+      statusBadge: draft.statusBadge,
+      error: draft.error,
+      onSubmit: () => {
+        void onSubmitSteering();
+      },
+      inputRef: steerInputRef,
+    }),
+    [draft, steeringStore, onSubmitSteering, steerInputRef],
+  );
+
+  return (
+    <LiveTracePanel
+      runId={runId}
+      runStatus={runStatus}
+      isBlocked={isBlocked}
+      knownLanes={knownLanes}
+      activeRulesCount={activeRulesCount}
+      liveStore={liveStore}
+      steering={steeringDraft}
+      includeTeacherLane
+      onOpenDiff={onOpenDiff}
+      onOpenRules={onOpenRules}
+      onTriggerTeacher={onTriggerTeacher}
+    />
+  );
+});
+
+const SteerPanelHost = memo(function SteerPanelHost({
+  run,
+  lanes,
+  steeringStore,
+  steerInputRef,
+  onSubmitSteering,
+  onRemoveRule,
+  removingId,
+  eventSteers,
+}: {
+  run: Api.RunDetail;
+  lanes: readonly string[];
+  steeringStore: SteeringDraftStore;
+  steerInputRef: RefObject<HTMLTextAreaElement | null>;
+  onSubmitSteering: () => Promise<void>;
+  onRemoveRule: (directiveId: string) => void;
+  removingId: string;
+  eventSteers: readonly SteerLogEntry[];
+}) {
+  const draft = useSteeringDraftStore(steeringStore);
+  const steerLog = useMemo(
+    () => [...draft.sessionSteers, ...eventSteers].slice(0, 20),
+    [draft.sessionSteers, eventSteers],
+  );
+  const handleFormSubmit = useCallback(
+    (e: FormEvent) => {
+      e.preventDefault();
+      void onSubmitSteering();
+    },
+    [onSubmitSteering],
+  );
+  return (
+    <SteerPanel
+      run={run}
+      lanes={lanes}
+      steerLane={draft.laneId}
+      setSteerLane={(laneId) => steeringStore.patch({ laneId })}
+      steerKind={draft.ruleKind}
+      setSteerKind={(ruleKind) => steeringStore.patch({ ruleKind })}
+      steerText={draft.text}
+      setSteerText={(text) =>
+        steeringStore.patch({ text, ...(draft.error ? { error: null } : {}) })
+      }
+      keepAsRule={draft.keepAsRule}
+      setKeepAsRule={(keepAsRule) => steeringStore.patch({ keepAsRule })}
+      sending={draft.sending}
+      statusBadge={draft.statusBadge}
+      error={draft.error}
+      onSubmit={handleFormSubmit}
+      onRemoveRule={onRemoveRule}
+      removingId={removingId}
+      steerLog={steerLog}
+      inputRef={steerInputRef}
+    />
+  );
+});
+
 export function RunView({
   runId,
   client,
@@ -4481,7 +4749,7 @@ export function RunView({
   initialAttemptId,
   initialTab,
   onNavigate,
-  onRunsChanged,
+  onRunsChanged: _onRunsChanged,
 }: {
   runId: string;
   client: ThermiteClient;
@@ -4494,6 +4762,7 @@ export function RunView({
 }) {
   const isMobile = useIsMobile();
   const summarySlots = usePluginSlots("run.summary.main");
+  const cachedSummary = useMemo(() => Api.peekCachedRunSummary(client, runId), [client, runId]);
   const [tab, setTab] = useState<RunTab>(() => parseRunTabParam(initialTab) ?? "summary");
   const [modelOpen, setModelOpen] = useState(false);
   const [modelDraft, setModelDraft] = useState<Api.RunModelConfig>({});
@@ -4533,52 +4802,169 @@ export function RunView({
   const [copiedKey, setCopiedKey] = useState("");
   const [attemptReason, setAttemptReason] = useState("");
   const [rulesPopoverOpen, setRulesPopoverOpen] = useState(false);
-
-  // Unified run-scoped steering draft (survives Agent <-> Events and tab switches; resets on runId)
-  const [steerLane, setSteerLane] = useState("");
-  const [steerKind, setSteerKind] = useState<DirectiveKind>("focus");
-  const [steerText, setSteerText] = useState("");
-  const [keepAsRule, setKeepAsRule] = useState(false);
-  const [steerSending, setSteerSending] = useState(false);
-  const [steerStatusBadge, setSteerStatusBadge] = useState<M.SteeringStatusBadge | null>(null);
-  const [steerError, setSteerError] = useState<string | null>(null);
   const [removingDirId, setRemovingDirId] = useState("");
-  const [sessionSteers, setSessionSteers] = useState<SteerLogEntry[]>([]);
 
+  // Isolated run-scoped steering store so composer typing never re-renders RunView / charts / grids.
+  const [steeringStore] = useState<SteeringDraftStore>(() => createSteeringDraftStore());
   const steerInputRef = useRef<HTMLTextAreaElement>(null);
   const steerBadgeTimerRef = useRef<number | null>(null);
   const diffRequestedRef = useRef(new Set<string>());
 
-  const view = useAsync(async () => {
-    const [run, a, n, ev, pv, cat, idRes, gitCreds, pluginsRes] = await Promise.all([
-      Api.getRun(client, runId),
-      client.call("attempts.list", { runId, order: "desc" }),
-      Api.listNeeds(client, { status: "open" }).catch(() => ({ needs: [] as Api.NeedSummary[] })),
-      Api.listEvents({ runId, limit: 80 }).catch(() => ({ events: [] })),
-      Api.listProviders().catch(() => ({ providers: [] as Api.ProviderRecord[] })),
-      Api.getProviderCatalog().catch(() => ({ providers: [] as Api.ProviderCatalogItem[] })),
-      Api.listIdeas({ runId, order: "priority", limit: 100 }, client).catch(() => ({
+  // 1. Primary run summary (1 RTT) — unblocks Workbench chrome, Ops Rail & Summary shell immediately.
+  const runView = useAsync(
+    (signal) => Api.getRun(client, runId, { view: "summary", signal }),
+    runId,
+  );
+
+  // 2. Paginated compact attempts stream (non-blocking).
+  const [attemptsState, setAttemptsState] = useState<{
+    runId: string;
+    items: readonly Api.AttemptSummary[];
+    total: number;
+    hasMore: boolean;
+    loading: boolean;
+    loadingMore: boolean;
+  }>({
+    runId,
+    items: [],
+    total: 0,
+    hasMore: false,
+    loading: true,
+    loadingMore: false,
+  });
+  const attemptsAbortRef = useRef<AbortController | null>(null);
+  const attemptsReqSeqRef = useRef(0);
+
+  const fetchAttemptsPage = useCallback(
+    async (opts?: { append?: boolean; offset?: number }) => {
+      const append = opts?.append === true;
+      const offset = opts?.offset ?? 0;
+      if (!append) {
+        attemptsAbortRef.current?.abort();
+      }
+      const ctrl = new AbortController();
+      if (!append) attemptsAbortRef.current = ctrl;
+      const seq = ++attemptsReqSeqRef.current;
+      setAttemptsState((prev) => ({
+        ...prev,
         runId,
-        ideas: [] as Api.IdeaItem[],
-        total: 0,
+        loading: !append && (prev.runId !== runId || prev.items.length === 0),
+        loadingMore: append,
+      }));
+      try {
+        const res = await client.call(
+          "attempts.list",
+          {
+            runId,
+            order: "desc",
+            limit: ATTEMPTS_PAGE_LIMIT,
+            offset,
+            compact: true,
+          },
+          { signal: ctrl.signal },
+        );
+        if (ctrl.signal.aborted || (!append && seq !== attemptsReqSeqRef.current)) return;
+        setAttemptsState((prev) => {
+          const base = append && prev.runId === runId ? prev.items : [];
+          let merged: readonly Api.AttemptSummary[];
+          if (append) {
+            const seen = new Set(base.map((item) => item.attemptId));
+            merged = [...base, ...res.attempts.filter((item) => !seen.has(item.attemptId))];
+          } else if (prev.runId === runId && prev.items.length > res.attempts.length) {
+            // Preserve already-paginated older attempts on head refresh.
+            const freshIds = new Set(res.attempts.map((item) => item.attemptId));
+            const olderTail = prev.items.filter((item) => !freshIds.has(item.attemptId));
+            merged = [...res.attempts, ...olderTail];
+          } else {
+            merged = res.attempts;
+          }
+          const total = Math.max(res.total ?? merged.length, merged.length);
+          const hasMore = res.hasMore ?? merged.length < total;
+          return {
+            runId,
+            items: merged,
+            total,
+            hasMore,
+            loading: false,
+            loadingMore: false,
+          };
+        });
+      } catch {
+        if (ctrl.signal.aborted) return;
+        setAttemptsState((prev) => ({
+          ...prev,
+          loading: false,
+          loadingMore: false,
+        }));
+      }
+    },
+    [client, runId],
+  );
+
+  useEffect(() => {
+    setAttemptsState({
+      runId,
+      items: [],
+      total: 0,
+      hasMore: false,
+      loading: true,
+      loadingMore: false,
+    });
+    void fetchAttemptsPage();
+    return () => {
+      attemptsAbortRef.current?.abort();
+    };
+  }, [runId, fetchAttemptsPage]);
+
+  const loadMoreAttempts = useCallback(() => {
+    if (attemptsState.loadingMore || !attemptsState.hasMore) return;
+    void fetchAttemptsPage({ append: true, offset: attemptsState.items.length });
+  }, [
+    attemptsState.hasMore,
+    attemptsState.items.length,
+    attemptsState.loadingMore,
+    fetchAttemptsPage,
+  ]);
+
+  // 3. Independent run-scoped needs & events (non-blocking).
+  const needsView = useAsync(
+    (signal) =>
+      Api.listNeeds(client, { runId, status: "open" }, { signal })
+        .then((res) => res.needs.filter((item) => item.runId === runId))
+        .catch(() => [] as Api.NeedSummary[]),
+    runId,
+  );
+  const eventsView = useAsync(
+    (signal) =>
+      Api.listEvents({ runId, limit: 50 }, client, { signal })
+        .then((res) => res.events)
+        .catch(() => [] as Api.EventListItem[]),
+    runId,
+  );
+
+  // 4. Shared SWR-cached metadata (loaded lazily in background, never blocking run open or refetched on SSE).
+  const metaView = useAsync(async (signal) => {
+    const [pv, cat, gitCreds, pluginsRes] = await Promise.all([
+      Api.listProviders({ signal }, client).catch(() => ({
+        providers: [] as Api.ProviderRecord[],
       })),
-      Api.listGitCredentials().catch(() => ({ credentials: [] as Api.GitCredentialSummary[] })),
-      Api.listPlugins(client, {}).catch(() => ({ plugins: [] as Api.PluginSummary[] })),
+      Api.getProviderCatalog({ signal }, client).catch(() => ({
+        providers: [] as Api.ProviderCatalogItem[],
+      })),
+      Api.listGitCredentials({ signal }, client).catch(() => ({
+        credentials: [] as Api.GitCredentialSummary[],
+      })),
+      Api.listPlugins(client, {}, { signal }).catch(() => ({ plugins: [] as Api.PluginSummary[] })),
     ]);
     return {
-      run,
-      attempts: a.attempts,
-      openNeeds: n.needs.filter((item) => item.runId === runId),
-      events: ev.events,
       providers: pv.providers,
       catalog: cat.providers,
-      ideas: idRes.ideas,
       gitCredentials: gitCreds.credentials,
       plugins: pluginsRes.plugins,
     };
-  }, runId);
+  }, "run-view-meta");
 
-  const run = view.data?.run ?? null;
+  const run = runView.data ?? null;
   const runStartup = run?.startup;
   const isBootstrapMode =
     run?.status === "bootstrapping" || run?.status === "awaiting_confirmation";
@@ -4590,56 +4976,176 @@ export function RunView({
     });
   const isPrepFailed = isRunInitializing && run?.runtimePrepare?.status === "failed";
 
-  const openNeeds = view.data?.openNeeds ?? [];
-  const persistedEvents = view.data?.events ?? [];
-  const providers = view.data?.providers ?? [];
-  const ideas = view.data?.ideas ?? [];
-  const gitCredentials = view.data?.gitCredentials ?? [];
-  const distillSftEnabled = isDistillSftPluginEnabled(view.data?.plugins);
-  const activeIdeasCount = useMemo(() => {
-    const active = ideas.filter((i) => i.status === "queued" || i.status === "claimed").length;
-    return active > 0 ? active : (run?.queuedIdeasCount ?? 0);
-  }, [ideas, run?.queuedIdeasCount]);
-  const enabledProviders = useMemo(() => providers.filter((p) => p.enabled), [providers]);
-  const catalog = view.data?.catalog;
+  // 5. Deferred Priority Idea Queue (loaded only when Queue inspector tab is opened).
+  const activeInspectorTab: InspectorTab =
+    tab === "live" && inspectorTab === "trace" ? "diff" : inspectorTab;
+  const queueOpen = inspectorOpen && activeInspectorTab === "queue";
+  const [ideasState, setIdeasState] = useState<{
+    runId: string;
+    ideas: readonly Api.IdeaItem[];
+    loading: boolean;
+    loaded: boolean;
+  }>({ runId, ideas: [], loading: false, loaded: false });
+  const ideasAbortRef = useRef<AbortController | null>(null);
+  const ideasReqSeqRef = useRef(0);
 
-  const liveRefreshRef = useRef<{ lastAt: number; timer: number | null }>({
+  const fetchIdeas = useCallback(async () => {
+    ideasAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    ideasAbortRef.current = ctrl;
+    const seq = ++ideasReqSeqRef.current;
+    setIdeasState((prev) => ({
+      runId,
+      ideas: prev.runId === runId ? prev.ideas : [],
+      loading: prev.runId !== runId || !prev.loaded,
+      loaded: prev.runId === runId ? prev.loaded : false,
+    }));
+    try {
+      const res = await Api.listIdeas({ runId, order: "priority", limit: 100 }, client);
+      if (ctrl.signal.aborted || seq !== ideasReqSeqRef.current) return;
+      setIdeasState({ runId, ideas: res.ideas, loading: false, loaded: true });
+    } catch {
+      if (ctrl.signal.aborted || seq !== ideasReqSeqRef.current) return;
+      setIdeasState((prev) => ({ ...prev, loading: false }));
+    }
+  }, [client, runId]);
+
+  useEffect(() => {
+    setIdeasState({ runId, ideas: [], loading: false, loaded: false });
+    return () => {
+      ideasAbortRef.current?.abort();
+    };
+  }, [runId]);
+
+  useEffect(() => {
+    if (!queueOpen) return;
+    if (ideasState.runId === runId && (ideasState.loaded || ideasState.loading)) return;
+    void fetchIdeas();
+  }, [queueOpen, runId, ideasState.runId, ideasState.loaded, ideasState.loading, fetchIdeas]);
+
+  const openNeeds = needsView.data ?? [];
+  const persistedEvents = eventsView.data ?? [];
+  const providers = metaView.data?.providers ?? [];
+  const ideas = ideasState.runId === runId ? ideasState.ideas : [];
+  const gitCredentials = metaView.data?.gitCredentials ?? [];
+  const distillSftEnabled = isDistillSftPluginEnabled(metaView.data?.plugins);
+  const activeIdeasCount = useMemo(() => {
+    if (ideasState.runId === runId && ideasState.loaded) {
+      return ideas.filter((i) => i.status === "queued" || i.status === "claimed").length;
+    }
+    return run?.queuedIdeasCount ?? 0;
+  }, [ideas, ideasState.loaded, ideasState.runId, run?.queuedIdeasCount, runId]);
+  const enabledProviders = useMemo(() => providers.filter((p) => p.enabled), [providers]);
+  const catalog = metaView.data?.catalog;
+
+  const refreshRunOnly = useCallback(async () => {
+    await Promise.all([runView.refresh(), needsView.refresh()]);
+  }, [runView, needsView]);
+
+  const refreshDynamic = useCallback(async () => {
+    await Promise.all([
+      runView.refresh(),
+      fetchAttemptsPage(),
+      needsView.refresh(),
+      eventsView.refresh(),
+      ...(queueOpen ? [fetchIdeas()] : []),
+    ]);
+  }, [runView, fetchAttemptsPage, needsView, eventsView, queueOpen, fetchIdeas]);
+
+  const liveRefreshRef = useRef<{
+    lastAt: number;
+    timer: number | null;
+    domains: Set<RunRefreshDomain>;
+  }>({
     lastAt: 0,
     timer: null,
+    domains: new Set(),
   });
-  const viewRefreshRef = useRef(view.refresh);
-  viewRefreshRef.current = view.refresh;
+  const refreshHandlersRef = useRef({
+    run: runView.refresh,
+    attempts: fetchAttemptsPage,
+    needs: needsView.refresh,
+    events: eventsView.refresh,
+    ideas: fetchIdeas,
+    queueOpen,
+  });
+  refreshHandlersRef.current = {
+    run: runView.refresh,
+    attempts: fetchAttemptsPage,
+    needs: needsView.refresh,
+    events: eventsView.refresh,
+    ideas: fetchIdeas,
+    queueOpen,
+  };
 
-  const scheduleLiveRefresh = useCallback(() => {
+  const flushScopedLiveRefresh = useCallback(() => {
     const tr = liveRefreshRef.current;
-    const elapsed = Date.now() - tr.lastAt;
-    if (elapsed >= 500) {
-      tr.lastAt = Date.now();
-      void viewRefreshRef.current();
-    } else if (tr.timer === null) {
-      tr.timer = window.setTimeout(() => {
-        tr.timer = null;
-        tr.lastAt = Date.now();
-        void viewRefreshRef.current();
-      }, 500 - elapsed);
-    }
+    if (tr.domains.size === 0) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    const domains = [...tr.domains];
+    tr.domains.clear();
+    tr.lastAt = Date.now();
+    const h = refreshHandlersRef.current;
+    const tasks: Promise<unknown>[] = [];
+    const wantRun =
+      domains.includes("run") || domains.includes("attempts") || domains.includes("ideas");
+    if (wantRun) tasks.push(h.run());
+    if (domains.includes("attempts")) tasks.push(h.attempts());
+    if (domains.includes("needs")) tasks.push(h.needs());
+    if (domains.includes("run")) tasks.push(h.events());
+    if (domains.includes("ideas") && h.queueOpen) tasks.push(h.ideas());
+    void Promise.all(tasks);
   }, []);
+
+  const scheduleLiveRefresh = useCallback(
+    (domain: RunRefreshDomain = "run") => {
+      if (domain === "none") return;
+      const tr = liveRefreshRef.current;
+      tr.domains.add(domain);
+      if (typeof document !== "undefined" && document.hidden) return;
+      const elapsed = Date.now() - tr.lastAt;
+      if (elapsed >= SSE_REFRESH_COALESCE_MS) {
+        if (tr.timer !== null) {
+          window.clearTimeout(tr.timer);
+          tr.timer = null;
+        }
+        flushScopedLiveRefresh();
+      } else if (tr.timer === null) {
+        tr.timer = window.setTimeout(() => {
+          tr.timer = null;
+          flushScopedLiveRefresh();
+        }, SSE_REFRESH_COALESCE_MS - elapsed);
+      }
+    },
+    [flushScopedLiveRefresh],
+  );
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        flushScopedLiveRefresh();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [flushScopedLiveRefresh]);
 
   const handleControlBlocked = useCallback(
     (msg: Api.LiveMessage) => {
       setBlockedLiveMsgs((prev) => [...prev.slice(-19), msg]);
-      scheduleLiveRefresh();
+      scheduleLiveRefresh("run");
+      scheduleLiveRefresh("needs");
     },
     [scheduleLiveRefresh],
   );
-  const handleLiveReconnect = useCallback(() => void view.refresh(), [view]);
+  const handleLiveReconnect = useCallback(() => void refreshDynamic(), [refreshDynamic]);
 
   const liveStore = useRunLiveStore({
     runId,
     client,
     enabled: Boolean(run) && !isBootstrapMode && !isRunInitializing,
     persistedEvents,
-    persistedRunId: view.data?.run.runId,
+    persistedRunId: run?.runId,
     onControlBlocked: handleControlBlocked,
     onReconnect: handleLiveReconnect,
   });
@@ -4657,16 +5163,17 @@ export function RunView({
         seen.clear();
         return;
       }
-      let refresh = false;
+      const pendingDomains = new Set<RunRefreshDomain>();
       for (let i = evs.length - 1; i >= 0; i -= 1) {
         const ev = evs[i];
         if (!ev || ev.subject.startsWith("domain.")) continue;
         if (seen.has(ev.id)) break;
         seen.add(ev.id);
-        if (shouldTriggerRunRefresh(ev)) refresh = true;
+        const domain = classifyRunRefreshDomain(ev);
+        if (domain !== "none") pendingDomains.add(domain);
       }
       if (seen.size > 2500) seen = new Set(liveIds());
-      if (refresh) scheduleLiveRefresh();
+      for (const domain of pendingDomains) scheduleLiveRefresh(domain);
     });
     return () => {
       unsub();
@@ -4674,6 +5181,7 @@ export function RunView({
         window.clearTimeout(liveRefreshRef.current.timer);
         liveRefreshRef.current.timer = null;
       }
+      liveRefreshRef.current.domains.clear();
     };
   }, [liveStore, scheduleLiveRefresh]);
 
@@ -4687,13 +5195,7 @@ export function RunView({
     setAttemptsFilter("all");
     setJournalFilter("all");
     setDiffs({});
-    setSessionSteers([]);
-    setSteerLane("");
-    setSteerKind("focus");
-    setSteerText("");
-    setKeepAsRule(false);
-    setSteerStatusBadge(null);
-    setSteerError(null);
+    steeringStore.reset();
     setRulesPopoverOpen(false);
     setActErr("");
     setConfirmClose(false);
@@ -4705,7 +5207,7 @@ export function RunView({
     deepLinkAppliedRef.current = "";
     attemptDeepLinkRef.current = "";
     diffRequestedRef.current.clear();
-  }, [runId]);
+  }, [runId, steeringStore]);
 
   // Support `#/runs/<runId>?tab=summary|live|attempts|results|journal` deep links
   useEffect(() => {
@@ -4748,7 +5250,7 @@ export function RunView({
   }, []);
 
   const chronologicalAttempts = useMemo<IndexedAttempt[]>(() => {
-    const raw = view.data?.attempts ?? [];
+    const raw = attemptsState.runId === runId ? attemptsState.items : [];
     // `attempts.list` is fetched newest-first (`order: "desc"`), so reverse first to preserve
     // oldest-first creation order on identical/missing timestamps.
     const sorted = [...raw].reverse().sort((a, b) => {
@@ -4757,8 +5259,14 @@ export function RunView({
       if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
       return 0;
     });
-    return sorted.map((item, idx) => ({ ...item, seq: idx + 1 }));
-  }, [view.data?.attempts]);
+    const baseSeq = Math.max(0, attemptsState.total - sorted.length);
+    return sorted.map((item, idx) => ({ ...item, seq: baseSeq + idx + 1 }));
+  }, [attemptsState.items, attemptsState.runId, attemptsState.total, runId]);
+  const totalAttemptsCount = Math.max(
+    attemptsState.runId === runId ? attemptsState.total : 0,
+    chronologicalAttempts.length,
+    run?.attemptsCount ?? 0,
+  );
 
   const attemptSeqById = useMemo(
     () => new Map(chronologicalAttempts.map((a) => [a.attemptId, a.seq])),
@@ -4862,8 +5370,6 @@ export function RunView({
       .then(
         () => {
           notifyRunsChanged();
-          onRunsChanged?.();
-          return view.refresh();
         },
         (e) => setActErr(Api.errMsg(e)),
       )
@@ -4890,8 +5396,6 @@ export function RunView({
       .then(
         () => {
           notifyRunsChanged();
-          onRunsChanged?.();
-          return view.refresh();
         },
         (e) => setActErr(Api.errMsg(e)),
       )
@@ -4942,7 +5446,7 @@ export function RunView({
         },
         client,
       );
-      await view.refresh();
+      await Promise.all([fetchIdeas(), runView.refresh()]);
       return true;
     } catch (e) {
       setIdeaErr(Api.errMsg(e));
@@ -4955,7 +5459,7 @@ export function RunView({
     setIdeaErr("");
     void Api.updateIdea({ runId, ideaId, priority }, client)
       .then(
-        () => view.refresh(),
+        () => fetchIdeas(),
         (e) => setIdeaErr(Api.errMsg(e)),
       )
       .finally(() => setIdeaBusyId(""));
@@ -4966,7 +5470,7 @@ export function RunView({
     setIdeaErr("");
     void Api.dismissIdea({ runId, ideaId, reason: "Dismissed from Run Workspace" }, client)
       .then(
-        () => view.refresh(),
+        () => Promise.all([fetchIdeas(), runView.refresh()]),
         (e) => setIdeaErr(Api.errMsg(e)),
       )
       .finally(() => setIdeaBusyId(""));
@@ -5012,28 +5516,31 @@ export function RunView({
     [diffCompareTo, loadDiff],
   );
 
-  const flashSteerBadge = useCallback((badge: M.SteeringStatusBadge) => {
-    setSteerStatusBadge(badge);
-    if (steerBadgeTimerRef.current !== null) {
-      window.clearTimeout(steerBadgeTimerRef.current);
-    }
-    steerBadgeTimerRef.current = window.setTimeout(() => {
-      setSteerStatusBadge(null);
-      steerBadgeTimerRef.current = null;
-    }, 8000);
-  }, []);
+  const flashSteerBadge = useCallback(
+    (badge: M.SteeringStatusBadge) => {
+      steeringStore.patch({ statusBadge: badge });
+      if (steerBadgeTimerRef.current !== null) {
+        window.clearTimeout(steerBadgeTimerRef.current);
+      }
+      steerBadgeTimerRef.current = window.setTimeout(() => {
+        steeringStore.patch({ statusBadge: null });
+        steerBadgeTimerRef.current = null;
+      }, 8000);
+    },
+    [steeringStore],
+  );
 
   const submitSteering = useCallback(async () => {
-    const clean = steerText.trim();
-    if (!clean || steerSending) return;
-    setSteerSending(true);
-    setSteerError(null);
+    const snap = steeringStore.getSnapshot();
+    const clean = snap.text.trim();
+    if (!clean || snap.sending) return;
+    steeringStore.patch({ sending: true, error: null });
     setActErr("");
     try {
-      const targetLane = steerLane.trim();
-      if (keepAsRule) {
+      const targetLane = snap.laneId.trim();
+      if (snap.keepAsRule) {
         await Api.addRunDirective(runId, {
-          kind: steerKind,
+          kind: snap.ruleKind,
           instruction: clean,
           ...(targetLane ? { laneId: targetLane } : {}),
         });
@@ -5041,44 +5548,48 @@ export function RunView({
           subject: `t.run.${runId}.live.terminal`,
           data: {
             ...(targetLane ? { laneId: targetLane } : {}),
-            data: `[${steerKind.toUpperCase()}] ${clean}`,
+            data: `[${snap.ruleKind.toUpperCase()}] ${clean}`,
             actor: "operator",
             delivery: "rule",
           },
           at: Date.now(),
         });
-        setSessionSteers((prev) => [
-          {
-            id: `steer-${Date.now()}`,
-            who: "owner",
-            target: targetLane || "All lanes",
-            kind: steerKind,
-            text: clean,
-            at: "just now",
-          },
-          ...prev.slice(0, 19),
-        ]);
-        setSteerText("");
-        setKeepAsRule(false);
+        steeringStore.update((prev) => ({
+          ...prev,
+          text: "",
+          keepAsRule: false,
+          sessionSteers: [
+            {
+              id: `steer-${Date.now()}`,
+              who: "owner",
+              target: targetLane || "All lanes",
+              kind: snap.ruleKind,
+              text: clean,
+              at: "just now",
+            },
+            ...prev.sessionSteers.slice(0, 19),
+          ],
+        }));
         flashSteerBadge({ tone: "working", label: "Saved rule" });
         notifyRunsChanged();
-        onRunsChanged?.();
-        await view.refresh();
       } else {
         const res = await Api.sendTerminalInput(runId, clean, targetLane || undefined);
         const delivery = res.delivery ?? "queued";
-        setSessionSteers((prev) => [
-          {
-            id: `steer-${Date.now()}`,
-            who: "owner",
-            target: targetLane || "All lanes",
-            kind: delivery,
-            text: clean,
-            at: "just now",
-          },
-          ...prev.slice(0, 19),
-        ]);
-        setSteerText("");
+        steeringStore.update((prev) => ({
+          ...prev,
+          text: "",
+          sessionSteers: [
+            {
+              id: `steer-${Date.now()}`,
+              who: "owner",
+              target: targetLane || "All lanes",
+              kind: delivery,
+              text: clean,
+              at: "just now",
+            },
+            ...prev.sessionSteers.slice(0, 19),
+          ],
+        }));
         flashSteerBadge(
           delivery === "live"
             ? { tone: "good", label: "Live" }
@@ -5086,42 +5597,27 @@ export function RunView({
         );
       }
     } catch (e) {
-      setSteerError(Api.errMsg(e));
+      steeringStore.patch({ error: Api.errMsg(e) });
     } finally {
-      setSteerSending(false);
+      steeringStore.patch({ sending: false });
     }
-  }, [
-    flashSteerBadge,
-    keepAsRule,
-    liveStore,
-    onRunsChanged,
-    runId,
-    steerKind,
-    steerLane,
-    steerSending,
-    steerText,
-    view,
-  ]);
+  }, [flashSteerBadge, liveStore, runId, steeringStore]);
 
-  const handleSteerForm = (e: FormEvent) => {
-    e.preventDefault();
-    void submitSteering();
-  };
-
-  const handleRemoveRule = (directiveId: string) => {
-    setRemovingDirId(directiveId);
-    setActErr("");
-    void Api.removeRunDirective(runId, directiveId)
-      .then(
-        () => {
-          notifyRunsChanged();
-          onRunsChanged?.();
-          return view.refresh();
-        },
-        (e) => setActErr(Api.errMsg(e)),
-      )
-      .finally(() => setRemovingDirId(""));
-  };
+  const handleRemoveRule = useCallback(
+    (directiveId: string) => {
+      setRemovingDirId(directiveId);
+      setActErr("");
+      void Api.removeRunDirective(runId, directiveId)
+        .then(
+          () => {
+            notifyRunsChanged();
+          },
+          (e) => setActErr(Api.errMsg(e)),
+        )
+        .finally(() => setRemovingDirId(""));
+    },
+    [runId],
+  );
 
   const wrapUpRequestedAt = run?.researchProgressClock?.wrapUpRequestedAt;
   const wrapUpMode = run?.researchProgressClock?.wrapUpMode;
@@ -5178,7 +5674,7 @@ export function RunView({
     return [...set];
   }, [run?.lanes, run?.research?.hypotheses, chronologicalAttempts]);
 
-  const steerLog = useMemo<SteerLogEntry[]>(() => {
+  const eventSteerLog = useMemo<SteerLogEntry[]>(() => {
     const fromEvents: SteerLogEntry[] = [];
     for (const ev of persistedEvents) {
       if (ev.type !== "advisor.completed") continue;
@@ -5202,8 +5698,8 @@ export function RunView({
         });
       }
     }
-    return [...sessionSteers, ...fromEvents].slice(0, 20);
-  }, [persistedEvents, sessionSteers]);
+    return fromEvents.slice(0, 20);
+  }, [persistedEvents]);
 
   const resources = run ? readRunResources(run) : null;
   const allocated = Api.formatResourceAllocation(resources);
@@ -5245,8 +5741,6 @@ export function RunView({
     ? diffs[`${runId}:${selectedAttempt.attemptId}:${diffCompareTo}`]
     : undefined;
 
-  const activeInspectorTab: InspectorTab =
-    tab === "live" && inspectorTab === "trace" ? "diff" : inspectorTab;
   const inspectorTabs = useMemo<readonly M.Tab[]>(
     () =>
       buildInspectorTabs({
@@ -5340,39 +5834,6 @@ export function RunView({
   useEffect(() => {
     updateRunViewSnapshot(runViewSnapshot);
   }, [runViewSnapshot]);
-
-  const steeringDraft = useMemo<SteeringDraftProps>(
-    () => ({
-      text: steerText,
-      onTextChange: (next) => {
-        setSteerText(next);
-        if (steerError) setSteerError(null);
-      },
-      laneId: steerLane,
-      onLaneChange: setSteerLane,
-      keepAsRule,
-      onKeepAsRuleChange: setKeepAsRule,
-      ruleKind: steerKind,
-      onRuleKindChange: setSteerKind,
-      sending: steerSending,
-      statusBadge: steerStatusBadge,
-      error: steerError,
-      onSubmit: () => {
-        void submitSteering();
-      },
-      inputRef: steerInputRef,
-    }),
-    [
-      keepAsRule,
-      steerError,
-      steerKind,
-      steerLane,
-      steerSending,
-      steerStatusBadge,
-      steerText,
-      submitSteering,
-    ],
-  );
 
   const inspectorPanel = run ? (
     <M.BesidePanel
@@ -5475,7 +5936,7 @@ export function RunView({
               <IdeaQueuePanel
                 run={run}
                 ideas={ideas}
-                loading={view.loading}
+                loading={ideasState.loading}
                 busyId={ideaBusyId}
                 error={ideaErr}
                 onEnqueue={handleEnqueueIdea}
@@ -5485,28 +5946,15 @@ export function RunView({
             )}
 
             {activeInspectorTab === "steer" && (
-              <SteerPanel
+              <SteerPanelHost
                 run={run}
                 lanes={knownLanes}
-                steerLane={steerLane}
-                setSteerLane={setSteerLane}
-                steerKind={steerKind}
-                setSteerKind={setSteerKind}
-                steerText={steerText}
-                setSteerText={(v) => {
-                  setSteerText(v);
-                  if (steerError) setSteerError(null);
-                }}
-                keepAsRule={keepAsRule}
-                setKeepAsRule={setKeepAsRule}
-                sending={steerSending}
-                statusBadge={steerStatusBadge}
-                error={steerError}
-                onSubmit={handleSteerForm}
+                steeringStore={steeringStore}
+                steerInputRef={steerInputRef}
+                onSubmitSteering={submitSteering}
                 onRemoveRule={handleRemoveRule}
                 removingId={removingDirId}
-                steerLog={steerLog}
-                inputRef={steerInputRef}
+                eventSteers={eventSteerLog}
               />
             )}
           </div>
@@ -5530,9 +5978,9 @@ export function RunView({
         openNeeds,
         persistedEvents,
         blockedLiveMsgs,
-        !view.data || enabledProviders.length > 0,
+        !metaView.data || enabledProviders.length > 0,
       ),
-    [run, openNeeds, persistedEvents, blockedLiveMsgs, view.data, enabledProviders.length],
+    [run, openNeeds, persistedEvents, blockedLiveMsgs, metaView.data, enabledProviders.length],
   );
   const configError = useMemo(
     () => detectConfigError(run, openNeeds, persistedEvents, blockedLiveMsgs),
@@ -5593,7 +6041,7 @@ export function RunView({
   const handleTriggerTeacher = useCallback(
     async (topic?: string): Promise<Api.TriggerTeacherResult> => {
       const res = await Api.triggerTeacher({ runId, ...(topic ? { topic } : {}) }, client);
-      if (res.triggered) scheduleLiveRefresh();
+      if (res.triggered) scheduleLiveRefresh("run");
       return res;
     },
     [client, runId, scheduleLiveRefresh],
@@ -5601,11 +6049,11 @@ export function RunView({
 
   useEffect(() => {
     const onRunsChanged = () => {
-      void view.refresh();
+      void refreshDynamic();
     };
     window.addEventListener("thermite:runs-changed", onRunsChanged);
     return () => window.removeEventListener("thermite:runs-changed", onRunsChanged);
-  }, [view.refresh]);
+  }, [refreshDynamic]);
 
   const handleCloneRun = useCallback(() => {
     setBusy("clone");
@@ -5647,10 +6095,8 @@ export function RunView({
         setLocalPendingRev(null);
       }
       notifyRunsChanged();
-      onRunsChanged?.();
-      void view.refresh();
     },
-    [onRunsChanged, view],
+    [],
   );
   const [cfgDef, activeMod] = [run?.models?.default, run?.activeModel];
   const workerTarget = run?.models?.roles?.worker
@@ -5905,20 +6351,10 @@ export function RunView({
             onSelectAttempt: selectAttemptForDiff,
             onRefresh: () => {
               notifyRunsChanged();
-              onRunsChanged?.();
-              void view.refresh();
             },
           }
         : undefined,
-    [
-      run,
-      chronologicalAttempts,
-      openNeeds,
-      selectedAttempt,
-      selectAttemptForDiff,
-      onRunsChanged,
-      view,
-    ],
+    [run, chronologicalAttempts, openNeeds, selectedAttempt, selectAttemptForDiff],
   );
   const headerActionMenuItems = run ? (
     <RunHeaderActionMenuItems
@@ -6277,8 +6713,8 @@ export function RunView({
                   bare
                   label="Run views"
                   tabs={visibleRunTabs.map((t) =>
-                    t.id === "attempts" && chronologicalAttempts.length > 0
-                      ? { ...t, count: chronologicalAttempts.length }
+                    t.id === "attempts" && totalAttemptsCount > 0
+                      ? { ...t, count: totalAttemptsCount }
                       : t,
                   )}
                   chosen={effectiveTab}
@@ -6431,8 +6867,8 @@ export function RunView({
         <M.WorkbenchBar
           crumbs={[{ label: "Campaigns", href: "#/campaigns" }]}
           title={
-            <span title={`${run?.campaignName || runId} (${runId})`}>
-              {run?.campaignName || runId}
+            <span title={`${run?.campaignName || cachedSummary?.campaignName || runId} (${runId})`}>
+              {run?.campaignName || cachedSummary?.campaignName || runId}
             </span>
           }
           state={
@@ -6594,39 +7030,47 @@ export function RunView({
         </section>
       )}
 
-      {view.loading && (
-        <div className="p-6">
-          <M.Loading what={`Loading run ${runId}`} />
+      {runView.loading && !run && (
+        <div className="flex flex-col gap-3 p-6">
+          <P.Skeleton className="h-9 w-72" />
+          <P.Skeleton className="h-44 w-full" />
+          <P.Skeleton className="h-56 w-full" />
         </div>
       )}
-      {view.error && (
+      {runView.error && (
         <div className="p-6">
-          <M.Failure said={view.error} again={() => void view.reload()} />
+          <M.Failure said={runView.error} again={() => void runView.reload()} />
         </div>
       )}
 
-      {!view.loading && !view.error && run && isBootstrapMode && (
+      {!runView.loading && !runView.error && run && isBootstrapMode && (
         <>
           {alertBanners && <div className="shrink-0 px-5 pt-3">{alertBanners}</div>}
-          <BootstrapView
-            run={run}
-            client={client}
-            providers={providers}
-            catalog={catalog}
-            onRefresh={() => {
-              notifyRunsChanged();
-              onRunsChanged?.();
-              void view.refresh();
-            }}
-            onOpenModelPicker={() => openModelEditor(false)}
-            onCancelRun={() => setConfirmClose(true)}
-            onNavigate={onNavigate}
-            busyAction={busy}
-          />
+          <Suspense
+            fallback={
+              <div className="p-6">
+                <P.Skeleton className="h-48 w-full" />
+              </div>
+            }
+          >
+            <BootstrapView
+              run={run}
+              client={client}
+              providers={providers}
+              catalog={catalog}
+              onRefresh={() => {
+                void refreshRunOnly();
+              }}
+              onOpenModelPicker={() => openModelEditor(false)}
+              onCancelRun={() => setConfirmClose(true)}
+              onNavigate={onNavigate}
+              busyAction={busy}
+            />
+          </Suspense>
         </>
       )}
 
-      {!view.loading && !view.error && run && isRunInitializing && (
+      {!runView.loading && !runView.error && run && isRunInitializing && (
         <>
           {alertBanners && <div className="shrink-0 px-5 pt-3">{alertBanners}</div>}
           <RunInitializingView
@@ -6635,9 +7079,7 @@ export function RunView({
             canWriteRun={canWriteRun}
             busy={busy}
             onRefresh={() => {
-              notifyRunsChanged();
-              onRunsChanged?.();
-              void view.refresh();
+              void refreshRunOnly();
             }}
             onRetryPrepare={handleRetryPrepare}
             onEditRuntimeConfig={() => openConfigSheet("runtime")}
@@ -6652,7 +7094,7 @@ export function RunView({
         </>
       )}
 
-      {!view.loading && !view.error && run && !isFocusedSetupScreen && (
+      {!runView.loading && !runView.error && run && !isFocusedSetupScreen && (
         <M.BesideHost panel={inspectorPanel}>
           {effectiveTab !== "summary" && alertBanners && (
             <div className="shrink-0 px-4 pt-3 md:px-5">{alertBanners}</div>
@@ -6748,36 +7190,46 @@ export function RunView({
                   <GenericRunSummaryFallback ctx={runSlotCtx} />
                 ) : null}
 
-                {run.mode !== "research" && (
-                  <AttemptsGridCard
-                    title={
-                      run.mode === "hill_climb"
-                        ? "Champion lineage & recent attempts"
-                        : run.mode === "goal"
-                          ? "Latest attempts"
-                          : "Recent attempts"
-                    }
-                    hint={
-                      run.mode === "goal"
-                        ? "Select row to inspect diff & goal checks"
-                        : "Select row to inspect diff & verdict"
-                    }
-                    attempts={attemptsNewestFirst}
-                    selectedAttemptId={inspectorOpen ? selectedAttempt?.attemptId : undefined}
-                    championAttemptId={run.championAttemptId}
-                    frontierAttemptId={run.goalFrontier?.frontierAttemptId}
-                    seqById={attemptSeqById}
-                    mode={run.mode}
-                    metricDirection={run.metricDirection}
-                    totalGoals={run.goals?.length ?? run.goalSummary?.total}
-                    maxEpoch={maxEpoch}
-                    maxVisible={run.mode === "goal" ? 5 : undefined}
-                    onViewAll={run.mode === "goal" ? () => setTab("attempts") : undefined}
-                    statusFilter={run.mode === "goal" ? undefined : attemptsFilter}
-                    onStatusFilterChange={run.mode === "goal" ? undefined : setAttemptsFilter}
-                    onSelect={selectAttemptForDiff}
-                  />
-                )}
+                {run.mode !== "research" &&
+                  (attemptsState.loading && attemptsNewestFirst.length === 0 ? (
+                    <div className="flex flex-col gap-2 rounded-md border bg-card p-4">
+                      <P.Skeleton className="h-5 w-48" />
+                      <P.Skeleton className="h-10 w-full" />
+                      <P.Skeleton className="h-10 w-full" />
+                      <P.Skeleton className="h-10 w-full" />
+                    </div>
+                  ) : (
+                    <AttemptsGridCard
+                      title={
+                        run.mode === "hill_climb"
+                          ? "Champion lineage & recent attempts"
+                          : run.mode === "goal"
+                            ? "Latest attempts"
+                            : "Recent attempts"
+                      }
+                      hint={
+                        run.mode === "goal"
+                          ? "Select row to inspect diff & goal checks"
+                          : "Select row to inspect diff & verdict"
+                      }
+                      attempts={attemptsNewestFirst}
+                      totalCount={totalAttemptsCount}
+                      hasMore={attemptsState.hasMore}
+                      selectedAttemptId={inspectorOpen ? selectedAttempt?.attemptId : undefined}
+                      championAttemptId={run.championAttemptId}
+                      frontierAttemptId={run.goalFrontier?.frontierAttemptId}
+                      seqById={attemptSeqById}
+                      mode={run.mode}
+                      metricDirection={run.metricDirection}
+                      totalGoals={run.goals?.length ?? run.goalSummary?.total}
+                      maxEpoch={maxEpoch}
+                      maxVisible={run.mode === "goal" ? 5 : 20}
+                      onViewAll={() => setTab("attempts")}
+                      statusFilter={run.mode === "goal" ? undefined : attemptsFilter}
+                      onStatusFilterChange={run.mode === "goal" ? undefined : setAttemptsFilter}
+                      onSelect={selectAttemptForDiff}
+                    />
+                  ))}
               </div>
             </div>
           )}
@@ -6788,15 +7240,16 @@ export function RunView({
               data-mg-surface="pane"
               className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
             >
-              <LiveTracePanel
+              <LiveTraceSteeringHost
                 runId={runId}
                 runStatus={run.status}
                 isBlocked={isBlocked}
                 knownLanes={knownLanes}
                 activeRulesCount={activeDirectives.length}
                 liveStore={liveStore}
-                steering={steeringDraft}
-                includeTeacherLane={Boolean(run)}
+                steeringStore={steeringStore}
+                steerInputRef={steerInputRef}
+                onSubmitSteering={submitSteering}
                 onOpenDiff={selectAttemptForDiff}
                 onOpenRules={() => setRulesPopoverOpen(true)}
                 onTriggerTeacher={canWriteRun ? handleTriggerTeacher : undefined}
@@ -6806,22 +7259,35 @@ export function RunView({
 
           {effectiveTab === "attempts" && (
             <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto p-4 md:overflow-hidden md:p-5">
-              <AttemptsGridCard
-                title={`All attempts (${chronologicalAttempts.length})`}
-                attempts={attemptsNewestFirst}
-                selectedAttemptId={inspectorOpen ? selectedAttempt?.attemptId : undefined}
-                championAttemptId={run.championAttemptId}
-                frontierAttemptId={run.goalFrontier?.frontierAttemptId}
-                seqById={attemptSeqById}
-                mode={run.mode}
-                metricDirection={run.metricDirection}
-                totalGoals={run.goals?.length ?? run.goalSummary?.total}
-                maxEpoch={maxEpoch}
-                scrollable
-                statusFilter={attemptsFilter}
-                onStatusFilterChange={setAttemptsFilter}
-                onSelect={selectAttemptForDiff}
-              />
+              {attemptsState.loading && attemptsNewestFirst.length === 0 ? (
+                <div className="flex flex-col gap-2 rounded-md border bg-card p-4">
+                  <P.Skeleton className="h-5 w-48" />
+                  <P.Skeleton className="h-10 w-full" />
+                  <P.Skeleton className="h-10 w-full" />
+                  <P.Skeleton className="h-10 w-full" />
+                </div>
+              ) : (
+                <AttemptsGridCard
+                  title={`All attempts (${totalAttemptsCount})`}
+                  attempts={attemptsNewestFirst}
+                  totalCount={totalAttemptsCount}
+                  hasMore={attemptsState.hasMore}
+                  loadingMore={attemptsState.loadingMore}
+                  onLoadMore={loadMoreAttempts}
+                  selectedAttemptId={inspectorOpen ? selectedAttempt?.attemptId : undefined}
+                  championAttemptId={run.championAttemptId}
+                  frontierAttemptId={run.goalFrontier?.frontierAttemptId}
+                  seqById={attemptSeqById}
+                  mode={run.mode}
+                  metricDirection={run.metricDirection}
+                  totalGoals={run.goals?.length ?? run.goalSummary?.total}
+                  maxEpoch={maxEpoch}
+                  scrollable
+                  statusFilter={attemptsFilter}
+                  onStatusFilterChange={setAttemptsFilter}
+                  onSelect={selectAttemptForDiff}
+                />
+              )}
             </div>
           )}
 
@@ -7092,41 +7558,43 @@ export function RunView({
         {modelEditorBody}
       </M.ResponsiveDialog>
 
-      {run && !isBootstrapMode && (
-        <RunConfigSheet
-          open={configOpen}
-          onOpenChange={(open) => {
-            setConfigOpen(open);
-            if (!open) setConfigFocusSection(null);
-          }}
-          runId={runId}
-          run={run}
-          client={client}
-          grant={grant}
-          events={persistedEvents}
-          providers={providers}
-          catalog={catalog}
-          configError={configError}
-          pendingConfigRev={pendingConfigRev}
-          initialFocusSection={configFocusSection}
-          gitPanel={
-            showGitControls ? (
-              <RunGitSyncPopoverPanel
-                runId={runId}
-                run={run}
-                client={client}
-                gitCredentials={gitCredentials}
-                canWriteRun={canWriteRun}
-                copiedKey={copiedKey}
-                hideHeading
-                onCopy={copyWithFeedback}
-                onPushed={() => void view.refresh()}
-              />
-            ) : undefined
-          }
-          onSaved={handleConfigSaved}
-          onNavigate={onNavigate}
-        />
+      {run && !isBootstrapMode && configOpen && (
+        <Suspense fallback={null}>
+          <RunConfigSheet
+            open={configOpen}
+            onOpenChange={(open) => {
+              setConfigOpen(open);
+              if (!open) setConfigFocusSection(null);
+            }}
+            runId={runId}
+            run={run}
+            client={client}
+            grant={grant}
+            events={persistedEvents}
+            providers={providers}
+            catalog={catalog}
+            configError={configError}
+            pendingConfigRev={pendingConfigRev}
+            initialFocusSection={configFocusSection}
+            gitPanel={
+              showGitControls ? (
+                <RunGitSyncPopoverPanel
+                  runId={runId}
+                  run={run}
+                  client={client}
+                  gitCredentials={gitCredentials}
+                  canWriteRun={canWriteRun}
+                  copiedKey={copiedKey}
+                  hideHeading
+                  onCopy={copyWithFeedback}
+                  onPushed={() => void refreshDynamic()}
+                />
+              ) : undefined
+            }
+            onSaved={handleConfigSaved}
+            onNavigate={onNavigate}
+          />
+        </Suspense>
       )}
 
       {run && run.mode === "research" && (

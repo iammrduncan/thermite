@@ -5,7 +5,14 @@ type R<T> = Readonly<T>;
 type Pr1 = { remoteUrl: string; head: string; base: string; title: string; body: string };
 export type GiteaRepoSlug = R<{ origin: string; host: string; owner: string; repo: string }>;
 export type GiteaPrSyncInput = R<
-  Pr1 & { token: string; apiBase?: string; allowedHosts?: readonly string[]; fetch?: typeof fetch }
+  Pr1 & {
+    token: string;
+    apiBase?: string;
+    allowedHosts?: readonly string[];
+    fetch?: typeof fetch;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }
 >;
 export type GiteaPrSyncResult = R<{ prUrl: string; number: number; created: boolean }>;
 
@@ -129,12 +136,29 @@ function matchesBranches(raw: unknown, head: string, base: string, slug: GiteaRe
   return true;
 }
 
+const FORGE_TIMEOUT_MS = 15_000;
+
+function composeForgeSignal(
+  callerSignal?: AbortSignal,
+  timeoutMs = FORGE_TIMEOUT_MS,
+): AbortSignal | undefined {
+  const timeoutSignal =
+    typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined;
+  if (callerSignal && timeoutSignal) {
+    return typeof AbortSignal.any === "function"
+      ? AbortSignal.any([callerSignal, timeoutSignal])
+      : callerSignal;
+  }
+  return callerSignal ?? timeoutSignal;
+}
+
 async function gtReq(
   fetchFn: typeof fetch,
   method: "GET" | "POST" | "PATCH",
   url: string,
   token: string,
   payload?: Record<string, string>,
+  reqOpts?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<unknown> {
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -145,7 +169,14 @@ async function gtReq(
   let res: Response;
   try {
     const body = payload ? JSON.stringify(payload) : undefined;
-    res = await fetchFn(url, { method, headers, redirect: "manual", ...(body ? { body } : {}) });
+    const signal = composeForgeSignal(reqOpts?.signal, reqOpts?.timeoutMs ?? FORGE_TIMEOUT_MS);
+    res = await fetchFn(url, {
+      method,
+      headers,
+      redirect: "manual",
+      ...(body ? { body } : {}),
+      ...(signal ? { signal } : {}),
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw intE(`Gitea API ${method} request failed: ${scrubStrings(msg, [token])}`);
@@ -178,10 +209,14 @@ export async function syncGiteaPullRequest(opts: GiteaPrSyncInput): Promise<Gite
   if (!isValidApiBase(tryUrl(apiBase))) throw valE("Invalid Gitea API base URL");
   const fetchFn = opts.fetch ?? fetch;
   const pullsUrl = `${apiBase}/repos/${encodeURIComponent(slug.owner)}/${encodeURIComponent(slug.repo)}/pulls`;
+  const reqOpts = {
+    ...(opts.signal ? { signal: opts.signal } : {}),
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+  };
   let existing: { prUrl: string; number: number } | null = null;
   for (let page = 1; page <= MAX_PAGES; page += 1) {
     const url = `${pullsUrl}?state=open&limit=${PAGE_LIMIT}&page=${page}`;
-    const list = await gtReq(fetchFn, "GET", url, token);
+    const list = await gtReq(fetchFn, "GET", url, token, undefined, reqOpts);
     if (!Array.isArray(list) || list.length === 0) break;
     const match = list.find(
       (item) => matchesBranches(item, head, base, slug) && parsePr(item) !== null,
@@ -197,7 +232,7 @@ export async function syncGiteaPullRequest(opts: GiteaPrSyncInput): Promise<Gite
   const payload: Record<string, string> = existing
     ? { title, body: opts.body }
     : { head, base, title, body: opts.body };
-  const pr = parsePr(await gtReq(fetchFn, method, target, token, payload));
+  const pr = parsePr(await gtReq(fetchFn, method, target, token, payload, reqOpts));
   if (!pr) throw intE(`Unexpected Gitea PR ${existing ? "update" : "create"} response`);
   return { prUrl: pr.prUrl, number: pr.number, created: !existing };
 }

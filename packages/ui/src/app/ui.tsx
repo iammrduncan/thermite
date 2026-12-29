@@ -2,16 +2,29 @@ import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
 import type { UsageTotals } from "@thermite/core/machine";
 import { ArchiveIcon, ArchiveRestoreIcon } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
+import {
+  memo,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Thermy } from "../brand/index.ts";
-import { formatAgentRoleLabel } from "./agentThreadReducer.ts";
-import * as Api from "./api.ts";
+import { formatAgentRoleLabel } from "./agent-role.ts";
+import { isAbortError } from "./query-cache.ts";
+import * as Api from "./shell-api.ts";
 
-export function notifyRunsChanged(): void {
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("thermite:runs-changed"));
-  }
-}
+export {
+  formatDeltaPct,
+  formatRunSidebarWord,
+  notifyRunsChanged,
+  sortRunsActiveFirst,
+} from "./sidebar-helpers.ts";
+
+import { formatDeltaPct } from "./sidebar-helpers.ts";
 
 export function capitalizeStatus(status: string): string {
   if (!status) return "";
@@ -45,12 +58,6 @@ export function formatMetricValue(value: number | undefined, unit?: string): str
   if (value === undefined || !Number.isFinite(value)) return "—";
   const num = formatNumber(value);
   return unit ? `${num} ${unit}` : num;
-}
-
-export function formatDeltaPct(delta: number | undefined): string {
-  if (delta === undefined || !Number.isFinite(delta)) return "—";
-  const sign = delta > 0 ? "+" : "";
-  return `${sign}${delta.toFixed(1)}%`;
 }
 
 export function formatTokens(n: number): string {
@@ -122,58 +129,6 @@ export function formatUsageTooltip(usage: UsageTotals): string {
 export function deltaTone(delta: number | undefined, _direction?: "min" | "max"): M.Tone {
   if (delta === undefined || !Number.isFinite(delta) || delta === 0) return "none";
   return delta > 0 ? "good" : "wrong";
-}
-
-export function formatRunSidebarWord(r: Api.RunSummary): string {
-  if (r.openNeedsCount && r.status === "paused") return "blocked";
-  if (r.championDeltaPct !== undefined && Number.isFinite(r.championDeltaPct)) {
-    return formatDeltaPct(r.championDeltaPct);
-  }
-  if (r.goalSummary && r.goalSummary.total > 0) {
-    return `${r.goalSummary.met}/${r.goalSummary.total}`;
-  }
-  if (r.progressSummary && r.mode !== "hill_climb") {
-    const lead = (r.progressSummary.split("·")[0] ?? r.progressSummary).trim();
-    const fracMatch = /^(\d+)\s*\/\s*(\d+)\b/.exec(lead);
-    if (fracMatch) return `${fracMatch[1]}/${fracMatch[2]}`;
-    const hypMatch = /^(\d+)\s+hypothes(?:is|es)\b/i.exec(lead);
-    if (hypMatch) return `${hypMatch[1]} hyp`;
-    const qMatch = /^(\d+)\s+questions?\b/i.exec(lead);
-    if (qMatch) return `${qMatch[1]} q`;
-    const srcMatch = /^(\d+)\s+sources?\b/i.exec(lead);
-    if (srcMatch) return `${srcMatch[1]} src`;
-    const rndMatch = /^(\d+)\s+rounds?\b/i.exec(lead);
-    if (rndMatch) return `${rndMatch[1]} rnd`;
-    const attMatch = /^(\d+)\s+attempts?\b/i.exec(lead);
-    if (attMatch) return `${attMatch[1]} att`;
-    return lead.length > 8 ? `${lead.slice(0, 7)}…` : lead;
-  }
-  if ((r.attemptsCount ?? 0) > 0) {
-    return `${r.promotedCount ?? 0}/${r.attemptsCount}`;
-  }
-  if (r.openNeedsCount) return r.status === "running" ? "review" : "blocked";
-  if (r.status === "awaiting_confirmation") return "confirm";
-  if (r.status === "bootstrapping") return "setup";
-  return r.status.replace(/_/g, " ");
-}
-
-const RUN_STATUS_RANK: Record<string, number> = {
-  bootstrapping: 0,
-  awaiting_confirmation: 0,
-  running: 0,
-  paused: 1,
-  completed: 2,
-  closed: 3,
-};
-
-export function sortRunsActiveFirst(runs: readonly Api.RunSummary[]): Api.RunSummary[] {
-  return [...runs].sort((a, b) => {
-    const rankDiff = (RUN_STATUS_RANK[a.status] ?? 9) - (RUN_STATUS_RANK[b.status] ?? 9);
-    if (rankDiff !== 0) return rankDiff;
-    const ta = Date.parse(a.createdAt) || 0;
-    const tb = Date.parse(b.createdAt) || 0;
-    return tb - ta;
-  });
 }
 
 function strField(obj: Record<string, unknown>, key: string): string {
@@ -548,28 +503,145 @@ export function formatEventSummary(
   }
 }
 
-export function useAsync<T>(loader: () => Promise<T>, key: string | number = 0) {
+export function formatElapsedClock(startedAtMs: number, nowMs: number): string {
+  const sec = Math.max(0, Math.floor((nowMs - startedAtMs) / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+/**
+ * Isolated visibility-aware elapsed-time leaf component (`mm:ss`).
+ * Pauses its 1 s interval whenever `document.hidden === true` so background tabs emit 0 renders/s
+ * and parent screens never re-render every second.
+ */
+export const ElapsedTime = memo(function ElapsedTime({
+  startedAtMs,
+  active = true,
+  endAtMs,
+  className,
+  "data-testid": testId,
+}: {
+  startedAtMs: number;
+  active?: boolean;
+  endAtMs?: number;
+  className?: string;
+  "data-testid"?: string;
+}) {
+  const [nowMs, setNowMs] = useState(() => endAtMs ?? Date.now());
+
+  useEffect(() => {
+    if (!active) return;
+    setNowMs(Date.now());
+    let timer: number | null = null;
+    const start = () => {
+      if (timer !== null) return;
+      timer = window.setInterval(() => {
+        if (typeof document !== "undefined" && document.hidden) return;
+        setNowMs(Date.now());
+      }, 1000);
+    };
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && document.hidden) {
+        stop();
+      } else {
+        setNowMs(Date.now());
+        start();
+      }
+    };
+    if (typeof document === "undefined" || !document.hidden) start();
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
+    return () => {
+      stop();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
+    };
+  }, [active]);
+
+  const effectiveEndMs = !active && endAtMs !== undefined ? endAtMs : nowMs;
+  return (
+    <span data-testid={testId} className={className}>
+      {formatElapsedClock(startedAtMs, effectiveEndMs)}
+    </span>
+  );
+});
+
+export function useAsync<T>(
+  loader: (signal?: AbortSignal) => Promise<T>,
+  key: string | number = 0,
+) {
   const ref = useRef(loader);
   ref.current = loader;
   const seqRef = useRef(0);
+  const activeCtrlRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
+  const trailingRefreshRef = useRef(false);
+  const mountedRef = useRef(true);
   const [st, setSt] = useState<{ data: T | null; loading: boolean; error: string }>({
     data: null,
     loading: true,
     error: "",
   });
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      activeCtrlRef.current?.abort();
+      activeCtrlRef.current = null;
+    };
+  }, []);
+
   const run = useCallback(async (showSpinner: boolean) => {
+    // Single-flight trailing-edge coalescing for background refreshes (`<= 1` active + `1` queued).
+    if (!showSpinner && inFlightRef.current) {
+      trailingRefreshRef.current = true;
+      return;
+    }
+    if (showSpinner && activeCtrlRef.current) {
+      activeCtrlRef.current.abort();
+      activeCtrlRef.current = null;
+    }
+    const controller = new AbortController();
+    activeCtrlRef.current = controller;
+    inFlightRef.current = true;
+    trailingRefreshRef.current = false;
     const seq = ++seqRef.current;
     if (showSpinner) {
       setSt((s) => ({ ...s, loading: true, error: "" }));
     }
     try {
-      const data = await ref.current();
-      if (seq !== seqRef.current) return;
+      const data = await ref.current(controller.signal);
+      if (!mountedRef.current || seq !== seqRef.current || controller.signal.aborted) return;
       setSt({ data, loading: false, error: "" });
     } catch (e) {
-      if (seq !== seqRef.current) return;
+      if (
+        !mountedRef.current ||
+        seq !== seqRef.current ||
+        controller.signal.aborted ||
+        isAbortError(e)
+      ) {
+        return;
+      }
       setSt((s) => ({ ...s, loading: false, error: Api.errMsg(e) }));
+    } finally {
+      if (activeCtrlRef.current === controller) {
+        activeCtrlRef.current = null;
+        inFlightRef.current = false;
+      }
+      if (mountedRef.current && seq === seqRef.current && trailingRefreshRef.current) {
+        trailingRefreshRef.current = false;
+        void run(false);
+      }
     }
   }, []);
 
@@ -579,9 +651,18 @@ export function useAsync<T>(loader: () => Promise<T>, key: string | number = 0) 
   useEffect(() => {
     void key;
     void reload();
+    return () => {
+      activeCtrlRef.current?.abort();
+      activeCtrlRef.current = null;
+      inFlightRef.current = false;
+      trailingRefreshRef.current = false;
+    };
   }, [key, reload]);
 
-  return { ...st, reload, refresh };
+  return useMemo(
+    () => ({ data: st.data, loading: st.loading, error: st.error, reload, refresh }),
+    [st.data, st.loading, st.error, reload, refresh],
+  );
 }
 
 export type FieldBind<T extends string = string> = {

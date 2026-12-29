@@ -591,6 +591,10 @@ const THERMY_SCHEMA_NOISE_KEYS = new Set([
   "maxLength",
   "minItems",
   "maxItems",
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
   "pattern",
   "propertyNames",
 ]);

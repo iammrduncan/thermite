@@ -8,6 +8,7 @@ export type ControlMigration = Readonly<{
 }>;
 
 export const CONTROL_TABLES = [
+  "thermite_schema_migrations",
   "thermite_events",
   "thermite_projections",
   "thermite_owners",
@@ -174,14 +175,56 @@ export const MIGRATIONS: readonly ControlMigration[] = [
     "CREATE INDEX IF NOT EXISTS idx_campaign_drafts_owner_updated ON thermite_campaign_drafts (owner_principal_id, status, updated_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_campaign_drafts_guided_scope ON thermite_campaign_drafts (owner_principal_id, guided_scope_id) WHERE guided_scope_id IS NOT NULL",
   ]),
+  mig("019_perf_indexes_and_cost_columns", "thermite_llm_requests", [
+    "ALTER TABLE thermite_llm_requests ADD COLUMN IF NOT EXISTS modeled_cost_usd DOUBLE PRECISION, ADD COLUMN IF NOT EXISTS pricing_version SMALLINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS stored_payload_bytes INT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS content_preview TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_kb_items_run_slot_kind_id ON kb_items (run_id, slot, kind, id DESC) WHERE run_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_kb_items_blob_sha256 ON kb_items (blob_sha256) WHERE blob_sha256 IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_thermite_events_usage_run_at ON thermite_events (run_id, at DESC) WHERE type = 'usage.recorded' AND run_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_thermite_events_run_type_seq ON thermite_events (run_id, type, seq DESC) WHERE run_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_thermite_events_run_at_seq ON thermite_events (run_id, at DESC, seq DESC) WHERE run_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_thermite_events_type_at ON thermite_events (type, at DESC, seq DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_log_chunks_run_ms ON thermite_log_chunks (run_id, start_ms DESC, id DESC) WHERE run_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_log_chunks_err_warn_ms ON thermite_log_chunks (start_ms DESC, id DESC) WHERE level IN ('error', 'warn')",
+    "CREATE INDEX IF NOT EXISTS idx_llm_requests_thermy_ms ON thermite_llm_requests (started_at_ms DESC) WHERE role = 'thermy'",
+    "CREATE INDEX IF NOT EXISTS idx_llm_requests_gc_payload ON thermite_llm_requests (started_at_ms ASC, request_id ASC) WHERE payload_mode <> 'metadata_only'",
+    "CREATE INDEX IF NOT EXISTS idx_llm_requests_run_duration ON thermite_llm_requests (run_id, duration_ms DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_projections_table_updated ON thermite_projections (table_name, updated_at DESC)",
+  ]),
 ];
 
-export async function migrateControlDb(sql: PluginSql): Promise<void> {
+const CREATE_LEDGER_SQL =
+  "CREATE TABLE IF NOT EXISTS thermite_schema_migrations (id TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())";
+
+export type MigrateControlDbOptions = Readonly<{
+  /**
+   * When true, skips migrations already recorded in `thermite_schema_migrations` so restarts
+   * avoid re-running full-table data migrations (e.g. `017_unwrap_double_encoded_jsonb`).
+   * Omit or pass false to re-run all migrations idempotently.
+   */
+  useLedger?: boolean;
+}>;
+
+export async function migrateControlDb(
+  sql: PluginSql,
+  opts?: MigrateControlDbOptions,
+): Promise<void> {
   if (!sql.unsafe) throw new ThermiteError("INTERNAL", "PluginSql requires unsafe() for DDL");
+  const useLedger = opts?.useLedger === true;
   const run = async (tx: PluginSql) => {
     if (!tx.unsafe) throw new ThermiteError("INTERNAL", "PluginSql transaction missing unsafe()");
+    await tx.unsafe(CREATE_LEDGER_SQL);
+    let applied: Set<string> | null = null;
+    if (useLedger) {
+      const rows = await tx.unsafe<{ id: string }>("SELECT id FROM thermite_schema_migrations");
+      applied = new Set(rows.map((r) => String(r.id)));
+    }
     for (const m of MIGRATIONS) {
+      if (applied?.has(m.id)) continue;
       for (const stmt of m.statements) await tx.unsafe(stmt);
+      await tx.unsafe(
+        "INSERT INTO thermite_schema_migrations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING",
+        [m.id],
+      );
     }
   };
   await (sql.begin ? sql.begin(run) : run(sql));

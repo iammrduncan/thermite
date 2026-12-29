@@ -7,11 +7,14 @@ import {
   resolveObservabilitySettings,
 } from "@thermite/core/telemetry";
 import type { TaskScope } from "../lib/task-scope.ts";
+import { invalidateRunCostCache } from "./analytics.ts";
 
 export const DEFAULT_LOG_GC_BATCH_SIZE = 500;
 export const DEFAULT_LLM_GC_BATCH_SIZE = 1_000;
 export const DEFAULT_METRIC_GC_BATCH_SIZE = 5_000;
 export const DEFAULT_METRIC_RETENTION_DAYS = 30;
+export const DEFAULT_AUDIT_GC_BATCH_SIZE = 5_000;
+export const DEFAULT_AUDIT_RETENTION_DAYS = 90;
 export const DEFAULT_GC_WATERMARK_RATIO = 0.9;
 export const DEFAULT_GC_INTERVAL_MS = 15 * 60 * 1_000;
 export const DEFAULT_GC_JITTER_MS = 60_000;
@@ -23,10 +26,12 @@ export type TelemetryGcOptions = Readonly<{
   maxTotalLogBytes?: number;
   maxTotalLlmBytes?: number;
   metricRetentionDays?: number;
+  auditRetentionDays?: number;
   watermarkRatio?: number;
   logBatchSize?: number;
   llmBatchSize?: number;
   metricBatchSize?: number;
+  auditBatchSize?: number;
   signal?: AbortSignal;
 }>;
 
@@ -36,6 +41,7 @@ export type TelemetryGcResult = Readonly<{
   expiredLlmRequests: number;
   expiredLlmBytes: number;
   expiredMetricSamples: number;
+  expiredAuditRows: number;
   evictedLogStreams: number;
   evictedLogBytes: number;
   evictedLlmRequests: number;
@@ -117,6 +123,50 @@ export async function gcExpiredMetricSamples(
          AND m.scope_key = d.scope_key
        RETURNING m.bucket_ms`,
       [cutoffMs, batchSize],
+    );
+    if (rows.length === 0) break;
+    deletedTotal += rows.length;
+    if (rows.length < batchSize) break;
+  }
+
+  return deletedTotal;
+}
+
+export type AuditGcOptions = Readonly<{
+  nowMs?: number;
+  retentionDays?: number;
+  batchSize?: number;
+  signal?: AbortSignal;
+}>;
+
+/**
+ * Deletes `thermite_audit` rows older than `retentionDays` (default 90d) in bounded
+ * `LIMIT 5000` CTE batches to keep audit growth bounded without long locks.
+ */
+export async function gcExpiredAuditRows(sql: PluginSql, opts?: AuditGcOptions): Promise<number> {
+  const nowMs = Math.floor(opts?.nowMs ?? Date.now());
+  const retentionDays = Math.max(
+    1,
+    Math.floor(opts?.retentionDays ?? DEFAULT_AUDIT_RETENTION_DAYS),
+  );
+  const batchSize = Math.max(1, Math.floor(opts?.batchSize ?? DEFAULT_AUDIT_GC_BATCH_SIZE));
+  const cutoffIso = new Date(nowMs - retentionDays * MS_PER_DAY).toISOString();
+  let deletedTotal = 0;
+
+  while (!opts?.signal?.aborted) {
+    const rows = await qSql<{ id: string | number }>(
+      sql,
+      `WITH doomed AS (
+         SELECT id
+         FROM thermite_audit
+         WHERE at < $1::timestamptz
+         ORDER BY at ASC, id ASC
+         LIMIT $2
+       )
+       DELETE FROM thermite_audit
+       WHERE id IN (SELECT id FROM doomed)
+       RETURNING id`,
+      [cutoffIso, batchSize],
     );
     if (rows.length === 0) break;
     deletedTotal += rows.length;
@@ -298,6 +348,7 @@ export async function runTelemetryGc(opts: TelemetryGcOptions): Promise<Telemetr
   //    runs keep their token, cost, model, and latency telemetry intact for dashboards.
   const llmStoredBytesSql = `(CASE
     WHEN payload_mode = 'metadata_only' THEN 0::BIGINT
+    WHEN stored_payload_bytes > 0 THEN stored_payload_bytes::BIGINT
     WHEN request_body IS NOT NULL OR response_body IS NOT NULL THEN
       COALESCE(octet_length(request_body::text), 0)::BIGINT +
       COALESCE(octet_length(response_body::text), 0)::BIGINT
@@ -357,6 +408,8 @@ export async function runTelemetryGc(opts: TelemetryGcOptions): Promise<Telemetr
           `UPDATE thermite_llm_requests
               SET request_body = NULL,
                   response_body = NULL,
+                  stored_payload_bytes = 0,
+                  content_preview = NULL,
                   payload_mode = 'metadata_only'
             WHERE request_id = ANY($1::text[])
               AND payload_mode <> 'metadata_only'
@@ -443,12 +496,25 @@ export async function runTelemetryGc(opts: TelemetryGcOptions): Promise<Telemetr
     signal,
   });
 
+  // 6. Delete expired audit log entries (> 90d default) in bounded LIMIT 5000 CTE batches.
+  const expiredAuditRows = await gcExpiredAuditRows(sql, {
+    nowMs,
+    retentionDays: opts.auditRetentionDays,
+    batchSize: opts.auditBatchSize,
+    signal,
+  });
+
+  if (expiredLlmRequests > 0 || evictedLlmRequests > 0) {
+    invalidateRunCostCache(sql);
+  }
+
   return {
     expiredLogStreams,
     expiredLogBytes,
     expiredLlmRequests,
     expiredLlmBytes,
     expiredMetricSamples,
+    expiredAuditRows,
     evictedLogStreams,
     evictedLogBytes,
     evictedLlmRequests,

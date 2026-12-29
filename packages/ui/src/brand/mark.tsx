@@ -1,6 +1,6 @@
-import { type AvatarLook, Blob } from "@iammrduncan/magnesium/avatars";
+import type { AvatarLook } from "@iammrduncan/magnesium/avatars";
 import { cn } from "@iammrduncan/magnesium/lib/utils";
-import { useThermyAvatarLook } from "./thermy.tsx";
+import { lazy, Suspense } from "react";
 
 export interface MarkProps {
   className?: string;
@@ -15,46 +15,46 @@ export interface MarkProps {
   label?: string;
 }
 
+const loadMarkBlob = () => import("./mark-blob.tsx");
+const LazyMarkBlob = lazy(loadMarkBlob);
+
+/** Preloads the live `<Blob />` renderer during shell bootstrap so `<M.Frame>` mounts without fallback swap. */
+export function preloadBrandMark(): Promise<unknown> {
+  return loadMarkBlob();
+}
+
+function StaticFlameFallback({ size, className }: { size: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 100 100"
+      aria-hidden="true"
+      className={cn(size >= 38 ? "size-10" : "size-7", "shrink-0", className)}
+    >
+      <path
+        d="M52 7C47 16 41 24 35 32C28 31 19 32 15 39C11 47 12 61 15 72C21 85 35 93 50 93C67 93 81 84 86 70C90 57 88 41 85 30C82 23 76 26 70 32C65 25 60 15 52 7Z"
+        fill="var(--brand-accent)"
+      />
+    </svg>
+  );
+}
+
 /**
  * Thermite's brand mark: live 40 px Blue Flame `<Blob />` in sidebars (with pointer-following
- * gaze, blinking, and click-to-poke squish), automatically switching to optical bold small-size
- * redraw when rendered at compact sizes (`size <= 28` or `size-4`/`size-5`/`size-6`/`size-7`).
+ * gaze, blinking, and click-to-poke squish), lazily loading the avatar outline tables so the
+ * eager SPA entry stays compact while matching the static flame silhouette on frame 0.
  */
-export function Mark({
-  className,
-  look,
-  size,
-  follow = true,
-  still,
-  busy = false,
-  waiting = false,
-  asleep = false,
-  pokeSignal,
-  label,
-}: MarkProps) {
-  const resolvedLook = useThermyAvatarLook(look);
-  const inferredTiny = size === undefined && /(?:^|\s)size-[45]\b/.test(className ?? "");
+export function Mark(props: MarkProps) {
+  const inferredTiny =
+    props.size === undefined && /(?:^|\s)size-[45]\b/.test(props.className ?? "");
   const inferredCompact =
-    !inferredTiny && size === undefined && /(?:^|\s)size-[67]\b/.test(className ?? "");
-  const resolvedSize = size ?? (inferredTiny ? 20 : inferredCompact ? 28 : 40);
-  const resolvedStill = still ?? inferredTiny;
+    !inferredTiny && props.size === undefined && /(?:^|\s)size-[67]\b/.test(props.className ?? "");
+  const resolvedSize = props.size ?? (inferredTiny ? 20 : inferredCompact ? 28 : 40);
 
   return (
-    <Blob
-      {...resolvedLook}
-      size={resolvedSize}
-      follow={!resolvedStill && follow}
-      still={resolvedStill}
-      busy={busy}
-      waiting={waiting}
-      provider={asleep ? "" : undefined}
-      pokeSignal={pokeSignal}
-      label={label}
-      className={cn(
-        resolvedSize >= 38 ? "size-10" : "size-7",
-        !resolvedStill && "cursor-pointer",
-        className,
-      )}
-    />
+    <Suspense fallback={<StaticFlameFallback size={resolvedSize} className={props.className} />}>
+      <LazyMarkBlob {...props} />
+    </Suspense>
   );
 }

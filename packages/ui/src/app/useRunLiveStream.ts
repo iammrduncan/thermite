@@ -1,9 +1,10 @@
 import type { ThermiteClient } from "@thermite/core/client";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   type AgentThreadState,
   applySnapshot,
   createInitialThreadState,
+  createThreadDedupStore,
   handleSseStatusChange,
   type LiveMessage as ReducerLiveMessage,
   reduceLiveBatch,
@@ -58,6 +59,7 @@ export interface RunLiveStore {
   enqueueLive: (msg: Api.LiveMessage) => void;
   appendLocal: (msg: ReducerLiveMessage) => void;
   setSseStatus: (status: Api.LiveStatus) => void;
+  flushPending: () => void;
   cancelPendingFlush: () => void;
 }
 
@@ -73,13 +75,16 @@ export function createRunLiveStore(callbacks?: {
   fetchTracePage?: () => FetchTracePageFn | undefined;
 }): RunLiveStore {
   let state: AgentThreadState = createInitialThreadState();
+  let dedup = createThreadDedupStore();
   let traceHydration: Readonly<Record<string, LaneTraceHydrationState>> = {};
   let currentRunId: string | null = callbacks?.initialRunId ?? null;
   let resetEpoch = 0;
   const listeners = new Set<() => void>();
   const pendingQueue: ReducerLiveMessage[] = [];
+  const VISIBLE_FLUSH_MS = 55;
   let rafId: number | null = null;
   let timerId: ReturnType<typeof setTimeout> | null = null;
+  let lastFlushMs = 0;
 
   const notify = () => {
     for (const listener of listeners) listener();
@@ -100,8 +105,10 @@ export function createRunLiveStore(callbacks?: {
     rafId = null;
     timerId = null;
     if (pendingQueue.length === 0) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    lastFlushMs = Date.now();
     const batch = pendingQueue.splice(0);
-    const next = reduceLiveBatch(state, batch, Date.now());
+    const next = reduceLiveBatch(state, batch, lastFlushMs, dedup);
     if (next !== state) {
       state = next;
       notify();
@@ -110,11 +117,21 @@ export function createRunLiveStore(callbacks?: {
 
   const scheduleFlush = () => {
     if (rafId !== null || timerId !== null) return;
-    const isHidden = typeof document !== "undefined" && document.hidden;
-    if (!isHidden && typeof requestAnimationFrame === "function") {
+    if (typeof document !== "undefined" && document.hidden) return;
+    const elapsed = Date.now() - lastFlushMs;
+    const waitMs = Math.max(0, VISIBLE_FLUSH_MS - elapsed);
+    if (waitMs === 0 && typeof requestAnimationFrame === "function") {
       rafId = requestAnimationFrame(flush);
     } else {
-      timerId = setTimeout(flush, 50);
+      timerId = setTimeout(() => {
+        timerId = null;
+        if (typeof document !== "undefined" && document.hidden) return;
+        if (typeof requestAnimationFrame === "function") {
+          rafId = requestAnimationFrame(flush);
+        } else {
+          flush();
+        }
+      }, waitMs || VISIBLE_FLUSH_MS);
     }
   };
 
@@ -125,7 +142,9 @@ export function createRunLiveStore(callbacks?: {
     resetEpoch += 1;
     currentRunId = nextRunId ?? null;
     state = createInitialThreadState();
+    dedup = createThreadDedupStore();
     traceHydration = {};
+    lastFlushMs = 0;
     notify();
   };
 
@@ -181,7 +200,7 @@ export function createRunLiveStore(callbacks?: {
       });
       if (reqEpoch !== resetEpoch || currentRunId !== cleanRunId) return;
       if (res.entries.length > 0) {
-        const next = seedPersistedTrace(state, lane, res.entries, Date.now());
+        const next = seedPersistedTrace(state, lane, res.entries, Date.now(), dedup);
         if (next !== state) state = next;
       }
       const nextCursor = res.nextCursor && res.nextCursor !== activeCursor ? res.nextCursor : null;
@@ -213,11 +232,15 @@ export function createRunLiveStore(callbacks?: {
         listeners.delete(listener);
       };
     },
+    flushPending: () => {
+      cancelPendingFlush();
+      flush();
+    },
     cancelPendingFlush,
     reset: resetStore,
     seedPersisted: (events) => {
       if (events.length === 0) return;
-      const next = seedPersistedEvents(state, events, Date.now());
+      const next = seedPersistedEvents(state, events, Date.now(), dedup);
       if (next !== state) {
         state = next;
         notify();
@@ -225,7 +248,7 @@ export function createRunLiveStore(callbacks?: {
     },
     seedPersistedTrace: (laneKey, entries) => {
       if (entries.length === 0) return;
-      const next = seedPersistedTrace(state, laneKey, entries, Date.now());
+      const next = seedPersistedTrace(state, laneKey, entries, Date.now(), dedup);
       if (next !== state) {
         state = next;
         notify();
@@ -240,7 +263,7 @@ export function createRunLiveStore(callbacks?: {
       return fetchAndSeedLane(runId, lane, { cursor });
     },
     applyLiveSnapshot: (snapshot) => {
-      const next = applySnapshot(state, snapshot, Date.now());
+      const next = applySnapshot(state, snapshot, Date.now(), dedup);
       if (next !== state) {
         state = next;
         notify();
@@ -254,7 +277,7 @@ export function createRunLiveStore(callbacks?: {
       scheduleFlush();
     },
     appendLocal: (msg) => {
-      const next = reduceLiveMessage(state, msg, Date.now());
+      const next = reduceLiveMessage(state, msg, Date.now(), dedup);
       if (next !== state) {
         state = next;
         notify();
@@ -336,7 +359,18 @@ export function useRunLiveStore({
       (status) => store.setSseStatus(status),
       (snapshot) => store.applyLiveSnapshot(snapshot),
     );
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        store.flushPending();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
     return () => {
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
       unsubscribe();
       store.cancelPendingFlush();
     };
@@ -347,6 +381,33 @@ export function useRunLiveStore({
 
 export function useRunLiveStreamState(store: RunLiveStore): AgentThreadState {
   return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+}
+
+/**
+ * Selector-scoped subscription over `RunLiveStore`: only triggers a re-render when the selected
+ * slice changes according to `isEqual` (default `Object.is`).
+ */
+export function useRunLiveSelector<T>(
+  store: RunLiveStore,
+  selector: (state: AgentThreadState) => T,
+  isEqual: (a: T, b: T) => boolean = Object.is,
+): T {
+  const selectorRef = useRef(selector);
+  selectorRef.current = selector;
+  const isEqualRef = useRef(isEqual);
+  isEqualRef.current = isEqual;
+  const cacheRef = useRef<{ has: boolean; value: T }>({ has: false, value: undefined as T });
+
+  const getSelected = useCallback((): T => {
+    const next = selectorRef.current(store.getSnapshot());
+    if (cacheRef.current.has && isEqualRef.current(cacheRef.current.value, next)) {
+      return cacheRef.current.value;
+    }
+    cacheRef.current = { has: true, value: next };
+    return next;
+  }, [store]);
+
+  return useSyncExternalStore(store.subscribe, getSelected, getSelected);
 }
 
 export function useLaneTraceHydration(

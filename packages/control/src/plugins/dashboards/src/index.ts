@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { definePluginAction } from "@thermite/core/api";
 import { ThermiteError } from "@thermite/core/errors";
 import * as P from "@thermite/core/plugin";
+import { mountPluginUiAssetRoute } from "../../loader.ts";
 import { DASHBOARDS_PLUGIN_ACTIONS } from "./actions.ts";
 import { createDashboardsStore, type DashboardsStore } from "./store.ts";
 
@@ -52,26 +52,10 @@ export function createDashboardsPlugin(): {
     await store.init();
     const isEditable = () => isDashboardsEditable(t);
 
-    let cachedUiJs: string | null = null;
-    t.route(
-      "GET",
-      "/ui.js",
-      async () => {
-        if (cachedUiJs === null) {
-          cachedUiJs = await readFile(UI_CLIENT_URL, "utf8");
-        }
-        return {
-          status: 200,
-          headers: {
-            "content-type": "text/javascript; charset=utf-8",
-            "cache-control": "no-store",
-            "x-content-type-options": "nosniff",
-          },
-          body: cachedUiJs,
-        };
-      },
-      { auth: "public" },
-    );
+    await mountPluginUiAssetRoute(t, {
+      pluginName: "dashboards",
+      filePath: UI_CLIENT_URL,
+    });
 
     t.registerActions([
       definePluginAction(DASHBOARDS_PLUGIN_ACTIONS.list, async (input, ctx) => {

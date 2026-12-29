@@ -1,14 +1,13 @@
+import * as M from "@iammrduncan/magnesium/parts";
+import { type ToolLabelSpec, TraceSteps } from "@iammrduncan/magnesium/parts";
 import {
-  Markdown,
   MessageScroller,
   MessageScrollerButton,
   MessageScrollerContent,
+  MessageScrollerItem,
   MessageScrollerProvider,
   MessageScrollerViewport,
-  type ToolLabelSpec,
-  TraceSteps,
-} from "@iammrduncan/magnesium/chat";
-import * as M from "@iammrduncan/magnesium/parts";
+} from "@iammrduncan/magnesium/primitives/message-scroller";
 import {
   AlertTriangleIcon,
   ArchiveIcon,
@@ -29,7 +28,7 @@ import {
   SendIcon,
   TerminalIcon,
 } from "lucide-react";
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   SseStatus,
   ThreadAdvisorOutcome,
@@ -38,6 +37,7 @@ import type {
   TurnUsageTotals,
 } from "./agentThreadReducer.ts";
 import type * as Api from "./api.ts";
+import { LazyMarkdown } from "./LazyMarkdown.tsx";
 import { formatCostUsd, formatTokens } from "./ui.tsx";
 
 export interface SavedScrollPosition {
@@ -384,7 +384,7 @@ function deliveryVisual(delivery: ThreadTurn["delivery"]): {
   return null;
 }
 
-function NoticeRow({
+const NoticeRow = memo(function NoticeRow({
   notice,
   onOpenDiff,
 }: {
@@ -436,9 +436,9 @@ function NoticeRow({
       </span>
     </div>
   );
-}
+});
 
-function OperatorSteerBlock({ turn }: { turn: ThreadTurn }) {
+const OperatorSteerBlock = memo(function OperatorSteerBlock({ turn }: { turn: ThreadTurn }) {
   const badge = deliveryVisual(turn.delivery);
   return (
     <article
@@ -469,9 +469,9 @@ function OperatorSteerBlock({ turn }: { turn: ThreadTurn }) {
       </div>
     </article>
   );
-}
+});
 
-function MilestoneRow({
+const MilestoneRow = memo(function MilestoneRow({
   turn,
   onOpenDiff,
 }: {
@@ -504,9 +504,9 @@ function MilestoneRow({
       className="border-b last:border-b-0"
     />
   );
-}
+});
 
-function AdvisorOutcomeFooter({
+const AdvisorOutcomeFooter = memo(function AdvisorOutcomeFooter({
   outcome,
   compact,
   hasTraceContext,
@@ -579,9 +579,9 @@ function AdvisorOutcomeFooter({
       )}
     </div>
   );
-}
+});
 
-function AgentTurnBlock({
+const AgentTurnBlock = memo(function AgentTurnBlock({
   turn,
   compact,
   onOpenDiff,
@@ -666,14 +666,14 @@ function AgentTurnBlock({
 
       {showTurnText && (
         <div className="min-w-0 text-[13.5px] leading-relaxed text-foreground">
-          <Markdown
+          <LazyMarkdown
             mode={isStreaming ? "streaming" : "static"}
             parseIncompleteMarkdown={isStreaming}
             isAnimating={isStreaming}
             className="min-w-0 break-words"
           >
             {turn.text}
-          </Markdown>
+          </LazyMarkdown>
         </div>
       )}
 
@@ -700,7 +700,7 @@ function AgentTurnBlock({
       )}
     </article>
   );
-}
+});
 
 function emptyMessageFor(
   laneLabel: string,
@@ -733,7 +733,7 @@ function emptyMessageFor(
   };
 }
 
-export function AgentThreadView({
+const AgentThreadViewInner = memo(function AgentThreadViewInner({
   turns,
   laneLabel,
   runStatus,
@@ -780,7 +780,7 @@ export function AgentThreadView({
   const showRunnerEvaluatingCue = Boolean(
     runnerEvaluating && !hasStreamingTurn && onViewRunnerLogs,
   );
-  const sessionServerSpeed = summarizeSessionServerSpeed(turns);
+  const sessionServerSpeed = useMemo(() => summarizeSessionServerSpeed(turns), [turns]);
 
   return (
     <div
@@ -912,20 +912,17 @@ export function AgentThreadView({
                   </div>
                 )
               ) : (
-                turns.map((turn) =>
-                  turn.kind === "operator" ? (
-                    <OperatorSteerBlock key={turn.id} turn={turn} />
-                  ) : turn.kind === "milestone" ? (
-                    <MilestoneRow key={turn.id} turn={turn} onOpenDiff={onOpenDiff} />
-                  ) : (
-                    <AgentTurnBlock
-                      key={turn.id}
-                      turn={turn}
-                      compact={compact}
-                      onOpenDiff={onOpenDiff}
-                    />
-                  ),
-                )
+                turns.map((turn) => (
+                  <MessageScrollerItem key={turn.id}>
+                    {turn.kind === "operator" ? (
+                      <OperatorSteerBlock turn={turn} />
+                    ) : turn.kind === "milestone" ? (
+                      <MilestoneRow turn={turn} onOpenDiff={onOpenDiff} />
+                    ) : (
+                      <AgentTurnBlock turn={turn} compact={compact} onOpenDiff={onOpenDiff} />
+                    )}
+                  </MessageScrollerItem>
+                ))
               )}
 
               {showRunnerEvaluatingCue && onViewRunnerLogs && (
@@ -960,4 +957,8 @@ export function AgentThreadView({
       </MessageScrollerProvider>
     </div>
   );
+});
+
+export function AgentThreadView(props: AgentThreadViewProps) {
+  return <AgentThreadViewInner {...props} />;
 }

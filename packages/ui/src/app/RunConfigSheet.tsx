@@ -27,7 +27,16 @@ import {
   RotateCcwIcon,
   XIcon,
 } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import * as Api from "./api.ts";
 import {
   CommandsAndScoreFields,
@@ -909,8 +918,10 @@ export function RunConfigSheet({
     try {
       const [campRes, machRes, runsRes, kbRes] = await Promise.all([
         client.call("runs.get_campaign", { runId, includeHistory: true }),
-        client.call("machines.list", {}).catch(() => ({ machines: [] as Api.MachineSummary[] })),
-        client.call("runs.list", {}).catch(() => ({ runs: [] as Api.RunSummary[] })),
+        Api.listMachines(client, {}).catch(() => ({ machines: [] as Api.MachineSummary[] })),
+        Api.listRuns(client, { archived: false, includeCost: false }).catch(() => ({
+          runs: [] as Api.RunSummary[],
+        })),
         client
           .call("kb.collections_list", {})
           .catch(() => ({ collections: [] as Api.KbCollection[] })),
@@ -997,16 +1008,18 @@ export function RunConfigSheet({
     [campaign],
   );
 
+  const deferredWorkingYaml = useDeferredValue(workingYaml);
+
   const liveParsed = useMemo(
-    () => (workingYaml ? parseCampaignYaml(workingYaml) : null),
-    [workingYaml],
+    () => (deferredWorkingYaml ? parseCampaignYaml(deferredWorkingYaml) : null),
+    [deferredWorkingYaml],
   );
   const liveRaw = useMemo(
-    () => (workingYaml ? safeParseRawObject(workingYaml) : undefined),
-    [workingYaml],
+    () => (deferredWorkingYaml ? safeParseRawObject(deferredWorkingYaml) : undefined),
+    [deferredWorkingYaml],
   );
   const yamlSyntaxError =
-    workingYaml.trim().length > 0 && liveParsed && !liveParsed.manifest
+    deferredWorkingYaml.trim().length > 0 && liveParsed && !liveParsed.manifest
       ? liveParsed.errors[0] || "Invalid campaign YAML."
       : "";
 
@@ -1041,9 +1054,9 @@ export function RunConfigSheet({
   ]);
 
   const unifiedDiff = useMemo(() => {
-    if (!campaign || workingYaml === campaign.yaml) return "";
-    return buildUnifiedDiff(campaign.yaml, workingYaml, "thermite.yaml");
-  }, [campaign, workingYaml]);
+    if (!campaign || deferredWorkingYaml === campaign.yaml) return "";
+    return buildUnifiedDiff(campaign.yaml, deferredWorkingYaml, "thermite.yaml");
+  }, [campaign, deferredWorkingYaml]);
 
   const isDirty = Boolean(
     !isReadOnly &&

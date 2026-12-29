@@ -44,6 +44,8 @@ type DeltaObj = Obj & {
 type InternalEntry = {
   entry: RunLiveEntry;
   bytes: number;
+  escapedDeltaBytes: number | null;
+  lastDeltaCodeUnit: number;
   turnGroup: number | null;
   sessionId: string | null;
   laneKey: string | null;
@@ -52,10 +54,13 @@ type InternalEntry = {
 
 type RunBucket = {
   items: InternalEntry[];
+  head: number;
   bytes: number;
   nonTurnBytes: number;
   noisyJobBytes: number;
   lastSeq: number;
+  maxEvictedSeq: number;
+  maxClippedSeq: number;
   truncated: boolean;
   activeTurnBySession: Map<string, number>;
   turnOrder: number[];
@@ -102,6 +107,37 @@ const entryByteSize = (entry: RunLiveEntry): number => {
   }
 };
 
+function escapedJsonStringContentBytes(text: string): number {
+  let allSimpleAscii = true;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20 || code > 0x7e || code === 0x22 || code === 0x5c) {
+      allSimpleAscii = false;
+      break;
+    }
+  }
+  if (allSimpleAscii) return text.length;
+  return Buffer.byteLength(JSON.stringify(text), "utf8") - 2;
+}
+
+function hasSplitSurrogateBoundary(lastPrevCodeUnit: number, next: string): boolean {
+  if (lastPrevCodeUnit < 0xd800 || lastPrevCodeUnit > 0xdbff || next.length === 0) return false;
+  const first = next.charCodeAt(0);
+  return first >= 0xdc00 && first <= 0xdfff;
+}
+
+function lastCodeUnitOf(text: string): number {
+  return text.length > 0 ? text.charCodeAt(text.length - 1) : -1;
+}
+
+function deltaEntryByteSize(
+  entry: RunLiveEntry,
+  data: DeltaObj,
+  escapedDeltaBytes: number,
+): number {
+  return entryByteSize({ ...entry, data: { ...data, delta: "" } }) + escapedDeltaBytes;
+}
+
 function tailUtf8(text: string, maxBytes: number): string {
   if (maxBytes <= 0) return "";
   const buf = Buffer.from(text, "utf8");
@@ -111,12 +147,30 @@ function tailUtf8(text: string, maxBytes: number): string {
   return buf.subarray(start).toString("utf8");
 }
 
-function fitDeltaEntry(entry: RunLiveEntry, data: DeltaObj, maxBytes: number): RunLiveEntry {
+function fitDeltaEntry(
+  entry: RunLiveEntry,
+  data: DeltaObj,
+  maxBytes: number,
+): { entry: RunLiveEntry; bytes: number; escapedDeltaBytes: number } {
   const overhead = entryByteSize({ ...entry, data: { ...data, delta: "" } });
-  const budget = Math.max(0, maxBytes - overhead - 8);
-  const clipped =
-    budget > 4 ? `…${tailUtf8(data.delta, budget - 3)}` : tailUtf8(data.delta, budget);
-  return { ...entry, data: { ...data, delta: clipped } };
+  const maxEscapedBudget = Math.max(0, maxBytes - overhead);
+  let rawBudget = Math.max(0, maxEscapedBudget - 8);
+  let clipped =
+    rawBudget > 4 ? `…${tailUtf8(data.delta, rawBudget - 3)}` : tailUtf8(data.delta, rawBudget);
+  let escapedBytes = escapedJsonStringContentBytes(clipped);
+  for (let pass = 0; pass < 4 && escapedBytes > maxEscapedBudget && rawBudget > 0; pass += 1) {
+    const ratio = maxEscapedBudget / Math.max(1, escapedBytes);
+    rawBudget = Math.max(0, Math.min(rawBudget - 1, Math.floor(rawBudget * ratio * 0.9)));
+    clipped =
+      rawBudget > 4 ? `…${tailUtf8(data.delta, rawBudget - 3)}` : tailUtf8(data.delta, rawBudget);
+    escapedBytes = escapedJsonStringContentBytes(clipped);
+  }
+  const fitted: RunLiveEntry = { ...entry, data: { ...data, delta: clipped } };
+  return {
+    entry: fitted,
+    bytes: overhead + escapedBytes,
+    escapedDeltaBytes: escapedBytes,
+  };
 }
 
 export function parseRunIdFromLiveSubject(subject: string): string | null {
@@ -163,10 +217,13 @@ export class RunLiveBuffer {
     }
     const created: RunBucket = {
       items: [],
+      head: 0,
       bytes: 0,
       nonTurnBytes: 0,
       noisyJobBytes: 0,
       lastSeq: 0,
+      maxEvictedSeq: 0,
+      maxClippedSeq: 0,
       truncated: false,
       activeTurnBySession: new Map(),
       turnOrder: [],
@@ -181,14 +238,26 @@ export class RunLiveBuffer {
     return created;
   }
 
+  #activeCount(bucket: RunBucket): number {
+    return bucket.items.length - bucket.head;
+  }
+
+  #compactIfNeeded(bucket: RunBucket): void {
+    if (bucket.head >= 64 && bucket.head * 2 >= bucket.items.length) {
+      bucket.items = bucket.items.slice(bucket.head);
+      bucket.head = 0;
+    }
+  }
+
   #findCoalesceTarget(
     bucket: RunBucket,
     subject: string,
     deltaType: DeltaObj["type"],
     sessionId: string | null,
   ): InternalEntry | null {
+    if (bucket.head >= bucket.items.length) return null;
     if (sessionId === null) {
-      const last = bucket.items.at(-1);
+      const last = bucket.items[bucket.items.length - 1];
       if (
         last &&
         last.sessionId === null &&
@@ -200,7 +269,7 @@ export class RunLiveBuffer {
       }
       return null;
     }
-    for (let i = bucket.items.length - 1; i >= 0; i -= 1) {
+    for (let i = bucket.items.length - 1; i >= bucket.head; i -= 1) {
       const item = bucket.items[i];
       if (!item) continue;
       if (item.sessionId === null) return null;
@@ -243,63 +312,109 @@ export class RunLiveBuffer {
     bucket.truncated = true;
     const kept: InternalEntry[] = [];
     let removedBytes = 0;
-    for (const item of bucket.items) {
+    for (let i = bucket.head; i < bucket.items.length; i += 1) {
+      const item = bucket.items[i];
+      if (!item) continue;
       if (item.turnGroup === victimTurn) {
         removedBytes += item.bytes;
+        if (item.entry.seq > bucket.maxEvictedSeq) bucket.maxEvictedSeq = item.entry.seq;
       } else {
         kept.push(item);
       }
     }
     bucket.items = kept;
+    bucket.head = 0;
     bucket.bytes = Math.max(0, bucket.bytes - removedBytes);
     for (const [sid, tg] of bucket.activeTurnBySession.entries()) {
       if (tg === victimTurn) bucket.activeTurnBySession.delete(sid);
     }
     if (bucket.turnOrder.length > 0) {
       while (
-        bucket.items.length > 0 &&
-        bucket.items[0]?.turnGroup === null &&
-        bucket.items[0]?.noisyJobChunk
+        bucket.head < bucket.items.length &&
+        bucket.items[bucket.head]?.turnGroup === null &&
+        bucket.items[bucket.head]?.noisyJobChunk
       ) {
-        const dropped = bucket.items.shift();
+        const dropped = bucket.items[bucket.head];
+        bucket.head += 1;
         if (dropped) {
           bucket.bytes = Math.max(0, bucket.bytes - dropped.bytes);
           bucket.nonTurnBytes = Math.max(0, bucket.nonTurnBytes - dropped.bytes);
           bucket.noisyJobBytes = Math.max(0, bucket.noisyJobBytes - dropped.bytes);
+          if (dropped.entry.seq > bucket.maxEvictedSeq) bucket.maxEvictedSeq = dropped.entry.seq;
         }
       }
+      this.#compactIfNeeded(bucket);
     }
     return true;
   }
 
-  #evictOldestNoisyJobChunk(bucket: RunBucket): boolean {
-    const idx = bucket.items.findIndex((item) => item.turnGroup === null && item.noisyJobChunk);
-    if (idx < 0) return false;
-    const [dropped] = bucket.items.splice(idx, 1);
-    if (!dropped) return false;
-    bucket.truncated = true;
-    bucket.bytes = Math.max(0, bucket.bytes - dropped.bytes);
-    bucket.nonTurnBytes = Math.max(0, bucket.nonTurnBytes - dropped.bytes);
-    bucket.noisyJobBytes = Math.max(0, bucket.noisyJobBytes - dropped.bytes);
-    return true;
-  }
+  #evictNonTurnToTarget(
+    bucket: RunBucket,
+    targetNonTurnBytes: number,
+    targetTotalBytes: number,
+  ): boolean {
+    let remaining = this.#activeCount(bucket);
+    if (remaining <= 1 || bucket.nonTurnBytes <= 0) return false;
+    let simBytes = bucket.bytes;
+    let simNonTurn = bucket.nonTurnBytes;
+    if (simNonTurn <= targetNonTurnBytes && simBytes <= targetTotalBytes) return false;
 
-  #evictOldestNonTurn(bucket: RunBucket): boolean {
-    if (this.#evictOldestNoisyJobChunk(bucket)) return true;
-    const idx = bucket.items.findIndex((item) => item.turnGroup === null);
-    if (idx < 0) return false;
-    const [dropped] = bucket.items.splice(idx, 1);
-    if (!dropped) return false;
+    const dropIndices = new Set<number>();
+    // Pass 1: evict noisy .job chunks first (oldest first).
+    for (let i = bucket.head; i < bucket.items.length && remaining > 1; i += 1) {
+      if (simNonTurn <= targetNonTurnBytes && simBytes <= targetTotalBytes) break;
+      const item = bucket.items[i];
+      if (!item || item.turnGroup !== null || !item.noisyJobChunk) continue;
+      dropIndices.add(i);
+      simBytes = Math.max(0, simBytes - item.bytes);
+      simNonTurn = Math.max(0, simNonTurn - item.bytes);
+      remaining -= 1;
+    }
+    // Pass 2: if still over target, evict remaining non-turn entries (oldest first).
+    for (let i = bucket.head; i < bucket.items.length && remaining > 1; i += 1) {
+      if (simNonTurn <= targetNonTurnBytes && simBytes <= targetTotalBytes) break;
+      if (dropIndices.has(i)) continue;
+      const item = bucket.items[i];
+      if (!item || item.turnGroup !== null) continue;
+      dropIndices.add(i);
+      simBytes = Math.max(0, simBytes - item.bytes);
+      simNonTurn = Math.max(0, simNonTurn - item.bytes);
+      remaining -= 1;
+    }
+    if (dropIndices.size === 0) return false;
+
+    const kept: InternalEntry[] = [];
+    let removedBytes = 0;
+    let removedNonTurn = 0;
+    let removedNoisy = 0;
+    for (let i = bucket.head; i < bucket.items.length; i += 1) {
+      const item = bucket.items[i];
+      if (!item) continue;
+      if (dropIndices.has(i)) {
+        removedBytes += item.bytes;
+        removedNonTurn += item.bytes;
+        if (item.noisyJobChunk) removedNoisy += item.bytes;
+        if (item.entry.seq > bucket.maxEvictedSeq) bucket.maxEvictedSeq = item.entry.seq;
+      } else {
+        kept.push(item);
+      }
+    }
+    bucket.items = kept;
+    bucket.head = 0;
     bucket.truncated = true;
-    bucket.bytes = Math.max(0, bucket.bytes - dropped.bytes);
-    bucket.nonTurnBytes = Math.max(0, bucket.nonTurnBytes - dropped.bytes);
+    bucket.bytes = Math.max(0, bucket.bytes - removedBytes);
+    bucket.nonTurnBytes = Math.max(0, bucket.nonTurnBytes - removedNonTurn);
+    bucket.noisyJobBytes = Math.max(0, bucket.noisyJobBytes - removedNoisy);
     return true;
   }
 
   #evictOldestItem(bucket: RunBucket): boolean {
-    const dropped = bucket.items.shift();
+    if (bucket.head >= bucket.items.length) return false;
+    const dropped = bucket.items[bucket.head];
+    bucket.head += 1;
     if (!dropped) return false;
     bucket.truncated = true;
+    if (dropped.entry.seq > bucket.maxEvictedSeq) bucket.maxEvictedSeq = dropped.entry.seq;
     bucket.bytes = Math.max(0, bucket.bytes - dropped.bytes);
     if (dropped.turnGroup === null) {
       bucket.nonTurnBytes = Math.max(0, bucket.nonTurnBytes - dropped.bytes);
@@ -307,7 +422,13 @@ export class RunLiveBuffer {
         bucket.noisyJobBytes = Math.max(0, bucket.noisyJobBytes - dropped.bytes);
       }
     } else {
-      const stillPresent = bucket.items.some((item) => item.turnGroup === dropped.turnGroup);
+      let stillPresent = false;
+      for (let i = bucket.head; i < bucket.items.length; i += 1) {
+        if (bucket.items[i]?.turnGroup === dropped.turnGroup) {
+          stillPresent = true;
+          break;
+        }
+      }
       if (!stillPresent) {
         const idx = bucket.turnOrder.indexOf(dropped.turnGroup);
         if (idx >= 0) bucket.turnOrder.splice(idx, 1);
@@ -317,6 +438,7 @@ export class RunLiveBuffer {
         }
       }
     }
+    this.#compactIfNeeded(bucket);
     return true;
   }
 
@@ -324,15 +446,27 @@ export class RunLiveBuffer {
     while (bucket.turnOrder.length > this.#maxTurnsPerRun) {
       if (!this.#evictOldestTurn(bucket)) break;
     }
-    while (bucket.nonTurnBytes > this.#maxNonTurnBytesPerRun && bucket.items.length > 1) {
-      if (!this.#evictOldestNonTurn(bucket)) break;
+    if (bucket.nonTurnBytes > this.#maxNonTurnBytesPerRun && this.#activeCount(bucket) > 1) {
+      const nonTurnTarget =
+        this.#maxNonTurnBytesPerRun > 4096
+          ? Math.floor(this.#maxNonTurnBytesPerRun * 0.88)
+          : this.#maxNonTurnBytesPerRun;
+      this.#evictNonTurnToTarget(bucket, nonTurnTarget, this.#maxBytesPerRun);
     }
-    while (bucket.bytes > this.#maxBytesPerRun && bucket.items.length > 1) {
-      if (bucket.nonTurnBytes > 0 && this.#evictOldestNonTurn(bucket)) continue;
-      if (bucket.turnOrder.length > 1) {
-        if (!this.#evictOldestTurn(bucket)) break;
-      } else if (!this.#evictOldestItem(bucket)) {
-        break;
+    if (bucket.bytes > this.#maxBytesPerRun && this.#activeCount(bucket) > 1) {
+      const bytesTarget =
+        this.#maxBytesPerRun > 4096
+          ? Math.floor(this.#maxBytesPerRun * 0.88)
+          : this.#maxBytesPerRun;
+      if (bucket.nonTurnBytes > 0) {
+        this.#evictNonTurnToTarget(bucket, this.#maxNonTurnBytesPerRun, bytesTarget);
+      }
+      while (bucket.bytes > this.#maxBytesPerRun && this.#activeCount(bucket) > 1) {
+        if (bucket.turnOrder.length > 1) {
+          if (!this.#evictOldestTurn(bucket)) break;
+        } else if (!this.#evictOldestItem(bucket)) {
+          break;
+        }
       }
     }
   }
@@ -349,10 +483,12 @@ export class RunLiveBuffer {
     if (isDeltaObj(data)) {
       const target = this.#findCoalesceTarget(bucket, subject, data.type, sessionId);
       if (target && isDeltaObj(target.entry.data)) {
+        const prevDelta = target.entry.data.delta;
+        const mergedDelta = prevDelta + data.delta;
         const mergedData: DeltaObj = {
           ...target.entry.data,
           ...data,
-          delta: `${target.entry.data.delta}${data.delta}`,
+          delta: mergedDelta,
         };
         let nextEntry: RunLiveEntry = {
           seq: target.entry.seq,
@@ -360,11 +496,26 @@ export class RunLiveBuffer {
           data: mergedData,
           at: target.entry.at,
         };
-        let nextBytes = entryByteSize(nextEntry);
+        let nextEscapedDeltaBytes =
+          target.escapedDeltaBytes !== null &&
+          !hasSplitSurrogateBoundary(target.lastDeltaCodeUnit, data.delta)
+            ? target.escapedDeltaBytes + escapedJsonStringContentBytes(data.delta)
+            : escapedJsonStringContentBytes(mergedDelta);
+        let nextLastCodeUnit =
+          data.delta.length > 0 ? lastCodeUnitOf(data.delta) : target.lastDeltaCodeUnit;
+        let nextBytes = deltaEntryByteSize(nextEntry, mergedData, nextEscapedDeltaBytes);
         if (nextBytes > this.#maxBytesPerRun) {
           bucket.truncated = true;
-          nextEntry = fitDeltaEntry(nextEntry, mergedData, this.#maxBytesPerRun);
-          nextBytes = entryByteSize(nextEntry);
+          const trimLimit =
+            this.#maxBytesPerRun > 1024
+              ? Math.max(256, Math.floor(this.#maxBytesPerRun * 0.88))
+              : this.#maxBytesPerRun;
+          const fitted = fitDeltaEntry(nextEntry, mergedData, trimLimit);
+          nextEntry = fitted.entry;
+          nextBytes = fitted.bytes;
+          nextEscapedDeltaBytes = fitted.escapedDeltaBytes;
+          nextLastCodeUnit = lastCodeUnitOf((nextEntry.data as DeltaObj).delta);
+          if (nextEntry.seq > bucket.maxClippedSeq) bucket.maxClippedSeq = nextEntry.seq;
         }
         bucket.bytes = Math.max(0, bucket.bytes - target.bytes) + nextBytes;
         if (target.turnGroup === null) {
@@ -375,6 +526,8 @@ export class RunLiveBuffer {
         }
         target.entry = nextEntry;
         target.bytes = nextBytes;
+        target.escapedDeltaBytes = nextEscapedDeltaBytes;
+        target.lastDeltaCodeUnit = nextLastCodeUnit;
         this.#enforceBounds(bucket);
         return target.entry;
       }
@@ -404,11 +557,21 @@ export class RunLiveBuffer {
     }
 
     let entry: RunLiveEntry = { seq, subject, data, at };
-    let bytes = entryByteSize(entry);
+    let escapedDeltaBytes: number | null = isDeltaObj(data)
+      ? escapedJsonStringContentBytes(data.delta)
+      : null;
+    let bytes =
+      escapedDeltaBytes !== null && isDeltaObj(data)
+        ? deltaEntryByteSize(entry, data, escapedDeltaBytes)
+        : entryByteSize(entry);
     if (bytes > this.#maxBytesPerRun) {
       bucket.truncated = true;
       if (isDeltaObj(data)) {
-        entry = fitDeltaEntry(entry, data, this.#maxBytesPerRun);
+        const fitted = fitDeltaEntry(entry, data, this.#maxBytesPerRun);
+        entry = fitted.entry;
+        bytes = fitted.bytes;
+        escapedDeltaBytes = fitted.escapedDeltaBytes;
+        if (entry.seq > bucket.maxClippedSeq) bucket.maxClippedSeq = entry.seq;
       } else {
         const evType = isObj(data) && typeof data.type === "string" ? data.type : "truncated";
         entry = {
@@ -421,12 +584,24 @@ export class RunLiveBuffer {
           },
           at,
         };
+        bytes = entryByteSize(entry);
+        escapedDeltaBytes = null;
+        if (entry.seq > bucket.maxClippedSeq) bucket.maxClippedSeq = entry.seq;
       }
-      bytes = entryByteSize(entry);
     }
 
     const noisy = turnGroup === null && isNoisyJobChunk(subject, data);
-    bucket.items.push({ entry, bytes, turnGroup, sessionId, laneKey, noisyJobChunk: noisy });
+    const lastDeltaCodeUnit = isDeltaObj(entry.data) ? lastCodeUnitOf(entry.data.delta) : -1;
+    bucket.items.push({
+      entry,
+      bytes,
+      escapedDeltaBytes,
+      lastDeltaCodeUnit,
+      turnGroup,
+      sessionId,
+      laneKey,
+      noisyJobChunk: noisy,
+    });
     bucket.bytes += bytes;
     if (turnGroup === null) {
       bucket.nonTurnBytes += bytes;
@@ -448,12 +623,51 @@ export class RunLiveBuffer {
     if (!bucket) {
       return { runId, lastSeq: 0, entries: [], truncated: false, bytes: 0 };
     }
+    const entries: RunLiveEntry[] = [];
+    for (let i = bucket.head; i < bucket.items.length; i += 1) {
+      const item = bucket.items[i];
+      if (item) entries.push(item.entry);
+    }
     return {
       runId,
       lastSeq: bucket.lastSeq,
-      entries: bucket.items.map((item) => item.entry),
+      entries,
       truncated: bucket.truncated,
       bytes: bucket.bytes,
+    };
+  }
+
+  getSnapshotSince(runId: string, sinceSeq: number): RunLiveSnapshot {
+    const since = Number.isFinite(sinceSeq) ? Math.max(0, Math.trunc(sinceSeq)) : 0;
+    if (since <= 0) return this.getSnapshot(runId);
+    const bucket = this.#runs.get(runId);
+    if (!bucket) {
+      return { runId, lastSeq: 0, entries: [], truncated: false, bytes: 0 };
+    }
+    // Binary search monotonically increasing entry.seq for first index with entry.seq > since.
+    let lo = bucket.head;
+    let hi = bucket.items.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const midSeq = bucket.items[mid]?.entry.seq ?? 0;
+      if (midSeq <= since) lo = mid + 1;
+      else hi = mid;
+    }
+    const entries: RunLiveEntry[] = [];
+    let bytes = 0;
+    for (let i = lo; i < bucket.items.length; i += 1) {
+      const item = bucket.items[i];
+      if (!item) continue;
+      entries.push(item.entry);
+      bytes += item.bytes;
+    }
+    const truncated = bucket.maxEvictedSeq > since || bucket.maxClippedSeq > since;
+    return {
+      runId,
+      lastSeq: bucket.lastSeq,
+      entries,
+      truncated,
+      bytes,
     };
   }
 

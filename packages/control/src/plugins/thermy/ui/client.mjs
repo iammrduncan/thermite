@@ -266,7 +266,12 @@ export function extractProviderModelIds(provider) {
 }
 
 export function computeIsNoModel(status, opts) {
-  if (opts?.homeLoading !== true && opts?.homeError !== true && opts?.enabledProviders === 0) {
+  if (
+    opts?.homeLoading !== true &&
+    opts?.homeError !== true &&
+    opts?.providersError !== true &&
+    opts?.enabledProviders === 0
+  ) {
     return true;
   }
   if (!status) return false;
@@ -849,6 +854,51 @@ export function resolveOverlayScope(routeContext, uiView) {
 // Campaign Setup Helpers (URL Builder + Deterministic Zero-Token Briefings)
 // =============================================================================
 
+const THERMY_ROUTE_PATH_MAX_LEN = 512;
+const THERMY_EPHEMERAL_QUERY_KEYS = ["prompt", "repo", "repoUrl"];
+
+export function normalizeThermyRoutePath(rawHashOrPath, fallback = "#/") {
+  const safeFallback =
+    typeof fallback === "string" && fallback.trim()
+      ? fallback.trim().slice(0, THERMY_ROUTE_PATH_MAX_LEN)
+      : "#/";
+  const raw = typeof rawHashOrPath === "string" ? rawHashOrPath.trim() : "";
+  if (!raw) return safeFallback;
+  const qIdx = raw.indexOf("?");
+  if (qIdx < 0) {
+    return raw.length <= THERMY_ROUTE_PATH_MAX_LEN ? raw : raw.slice(0, THERMY_ROUTE_PATH_MAX_LEN);
+  }
+  const base = raw.slice(0, qIdx) || safeFallback;
+  let cleaned = raw;
+  try {
+    const params = new URLSearchParams(raw.slice(qIdx + 1));
+    for (const key of THERMY_EPHEMERAL_QUERY_KEYS) {
+      params.delete(key);
+    }
+    const qs = params.toString();
+    cleaned = qs ? `${base}?${qs}` : base;
+  } catch {
+    cleaned = base;
+  }
+  if (cleaned.length <= THERMY_ROUTE_PATH_MAX_LEN) return cleaned;
+  return base.length <= THERMY_ROUTE_PATH_MAX_LEN ? base : base.slice(0, THERMY_ROUTE_PATH_MAX_LEN);
+}
+
+function sanitizeUiViewForThermy(view) {
+  if (!view || typeof view !== "object") return view;
+  const route = view.route;
+  if (!route || typeof route !== "object" || typeof route.path !== "string") return view;
+  const nextPath = normalizeThermyRoutePath(route.path);
+  if (nextPath === route.path) return view;
+  return {
+    ...view,
+    route: {
+      ...route,
+      path: nextPath,
+    },
+  };
+}
+
 export function buildCampaignSetupHash(cmd) {
   const rawPath = String(cmd?.path ?? "").trim();
   const normPath =
@@ -1242,8 +1292,8 @@ export function createThermyApi(rt) {
     status: () => callThermy(rt, "GET", "/v1/plugins/thermy/status"),
     briefingGet: () => callThermy(rt, "GET", "/v1/plugins/thermy/briefing"),
     sessionsList: (params) => callThermy(rt, "GET", "/v1/plugins/thermy/sessions", params),
-    sessionGet: (sessionId) =>
-      callThermy(rt, "GET", `/v1/plugins/thermy/sessions/${encodeURIComponent(sessionId)}`),
+    sessionGet: (sessionId, params) =>
+      callThermy(rt, "GET", `/v1/plugins/thermy/sessions/${encodeURIComponent(sessionId)}`, params),
     send: (input) => callThermy(rt, "POST", "/v1/plugins/thermy/send", input),
     stop: (input) => callThermy(rt, "POST", "/v1/plugins/thermy/stop", input),
     newSession: (input) => callThermy(rt, "POST", "/v1/plugins/thermy/sessions/new", input),
@@ -1619,16 +1669,27 @@ const ICONS = {
 // Shared Reactive Store & Live SSE Manager
 // =============================================================================
 
+const SSE_HIDDEN_PAUSE_MS = 25_000;
+const POST_TURN_REFRESH_COALESCE_MS = 500;
+
 export function createThermyStore(rt) {
   const api = createThermyApi(rt);
   const clientId = generateThermyClientId();
   const listeners = new Set();
   const supersededSessionIds = new Set();
   const movedTargetSessionIds = new Set();
+  const inFlight = new Map();
+  const pendingDeltas = new Map();
+  const lastPostTurnRefreshAt = new Map();
   let streamSource = null;
   let streamSessionId = null;
   let lastDesiredStreamSessionId = "";
   let reconnectTimer = null;
+  let hiddenPauseTimer = null;
+  let pausedForHidden = false;
+  let sseActivated = false;
+  let visibilityListener = null;
+  let deltaRafId = null;
   let uiContextTimer = null;
   let lastUiContextHash = "";
   let overlaySyncSeq = 0;
@@ -1640,6 +1701,8 @@ export function createThermyStore(rt) {
   let state = {
     clientId,
     booted: false,
+    briefingLoaded: false,
+    providersLoaded: false,
     bootError: "",
     status: null,
     briefing: null,
@@ -1718,60 +1781,83 @@ export function createThermyStore(rt) {
     };
   }
 
-  async function refreshStatus() {
-    try {
-      const status = await api.status();
-      update((prev) => ({
-        ...prev,
-        status,
-        unreadCount:
-          typeof status?.unreadInboxCount === "number" ? status.unreadInboxCount : prev.unreadCount,
-        permissions: status?.permissionMode
-          ? { ...prev.permissions, mode: status.permissionMode }
-          : prev.permissions,
-        activeSessionId: prev.activeSessionId || status?.activeSessionId || "",
-      }));
-      return status;
-    } catch (e) {
-      update({ bootError: errMsg(e) });
-      return null;
-    }
-  }
-
-  async function refreshBriefing() {
-    try {
-      const briefing = await api.briefingGet();
-      update({ briefing });
-      return briefing;
-    } catch {
-      return null;
-    }
-  }
-
-  async function refreshSessions() {
-    try {
-      const res = await api.sessionsList({ limit: 40 });
-      const sessions = Array.isArray(res?.sessions) ? res.sessions : [];
-      update((prev) => {
-        const isGeneral = (s) => !s?.scopeKind || s.scopeKind === "general";
-        const current =
-          sessions.find((s) => isGeneral(s) && s.current && !supersededSessionIds.has(s.id)) ??
-          sessions.find((s) => isGeneral(s) && !supersededSessionIds.has(s.id)) ??
-          sessions.find((s) => s.current && !supersededSessionIds.has(s.id)) ??
-          sessions.find((s) => !supersededSessionIds.has(s.id)) ??
-          sessions[0];
-        const keepPrev =
-          Boolean(prev.activeSessionId) &&
-          (sessions.some((s) => s.id === prev.activeSessionId) ||
-            movedTargetSessionIds.has(prev.activeSessionId) ||
-            Boolean(prev.compactedSessionIds?.[prev.activeSessionId]));
-        const nextActive = keepPrev ? prev.activeSessionId : (current?.id ?? prev.activeSessionId);
-        return { ...prev, sessions, activeSessionId: nextActive };
+  function dedupeInFlight(key, fn) {
+    const existing = inFlight.get(key);
+    if (existing) return existing;
+    const p = Promise.resolve()
+      .then(fn)
+      .finally(() => {
+        if (inFlight.get(key) === p) inFlight.delete(key);
       });
-      return sessions;
-    } catch {
-      return [];
-    }
+    inFlight.set(key, p);
+    return p;
+  }
+
+  function refreshStatus() {
+    return dedupeInFlight("status", async () => {
+      try {
+        const status = await api.status();
+        update((prev) => ({
+          ...prev,
+          status,
+          unreadCount:
+            typeof status?.unreadInboxCount === "number"
+              ? status.unreadInboxCount
+              : prev.unreadCount,
+          permissions: status?.permissionMode
+            ? { ...prev.permissions, mode: status.permissionMode }
+            : prev.permissions,
+          activeSessionId: prev.activeSessionId || status?.activeSessionId || "",
+        }));
+        return status;
+      } catch (e) {
+        update({ bootError: errMsg(e) });
+        return null;
+      }
+    });
+  }
+
+  function refreshBriefing() {
+    return dedupeInFlight("briefing", async () => {
+      try {
+        const briefing = await api.briefingGet();
+        update({ briefing, briefingLoaded: true });
+        return briefing;
+      } catch {
+        update({ briefingLoaded: true });
+        return null;
+      }
+    });
+  }
+
+  function refreshSessions() {
+    return dedupeInFlight("sessions", async () => {
+      try {
+        const res = await api.sessionsList({ limit: 40 });
+        const sessions = Array.isArray(res?.sessions) ? res.sessions : [];
+        update((prev) => {
+          const isGeneral = (s) => !s?.scopeKind || s.scopeKind === "general";
+          const current =
+            sessions.find((s) => isGeneral(s) && s.current && !supersededSessionIds.has(s.id)) ??
+            sessions.find((s) => isGeneral(s) && !supersededSessionIds.has(s.id)) ??
+            sessions.find((s) => s.current && !supersededSessionIds.has(s.id)) ??
+            sessions.find((s) => !supersededSessionIds.has(s.id)) ??
+            sessions[0];
+          const keepPrev =
+            Boolean(prev.activeSessionId) &&
+            (sessions.some((s) => s.id === prev.activeSessionId) ||
+              movedTargetSessionIds.has(prev.activeSessionId) ||
+              Boolean(prev.compactedSessionIds?.[prev.activeSessionId]));
+          const nextActive = keepPrev
+            ? prev.activeSessionId
+            : (current?.id ?? prev.activeSessionId);
+          return { ...prev, sessions, activeSessionId: nextActive };
+        });
+        return sessions;
+      } catch {
+        return [];
+      }
+    });
   }
 
   function mergeLoadedTurns(prevTurns, serverTurns) {
@@ -1822,46 +1908,60 @@ export function createThermyStore(rt) {
     return idx >= 0 && idx === turns.findLastIndex(isMatch) ? idx : -1;
   }
 
-  async function loadSession(sessionId) {
-    if (!sessionId) return null;
-    try {
-      const res = await api.sessionGet(sessionId);
-      const session = res?.session ?? res;
-      if (session?.id) {
-        update((prev) => {
-          const prevDetail = prev.sessionDetails[session.id];
-          const serverTurns = Array.isArray(session.turns) ? session.turns : [];
-          const nextSession = prevDetail
-            ? { ...session, turns: mergeLoadedTurns(prevDetail.turns, serverTurns) }
-            : session;
-          return {
-            ...prev,
-            sessionDetails: { ...prev.sessionDetails, [session.id]: nextSession },
-          };
-        });
+  function loadSession(sessionId, opts) {
+    if (!sessionId) return Promise.resolve(null);
+    const key = opts?.beforeTurnId
+      ? `session:${sessionId}:${opts.beforeTurnId}`
+      : `session:${sessionId}`;
+    return dedupeInFlight(key, async () => {
+      try {
+        const query =
+          opts && (opts.limit !== undefined || opts.beforeTurnId !== undefined)
+            ? {
+                ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+                ...(opts.beforeTurnId !== undefined ? { beforeTurnId: opts.beforeTurnId } : {}),
+              }
+            : undefined;
+        const res = await api.sessionGet(sessionId, query);
+        const session = res?.session ?? res;
+        if (session?.id) {
+          update((prev) => {
+            const prevDetail = prev.sessionDetails[session.id];
+            const serverTurns = Array.isArray(session.turns) ? session.turns : [];
+            const nextSession = prevDetail
+              ? { ...session, turns: mergeLoadedTurns(prevDetail.turns, serverTurns) }
+              : session;
+            return {
+              ...prev,
+              sessionDetails: { ...prev.sessionDetails, [session.id]: nextSession },
+            };
+          });
+        }
+        return session;
+      } catch {
+        return null;
       }
-      return session;
-    } catch {
-      return null;
-    }
+    });
   }
 
-  async function refreshPermissions() {
-    try {
-      const res = await api.permissionsGet();
-      update({
-        permissions: {
-          mode: res?.mode ?? "ask",
-          reviewerProvider: res?.reviewerProvider ?? "",
-          reviewerModel: res?.reviewerModel ?? "",
-          reviewerEffort: res?.reviewerEffort ?? "low",
-          asks: Array.isArray(res?.asks) ? res.asks : [],
-          rules: Array.isArray(res?.rules) ? res.rules : [],
-        },
-      });
-    } catch {
-      // Keep prior permissions state on transient errors.
-    }
+  function refreshPermissions() {
+    return dedupeInFlight("permissions", async () => {
+      try {
+        const res = await api.permissionsGet();
+        update({
+          permissions: {
+            mode: res?.mode ?? "ask",
+            reviewerProvider: res?.reviewerProvider ?? "",
+            reviewerModel: res?.reviewerModel ?? "",
+            reviewerEffort: res?.reviewerEffort ?? "low",
+            asks: Array.isArray(res?.asks) ? res.asks : [],
+            rules: Array.isArray(res?.rules) ? res.rules : [],
+          },
+        });
+      } catch {
+        // Keep prior permissions state on transient errors.
+      }
+    });
   }
 
   async function loadProviderModels(providerId, opts) {
@@ -1894,98 +1994,196 @@ export function createThermyStore(rt) {
     }
   }
 
-  async function refreshConfig() {
-    try {
-      const [cfg, providers] = await Promise.all([
-        api.configGet(),
-        api.listProviders().catch(() => []),
-      ]);
-      update({
-        config: {
-          providerId: cfg?.providerId ?? "",
-          model: cfg?.model ?? "",
-          effort: cfg?.effort ?? "default",
-          instructions: cfg?.instructions ?? "",
-          dailySpendCapUsd: cfg?.dailySpendCapUsd ?? null,
-          soulOverride: cfg?.soulOverride ?? null,
-          defaultSoul: typeof cfg?.defaultSoul === "string" ? cfg.defaultSoul : "",
-          effectiveSoulSource:
-            cfg?.effectiveSoulSource === "override" ||
-            cfg?.effectiveSoulSource === "external_plugin"
-              ? cfg.effectiveSoulSource
-              : cfg?.soulOverride && String(cfg.soulOverride).trim()
-                ? "override"
-                : "default",
-          idleCompactMinutes:
-            typeof cfg?.idleCompactMinutes === "number" ? cfg.idleCompactMinutes : 30,
-          idleCompactTokens:
-            typeof cfg?.idleCompactTokens === "number" ? cfg.idleCompactTokens : 30000,
-        },
-        providers,
-      });
-      const activePid =
-        cfg?.providerId ||
-        providers.find((p) => p.isDefault && p.enabled !== false)?.id ||
-        providers.find((p) => p.enabled !== false)?.id ||
-        providers[0]?.id ||
-        "";
-      if (activePid) {
-        await loadProviderModels(activePid);
+  function refreshConfig(opts) {
+    return dedupeInFlight("config", async () => {
+      try {
+        const [cfg, providers] = await Promise.all([
+          api.configGet(),
+          api.listProviders().catch(() => null),
+        ]);
+        const nextProviders = Array.isArray(providers) ? providers : state.providers;
+        update({
+          config: {
+            providerId: cfg?.providerId ?? "",
+            model: cfg?.model ?? "",
+            effort: cfg?.effort ?? "default",
+            instructions: cfg?.instructions ?? "",
+            dailySpendCapUsd: cfg?.dailySpendCapUsd ?? null,
+            soulOverride: cfg?.soulOverride ?? null,
+            defaultSoul: typeof cfg?.defaultSoul === "string" ? cfg.defaultSoul : "",
+            effectiveSoulSource:
+              cfg?.effectiveSoulSource === "override" ||
+              cfg?.effectiveSoulSource === "external_plugin"
+                ? cfg.effectiveSoulSource
+                : cfg?.soulOverride && String(cfg.soulOverride).trim()
+                  ? "override"
+                  : "default",
+            idleCompactMinutes:
+              typeof cfg?.idleCompactMinutes === "number" ? cfg.idleCompactMinutes : 30,
+            idleCompactTokens:
+              typeof cfg?.idleCompactTokens === "number" ? cfg.idleCompactTokens : 30000,
+          },
+          providers: nextProviders,
+          ...(Array.isArray(providers) ? { providersLoaded: true } : {}),
+        });
+        if (opts?.loadModels !== false) {
+          const activePid =
+            cfg?.providerId ||
+            nextProviders.find((p) => p.isDefault && p.enabled !== false)?.id ||
+            nextProviders.find((p) => p.enabled !== false)?.id ||
+            nextProviders[0]?.id ||
+            "";
+          if (activePid) {
+            // Never block config readiness on remote providers.models discovery.
+            void loadProviderModels(activePid);
+          }
+        }
+      } catch {
+        // Keep prior config on transient errors.
       }
-    } catch {
-      // Keep prior config on transient errors.
-    }
+    });
   }
 
-  async function refreshInbox(params) {
-    try {
-      const res = await api.inboxList(params ?? { filter: "all", limit: 100 });
-      const items = Array.isArray(res?.items) ? res.items : [];
-      const unreadCount =
-        typeof res?.unreadCount === "number"
-          ? res.unreadCount
-          : items.filter((i) => i.unread && !i.archived && i.status === "open").length;
-      update((prev) => ({
-        ...prev,
-        inbox: items,
-        unreadCount,
-        totalCount: typeof res?.totalCount === "number" ? res.totalCount : items.length,
-        selectedInboxId:
-          prev.selectedInboxId && items.some((i) => i.id === prev.selectedInboxId)
-            ? prev.selectedInboxId
-            : (items[0]?.id ?? ""),
-      }));
-      return items;
-    } catch {
-      return [];
-    }
+  function refreshInbox(params) {
+    const key = params ? `inbox:${JSON.stringify(params)}` : "inbox:default";
+    return dedupeInFlight(key, async () => {
+      try {
+        const res = await api.inboxList(params ?? { filter: "all", limit: 100 });
+        const items = Array.isArray(res?.items) ? res.items : [];
+        const unreadCount =
+          typeof res?.unreadCount === "number"
+            ? res.unreadCount
+            : items.filter((i) => i.unread && !i.archived && i.status === "open").length;
+        update((prev) => ({
+          ...prev,
+          inbox: items,
+          unreadCount,
+          totalCount: typeof res?.totalCount === "number" ? res.totalCount : items.length,
+          selectedInboxId:
+            prev.selectedInboxId && items.some((i) => i.id === prev.selectedInboxId)
+              ? prev.selectedInboxId
+              : (items[0]?.id ?? ""),
+        }));
+        return items;
+      } catch {
+        return [];
+      }
+    });
   }
 
-  async function refreshMemories(query) {
-    try {
-      const res = await api.memoriesList(query ? { query, limit: 100 } : { limit: 100 });
-      update({ memories: Array.isArray(res?.memories) ? res.memories : [] });
-    } catch {
-      // Ignore transient errors.
-    }
+  function refreshMemories(query) {
+    const key = query ? `memories:${query}` : "memories:default";
+    return dedupeInFlight(key, async () => {
+      try {
+        const res = await api.memoriesList(query ? { query, limit: 100 } : { limit: 100 });
+        update({ memories: Array.isArray(res?.memories) ? res.memories : [] });
+      } catch {
+        // Ignore transient errors.
+      }
+    });
   }
 
-  async function refreshLibrary() {
-    try {
-      const res = await api.libraryList({ limit: 100 });
-      update({ library: Array.isArray(res?.items) ? res.items : [] });
-    } catch {
-      // Ignore transient errors.
-    }
+  function refreshLibrary() {
+    return dedupeInFlight("library", async () => {
+      try {
+        const res = await api.libraryList({ limit: 100 });
+        update({ library: Array.isArray(res?.items) ? res.items : [] });
+      } catch {
+        // Ignore transient errors.
+      }
+    });
   }
 
-  async function refreshBotPlugins() {
-    try {
-      const res = await api.botPluginsList();
-      update({ botPlugins: Array.isArray(res?.plugins) ? res.plugins : [] });
-    } catch {
-      // Ignore transient errors.
+  function refreshBotPlugins() {
+    return dedupeInFlight("botPlugins", async () => {
+      try {
+        const res = await api.botPluginsList();
+        update({ botPlugins: Array.isArray(res?.plugins) ? res.plugins : [] });
+      } catch {
+        // Ignore transient errors.
+      }
+    });
+  }
+
+  /**
+   * Lightweight non-Thermy boot (Decision 3A): runs ONLY 1 fast `thermy.status` request (< 50 ms)
+   * so Inbox unread count & guided-slot readiness resolve immediately with 0 SSE sockets and 0
+   * heavy briefing/session/model/plugin requests on non-Thermy tabs.
+   */
+  function bootLight() {
+    return dedupeInFlight("bootLight", async () => {
+      await refreshStatus();
+      update({ booted: true });
+    });
+  }
+
+  /**
+   * Lazily activates Thermy SSE and ensures status is hydrated when any Thermy surface mounts or
+   * the corner popover opens. Idempotent across repeated calls.
+   */
+  function ensureActive(opts) {
+    if (disposed) return Promise.resolve();
+    const targetSid = opts?.sessionId ?? getState().activeSessionId ?? "";
+    connectStream(targetSid);
+    return bootLight();
+  }
+
+  /**
+   * Surface-scoped lazy hydration with in-flight deduplication. Never blocks on `providers.models`
+   * or the 8 s `listBotPlugins` call, and never fetches `library`/`memories` until needed.
+   */
+  async function ensureSurface(surface) {
+    if (disposed) return;
+    if (surface === "home") {
+      void ensureActive();
+      await Promise.all([refreshBriefing(), refreshSessions(), refreshInbox()]);
+      return;
     }
+    if (surface === "inbox") {
+      void ensureActive();
+      await Promise.all([refreshInbox(), refreshPermissions()]);
+      return;
+    }
+    if (surface === "workbench") {
+      await ensureActive();
+      await Promise.all([
+        refreshSessions(),
+        refreshPermissions(),
+        refreshConfig({ loadModels: false }),
+      ]);
+      // Fire slow bot-plugins discovery asynchronously in the background for `$` skill hints.
+      void refreshBotPlugins();
+      const sid = getState().activeSessionId;
+      if (sid) {
+        connectStream(sid);
+        if (!getState().sessionDetails?.[sid]) {
+          void loadSession(sid);
+        }
+      }
+      return;
+    }
+    if (surface === "corner") {
+      void ensureActive();
+      await Promise.all([refreshPermissions(), refreshConfig({ loadModels: false })]);
+      void refreshBotPlugins();
+      return;
+    }
+    if (surface === "setup") {
+      void ensureActive();
+      await Promise.all([
+        refreshConfig({ loadModels: true }),
+        refreshPermissions(),
+        refreshMemories(),
+      ]);
+      void refreshBotPlugins();
+      return;
+    }
+    if (surface === "guided") {
+      void ensureActive();
+      await Promise.all([refreshPermissions(), refreshConfig({ loadModels: false })]);
+      return;
+    }
+    await ensureActive();
   }
 
   async function bootstrap() {
@@ -1994,11 +2192,12 @@ export function createThermyStore(rt) {
       refreshBriefing(),
       refreshSessions(),
       refreshPermissions(),
-      refreshConfig(),
+      refreshConfig({ loadModels: false }),
       refreshInbox(),
-      refreshBotPlugins(),
     ]);
     update({ booted: true });
+    // Never block boot on slow bot-plugins discovery (up to 8 s on cold seed).
+    void refreshBotPlugins();
     const sid = getState().activeSessionId;
     if (sid) {
       await loadSession(sid);
@@ -2162,7 +2361,9 @@ export function createThermyStore(rt) {
       await waitForUiSettle(600);
     }
 
-    const latestView = typeof rt?.getUiView === "function" ? rt.getUiView() : navResult?.view;
+    const latestView = sanitizeUiViewForThermy(
+      typeof rt?.getUiView === "function" ? rt.getUiView() : navResult?.view,
+    );
     const snap = captureActiveScreenSnapshot();
     try {
       await api.uiCommandResult({
@@ -2180,7 +2381,7 @@ export function createThermyStore(rt) {
 
   async function pushUiContextNow(opts) {
     if (disposed || typeof rt?.getUiView !== "function") return false;
-    const view = rt.getUiView();
+    const view = sanitizeUiViewForThermy(rt.getUiView());
     if (!view || typeof view !== "object") return false;
     const snap = captureActiveScreenSnapshot();
     const payload = {
@@ -2312,6 +2513,111 @@ export function createThermyStore(rt) {
     void loadSession(toId);
   }
 
+  function flushPendingDeltas() {
+    if (deltaRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(deltaRafId);
+    }
+    deltaRafId = null;
+    if (pendingDeltas.size === 0) return;
+    const batch = Array.from(pendingDeltas.values());
+    pendingDeltas.clear();
+    update((prev) => {
+      let nextDetails = prev.sessionDetails;
+      let nextStreamingSid = prev.streamingSessionId;
+      for (const item of batch) {
+        const { sid, turnId, chunk } = item;
+        if (!sid || !chunk) continue;
+        const cur = nextDetails[sid] ?? {
+          id: sid,
+          title: "Current chat",
+          updatedAt: new Date().toISOString(),
+          current: true,
+          turns: [],
+        };
+        const turns = [...(cur.turns ?? [])];
+        const idx = turnId ? turns.findIndex((t) => t.id === turnId) : turns.length - 1;
+        if (idx < 0) {
+          turns.push({ id: turnId || `turn_${Date.now()}`, reply: chunk, done: false });
+        } else {
+          const prevTurn = turns[idx];
+          turns[idx] = { ...prevTurn, reply: `${prevTurn.reply ?? ""}${chunk}`, done: false };
+        }
+        if (nextDetails === prev.sessionDetails) nextDetails = { ...prev.sessionDetails };
+        nextDetails[sid] = { ...cur, turns };
+        nextStreamingSid = sid;
+      }
+      if (nextDetails === prev.sessionDetails && nextStreamingSid === prev.streamingSessionId) {
+        return prev;
+      }
+      return {
+        ...prev,
+        streamingSessionId: nextStreamingSid,
+        sessionDetails: nextDetails,
+      };
+    });
+  }
+
+  function scheduleDeltaFlush() {
+    if (disposed) return;
+    if (typeof document !== "undefined" && document.hidden === true) {
+      // Pause React delta flushes while background tab is hidden; flush on visibilitychange or turn end.
+      return;
+    }
+    if (deltaRafId !== null) return;
+    if (typeof requestAnimationFrame === "function") {
+      deltaRafId = requestAnimationFrame(() => {
+        deltaRafId = null;
+        flushPendingDeltas();
+      });
+    } else {
+      flushPendingDeltas();
+    }
+  }
+
+  function schedulePostTurnRefresh(sid) {
+    const key = sid || "__default__";
+    const nowMs = Date.now();
+    const prevAt = lastPostTurnRefreshAt.get(key) ?? 0;
+    if (nowMs - prevAt < POST_TURN_REFRESH_COALESCE_MS) return;
+    lastPostTurnRefreshAt.set(key, nowMs);
+    void refreshSessions();
+    void refreshPermissions();
+  }
+
+  function ensureVisibilityHandler() {
+    if (visibilityListener || typeof document === "undefined") return;
+    visibilityListener = () => {
+      if (disposed) return;
+      if (document.hidden === true) {
+        if (sseActivated && streamSource && !hiddenPauseTimer) {
+          hiddenPauseTimer = setTimeout(() => {
+            hiddenPauseTimer = null;
+            if (
+              !disposed &&
+              typeof document !== "undefined" &&
+              document.hidden === true &&
+              streamSource
+            ) {
+              pausedForHidden = true;
+              closeStream();
+            }
+          }, SSE_HIDDEN_PAUSE_MS);
+        }
+      } else {
+        if (hiddenPauseTimer) {
+          clearTimeout(hiddenPauseTimer);
+          hiddenPauseTimer = null;
+        }
+        flushPendingDeltas();
+        if (pausedForHidden && sseActivated && !streamSource) {
+          pausedForHidden = false;
+          connectStream(lastDesiredStreamSessionId || getState().activeSessionId);
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", visibilityListener);
+  }
+
   function handleStreamEvent(eventName, payload) {
     if (!payload || typeof payload !== "object") return;
     if (eventName === "ui_command") {
@@ -2319,6 +2625,7 @@ export function createThermyStore(rt) {
       return;
     }
     if (eventName === "session_moved") {
+      flushPendingDeltas();
       applySessionMoved(payload);
       return;
     }
@@ -2350,6 +2657,7 @@ export function createThermyStore(rt) {
       return;
     }
     if (eventName === "turn") {
+      flushPendingDeltas();
       const sid = payload.sessionId ?? state.activeSessionId;
       const turn = payload.turn ?? payload;
       if (!sid || !turn?.id) return;
@@ -2382,41 +2690,27 @@ export function createThermyStore(rt) {
         };
       });
       if (turn.done) {
-        void refreshSessions();
-        void refreshPermissions();
+        schedulePostTurnRefresh(sid);
       }
       return;
     }
     if (eventName === "delta") {
       const sid = payload.sessionId ?? state.activeSessionId;
-      const turnId = payload.turnId ?? payload.messageId;
+      const turnId = payload.turnId ?? payload.messageId ?? "";
       const chunk = typeof payload.delta === "string" ? payload.delta : (payload.text ?? "");
       if (!sid || !chunk) return;
-      update((prev) => {
-        const cur = prev.sessionDetails[sid] ?? {
-          id: sid,
-          title: "Current chat",
-          updatedAt: new Date().toISOString(),
-          current: true,
-          turns: [],
-        };
-        const turns = [...(cur.turns ?? [])];
-        const idx = turnId ? turns.findIndex((t) => t.id === turnId) : turns.length - 1;
-        if (idx < 0) {
-          turns.push({ id: turnId || `turn_${Date.now()}`, reply: chunk, done: false });
-        } else {
-          const prevTurn = turns[idx];
-          turns[idx] = { ...prevTurn, reply: `${prevTurn.reply ?? ""}${chunk}`, done: false };
-        }
-        return {
-          ...prev,
-          streamingSessionId: sid,
-          sessionDetails: { ...prev.sessionDetails, [sid]: { ...cur, turns } },
-        };
-      });
+      const key = `${sid}\0${turnId || "__last__"}`;
+      const prev = pendingDeltas.get(key);
+      if (prev) {
+        prev.chunk += chunk;
+      } else {
+        pendingDeltas.set(key, { sid, turnId, chunk });
+      }
+      scheduleDeltaFlush();
       return;
     }
     if (eventName === "step") {
+      flushPendingDeltas();
       const sid = payload.sessionId ?? state.activeSessionId;
       const turnId = payload.turnId ?? payload.messageId;
       const step = payload.step ?? payload;
@@ -2441,6 +2735,7 @@ export function createThermyStore(rt) {
       return;
     }
     if (eventName === "done" || eventName === "error") {
+      flushPendingDeltas();
       const sid = payload.sessionId ?? state.activeSessionId;
       const turnId = payload.turnId ?? payload.messageId;
       const errText =
@@ -2471,17 +2766,20 @@ export function createThermyStore(rt) {
           sessionDetails: { ...prev.sessionDetails, [sid]: { ...cur, turns } },
         };
       });
-      void refreshSessions();
-      void refreshPermissions();
+      schedulePostTurnRefresh(sid);
     }
   }
 
   function connectStream(sessionId) {
     if (disposed || typeof EventSource === "undefined") return;
+    sseActivated = true;
+    ensureVisibilityHandler();
     const target = sessionId || "";
     lastDesiredStreamSessionId = target;
+    if (typeof document !== "undefined" && document.hidden === true && pausedForHidden) return;
     if (streamSource && streamSessionId === target) return;
     closeStream();
+    pausedForHidden = false;
     streamSessionId = target;
     const params = new URLSearchParams();
     if (target) params.set("sessionId", target);
@@ -2809,7 +3107,7 @@ export function createThermyStore(rt) {
       const liveView = typeof rt?.getUiView === "function" ? rt.getUiView() : undefined;
       const captured = opts?.routeContext ? captureActiveScreenSnapshot() : null;
       const rawLabel = opts?.routeContext?.label?.trim();
-      const viewObj = opts?.routeContext?.view ?? liveView;
+      const viewObj = sanitizeUiViewForThermy(opts?.routeContext?.view ?? liveView);
       const effectiveRunId =
         opts?.routeContext?.runId ?? liveView?.run?.runId ?? liveView?.route?.runId;
       const effectiveCampaignId =
@@ -2819,20 +3117,26 @@ export function createThermyStore(rt) {
         liveView?.run?.campaignName ||
         liveView?.route?.campaignName ||
         (effectiveRunId && rawLabel ? rawLabel.split(" · ")[0]?.trim() : undefined);
+      const effectiveActiveTab = opts?.routeContext?.activeTab || captured?.activeTab;
+      const effectiveScreenSummary = opts?.routeContext?.screenSummary || captured?.screenSummary;
       const routeCtx = opts?.routeContext
         ? {
-            path: opts.routeContext.hash || opts.routeContext.path || "#/",
-            ...(rawLabel ? { label: rawLabel } : {}),
+            path: normalizeThermyRoutePath(opts.routeContext.hash || opts.routeContext.path, "#/"),
+            ...(rawLabel ? { label: rawLabel.slice(0, 160) } : {}),
             ...(opts.routeContext.surface ? { surface: opts.routeContext.surface } : {}),
-            ...(effectiveRunId ? { runId: effectiveRunId } : {}),
-            ...(effectiveCampaignId ? { campaignId: effectiveCampaignId } : {}),
-            ...(inferredCampaignName ? { campaignName: inferredCampaignName } : {}),
-            ...(opts.routeContext.machineId ? { machineId: opts.routeContext.machineId } : {}),
-            ...(opts.routeContext.activeTab || captured?.activeTab
-              ? { activeTab: opts.routeContext.activeTab || captured?.activeTab }
+            ...(effectiveRunId ? { runId: String(effectiveRunId).slice(0, 128) } : {}),
+            ...(effectiveCampaignId
+              ? { campaignId: String(effectiveCampaignId).slice(0, 128) }
               : {}),
-            ...(opts.routeContext.screenSummary || captured?.screenSummary
-              ? { screenSummary: opts.routeContext.screenSummary || captured?.screenSummary }
+            ...(inferredCampaignName
+              ? { campaignName: String(inferredCampaignName).slice(0, 160) }
+              : {}),
+            ...(opts.routeContext.machineId
+              ? { machineId: String(opts.routeContext.machineId).slice(0, 128) }
+              : {}),
+            ...(effectiveActiveTab ? { activeTab: String(effectiveActiveTab).slice(0, 80) } : {}),
+            ...(effectiveScreenSummary
+              ? { screenSummary: String(effectiveScreenSummary).slice(0, 4500) }
               : {}),
             ...(viewObj && typeof viewObj === "object" ? { view: viewObj } : {}),
             ...(opts.routeContext.campaignSetup &&
@@ -2845,8 +3149,8 @@ export function createThermyStore(rt) {
         text: text || `Attached ${fileNames.join(", ")}`,
         ...(targetSessionId ? { sessionId: targetSessionId } : {}),
         ...(resolvedScopeKind ? { scopeKind: resolvedScopeKind } : {}),
-        ...(resolvedScopeId ? { scopeId: resolvedScopeId } : {}),
-        ...(clientId ? { clientId } : {}),
+        ...(resolvedScopeId ? { scopeId: String(resolvedScopeId).slice(0, 160) } : {}),
+        ...(clientId ? { clientId: String(clientId).slice(0, 128) } : {}),
         ...(files.length > 0 ? { files } : {}),
         ...(routeCtx ? { routeContext: routeCtx } : {}),
       });
@@ -3588,6 +3892,19 @@ export function createThermyStore(rt) {
     pageLoadSeq += 1;
     guidedDraftHandler = null;
     cornerCloser = null;
+    if (deltaRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(deltaRafId);
+      deltaRafId = null;
+    }
+    pendingDeltas.clear();
+    if (hiddenPauseTimer) {
+      clearTimeout(hiddenPauseTimer);
+      hiddenPauseTimer = null;
+    }
+    if (visibilityListener && typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", visibilityListener);
+      visibilityListener = null;
+    }
     cancelUiContextPush();
     closeStream();
     listeners.clear();
@@ -3599,6 +3916,9 @@ export function createThermyStore(rt) {
     getState,
     subscribe,
     update,
+    bootLight,
+    ensureActive,
+    ensureSurface,
     bootstrap,
     refreshStatus,
     refreshBriefing,
@@ -3654,6 +3974,27 @@ export function createThermyStore(rt) {
 let cachedChatMod = null;
 let cachedChatPromise = null;
 
+function shallowEqual(a, b) {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!Object.is(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i];
+    if (!Object.hasOwn(b, k) || !Object.is(a[k], b[k])) return false;
+  }
+  return true;
+}
+
 function makeSharedUi(rt, store) {
   const {
     createElement: h,
@@ -3664,12 +4005,31 @@ function makeSharedUi(rt, store) {
     useRef,
     useSyncExternalStore,
   } = rt.React;
+  const memo = typeof rt.React?.memo === "function" ? rt.React.memo : (c) => c;
+  const useCallback =
+    typeof rt.React?.useCallback === "function" ? rt.React.useCallback : (fn) => fn;
+  const useMemo = typeof rt.React?.useMemo === "function" ? rt.React.useMemo : (fn) => fn();
   const M = rt.magnesium.parts;
   const P = rt.magnesium.primitives;
   const BrandThermy = rt.brand?.Thermy ?? M?.Thermy ?? null;
 
   function useThermyState() {
     return useSyncExternalStore(store.subscribe, store.getState, store.getState);
+  }
+
+  function useThermySelector(selector) {
+    const selRef = useRef(selector);
+    selRef.current = selector;
+    const snapRef = useRef({ has: false, value: undefined });
+    const getSnapshot = () => {
+      const next = selRef.current(store.getState());
+      if (snapRef.current.has && shallowEqual(snapRef.current.value, next)) {
+        return snapRef.current.value;
+      }
+      snapRef.current = { has: true, value: next };
+      return next;
+    };
+    return useSyncExternalStore(store.subscribe, getSnapshot, getSnapshot);
   }
 
   function useViewportWidth() {
@@ -3740,12 +4100,12 @@ function makeSharedUi(rt, store) {
   }
 
   function InboxUnreadBadge() {
-    const state = useThermyState();
-    if (!state.unreadCount || state.unreadCount <= 0) return null;
-    return h(M.Count, null, state.unreadCount);
+    const unreadCount = useThermySelector((s) => s.unreadCount);
+    if (!unreadCount || unreadCount <= 0) return null;
+    return h(M.Count, null, unreadCount);
   }
 
-  function CollapsedTrace({ steps, chatMod }) {
+  const CollapsedTrace = memo(function CollapsedTrace({ steps, chatMod }) {
     const [open, setOpen] = useState(false);
     const normalizedSteps = (steps ?? [])
       .map((s, idx) => normalizeTraceStep(s, idx))
@@ -3806,7 +4166,7 @@ function makeSharedUi(rt, store) {
       { className: "rounded-md border border-border bg-muted/60 px-2.5 py-1.5 text-xs text-soft" },
       `${title} · ${detailText}`,
     );
-  }
+  });
 
   function CopyReplyButton({ text }) {
     const [copied, setCopied] = useState(false);
@@ -3829,30 +4189,39 @@ function makeSharedUi(rt, store) {
     );
   }
 
-  function MarkdownText({ text, chatMod, navigate, markdownComponents }) {
+  const MarkdownText = memo(function MarkdownText({
+    text,
+    chatMod,
+    navigate,
+    markdownComponents,
+    streaming = false,
+  }) {
     const origin = typeof window !== "undefined" ? window.location.origin : "";
-    const normalized = normalizeThermyMarkdownLinks(text, origin);
-    const onInternalLink = (href, event) => {
-      const parsed = parseThermyInternalLink(href, origin);
-      if (!parsed) return;
-      event.preventDefault();
-      if (parsed.kind === "page") {
-        void store.openPage(parsed.id, parsed.version);
-        return;
-      }
-      if (parsed.kind === "route") {
-        if (navigate) {
-          navigate(parsed.hash);
-        } else if (typeof window !== "undefined") {
-          window.location.hash = parsed.hash;
+    const normalized = useMemo(() => normalizeThermyMarkdownLinks(text, origin), [text, origin]);
+    const onInternalLink = useCallback(
+      (href, event) => {
+        const parsed = parseThermyInternalLink(href, origin);
+        if (!parsed) return;
+        event.preventDefault();
+        if (parsed.kind === "page") {
+          void store.openPage(parsed.id, parsed.version);
+          return;
         }
-      }
-    };
+        if (parsed.kind === "route") {
+          if (navigate) {
+            navigate(parsed.hash);
+          } else if (typeof window !== "undefined") {
+            window.location.hash = parsed.hash;
+          }
+        }
+      },
+      [navigate, origin],
+    );
     if (chatMod?.Markdown) {
       return h(
         chatMod.Markdown,
         {
-          mode: "static",
+          mode: streaming ? "streaming" : "static",
           onInternalLink,
           ...(markdownComponents ? { components: markdownComponents } : {}),
         },
@@ -3864,7 +4233,7 @@ function makeSharedUi(rt, store) {
       { className: "whitespace-pre-wrap text-sm leading-relaxed text-foreground" },
       normalized,
     );
-  }
+  });
 
   function SavedPageCard({ page }) {
     return h(
@@ -3908,152 +4277,162 @@ function makeSharedUi(rt, store) {
     );
   }
 
-  function TurnsStream({ turns, chatMod, navigate }) {
+  const TurnItem = memo(function TurnItem({ turn, chatMod, navigate }) {
+    const savedPages = useMemo(() => extractSavedPagesFromSteps(turn.steps), [turn.steps]);
+    const isStreamingTurn = !turn.done;
+    const scrollerItem = P?.MessageScrollerItem;
+    const inner = h(
+      Fragment,
+      null,
+      (turn.userText || (turn.files && turn.files.length > 0)) &&
+        (chatMod?.Message && chatMod?.Bubble
+          ? h(
+              chatMod.Message,
+              { align: "end" },
+              h(
+                chatMod.MessageContent,
+                null,
+                turn.files &&
+                  turn.files.length > 0 &&
+                  h(
+                    "div",
+                    { className: "flex flex-wrap justify-end gap-1.5" },
+                    ...turn.files.map((f, idx) => {
+                      const fileName = attachmentDisplayName(f);
+                      const fileKey = (typeof f === "object" && f?.id) || `${fileName}-${idx}`;
+                      return h(
+                        "span",
+                        {
+                          key: fileKey,
+                          className:
+                            "inline-flex items-center gap-1 rounded-sm border border-border bg-sidebar px-2 py-0.5 font-mono text-[11px] text-soft",
+                        },
+                        isImageAttachment(f)
+                          ? ICONS.image(h, "size-3")
+                          : ICONS.fileText(h, "size-3"),
+                        fileName,
+                      );
+                    }),
+                  ),
+                turn.userText &&
+                  h(
+                    chatMod.Bubble,
+                    { align: "end", variant: "muted" },
+                    h(chatMod.BubbleContent, { className: "rounded-md text-sm" }, turn.userText),
+                  ),
+              ),
+            )
+          : h(
+              "div",
+              { className: "flex flex-col items-end gap-1" },
+              turn.files &&
+                turn.files.length > 0 &&
+                h(
+                  "div",
+                  { className: "flex flex-wrap justify-end gap-1.5" },
+                  ...turn.files.map((f, idx) => {
+                    const fileName = attachmentDisplayName(f);
+                    const fileKey = (typeof f === "object" && f?.id) || `${fileName}-${idx}`;
+                    return h(
+                      "span",
+                      {
+                        key: fileKey,
+                        className:
+                          "inline-flex items-center gap-1 rounded-sm border border-border bg-sidebar px-2 py-0.5 font-mono text-[11px] text-soft",
+                      },
+                      isImageAttachment(f) ? ICONS.image(h, "size-3") : ICONS.fileText(h, "size-3"),
+                      fileName,
+                    );
+                  }),
+                ),
+              turn.userText &&
+                h(
+                  "div",
+                  {
+                    className: "rounded-md bg-muted px-3 py-2 text-sm text-foreground",
+                    style: { maxWidth: "85%" },
+                  },
+                  turn.userText,
+                ),
+            )),
+      (turn.steps?.length || turn.reply || turn.error || !turn.done) &&
+        (chatMod?.Message
+          ? h(
+              chatMod.Message,
+              { align: "start" },
+              h(
+                chatMod.MessageContent,
+                { className: "gap-2.5" },
+                turn.steps &&
+                  turn.steps.length > 0 &&
+                  h(CollapsedTrace, { steps: turn.steps, chatMod }),
+                turn.reply &&
+                  h(
+                    "div",
+                    { className: "min-w-0 text-sm leading-relaxed text-foreground" },
+                    h(MarkdownText, {
+                      text: turn.reply,
+                      chatMod,
+                      navigate,
+                      streaming: isStreamingTurn,
+                    }),
+                  ),
+                savedPages.length > 0 &&
+                  h(
+                    "div",
+                    { className: "flex flex-col gap-1.5" },
+                    ...savedPages.map((pg) => h(SavedPageCard, { key: pg.id, page: pg })),
+                  ),
+                !turn.reply &&
+                  !turn.done &&
+                  !turn.error &&
+                  h("span", { className: "text-xs text-quiet" }, "Thinking…"),
+                turn.error && h(M.Wrong, { said: turn.error }),
+                turn.done &&
+                  turn.reply &&
+                  chatMod?.MessageFooter &&
+                  h(
+                    chatMod.MessageFooter,
+                    { className: "px-0 pt-0.5" },
+                    h(CopyReplyButton, { text: turn.reply }),
+                  ),
+              ),
+            )
+          : h(
+              "div",
+              { className: "flex flex-col gap-2" },
+              turn.steps &&
+                turn.steps.length > 0 &&
+                h(CollapsedTrace, { steps: turn.steps, chatMod }),
+              turn.reply &&
+                h(MarkdownText, {
+                  text: turn.reply,
+                  chatMod,
+                  navigate,
+                  streaming: isStreamingTurn,
+                }),
+              savedPages.length > 0 &&
+                h(
+                  "div",
+                  { className: "flex flex-col gap-1.5" },
+                  ...savedPages.map((pg) => h(SavedPageCard, { key: pg.id, page: pg })),
+                ),
+              !turn.reply &&
+                !turn.done &&
+                h("span", { className: "text-xs text-quiet" }, "Thinking…"),
+              turn.error && h(M.Wrong, { said: turn.error }),
+            )),
+    );
+    return scrollerItem ? h(scrollerItem, { className: "flex flex-col gap-3" }, inner) : inner;
+  });
+
+  const TurnsStream = memo(function TurnsStream({ turns, chatMod, navigate }) {
     return h(
       Fragment,
       null,
-      ...(turns ?? []).map((turn) => {
-        const savedPages = extractSavedPagesFromSteps(turn.steps);
-        return h(
-          Fragment,
-          { key: turn.id },
-          (turn.userText || (turn.files && turn.files.length > 0)) &&
-            (chatMod?.Message && chatMod?.Bubble
-              ? h(
-                  chatMod.Message,
-                  { align: "end" },
-                  h(
-                    chatMod.MessageContent,
-                    null,
-                    turn.files &&
-                      turn.files.length > 0 &&
-                      h(
-                        "div",
-                        { className: "flex flex-wrap justify-end gap-1.5" },
-                        ...turn.files.map((f, idx) => {
-                          const fileName = attachmentDisplayName(f);
-                          const fileKey = (typeof f === "object" && f?.id) || `${fileName}-${idx}`;
-                          return h(
-                            "span",
-                            {
-                              key: fileKey,
-                              className:
-                                "inline-flex items-center gap-1 rounded-sm border border-border bg-sidebar px-2 py-0.5 font-mono text-[11px] text-soft",
-                            },
-                            isImageAttachment(f)
-                              ? ICONS.image(h, "size-3")
-                              : ICONS.fileText(h, "size-3"),
-                            fileName,
-                          );
-                        }),
-                      ),
-                    turn.userText &&
-                      h(
-                        chatMod.Bubble,
-                        { align: "end", variant: "muted" },
-                        h(
-                          chatMod.BubbleContent,
-                          { className: "rounded-md text-sm" },
-                          turn.userText,
-                        ),
-                      ),
-                  ),
-                )
-              : h(
-                  "div",
-                  { className: "flex flex-col items-end gap-1" },
-                  turn.files &&
-                    turn.files.length > 0 &&
-                    h(
-                      "div",
-                      { className: "flex flex-wrap justify-end gap-1.5" },
-                      ...turn.files.map((f, idx) => {
-                        const fileName = attachmentDisplayName(f);
-                        const fileKey = (typeof f === "object" && f?.id) || `${fileName}-${idx}`;
-                        return h(
-                          "span",
-                          {
-                            key: fileKey,
-                            className:
-                              "inline-flex items-center gap-1 rounded-sm border border-border bg-sidebar px-2 py-0.5 font-mono text-[11px] text-soft",
-                          },
-                          isImageAttachment(f)
-                            ? ICONS.image(h, "size-3")
-                            : ICONS.fileText(h, "size-3"),
-                          fileName,
-                        );
-                      }),
-                    ),
-                  turn.userText &&
-                    h(
-                      "div",
-                      {
-                        className: "rounded-md bg-muted px-3 py-2 text-sm text-foreground",
-                        style: { maxWidth: "85%" },
-                      },
-                      turn.userText,
-                    ),
-                )),
-          (turn.steps?.length || turn.reply || turn.error || !turn.done) &&
-            (chatMod?.Message
-              ? h(
-                  chatMod.Message,
-                  { align: "start" },
-                  h(
-                    chatMod.MessageContent,
-                    { className: "gap-2.5" },
-                    turn.steps &&
-                      turn.steps.length > 0 &&
-                      h(CollapsedTrace, { steps: turn.steps, chatMod }),
-                    turn.reply &&
-                      h(
-                        "div",
-                        { className: "min-w-0 text-sm leading-relaxed text-foreground" },
-                        h(MarkdownText, { text: turn.reply, chatMod, navigate }),
-                      ),
-                    savedPages.length > 0 &&
-                      h(
-                        "div",
-                        { className: "flex flex-col gap-1.5" },
-                        ...savedPages.map((pg) => h(SavedPageCard, { key: pg.id, page: pg })),
-                      ),
-                    !turn.reply &&
-                      !turn.done &&
-                      !turn.error &&
-                      h("span", { className: "text-xs text-quiet" }, "Thinking…"),
-                    turn.error && h(M.Wrong, { said: turn.error }),
-                    turn.done &&
-                      turn.reply &&
-                      chatMod?.MessageFooter &&
-                      h(
-                        chatMod.MessageFooter,
-                        { className: "px-0 pt-0.5" },
-                        h(CopyReplyButton, { text: turn.reply }),
-                      ),
-                  ),
-                )
-              : h(
-                  "div",
-                  { className: "flex flex-col gap-2" },
-                  turn.steps &&
-                    turn.steps.length > 0 &&
-                    h(CollapsedTrace, { steps: turn.steps, chatMod }),
-                  turn.reply && h(MarkdownText, { text: turn.reply, chatMod, navigate }),
-                  savedPages.length > 0 &&
-                    h(
-                      "div",
-                      { className: "flex flex-col gap-1.5" },
-                      ...savedPages.map((pg) => h(SavedPageCard, { key: pg.id, page: pg })),
-                    ),
-                  !turn.reply &&
-                    !turn.done &&
-                    h("span", { className: "text-xs text-quiet" }, "Thinking…"),
-                  turn.error && h(M.Wrong, { said: turn.error }),
-                )),
-        );
-      }),
+      ...(turns ?? []).map((turn) => h(TurnItem, { key: turn.id, turn, chatMod, navigate })),
     );
-  }
+  });
 
   let nextPageViewerHostId = 0;
   const pageViewerHostIds = [];
@@ -4069,7 +4448,14 @@ function makeSharedUi(rt, store) {
   }
 
   function ThermyPageViewerDialog({ navigate }) {
-    const state = useThermyState();
+    const state = useThermySelector((s) => ({
+      openPageId: s.openPageId,
+      pageDetail: s.pageDetail,
+      pageLoading: s.pageLoading,
+      pageError: s.pageError,
+      pageDataWaiting: s.pageDataWaiting,
+      pageBusy: s.pageBusy,
+    }));
     const chatMod = useChatModule();
     const [copied, setCopied] = useState(false);
     const [frameError, setFrameError] = useState("");
@@ -5627,6 +6013,7 @@ function makeSharedUi(rt, store) {
 
   return {
     useThermyState,
+    useThermySelector,
     useViewportWidth,
     useChatModule,
     ThermyAvatar,
@@ -5649,7 +6036,8 @@ function makeSharedUi(rt, store) {
 function makeHomeSurface(rt, store, ui) {
   const { createElement: h, Fragment, useEffect } = rt.React;
   const M = rt.magnesium.parts;
-  const { useThermyState, useViewportWidth, ThermyAvatar, FxbotComposer, ThermyPageViewerHost } =
+  const P = rt.magnesium.primitives;
+  const { useThermySelector, useViewportWidth, ThermyAvatar, FxbotComposer, ThermyPageViewerHost } =
     ui;
 
   function CompactRunList({ runs, blockedRunIds }) {
@@ -5720,15 +6108,29 @@ function makeHomeSurface(rt, store, ui) {
   }
 
   return function ThermyHomeSurface({ slotCtx }) {
-    const state = useThermyState();
+    const state = useThermySelector((s) => ({
+      booted: s.booted,
+      briefingLoaded: s.briefingLoaded,
+      status: s.status,
+      briefing: s.briefing,
+      sessions: s.sessions,
+      inbox: s.inbox,
+      unreadCount: s.unreadCount,
+      botPlugins: s.botPlugins,
+      activeSessionId: s.activeSessionId,
+      permissions: s.permissions,
+      config: s.config,
+      providers: s.providers,
+      providerModelsById: s.providerModelsById,
+      providerModelsLoading: s.providerModelsLoading,
+      sendingError: s.sendingError,
+    }));
     const vw = useViewportWidth();
     const isDesktop = vw >= 1024;
     const home = slotCtx.homeContext;
 
     useEffect(() => {
-      void store.refreshBriefing();
-      void store.refreshSessions();
-      void store.refreshInbox();
+      void store.ensureSurface("home");
     }, []);
 
     if (!home) return slotCtx.renderDefault?.() ?? null;
@@ -5739,13 +6141,16 @@ function makeHomeSurface(rt, store, ui) {
       enabledProviders: home?.enabledProviders,
       homeLoading: Boolean(home?.loading),
       homeError: Boolean(home?.error),
+      providersError: Boolean(home?.providersError),
     });
+    const briefingPending =
+      !isNoModel &&
+      !state.briefing &&
+      (!state.booted || !state.briefingLoaded || Boolean(home?.loading));
     const hasSkills = (state.botPlugins ?? []).some(
       (p) => p.installed && p.enabled && p.kind === "skill",
     );
-    const recentThreads = (state.sessions ?? [])
-      .filter((s) => (s.turnCount ?? 0) > 0 || (state.sessionDetails[s.id]?.turns?.length ?? 0) > 0)
-      .slice(0, 3);
+    const recentThreads = (state.sessions ?? []).filter((s) => (s.turnCount ?? 0) > 0).slice(0, 3);
 
     const openInboxItem = (itemId) => {
       store.update({ selectedInboxId: itemId });
@@ -5825,13 +6230,23 @@ function makeHomeSurface(rt, store, ui) {
                     "div",
                     { className: "flex items-center gap-2.5" },
                     h(ThermyAvatar, { size: "small", asleep: isNoModel }),
-                    h(
-                      "h2",
-                      { className: "text-lg font-semibold tracking-tight text-foreground" },
-                      isNoModel
-                        ? "Thermy has no provider"
-                        : state.briefing?.headline || greetingForHour(),
-                    ),
+                    briefingPending
+                      ? P?.Skeleton
+                        ? h(P.Skeleton, {
+                            "data-testid": "thermy-briefing-headline-skeleton",
+                            className: "h-6 w-48",
+                          })
+                        : h("div", {
+                            "data-testid": "thermy-briefing-headline-skeleton",
+                            className: "h-6 w-48 animate-pulse rounded-sm bg-muted",
+                          })
+                      : h(
+                          "h2",
+                          { className: "text-lg font-semibold tracking-tight text-foreground" },
+                          isNoModel
+                            ? "Thermy has no provider"
+                            : state.briefing?.headline || greetingForHour(),
+                        ),
                   ),
                   isNoModel
                     ? h(
@@ -5859,41 +6274,63 @@ function makeHomeSurface(rt, store, ui) {
                           "Open Providers",
                         ),
                       )
-                    : h(
-                        "div",
-                        { className: "flex flex-col gap-2" },
-                        h(
-                          "p",
-                          { className: "text-sm leading-relaxed text-foreground" },
-                          briefSummary,
-                        ),
-                        highlights.length > 0 &&
+                    : briefingPending
+                      ? h(
+                          "div",
+                          {
+                            "data-testid": "thermy-briefing-skeleton",
+                            className: "flex flex-col gap-2",
+                          },
+                          P?.Skeleton
+                            ? h(P.Skeleton, {
+                                className: "h-4 w-full",
+                                style: { maxWidth: "32rem" },
+                              })
+                            : h("div", {
+                                className: "h-4 w-full animate-pulse rounded-sm bg-muted",
+                                style: { maxWidth: "32rem" },
+                              }),
+                          P?.Skeleton
+                            ? h(P.Skeleton, { className: "h-4 w-full max-w-sm" })
+                            : h("div", {
+                                className: "h-4 w-full max-w-sm animate-pulse rounded-sm bg-muted",
+                              }),
+                        )
+                      : h(
+                          "div",
+                          { className: "flex flex-col gap-2" },
                           h(
-                            "div",
-                            {
-                              className:
-                                "flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-soft",
-                            },
-                            ...highlights.map((hl) =>
-                              hl.href
-                                ? h(
-                                    M.TextLink,
-                                    {
-                                      key: hl.id || hl.title,
-                                      href: hl.href,
-                                      onClick: (e) => {
-                                        if (slotCtx.navigate) {
-                                          e.preventDefault();
-                                          slotCtx.navigate(hl.href);
-                                        }
-                                      },
-                                    },
-                                    hl.title,
-                                  )
-                                : h("span", { key: hl.id || hl.title }, hl.title),
-                            ),
+                            "p",
+                            { className: "text-sm leading-relaxed text-foreground" },
+                            briefSummary,
                           ),
-                      ),
+                          highlights.length > 0 &&
+                            h(
+                              "div",
+                              {
+                                className:
+                                  "flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-soft",
+                              },
+                              ...highlights.map((hl) =>
+                                hl.href
+                                  ? h(
+                                      M.TextLink,
+                                      {
+                                        key: hl.id || hl.title,
+                                        href: hl.href,
+                                        onClick: (e) => {
+                                          if (slotCtx.navigate) {
+                                            e.preventDefault();
+                                            slotCtx.navigate(hl.href);
+                                          }
+                                        },
+                                      },
+                                      hl.title,
+                                    )
+                                  : h("span", { key: hl.id || hl.title }, hl.title),
+                              ),
+                            ),
+                        ),
                 ),
                 !isNoModel &&
                   h(FxbotComposer, {
@@ -6179,7 +6616,7 @@ function makeInboxScreen(rt, store, ui) {
     const [resolvingKey, setResolvingKey] = useState("");
 
     useEffect(() => {
-      void store.refreshInbox();
+      void store.ensureSurface("inbox");
     }, []);
 
     const effectiveLayout = isMd ? layoutMode : "list";
@@ -7152,15 +7589,45 @@ function makeInboxScreen(rt, store, ui) {
 
 function makeWorkbenchScreen(rt, store, ui) {
   const { createElement: h, Fragment, useState, useEffect, useRef } = rt.React;
+  const memo = typeof rt.React?.memo === "function" ? rt.React.memo : (c) => c;
   const M = rt.magnesium.parts;
   const P = rt.magnesium.primitives;
-  const { useThermyState, useViewportWidth, ThermyChatPane, ThermyPageViewerHost } = ui;
+  const {
+    useThermyState,
+    useThermySelector,
+    useViewportWidth,
+    ThermyChatPane,
+    ThermyPageViewerHost,
+  } = ui;
 
-  function ThermyRightPanel({ state, navigate, onSelectSession, onNew, onClose, closeButtonRef }) {
+  const ThermyRightPanel = memo(function ThermyRightPanel({
+    navigate,
+    onSelectSession,
+    onNew,
+    onClose,
+    closeButtonRef,
+  }) {
+    const state = useThermySelector((s) => ({
+      providers: s.providers,
+      config: s.config,
+      status: s.status,
+      permissions: s.permissions,
+      botPlugins: s.botPlugins,
+      sessions: s.sessions,
+      activeSessionId: s.activeSessionId,
+      library: s.library,
+      memories: s.memories,
+    }));
     const [tab, setTab] = useState("details");
     const [memQuery, setMemQuery] = useState("");
     const [memDraft, setMemDraft] = useState("");
     const [previewItem, setPreviewItem] = useState(null);
+
+    // Load library and memories strictly when the Workbench right panel is actually open.
+    useEffect(() => {
+      void store.refreshLibrary();
+      void store.refreshMemories();
+    }, []);
 
     useEffect(() => {
       if (tab === "library") void store.refreshLibrary();
@@ -7592,7 +8059,7 @@ function makeWorkbenchScreen(rt, store, ui) {
           ),
       ),
     );
-  }
+  });
 
   return function ThermyWorkbenchScreen({ navigate }) {
     const state = useThermyState();
@@ -7604,11 +8071,7 @@ function makeWorkbenchScreen(rt, store, ui) {
     const toggleBtnRef = useRef(null);
 
     useEffect(() => {
-      void store.refreshStatus();
-      void store.refreshSessions();
-      void store.refreshPermissions();
-      void store.refreshLibrary();
-      void store.refreshMemories();
+      void store.ensureSurface("workbench");
     }, []);
 
     const activeSession =
@@ -7776,7 +8239,6 @@ function makeWorkbenchScreen(rt, store, ui) {
               },
             },
             h(ThermyRightPanel, {
-              state,
               navigate,
               closeButtonRef: closeBtnRef,
               onSelectSession: (id) => {
@@ -7802,17 +8264,70 @@ function makeWorkbenchScreen(rt, store, ui) {
 
 function makeCornerSurface(rt, store, ui) {
   const { createElement: h, Fragment, useState, useEffect } = rt.React;
+  const useCallback =
+    typeof rt.React?.useCallback === "function" ? rt.React.useCallback : (fn) => fn;
   const M = rt.magnesium.parts;
   const P = rt.magnesium.primitives;
-  const { useThermyState, useViewportWidth, ThermyNavGlyph, ThermyChatPane, ThermyPageViewerHost } =
-    ui;
+  const {
+    useThermyState,
+    useThermySelector,
+    useViewportWidth,
+    ThermyNavGlyph,
+    ThermyChatPane,
+    ThermyPageViewerHost,
+  } = ui;
 
-  return function ThermyCornerSurface({ slotCtx }) {
+  function ThermyCornerClosed({ slotCtx }) {
+    const pendingAsks = useThermySelector(
+      (s) => (s.permissions?.asks ?? []).filter((a) => a.state === "open").length,
+    );
+    const route = slotCtx.routeContext;
+    const setOpen = slotCtx.onCornerOpenChange;
+    const toggleShortcut = formatModShortcut("J");
+
+    if (route?.kind === "setup" && route.setupSection === "thermy") {
+      return h(ThermyPageViewerHost, { navigate: slotCtx.navigate });
+    }
+    return h(
+      Fragment,
+      null,
+      h(
+        "div",
+        {
+          "data-thermy-overlay": "true",
+          className: "fixed z-40",
+          style: { right: 16, bottom: 16 },
+        },
+        h(
+          "button",
+          {
+            type: "button",
+            onClick: () => setOpen?.(true),
+            "aria-label": `Open Thermy (${toggleShortcut})`,
+            "data-mg-surface": "popover",
+            className:
+              "inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-edge bg-popover px-2.5 text-[13px] font-medium text-foreground transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring",
+            style: { boxShadow: "var(--elev-md)" },
+          },
+          h(ThermyNavGlyph),
+          h("span", null, "Thermy"),
+          pendingAsks > 0 && h(M.Dot, { tone: "needs", className: "size-1.5" }),
+          h(
+            "kbd",
+            { className: "hidden font-mono text-[11px] font-normal text-quiet sm:inline" },
+            toggleShortcut,
+          ),
+        ),
+      ),
+      h(ThermyPageViewerHost, { navigate: slotCtx.navigate }),
+    );
+  }
+
+  function ThermyCornerOpen({ slotCtx }) {
     const state = useThermyState();
     const vw = useViewportWidth();
     const isSm = vw >= 640;
     const route = slotCtx.routeContext;
-    const open = Boolean(slotCtx.cornerOpen);
     const setOpen = slotCtx.onCornerOpenChange;
     const [uiView, setUiView] = useState(() =>
       typeof rt?.getUiView === "function" ? rt.getUiView() : undefined,
@@ -7821,15 +8336,16 @@ function makeCornerSurface(rt, store, ui) {
     const desiredScope = resolveOverlayScope(route, uiView);
 
     useEffect(() => {
-      if (!open) {
-        store.cancelUiContextPush();
-        return undefined;
-      }
+      void store.ensureSurface("corner");
       if (typeof rt?.getUiView === "function") {
         setUiView(rt.getUiView());
       }
       void store.pushUiContextNow();
-      if (typeof rt?.subscribeUiView !== "function") return undefined;
+      if (typeof rt?.subscribeUiView !== "function") {
+        return () => {
+          store.cancelUiContextPush();
+        };
+      }
       const unsub = rt.subscribeUiView(() => {
         setUiView(rt.getUiView?.());
         store.scheduleUiContextPush(250);
@@ -7838,63 +8354,26 @@ function makeCornerSurface(rt, store, ui) {
         unsub?.();
         store.cancelUiContextPush();
       };
-    }, [open]);
+    }, []);
 
     useEffect(() => {
-      if (!open) {
-        store.setCornerCloser(null);
-        return undefined;
-      }
       store.setCornerCloser(() => setOpen?.(false));
       return () => store.setCornerCloser(null);
-    }, [open, setOpen]);
+    }, [setOpen]);
 
     useEffect(() => {
-      if (!open) return;
       void store.syncOverlayScope(desiredScope);
-    }, [open, desiredScope.scopeKey, desiredScope.label, desiredScope.runId]);
+    }, [desiredScope.scopeKey, desiredScope.label, desiredScope.runId]);
 
-    const pendingAsks = (state.permissions?.asks ?? []).filter((a) => a.state === "open").length;
+    const handleOverlayNavigate = useCallback(
+      (target) => {
+        setOpen?.(false);
+        slotCtx.navigate?.(target);
+      },
+      [setOpen, slotCtx.navigate],
+    );
+
     const toggleShortcut = formatModShortcut("J");
-
-    if (!open) {
-      if (route?.kind === "setup" && route.setupSection === "thermy") {
-        return h(ThermyPageViewerHost, { navigate: slotCtx.navigate });
-      }
-      return h(
-        Fragment,
-        null,
-        h(
-          "div",
-          {
-            "data-thermy-overlay": "true",
-            className: "fixed z-40",
-            style: { right: 16, bottom: 16 },
-          },
-          h(
-            "button",
-            {
-              type: "button",
-              onClick: () => setOpen?.(true),
-              "aria-label": `Open Thermy (${toggleShortcut})`,
-              "data-mg-surface": "popover",
-              className:
-                "inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-edge bg-popover px-2.5 text-[13px] font-medium text-foreground transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring",
-              style: { boxShadow: "var(--elev-md)" },
-            },
-            h(ThermyNavGlyph),
-            h("span", null, "Thermy"),
-            pendingAsks > 0 && h(M.Dot, { tone: "needs", className: "size-1.5" }),
-            h(
-              "kbd",
-              { className: "hidden font-mono text-[11px] font-normal text-quiet sm:inline" },
-              toggleShortcut,
-            ),
-          ),
-        ),
-        h(ThermyPageViewerHost, { navigate: slotCtx.navigate }),
-      );
-    }
 
     const isOverlayStreaming = Boolean(
       state.streamingSessionId &&
@@ -8063,10 +8542,7 @@ function makeCornerSurface(rt, store, ui) {
                   surface: "corner",
                   ...(uiView ? { view: uiView } : {}),
                 },
-            navigate: (target) => {
-              setOpen?.(false);
-              slotCtx.navigate?.(target);
-            },
+            navigate: handleOverlayNavigate,
             compact: true,
             showAttach: true,
             composerKind: "corner",
@@ -8076,6 +8552,12 @@ function makeCornerSurface(rt, store, ui) {
       ),
       h(ThermyPageViewerHost, { navigate: slotCtx.navigate }),
     );
+  }
+
+  return function ThermyCornerSurface({ slotCtx }) {
+    return slotCtx?.cornerOpen
+      ? h(ThermyCornerOpen, { slotCtx })
+      : h(ThermyCornerClosed, { slotCtx });
   };
 }
 
@@ -8114,10 +8596,7 @@ function makeSetupSection(rt, store, ui) {
     const [savedNotice, setSavedNotice] = useState("");
 
     useEffect(() => {
-      void store.refreshConfig();
-      void store.refreshPermissions();
-      void store.refreshBotPlugins();
-      void store.refreshMemories();
+      void store.ensureSurface("setup");
     }, []);
 
     useEffect(() => {
@@ -9179,6 +9658,7 @@ function makeGuidedCampaignSurface(rt, store, ui) {
     }, []);
 
     useEffect(() => {
+      void store.ensureSurface("guided");
       void store.pushUiContextNow();
       if (typeof rt?.subscribeUiView !== "function") return undefined;
       const unsub = rt.subscribeUiView(() => {
@@ -9270,17 +9750,12 @@ function makeGuidedCampaignSurface(rt, store, ui) {
 
     if (!ctx) return null;
 
-    const providerList =
+    const enabledProviders =
       Array.isArray(ctx.providers) && ctx.providers.length > 0
-        ? ctx.providers
-        : Array.isArray(state.providers)
-          ? state.providers
-          : [];
-    const enabledProviders = state.booted
-      ? providerList.filter((p) => p && p.enabled !== false).length
-      : providerList.length > 0
-        ? providerList.filter((p) => p && p.enabled !== false).length
-        : undefined;
+        ? ctx.providers.filter((p) => p && p.enabled !== false).length
+        : state.providersLoaded
+          ? (state.providers ?? []).filter((p) => p && p.enabled !== false).length
+          : undefined;
     const isNoModel = computeIsNoModel(state.status, { enabledProviders });
 
     const guidedSid = state.guidedSessionId;
@@ -9323,18 +9798,21 @@ function makeGuidedCampaignSurface(rt, store, ui) {
       const draftRepoTrimmed = typeof ctx.draftRepoUrl === "string" ? ctx.draftRepoUrl.trim() : "";
       const draftNameTrimmed = typeof ctx.draftName === "string" ? ctx.draftName.trim() : "";
       const draftDeviceTrimmed = typeof ctx.draftDevice === "string" ? ctx.draftDevice.trim() : "";
+      const fallbackHash =
+        ctx.entry === "template_guided"
+          ? "#/campaigns/new?path=template-guided"
+          : "#/campaigns/new?path=guided";
+      const guidedLabel = ctx.template?.name
+        ? `Campaign Setup · ${ctx.template.name}`
+        : "Campaign Setup · Build with Thermy";
       return {
-        hash:
-          typeof window !== "undefined" && window.location?.hash
-            ? window.location.hash
-            : ctx.entry === "template_guided"
-              ? "#/campaigns/new?path=template-guided"
-              : "#/campaigns/new?path=guided",
-        label: ctx.template?.name
-          ? `Campaign Setup · ${ctx.template.name}`
-          : "Campaign Setup · Build with Thermy",
+        hash: normalizeThermyRoutePath(
+          typeof window !== "undefined" ? window.location?.hash : "",
+          fallbackHash,
+        ),
+        label: guidedLabel.slice(0, 160),
         surface: "campaign_setup",
-        ...(liveView ? { view: liveView } : {}),
+        ...(liveView ? { view: sanitizeUiViewForThermy(liveView) } : {}),
         campaignSetup: {
           entry: ctx.entry,
           ...(ctx.template?.id ? { templateId: ctx.template.id.slice(0, 128) } : {}),
@@ -9844,7 +10322,7 @@ function makeGuidedCampaignSurface(rt, store, ui) {
 // Plugin Registration Entrypoint
 // =============================================================================
 
-export function registerThermyUi(runtime) {
+export function registerThermyUi(runtime, opts) {
   const rt =
     runtime ?? (typeof window !== "undefined" ? window.__THERMITE_PLUGIN_RUNTIME__ : undefined);
   if (!rt || typeof rt.registerTab !== "function" || typeof rt.registerSlot !== "function") {
@@ -9917,10 +10395,7 @@ export function registerThermyUi(runtime) {
   let lastGuidedStatusNote;
   let undoGuided = () => {};
   const computeGuidedReadiness = (st) => {
-    const enabledCount = st.booted
-      ? (st.providers ?? []).filter((p) => p && p.enabled !== false).length
-      : undefined;
-    const noModel = computeIsNoModel(st.status, { enabledProviders: enabledCount });
+    const noModel = computeIsNoModel(st.status);
     return noModel
       ? {
           ready: false,
@@ -9963,7 +10438,13 @@ export function registerThermyUi(runtime) {
     render: (slotCtx) => h(SetupSection, { navigate: slotCtx.navigate }),
   });
 
-  void store.bootstrap();
+  // Lazy non-Thermy boot (Decision 3A): run ONLY 1 lightweight `thermy.status` (< 50 ms)
+  // and open 0 SSE sockets until a Thermy surface mounts or the corner popover opens.
+  if (opts?.eagerBootstrap) {
+    void store.bootstrap();
+  } else {
+    void store.bootLight();
+  }
 
   return () => {
     unsubGuidedReadiness?.();

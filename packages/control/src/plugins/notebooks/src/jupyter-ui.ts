@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { ThermiteError } from "@thermite/core/errors";
 import type { PluginApi, RouteReq } from "@thermite/core/plugin";
 import { checkPolicyAccess } from "@thermite/core/policy";
+import { mountPluginUiAssetRoute } from "../../loader.ts";
 import { extractNotebookIdFromJupyterPath, parseCookieHeader } from "./jupyter-api.ts";
 import type { NotebooksPluginDeps } from "./session-manager.ts";
 import type { NotebooksStore } from "./store.ts";
@@ -238,49 +239,22 @@ function resolveWsUrl(req: RouteReq): string {
   return `${isHttps ? "wss" : "ws"}://${host}/v1/plugins/notebooks/jupyter-api/`;
 }
 
-export function registerNotebookUiRoutes(
+export async function registerNotebookUiRoutes(
   t: PluginApi,
   store: NotebooksStore,
   deps: NotebooksPluginDeps = {},
   opts?: Readonly<{ distDir?: string }>,
-): void {
+): Promise<void> {
   const now = deps.now ?? Date.now;
   const distDir = opts?.distDir ?? DEFAULT_DIST_DIR;
   const staticDir = join(distDir, "static");
 
   // --- Thin Magnesium Outer Shell ESM UI (`/v1/plugins/notebooks/ui.js`) ---
-  let cachedUiJs: string | null = null;
-  t.route(
-    "GET",
-    "/ui.js",
-    async () => {
-      if (cachedUiJs === null) {
-        try {
-          cachedUiJs = await readFile(UI_CLIENT_URL, "utf8");
-        } catch {
-          return {
-            status: 200,
-            headers: {
-              "content-type": "text/javascript; charset=utf-8",
-              "cache-control": "no-store",
-              "x-content-type-options": "nosniff",
-            },
-            body: "// Thermite notebooks UI module pending build.\nexport {};\n",
-          };
-        }
-      }
-      return {
-        status: 200,
-        headers: {
-          "content-type": "text/javascript; charset=utf-8",
-          "cache-control": "no-store",
-          "x-content-type-options": "nosniff",
-        },
-        body: cachedUiJs,
-      };
-    },
-    { auth: "public" },
-  );
+  await mountPluginUiAssetRoute(t, {
+    pluginName: "notebooks",
+    filePath: UI_CLIENT_URL,
+    fallbackContent: "// Thermite notebooks UI module pending build.\nexport {};\n",
+  });
 
   // --- Pinned Jupyter Notebook 7 Static Assets (`/v1/plugins/notebooks/jupyter-ui/static/*path`) ---
   t.route(

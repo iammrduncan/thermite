@@ -1,6 +1,6 @@
-import * as parts from "@iammrduncan/magnesium/parts";
-import * as primitives from "@iammrduncan/magnesium/primitives";
-import { THERMITE_VERSION } from "@thermite/core";
+import type * as MagnesiumParts from "@iammrduncan/magnesium/parts";
+import { Act, Wrong } from "@iammrduncan/magnesium/parts";
+import type * as MagnesiumPrimitives from "@iammrduncan/magnesium/primitives";
 import type { ThermiteClient } from "@thermite/core/client";
 import type { UsageTotals } from "@thermite/core/machine";
 import {
@@ -11,8 +11,12 @@ import {
 } from "@thermite/core/plugin";
 import React, { type ComponentType, type ReactNode, useSyncExternalStore } from "react";
 import ReactDOM from "react-dom";
-import { Thermy } from "../brand/thermy.tsx";
 import type * as Api from "./api.ts";
+import type { PluginBrand } from "./plugin-magnesium.ts";
+
+declare const __THERMITE_UI_VERSION__: string | undefined;
+const RUNTIME_VERSION =
+  typeof __THERMITE_UI_VERSION__ === "string" ? __THERMITE_UI_VERSION__ : "1.0.0-alpha.3";
 
 export type PluginTabLayout = "screen" | "workbench";
 export type PluginTabContext = {
@@ -222,6 +226,7 @@ export type PluginHomeSlotContext = Readonly<{
   shownRuns: readonly Api.RunSummary[];
   machines: readonly Api.MachineSummary[];
   providers: readonly Api.ProviderRecord[];
+  providersError?: boolean;
   events: readonly Api.EventListItem[];
   runNames: ReadonlyMap<string, string>;
   waitingRunIds: ReadonlySet<string>;
@@ -340,7 +345,7 @@ type SlotMeta = {
 export type PluginSlotSpec = Omit<PluginTabSpec, "label" | "render"> &
   SlotMeta & { render: (ctx: PluginSlotContext) => ReactNode };
 
-const ActEl = parts.Act as ComponentType<{
+const ActEl = Act as ComponentType<{
   onClick?: () => void;
   className?: string;
   children?: ReactNode;
@@ -368,7 +373,7 @@ export class PluginErrorBoundary extends React.Component<
       },
       "Retry plugin",
     );
-    const banner = React.createElement(parts.Wrong, { said }, btn);
+    const banner = React.createElement(Wrong, { said }, btn);
     if (!fallback) return banner;
     return React.createElement(
       "div",
@@ -383,14 +388,12 @@ export interface ThermitePluginRuntime {
   readonly React: typeof React;
   readonly ReactDOM: typeof ReactDOM;
   readonly magnesium: Readonly<{
-    readonly parts: typeof parts;
-    readonly primitives: typeof primitives;
+    readonly parts: typeof MagnesiumParts;
+    readonly primitives: typeof MagnesiumPrimitives;
     readonly loadCharts: () => Promise<MagnesiumChartsModule>;
     readonly loadChat: () => Promise<MagnesiumChatModule>;
   }>;
-  readonly brand: Readonly<{
-    readonly Thermy: typeof Thermy;
-  }>;
+  readonly brand: PluginBrand;
   readonly client: ThermiteClient;
   readonly navigate: (hash: string) => void;
   registerTab(spec: PluginTabSpec): () => void;
@@ -682,7 +685,10 @@ export function dispatchUiNavigation(command: UiNavigationCommand): UiNavigation
   }
   return Object.freeze({ ok: true, view: getUiView() });
 }
-const emit = () => {
+let pluginBatchDepth = 0;
+let pluginBatchDirty = false;
+
+const flushPluginEmit = () => {
   snapshot = Object.freeze([...tabMap.values()]);
   const all = Object.freeze(
     [...slotMap.values()].sort((a, b) => (a.order ?? 100) - (b.order ?? 100)),
@@ -693,6 +699,31 @@ const emit = () => {
   }
   for (const fn of listeners) fn();
 };
+
+const emit = () => {
+  if (pluginBatchDepth > 0) {
+    pluginBatchDirty = true;
+    return;
+  }
+  flushPluginEmit();
+};
+
+/**
+ * Defers plugin tab/slot store notifications until the matching `endPluginBatch()` call.
+ * Nested calls are ref-counted so parallel plugin module loads emit a single batched update.
+ */
+export function beginPluginBatch(): void {
+  pluginBatchDepth += 1;
+}
+
+export function endPluginBatch(): void {
+  if (pluginBatchDepth <= 0) return;
+  pluginBatchDepth -= 1;
+  if (pluginBatchDepth === 0 && pluginBatchDirty) {
+    pluginBatchDirty = false;
+    flushPluginEmit();
+  }
+}
 
 export function registerTab(spec: PluginTabSpec): () => void {
   const override = tabNavOverrides.get(spec.id);
@@ -790,6 +821,7 @@ export async function loadModule(url: string): Promise<unknown> {
       `Plugin module path must stay under /v1/plugins/ or /assets/: "${parsed.pathname}".`,
     );
   }
+  await ensurePluginMagnesium();
   return import(/* @vite-ignore */ parsed.href);
 }
 export const usePluginTabs = () => useSyncExternalStore(subscribe, getTabs, getTabs);
@@ -889,6 +921,31 @@ export const goPluginHash = (h: string, onSetup?: (id: string) => void) => {
 
 let chartsModulePromise: Promise<MagnesiumChartsModule> | null = null;
 let chatModulePromise: Promise<MagnesiumChatModule> | null = null;
+let pluginMagnesiumPromise: Promise<void> | null = null;
+let loadedPluginParts: typeof MagnesiumParts | null = null;
+let loadedPluginPrimitives: typeof MagnesiumPrimitives | null = null;
+let loadedPluginBrand: PluginBrand | null = null;
+
+/**
+ * Loads the full `@iammrduncan/magnesium/{parts,primitives}` namespaces on demand right before
+ * executing any plugin UI module, keeping unused parts/Radix primitives out of the eager SPA entry.
+ */
+function ensurePluginMagnesium(): Promise<void> {
+  if (loadedPluginParts && loadedPluginPrimitives && loadedPluginBrand) return Promise.resolve();
+  if (!pluginMagnesiumPromise) {
+    pluginMagnesiumPromise = import("./plugin-magnesium.ts")
+      .then(({ parts: partsMod, primitives: primitivesMod, brand: brandMod }) => {
+        loadedPluginParts = partsMod;
+        loadedPluginPrimitives = primitivesMod;
+        loadedPluginBrand = brandMod;
+      })
+      .catch((err) => {
+        pluginMagnesiumPromise = null;
+        throw err;
+      });
+  }
+  return pluginMagnesiumPromise;
+}
 
 /**
  * Lazily loads `@iammrduncan/magnesium/charts` (and its `chart.js` dependency) in a dedicated
@@ -921,12 +978,24 @@ export function loadChat(): Promise<MagnesiumChatModule> {
 export function installPluginRuntimeBridge(client: ThermiteClient): ThermitePluginRuntime {
   const existing = Object.getOwnPropertyDescriptor(window, "__THERMITE_PLUGIN_RUNTIME__");
   if (existing?.value) return existing.value as ThermitePluginRuntime;
+  const magnesium: ThermitePluginRuntime["magnesium"] = Object.freeze({
+    get parts() {
+      return loadedPluginParts ?? ({ Act, Wrong } as unknown as typeof MagnesiumParts);
+    },
+    get primitives() {
+      return loadedPluginPrimitives ?? ({} as typeof MagnesiumPrimitives);
+    },
+    loadCharts,
+    loadChat,
+  });
   const runtime: ThermitePluginRuntime = Object.freeze({
-    version: THERMITE_VERSION,
+    version: RUNTIME_VERSION,
     React,
     ReactDOM,
-    magnesium: Object.freeze({ parts, primitives, loadCharts, loadChat }),
-    brand: Object.freeze({ Thermy }),
+    magnesium,
+    get brand() {
+      return loadedPluginBrand ?? ({} as PluginBrand);
+    },
     client,
     navigate: (hash: string) => goPluginHash(hash),
     registerTab,

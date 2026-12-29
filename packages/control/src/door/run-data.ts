@@ -17,6 +17,33 @@ type Obj = Record<S, unknown>;
 const MAX_DIFF_BYTES = 256 * 1024;
 const MAX_FILES_BYTES = 64 * 1024;
 const SAFE_GIT_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
+const FULL_GIT_SHA_RE = /^[0-9a-f]{40}$/i;
+const ATTEMPT_DIFF_LRU_MAX = 64;
+
+type CachedDiffEntry = Readonly<{
+  parentCommitRef: S | null;
+  files: readonly S[];
+  diffText: S;
+}>;
+const attemptDiffLru = new Map<S, CachedDiffEntry>();
+
+function getCachedAttemptDiff(key: S): CachedDiffEntry | undefined {
+  const hit = attemptDiffLru.get(key);
+  if (!hit) return undefined;
+  attemptDiffLru.delete(key);
+  attemptDiffLru.set(key, hit);
+  return hit;
+}
+
+function setCachedAttemptDiff(key: S, entry: CachedDiffEntry): void {
+  if (attemptDiffLru.has(key)) attemptDiffLru.delete(key);
+  attemptDiffLru.set(key, entry);
+  while (attemptDiffLru.size > ATTEMPT_DIFF_LRU_MAX) {
+    const oldest = attemptDiffLru.keys().next().value;
+    if (oldest === undefined) break;
+    attemptDiffLru.delete(oldest);
+  }
+}
 const GIT_SAFE_ARGS = [
   "core.fsmonitor=false",
   "core.hooksPath=/dev/null",
@@ -125,15 +152,25 @@ export function listVisibleDirectives(run: M.RunState, nowMs = Date.now()): Visi
 export async function listCampaigns(
   sql: PluginSql,
   allowedCampaignIds?: readonly S[],
+  opts?: Readonly<{ includeYaml?: boolean }>,
 ): Promise<{ campaigns: CampaignListItem[] }> {
-  const rows = await sql<{
-    campaign_id: S;
-    name: S;
-    mode: S;
-    yaml: S;
-    repo_url: S | null;
-    created_at: unknown;
-  }>`SELECT campaign_id, name, mode, yaml, repo_url, created_at FROM thermite_campaigns ORDER BY created_at DESC`;
+  const includeYaml = opts?.includeYaml !== false;
+  const rows = includeYaml
+    ? await sql<{
+        campaign_id: S;
+        name: S;
+        mode: S;
+        yaml: S;
+        repo_url: S | null;
+        created_at: unknown;
+      }>`SELECT campaign_id, name, mode, yaml, repo_url, created_at FROM thermite_campaigns ORDER BY created_at DESC`
+    : await sql<{
+        campaign_id: S;
+        name: S;
+        mode: S;
+        repo_url: S | null;
+        created_at: unknown;
+      }>`SELECT campaign_id, name, mode, repo_url, created_at FROM thermite_campaigns ORDER BY created_at DESC`;
   const allowed = allowedCampaignIds ? new Set(allowedCampaignIds) : null;
   const filtered = allowed ? rows.filter((r) => allowed.has(String(r.campaign_id))) : rows;
   return {
@@ -142,7 +179,7 @@ export async function listCampaigns(
       name: String(r.name),
       mode: String(r.mode),
       repoUrl: r.repo_url == null ? null : String(r.repo_url),
-      yaml: String(r.yaml),
+      yaml: includeYaml && "yaml" in r ? String(r.yaml) : "",
       createdAt: toIso(r.created_at),
     })),
   };
@@ -238,25 +275,28 @@ export async function listEvents(
   }
 
   let rows: EventDbRow[];
-  if (scopedRunIds && sql.unsafe) {
+  if (sql.unsafe) {
     const clauses: S[] = [];
     const params: unknown[] = [];
-    const placeholders = scopedRunIds.map((rid) => {
-      params.push(rid);
-      return `$${params.length}`;
-    });
-    clauses.push(`run_id IN (${placeholders.join(", ")})`);
+    if (scopedRunIds) {
+      const pRuns = params.push([...scopedRunIds]);
+      clauses.push(`run_id = ANY($${pRuns}::text[])`);
+    } else if (runId) {
+      const pRun = params.push(runId);
+      clauses.push(`run_id = $${pRun}`);
+    }
     if (eventType) {
-      params.push(eventType);
-      clauses.push(`type = $${params.length}`);
+      const pType = params.push(eventType);
+      clauses.push(`type = $${pType}`);
     }
     if (sinceSeq !== undefined) {
-      params.push(sinceSeq);
-      clauses.push(`seq > $${params.length}`);
+      const pSeq = params.push(sinceSeq);
+      clauses.push(`seq > $${pSeq}::bigint`);
     }
-    params.push(limit);
+    const pLim = params.push(limit);
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const order = sinceSeq !== undefined ? "ASC" : "DESC";
-    const query = `SELECT seq, at, type, run_id, machine_id, payload FROM thermite_events WHERE ${clauses.join(" AND ")} ORDER BY seq ${order} LIMIT $${params.length}`;
+    const query = `SELECT seq, at, type, run_id, machine_id, payload FROM thermite_events ${whereSql} ORDER BY seq ${order} LIMIT $${pLim}::int`;
     rows = await sql.unsafe<EventDbRow>(query, params);
   } else {
     rows =
@@ -455,6 +495,35 @@ export async function getAttemptDiff(opts: {
   );
   if (!mirror) return empty;
 
+  const isHeadFullSha = FULL_GIT_SHA_RE.test(att.commitRef);
+  let headSha = isHeadFullSha ? att.commitRef.toLowerCase() : "";
+  if (!headSha) {
+    const headRes = await runGitCapped(
+      mirror,
+      ["rev-parse", "--verify", `${att.commitRef}^{commit}`],
+      256,
+      5_000,
+    );
+    headSha = headRes.ok ? headRes.stdout.trim().toLowerCase() : "";
+  }
+
+  // Fast-path LRU hit for immutable parent diffs keyed by `(mirror, parent, headSha)`
+  if (opts.compareTo !== "epoch_base" && FULL_GIT_SHA_RE.test(headSha)) {
+    const parentCacheKey = `${mirror}\0__parent__\0${headSha}`;
+    const cachedParent = getCachedAttemptDiff(parentCacheKey);
+    if (cachedParent) {
+      return {
+        attemptId: att.attemptId,
+        runId: att.runId,
+        commitRef: att.commitRef,
+        parentRef: att.parentId ?? null,
+        parentCommitRef: cachedParent.parentCommitRef ?? fallbackParentCommit,
+        files: [...cachedParent.files],
+        diffText: cachedParent.diffText,
+      };
+    }
+  }
+
   const parentShaRes = await runGitCapped(
     mirror,
     ["rev-parse", "--verify", `${att.commitRef}^`],
@@ -505,6 +574,25 @@ export async function getAttemptDiff(opts: {
   }
 
   const diffBase = compareBaseRef !== null && isSafeGitRef(compareBaseRef) ? compareBaseRef : null;
+  const cacheKey =
+    FULL_GIT_SHA_RE.test(headSha) && (diffBase === null || FULL_GIT_SHA_RE.test(diffBase))
+      ? `${mirror}\0${diffBase ? diffBase.toLowerCase() : "__parent__"}\0${headSha}`
+      : null;
+  if (cacheKey) {
+    const cached = getCachedAttemptDiff(cacheKey);
+    if (cached) {
+      return {
+        attemptId: att.attemptId,
+        runId: att.runId,
+        commitRef: att.commitRef,
+        parentRef: att.parentId ?? null,
+        parentCommitRef: cached.parentCommitRef ?? resolvedParentCommit,
+        files: [...cached.files],
+        diffText: cached.diffText,
+      };
+    }
+  }
+
   const [filesRes, diffRes] = diffBase
     ? await Promise.all([
         runGitCapped(
@@ -563,6 +651,13 @@ export async function getAttemptDiff(opts: {
         .map((l) => l.trim())
         .filter(Boolean)
     : [];
+  if (cacheKey) {
+    setCachedAttemptDiff(cacheKey, {
+      parentCommitRef: resolvedParentCommit,
+      files,
+      diffText: diffRes.stdout,
+    });
+  }
   return {
     attemptId: att.attemptId,
     runId: att.runId,

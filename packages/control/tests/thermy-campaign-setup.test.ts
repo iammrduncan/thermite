@@ -12,6 +12,7 @@ import {
   loadBundledThermySkills,
   resolveBridgePluginDir,
   stripThermyRouteContextPrefix,
+  THERMY_PLUGIN_ACTIONS,
   THERMY_PLUGIN_MANIFEST,
   THERMY_TOOL_OUTPUT_MAX_BYTES,
   THERMY_UNTRUSTED_DATA_NOTICE,
@@ -1375,6 +1376,140 @@ describe("Thermy Campaign Setup: UI client.mjs briefings, hash builder, slot & S
         } else {
           (globalThis as Record<string, unknown>).window = origWindow;
         }
+      }
+    } finally {
+      if (origEventSource === undefined) {
+        delete (globalThis as Record<string, unknown>).EventSource;
+      } else {
+        (globalThis as Record<string, unknown>).EventSource = origEventSource;
+      }
+    }
+  });
+
+  it("normalizes long open_campaign_setup handoff hashes so thermy.send and ui/context stay within ThermyRouteContextSchema limits", async () => {
+    const longPrompt = "Collaborate with the owner on a new objective-first Goal draft. "
+      .repeat(35)
+      .trim();
+    const longHash = ThermyUiClient.buildCampaignSetupHash({
+      path: "guided",
+      prompt: longPrompt,
+      repoUrl: "https://example.org/org/repo.git",
+    });
+    assert.ok(longHash.length > 2000, `expected >2000-char handoff hash, got ${longHash.length}`);
+
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const uiContextBodies: Array<Record<string, unknown>> = [];
+    const origEventSource = (globalThis as Record<string, unknown>).EventSource;
+    (globalThis as Record<string, unknown>).EventSource = class {
+      close() {}
+      addEventListener() {}
+    };
+    try {
+      const store = ThermyUiClient.createThermyStore({
+        getUiView: () => ({
+          route: {
+            kind: "campaigns",
+            path: longHash,
+            label: `Campaign Setup · ${"Very Long Title ".repeat(15)}`,
+          },
+        }),
+        client: {
+          callPlugin: async (method: string, path: string, body?: unknown) => {
+            if (method === "POST" && path === "/v1/plugins/thermy/send") {
+              const payload = (body ?? {}) as Record<string, unknown>;
+              sentBodies.push(payload);
+              const parsed = THERMY_PLUGIN_ACTIONS.send.input.safeParse(payload);
+              if (!parsed.success) {
+                throw new Error(
+                  `Invalid input: "thermy.send". (${parsed.error.issues
+                    .map((i) => `${i.path.join(".")}: ${i.message}`)
+                    .join("; ")})`,
+                );
+              }
+              return { sessionId: "sess_handoff_1", messageId: "msg_handoff_1" };
+            }
+            if (method === "POST" && path === "/v1/plugins/thermy/ui/context") {
+              uiContextBodies.push((body ?? {}) as Record<string, unknown>);
+              return { ok: true };
+            }
+            if (method === "GET" && path.startsWith("/v1/plugins/thermy/sessions/")) {
+              return { session: { id: "sess_handoff_1", title: "Setup", turns: [] } };
+            }
+            if (method === "GET" && path === "/v1/plugins/thermy/sessions") {
+              return { sessions: [] };
+            }
+            if (method === "GET" && path === "/v1/plugins/thermy/permissions") {
+              return { mode: "ask", asks: [], rules: [] };
+            }
+            return {};
+          },
+        },
+      });
+
+      try {
+        const res = await store.sendMessage(longPrompt, {
+          target: "guided",
+          routeContext: {
+            hash: longHash,
+            label: `Campaign Setup · ${"Very Long Title ".repeat(15)}`,
+            surface: "campaign_setup",
+            campaignName: "A".repeat(220),
+            activeTab: "T".repeat(120),
+            campaignSetup: {
+              entry: "guided",
+              draftMode: "hill_climb",
+              draftDevice: "cpu",
+              draftRepoUrl: "https://example.org/org/repo.git",
+            },
+          },
+        });
+        assert.ok(res, "sendMessage must succeed instead of failing thermy.send validation");
+        assert.equal(sentBodies.length, 1);
+
+        const rc = (sentBodies[0]?.routeContext ?? {}) as Record<string, unknown>;
+        assert.equal(rc.path, "#/campaigns/new?path=guided");
+        assert.ok(typeof rc.path === "string" && rc.path.length <= 512);
+        const viewRoute = ((rc.view as Record<string, unknown> | undefined)?.route ?? {}) as Record<
+          string,
+          unknown
+        >;
+        assert.equal(viewRoute.path, "#/campaigns/new?path=guided");
+
+        // pushUiContextNow also strips oversized handoff prompt params from view.route.path
+        const pushed = await store.pushUiContextNow({ force: true });
+        assert.equal(pushed, true);
+        assert.equal(uiContextBodies.length, 1);
+        const pushedRoute = (
+          ((uiContextBodies[0]?.view as Record<string, unknown> | undefined)?.route ??
+            {}) as Record<string, unknown>
+        ).path;
+        assert.equal(pushedRoute, "#/campaigns/new?path=guided");
+
+        // Structural query params remain preserved, while generic huge query strings clamp cleanly
+        assert.equal(
+          ThermyUiClient.normalizeThermyRoutePath(
+            "#/campaigns/new?path=template-guided&template=cuda-fp8-gemm&prompt=Hello&repo=https%3A%2F%2Fexample.org%2Fr.git",
+          ),
+          "#/campaigns/new?path=template-guided&template=cuda-fp8-gemm",
+        );
+        assert.equal(
+          ThermyUiClient.normalizeThermyRoutePath("#/campaigns/new?draft=draft_123"),
+          "#/campaigns/new?draft=draft_123",
+        );
+        assert.equal(
+          ThermyUiClient.normalizeThermyRoutePath(`#/explorer?q=${"x".repeat(700)}`),
+          "#/explorer",
+        );
+
+        // Backend prompt context prefix also strips duplicated handoff query params if passed directly
+        const prefix = formatThermyRouteContextPrefix({
+          path: "#/campaigns/new?path=guided&prompt=SecretPromptText&repo=https%3A%2F%2Fexample.org%2Fr.git",
+          surface: "campaign_setup",
+        });
+        assert.match(prefix, /path=#\/campaigns\/new\?path=guided\b/);
+        assert.doesNotMatch(prefix, /SecretPromptText/);
+      } finally {
+        store.dispose();
       }
     } finally {
       if (origEventSource === undefined) {

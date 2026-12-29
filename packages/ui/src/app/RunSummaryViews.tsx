@@ -1,4 +1,3 @@
-import { Markdown } from "@iammrduncan/magnesium/chat";
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
 import type {
@@ -9,8 +8,9 @@ import type {
 } from "@thermite/core/api";
 import type { ThermiteClient } from "@thermite/core/client";
 import { CheckIcon, CopyIcon, FileTextIcon, RotateCcwIcon, XIcon } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { memo, type ReactNode, useEffect, useMemo, useState } from "react";
 import * as Api from "./api.ts";
+import { LazyMarkdown } from "./LazyMarkdown.tsx";
 import { type PluginRunSlotContext, registerSlot } from "./plugin-bridge.ts";
 import { formatWrapUpReasonLabel } from "./research-wrapup.tsx";
 import {
@@ -242,14 +242,11 @@ const Ledger = (p: {
       </div>
       <div className="divide-y">
         {p.rows.map((r) => (
-          <M.HairlineRow
-            key={r.key}
-            selected={r.selected}
-            onClick={r.onClick}
-            className={`${ROW} ${p.g}`}
-          >
-            {r.cells}
-          </M.HairlineRow>
+          <div key={r.key} style={{ contentVisibility: "auto", containIntrinsicSize: "auto 44px" }}>
+            <M.HairlineRow selected={r.selected} onClick={r.onClick} className={`${ROW} ${p.g}`}>
+              {r.cells}
+            </M.HairlineRow>
+          </div>
         ))}
       </div>
     </>
@@ -678,7 +675,7 @@ function ActiveLanesLabStrip({ run, mode }: { run: Api.RunDetail; mode: "goal" |
   );
 }
 
-export function HillClimbSummaryMain({
+const HillClimbSummaryMainInner = memo(function HillClimbSummaryMainInner({
   ctx,
   height = 180,
 }: {
@@ -789,6 +786,10 @@ export function HillClimbSummaryMain({
       </div>
     </div>
   );
+});
+
+export function HillClimbSummaryMain(props: { ctx: PluginRunSlotContext; height?: number }) {
+  return <HillClimbSummaryMainInner {...props} />;
 }
 
 export function formatGoalVerifierType(
@@ -1494,7 +1495,7 @@ export function AnswerGradeBadge({
   );
 }
 
-export function ResearchSummaryMain({
+const ResearchSummaryMainInner = memo(function ResearchSummaryMainInner({
   ctx,
   client,
 }: {
@@ -1523,50 +1524,17 @@ export function ResearchSummaryMain({
     setCopiedHandoff(false);
     setRep({ loading: false });
   }, [run.runId, reportId]);
-  if (!res && structuredQuestions.length === 0 && !clock && !handoffRef) {
-    return <GenericRunSummaryFallback ctx={ctx} />;
-  }
-  const toggleReport = () => {
-    if (open) return setOpen(false);
-    if (!reportId) return;
-    setOpen(true);
-    if (rep.content || rep.loading) return;
-    setRep({ loading: true });
-    void client.call("kb.item_get", { itemId: String(reportId) }).then(
-      (o) => setRep({ loading: false, title: o.item.title, content: o.item.content || "(empty)" }),
-      (e) => setRep({ loading: false, err: e instanceof Error ? e.message : String(e) }),
-    );
-  };
-  const copyHandoffRef = () => {
-    if (!handoffRef) return;
-    void M.copyText(handoffRef).then((ok) => {
-      if (ok) setCopiedHandoff(true);
-    });
-  };
-  const ev = res?.evidence ?? {
-    verifiedQuotes: 0,
-    rejectedQuotes: 0,
-    sourcesArchived: 0,
-    seedsBlocked: 0,
-  };
+
   const hypotheses = res?.hypotheses ?? [];
-  const hypById = new Map(hypotheses.map((h) => [h.hypothesisId, h]));
   const hasStructuredGrades = structuredQuestions.length > 0;
-  const gradedMetCount = structuredQuestions.filter((q) => {
-    const curRank = ANSWER_GRADE_META[q.grade ?? "unanswered"][2];
-    const tgtRank = ANSWER_GRADE_META[q.targetGrade ?? "solid"][2];
-    return curRank >= tgtRank && curRank > 0;
-  }).length;
-  const supported = hypotheses.filter(
-    (h) => h.latestDecision === "support" && !h.oscillating && h.status !== "stalled",
-  ).length;
-  const settledCount = hypotheses.filter((h) => h.status === "settled").length;
   const totalQ = hasStructuredGrades
     ? structuredQuestions.length
     : Math.max(res?.questions.length ?? 0, hypotheses.length);
 
-  const hypRows: LRow[] = hasStructuredGrades
-    ? structuredQuestions.map((q, i) => {
+  const hypRows = useMemo<LRow[]>(() => {
+    const hypById = new Map(hypotheses.map((h) => [h.hypothesisId, h]));
+    if (hasStructuredGrades) {
+      return structuredQuestions.map((q, i) => {
         const h = hypById.get(q.id) ?? hypotheses[i];
         const grade: Api.AnswerGrade = q.grade ?? "unanswered";
         const [gradeTone, gradeLabel] = ANSWER_GRADE_META[grade];
@@ -1616,57 +1584,99 @@ export function ResearchSummaryMain({
             </>
           ),
         };
-      })
-    : Array.from({ length: totalQ }, (_, i) => {
-        const h = hypotheses[i];
-        const [tone, label] = describeResearchHypothesis(h);
-        const id = h?.hypothesisId ?? `q-${i + 1}`;
-        const qLabel =
-          res?.questions[i] || (res?.questions.length === 1 ? res.questions[0] : undefined) || id;
-        const sub = h
-          ? h.latestSummary || "No synthesis recorded yet."
-          : "Queued — awaiting seed fetch and evidence synthesis.";
+      });
+    }
+    return Array.from({ length: totalQ }, (_, i) => {
+      const h = hypotheses[i];
+      const [tone, label] = describeResearchHypothesis(h);
+      const id = h?.hypothesisId ?? `q-${i + 1}`;
+      const qLabel =
+        res?.questions[i] || (res?.questions.length === 1 ? res.questions[0] : undefined) || id;
+      const sub = h
+        ? h.latestSummary || "No synthesis recorded yet."
+        : "Queued — awaiting seed fetch and evidence synthesis.";
+      return {
+        key: id,
+        cells: (
+          <>
+            <M.Status tone={tone}>{label}</M.Status>
+            <Cell lead={id} t={qLabel} sub={sub} />
+            <CertaintyBars c={h?.latestCertainty} tone={tone} />
+            <span className={`text-right ${MONO} text-quiet`}>
+              {h && h.roundsCount > 0 ? `${h.roundsCount}r` : "—"}
+            </span>
+          </>
+        ),
+      };
+    });
+  }, [hasStructuredGrades, structuredQuestions, hypotheses, totalQ, res?.questions]);
+
+  const srcRows = useMemo<LRow[]>(
+    () =>
+      (res?.sources ?? []).map((src) => {
+        const [tone, label] = SRC_ST[src.status];
+        const q =
+          src.status === "queued"
+            ? "—"
+            : src.verifiedQuotes > 0
+              ? `${src.verifiedQuotes} verified`
+              : "0";
         return {
-          key: id,
+          key: src.sourceId,
           cells: (
             <>
+              <Cell
+                t={src.title}
+                sub={src.url}
+                err={src.status === "blocked" ? src.reason : undefined}
+              />
               <M.Status tone={tone}>{label}</M.Status>
-              <Cell lead={id} t={qLabel} sub={sub} />
-              <CertaintyBars c={h?.latestCertainty} tone={tone} />
-              <span className={`text-right ${MONO} text-quiet`}>
-                {h && h.roundsCount > 0 ? `${h.roundsCount}r` : "—"}
+              <span className="text-right font-mono text-xs text-soft tabular-nums">{q}</span>
+              <span className={`hidden truncate text-right ${QUIET} @[640px]:block`}>
+                {src.sha256Short || (src.status === "queued" ? "pending" : "—")}
               </span>
             </>
           ),
         };
-      });
+      }),
+    [res?.sources],
+  );
 
-  const srcRows: LRow[] = (res?.sources ?? []).map((src) => {
-    const [tone, label] = SRC_ST[src.status];
-    const q =
-      src.status === "queued"
-        ? "—"
-        : src.verifiedQuotes > 0
-          ? `${src.verifiedQuotes} verified`
-          : "0";
-    return {
-      key: src.sourceId,
-      cells: (
-        <>
-          <Cell
-            t={src.title}
-            sub={src.url}
-            err={src.status === "blocked" ? src.reason : undefined}
-          />
-          <M.Status tone={tone}>{label}</M.Status>
-          <span className="text-right font-mono text-xs text-soft tabular-nums">{q}</span>
-          <span className={`hidden truncate text-right ${QUIET} @[640px]:block`}>
-            {src.sha256Short || (src.status === "queued" ? "pending" : "—")}
-          </span>
-        </>
-      ),
-    };
-  });
+  if (!res && structuredQuestions.length === 0 && !clock && !handoffRef) {
+    return <GenericRunSummaryFallback ctx={ctx} />;
+  }
+  const toggleReport = () => {
+    if (open) return setOpen(false);
+    if (!reportId) return;
+    setOpen(true);
+    if (rep.content || rep.loading) return;
+    setRep({ loading: true });
+    void client.call("kb.item_get", { itemId: String(reportId) }).then(
+      (o) => setRep({ loading: false, title: o.item.title, content: o.item.content || "(empty)" }),
+      (e) => setRep({ loading: false, err: e instanceof Error ? e.message : String(e) }),
+    );
+  };
+  const copyHandoffRef = () => {
+    if (!handoffRef) return;
+    void M.copyText(handoffRef).then((ok) => {
+      if (ok) setCopiedHandoff(true);
+    });
+  };
+  const ev = res?.evidence ?? {
+    verifiedQuotes: 0,
+    rejectedQuotes: 0,
+    sourcesArchived: 0,
+    seedsBlocked: 0,
+  };
+  const gradedMetCount = structuredQuestions.filter((q) => {
+    const curRank = ANSWER_GRADE_META[q.grade ?? "unanswered"][2];
+    const tgtRank = ANSWER_GRADE_META[q.targetGrade ?? "solid"][2];
+    return curRank >= tgtRank && curRank > 0;
+  }).length;
+  const supported = hypotheses.filter(
+    (h) => h.latestDecision === "support" && !h.oscillating && h.status !== "stalled",
+  ).length;
+  const settledCount = hypotheses.filter((h) => h.status === "settled").length;
 
   const minDurationMet = Boolean(
     clock?.minDurationMs && clock.activeElapsedMs >= clock.minDurationMs,
@@ -1806,9 +1816,9 @@ export function ResearchSummaryMain({
               <M.Wrong said={rep.err} />
             ) : (
               <div className="min-w-0 overflow-x-auto text-sm text-foreground">
-                <Markdown mode="static" parseIncompleteMarkdown={false}>
+                <LazyMarkdown mode="static" parseIncompleteMarkdown={false}>
                   {rep.content ?? ""}
-                </Markdown>
+                </LazyMarkdown>
               </div>
             )}
           </div>
@@ -1847,6 +1857,10 @@ export function ResearchSummaryMain({
       </section>
     </div>
   );
+});
+
+export function ResearchSummaryMain(props: { ctx: PluginRunSlotContext; client: ThermiteClient }) {
+  return <ResearchSummaryMainInner {...props} />;
 }
 
 export function GenericRunSummaryFallback({ ctx }: { ctx: PluginRunSlotContext }) {

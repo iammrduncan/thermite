@@ -101,6 +101,7 @@ export type RunState = R<
       latestRuntimeImageDigest?: string;
       pendingArtifactSync?: T.PendingArtifactSyncState;
       startedAt?: number;
+      createdAt?: number;
       archivedAt?: number;
       pendingAACalibrationEpoch?: number;
       aaCalibratedEpoch?: number;
@@ -176,6 +177,8 @@ type JE2 = {
   metrics?: T.MetricSamples;
   artifactsDigest?: string;
   cancelEmittedAt?: number;
+  dispatchedAt?: number;
+  finishedAt?: number;
   runtimeImageDigest?: string;
   runtimeCacheHit?: boolean;
   stepResults?: readonly T.JobStepResult[];
@@ -209,6 +212,7 @@ export type AttemptState = R<
       ideaClaimToken?: number;
       targetGoalIds?: Strs;
       frontierGeneration?: number;
+      submittedAt?: number;
     }
 >;
 type N1 = { needId: string; runId: string; kind: T.NeedKind; scope: T.NeedScope; summary: string };

@@ -3,7 +3,15 @@ import { ThermiteError } from "@thermite/core/errors";
 type R<T> = Readonly<T>;
 type Pr1 = { remoteUrl: string; head: string; base: string; title: string; body: string };
 export type GitHubRepoSlug = R<{ owner: string; repo: string }>;
-export type GitHubPrSyncInput = R<Pr1 & { token: string; apiBase?: string; fetch?: typeof fetch }>;
+export type GitHubPrSyncInput = R<
+  Pr1 & {
+    token: string;
+    apiBase?: string;
+    fetch?: typeof fetch;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }
+>;
 export type GitHubPrSyncResult = R<{ prNumber: number; prUrl: string; created: boolean }>;
 
 type PrJson = { number?: unknown; html_url?: unknown; message?: unknown };
@@ -60,12 +68,29 @@ function parsePr(raw: unknown): { prNumber: number; prUrl: string } | null {
     : null;
 }
 
+const FORGE_TIMEOUT_MS = 15_000;
+
+function composeForgeSignal(
+  callerSignal?: AbortSignal,
+  timeoutMs = FORGE_TIMEOUT_MS,
+): AbortSignal | undefined {
+  const timeoutSignal =
+    typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined;
+  if (callerSignal && timeoutSignal) {
+    return typeof AbortSignal.any === "function"
+      ? AbortSignal.any([callerSignal, timeoutSignal])
+      : callerSignal;
+  }
+  return callerSignal ?? timeoutSignal;
+}
+
 async function ghReq(
   fetchFn: typeof fetch,
   method: "GET" | "POST" | "PATCH",
   url: string,
   token: string,
   payload?: Record<string, string>,
+  reqOpts?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<unknown> {
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
@@ -77,7 +102,13 @@ async function ghReq(
   let res: Response;
   try {
     const body = payload ? JSON.stringify(payload) : undefined;
-    res = await fetchFn(url, { method, headers, ...(body ? { body } : {}) });
+    const signal = composeForgeSignal(reqOpts?.signal, reqOpts?.timeoutMs ?? FORGE_TIMEOUT_MS);
+    res = await fetchFn(url, {
+      method,
+      headers,
+      ...(body ? { body } : {}),
+      ...(signal ? { signal } : {}),
+    });
   } catch (err) {
     throw intE(
       `GitHub API ${method} request failed: ${scrub(err instanceof Error ? err.message : String(err), token)}`,
@@ -109,14 +140,18 @@ export async function syncGitHubPullRequest(input: GitHubPrSyncInput): Promise<G
   const fetchFn = input.fetch ?? fetch;
   const pulls = `${apiBase}/repos/${encodeURIComponent(slug.owner)}/${encodeURIComponent(slug.repo)}/pulls`;
   const q = new URLSearchParams({ head: `${slug.owner}:${head}`, base, state: "open" });
-  const list = await ghReq(fetchFn, "GET", `${pulls}?${q.toString()}`, token);
+  const reqOpts = {
+    ...(input.signal ? { signal: input.signal } : {}),
+    ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+  };
+  const list = await ghReq(fetchFn, "GET", `${pulls}?${q.toString()}`, token, undefined, reqOpts);
   const existing = Array.isArray(list) ? list.map(parsePr).find((p) => p !== null) : null;
   const method = existing ? "PATCH" : "POST";
   const target = existing ? `${pulls}/${existing.prNumber}` : pulls;
   const payload: Record<string, string> = existing
     ? { title, body: input.body }
     : { title, body: input.body, head, base };
-  const pr = parsePr(await ghReq(fetchFn, method, target, token, payload));
+  const pr = parsePr(await ghReq(fetchFn, method, target, token, payload, reqOpts));
   if (!pr) throw intE(`Unexpected GitHub PR ${existing ? "update" : "create"} response`);
   return { ...pr, created: !existing };
 }

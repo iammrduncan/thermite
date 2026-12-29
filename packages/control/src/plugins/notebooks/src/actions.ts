@@ -275,6 +275,20 @@ export const NotebooksListInputSchema = z.object({
     .max(128)
     .optional()
     .describe("Filter notebooks whose default target or active session uses this machine ID."),
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(200)
+    .optional()
+    .describe("Maximum number of notebooks to return (1-200)."),
+  offset: z.coerce
+    .number()
+    .int()
+    .min(0)
+    .max(100_000)
+    .optional()
+    .describe("Number of matching notebooks to skip for pagination."),
 });
 export const NotebooksListOutputSchema = z.object({
   notebooks: z
@@ -942,6 +956,8 @@ export function buildNotebookActionBindings(
         ...(input.scopeId !== undefined ? { scopeId: input.scopeId } : {}),
         ...(input.runId !== undefined ? { runId: input.runId } : {}),
         ...(input.machineId !== undefined ? { machineId: input.machineId } : {}),
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        ...(input.offset !== undefined ? { offset: input.offset } : {}),
       });
       return {
         notebooks: items.map((nb) => ({

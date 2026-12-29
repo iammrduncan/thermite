@@ -137,6 +137,12 @@ docker compose -f deploy/compose.yaml up -d --no-build control
 curl -fsS http://127.0.0.1:8800/v1/health
 ```
 
+### Performance, HTTP/2 Proxies, Upgrade Backfill & Audit Retention
+
+- **HTTP/2 reverse proxy (recommended for multi-tab access):** Control negotiates `br` / `gzip` compression, serves immutable content-hashed plugin bundles, and pauses SSE streams on background tabs (`document.hidden`) so plain HTTP/1.1 stays well under the 6-connection browser cap. Placing Control behind an HTTP/2 TLS reverse proxy (such as Tailscale Serve, Caddy, or nginx) multiplexes all browser tabs over a single TCP connection and eliminates HTTP/1.1 connection-slot contention completely. Ensure your proxy disables buffering for SSE endpoints (`/v1/runs/*/live`, `/v1/logs/live`, `/v1/plugins/thermy/stream`).
+- **Upgrading past migration `019_perf_indexes_and_cost_columns`:** On first boot after upgrading from `v1.0.0-alpha.3`, Control records applied migrations in `thermite_schema_migrations` (skipping redundant full-table `017` JSONB scans on future restarts) and runs a non-blocking, resumable batched background backfill (`1,000` rows/batch) to populate `modeled_cost_usd`, `stored_payload_bytes`, and `content_preview` on historical `thermite_llm_requests` rows. Live reads remain immediately available during backfill via zero-regex fallback pricing.
+- **`thermite_audit` retention:** Telemetry GC automatically prunes `thermite_audit` rows older than the default 90-day retention window in bounded batches alongside log and LLM payload retention, preventing unbounded audit-table growth on long-lived Control hosts.
+
 ### Migrating from `v0.2.x` to `v1`
 
 Thermite `v1` is a cleanroom architecture built on PostgreSQL 18 and NATS JetStream (retiring `v0.2` SQLite state and the `rig` model). There is **no in-place `v0.2.x → v1` database migration**: install `v1` on a fresh host or volumes, re-enroll runners with `join.sh`, and port existing campaign manifests to `v1` `thermite.yaml` ([Campaign YAML reference](../reference/campaign-yaml.md)).

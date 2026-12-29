@@ -140,6 +140,7 @@ export type NatsControlBusOptions = R<{
   systemSeed?: string | Uint8Array;
   tls?: R<{ caPem?: string; certPem?: string; keyPem?: string; rejectUnauthorized?: boolean }>;
   timeoutMs?: number;
+  liveCoalesceMs?: number;
   onError?: (err: unknown) => void;
 }>;
 export type NatsSysOp = "VARZ" | "JSZ" | "CONNZ" | "SUBSZ";
@@ -1231,6 +1232,272 @@ export async function writeNatsConfigAtomic(
   await rename(tmp, configPath);
 }
 
+export const DEFAULT_LIVE_COALESCE_MS = 35;
+export const MAX_COALESCED_LIVE_BYTES = 32 * 1024;
+
+export type LivePublishCoalescerOptions = R<{
+  coalesceMs?: number;
+  maxBufferedBytes?: number;
+  onError?: (err: unknown) => void;
+  shouldFlushOnClose?: () => boolean;
+}>;
+
+export type LivePublishCoalescer = R<{
+  publish(subject: string, payload: unknown): Promise<void>;
+  flush(subject?: string, sessionId?: string | null): Promise<void>;
+  close(): Promise<void>;
+  pendingCount(): number;
+}>;
+
+type CoalesceField = "delta" | "data" | "text" | "chunk";
+type ClassifiedLiveDelta = R<{
+  key: string;
+  subject: string;
+  sessionId: string | null;
+  field: CoalesceField;
+  text: string;
+  payload: Record<string, unknown>;
+}>;
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function classifyCoalesceableLivePayload(
+  subject: string,
+  payload: unknown,
+): ClassifiedLiveDelta | null {
+  if (!isPlainRecord(payload)) return null;
+  const sessionId =
+    typeof payload.sessionId === "string" && payload.sessionId.length > 0
+      ? payload.sessionId
+      : null;
+  if (
+    (payload.type === "text_delta" || payload.type === "reasoning_delta") &&
+    typeof payload.delta === "string"
+  ) {
+    return {
+      key: `${subject}\0${sessionId ?? ""}\0${payload.type}`,
+      subject,
+      sessionId,
+      field: "delta",
+      text: payload.delta,
+      payload,
+    };
+  }
+  if (subject.endsWith(".live.job")) {
+    const evType = typeof payload.type === "string" ? payload.type : "";
+    if (evType.includes(".")) return null;
+    const field: CoalesceField | null =
+      typeof payload.data === "string"
+        ? "data"
+        : typeof payload.text === "string"
+          ? "text"
+          : typeof payload.chunk === "string"
+            ? "chunk"
+            : null;
+    if (!field) return null;
+    const jobId = typeof payload.jobId === "string" ? payload.jobId : "";
+    const stream = typeof payload.stream === "string" ? payload.stream : "";
+    const stepId = typeof payload.stepId === "string" ? payload.stepId : "";
+    return {
+      key: `${subject}\0job:${jobId}:${stream}:${stepId}`,
+      subject,
+      sessionId,
+      field,
+      text: payload[field] as string,
+      payload,
+    };
+  }
+  return null;
+}
+
+/**
+ * Coalesces adjacent high-frequency agent delta (`text_delta`/`reasoning_delta`) and noisy `.live.job`
+ * stdout/stderr chunks per `(subject, sessionId, type)` over a short cadence (~35 ms) while
+ * flushing immediately on any non-delta event, turn boundary, size cap, or bus close.
+ */
+export function createLivePublishCoalescer(
+  publishRaw: (subject: string, payload: unknown) => Promise<void>,
+  opts?: LivePublishCoalescerOptions,
+): LivePublishCoalescer {
+  const coalesceMs = Math.max(0, Math.trunc(opts?.coalesceMs ?? DEFAULT_LIVE_COALESCE_MS));
+  const maxBufferedBytes = Math.max(
+    1024,
+    Math.trunc(opts?.maxBufferedBytes ?? MAX_COALESCED_LIVE_BYTES),
+  );
+  const onError = opts?.onError;
+  const shouldFlushOnClose = opts?.shouldFlushOnClose;
+
+  type PendingEntry = {
+    key: string;
+    subject: string;
+    sessionId: string | null;
+    field: CoalesceField;
+    payload: Record<string, unknown>;
+    textBytes: number;
+    timer: ReturnType<typeof setTimeout> | null;
+  };
+
+  const pending = new Map<string, PendingEntry>();
+  const inFlightBySubject = new Map<string, Promise<void>>();
+  const allInFlight = new Set<Promise<void>>();
+  let closed = false;
+
+  const enqueueRaw = (subject: string, payload: unknown): Promise<void> => {
+    const prev = inFlightBySubject.get(subject) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(() => publishRaw(subject, payload));
+    const tracked = run.then(
+      () => {
+        allInFlight.delete(tracked);
+        if (inFlightBySubject.get(subject) === tracked) inFlightBySubject.delete(subject);
+      },
+      (err) => {
+        allInFlight.delete(tracked);
+        if (inFlightBySubject.get(subject) === tracked) inFlightBySubject.delete(subject);
+        onError?.(err);
+      },
+    );
+    inFlightBySubject.set(subject, tracked);
+    allInFlight.add(tracked);
+    return run;
+  };
+
+  const flushEntry = (entry: PendingEntry): Promise<void> => {
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    if (pending.get(entry.key) === entry) {
+      pending.delete(entry.key);
+    }
+    const p = enqueueRaw(entry.subject, entry.payload);
+    // Swallow rejection on fire-and-forget callers; errors are already forwarded to `onError` via `tracked`.
+    return p.catch(() => undefined);
+  };
+
+  const flushMatching = (
+    subject?: string,
+    sessionId?: string | null,
+    excludeKey?: string,
+  ): Promise<void>[] => {
+    const flushed: Promise<void>[] = [];
+    for (const entry of [...pending.values()]) {
+      if (excludeKey && entry.key === excludeKey) continue;
+      if (subject !== undefined && entry.subject !== subject) continue;
+      if (
+        sessionId !== undefined &&
+        sessionId !== null &&
+        entry.sessionId !== null &&
+        entry.sessionId !== sessionId
+      ) {
+        continue;
+      }
+      flushed.push(flushEntry(entry));
+    }
+    return flushed;
+  };
+
+  return {
+    publish(subject, payload) {
+      if (closed) return publishRaw(subject, payload);
+      if (coalesceMs <= 0) return enqueueRaw(subject, payload);
+
+      const classified = classifyCoalesceableLivePayload(subject, payload);
+      if (!classified) {
+        const sessionId =
+          isPlainRecord(payload) &&
+          typeof payload.sessionId === "string" &&
+          payload.sessionId.length > 0
+            ? payload.sessionId
+            : null;
+        void Promise.all(flushMatching(subject, sessionId === null ? undefined : sessionId));
+        return enqueueRaw(subject, payload);
+      }
+
+      // Preserve ordering within the same (subject, sessionId) when switching e.g. reasoning -> text.
+      void Promise.all(
+        flushMatching(
+          subject,
+          classified.sessionId === null ? undefined : classified.sessionId,
+          classified.key,
+        ),
+      );
+
+      const existing = pending.get(classified.key);
+      if (existing) {
+        const prevText = existing.payload[existing.field];
+        const mergedText = `${typeof prevText === "string" ? prevText : ""}${classified.text}`;
+        existing.payload = {
+          ...existing.payload,
+          ...classified.payload,
+          [existing.field]: mergedText,
+        };
+        existing.textBytes += Buffer.byteLength(classified.text, "utf8");
+        if (existing.textBytes >= maxBufferedBytes) {
+          void flushEntry(existing);
+        }
+        return Promise.resolve();
+      }
+
+      const textBytes = Buffer.byteLength(classified.text, "utf8");
+      if (textBytes >= maxBufferedBytes) {
+        void enqueueRaw(subject, classified.payload).catch(() => undefined);
+        return Promise.resolve();
+      }
+
+      const entry: PendingEntry = {
+        key: classified.key,
+        subject: classified.subject,
+        sessionId: classified.sessionId,
+        field: classified.field,
+        payload: { ...classified.payload },
+        textBytes,
+        timer: null,
+      };
+      entry.timer = setTimeout(() => {
+        void flushEntry(entry);
+      }, coalesceMs);
+      entry.timer.unref?.();
+      pending.set(entry.key, entry);
+      return Promise.resolve();
+    },
+
+    async flush(subject, sessionId) {
+      const triggered = flushMatching(subject, sessionId);
+      const waitList: Promise<unknown>[] = [...triggered];
+      if (subject !== undefined) {
+        const inflight = inFlightBySubject.get(subject);
+        if (inflight) waitList.push(inflight);
+      } else {
+        waitList.push(...allInFlight);
+      }
+      await Promise.allSettled(waitList);
+    },
+
+    async close() {
+      closed = true;
+      const shouldFlush = shouldFlushOnClose ? shouldFlushOnClose() : true;
+      if (shouldFlush) {
+        await Promise.all(flushMatching());
+      } else {
+        for (const entry of pending.values()) {
+          if (entry.timer !== null) {
+            clearTimeout(entry.timer);
+            entry.timer = null;
+          }
+        }
+        pending.clear();
+      }
+      if (allInFlight.size > 0) {
+        await Promise.allSettled([...allInFlight]);
+      }
+    },
+
+    pendingCount: () => pending.size,
+  };
+}
+
 export async function createNatsControlBus(opts: NatsControlBusOptions): Promise<ControlBus> {
   const nc = await connect(buildConnOpts(opts, opts.controlSeed, "control"));
   const js = jetstream(nc);
@@ -1239,6 +1506,16 @@ export async function createNatsControlBus(opts: NatsControlBusOptions): Promise
   const subs = new Set<Subscription>();
   const iters = new Set<ConsumerMessages>();
   const reportErr = (err: unknown) => opts.onError?.(err);
+  const liveCoalescer = createLivePublishCoalescer(
+    async (subject, payload) => {
+      await js.publish(subject, enc.encode(JSON.stringify(payload)));
+    },
+    {
+      coalesceMs: opts.liveCoalesceMs ?? DEFAULT_LIVE_COALESCE_MS,
+      onError: reportErr,
+      shouldFlushOnClose: () => !nc.isClosed(),
+    },
+  );
   const serverList = (typeof opts.servers === "string" ? opts.servers.split(",") : opts.servers)
     .map((s) => s.trim())
     .filter(Boolean);
@@ -1504,7 +1781,7 @@ export async function createNatsControlBus(opts: NatsControlBusOptions): Promise
       );
     },
     async publishLive(subject, payload) {
-      await js.publish(subject, enc.encode(JSON.stringify(payload)));
+      await liveCoalescer.publish(subject, payload);
     },
     async subscribeJobResults(handler) {
       await jsm.consumers.addOrUpdate("JOBS", {
@@ -1580,6 +1857,7 @@ export async function createNatsControlBus(opts: NatsControlBusOptions): Promise
       await bus.reloadServer();
     },
     async close() {
+      await liveCoalescer.close();
       for (const [key, waiter] of nbCtrlPending) {
         nbCtrlPending.delete(key);
         waiter.cleanup();

@@ -12,15 +12,21 @@
     <title>Thermite</title>
     <script>
       (() => {
+        const b = window.__THERMITE_BOOT_THEME__;
         let m = null;
-        let s = null;
+        let s = b && typeof b.surface === "string" ? b.surface : null;
         try {
           m =
             localStorage.getItem("thermite-theme") ||
             localStorage.getItem("thermite-portal-theme");
-          s =
-            localStorage.getItem("thermite-theme-surface") ||
-            localStorage.getItem("thermite-ui-style");
+          if (!s) {
+            s =
+              localStorage.getItem("thermite-theme-surface") ||
+              localStorage.getItem("thermite-ui-style");
+          }
+          if (b?.avatar) {
+            localStorage.setItem("thermite-theme-avatar", JSON.stringify(b.avatar));
+          }
         } catch {}
         const dark =
           m === "dark" ||
@@ -31,6 +37,9 @@
         r.classList.remove("light", "dark");
         r.classList.add(dark ? "dark" : "light");
         r.dataset.uiStyle = s === "crisp" || s === "glass" || s === "cozy" ? s : "cozy";
+        if (b && typeof b.plugin === "string" && b.plugin) {
+          r.dataset.theme = b.plugin;
+        }
       })();
     </script>
     <style>
@@ -92,6 +101,44 @@
     </style>
   </head>
   <body>
+    <script>
+      (() => {
+        const b = window.__THERMITE_BOOT_THEME__;
+        const r = document.documentElement;
+        if (b) {
+          if (b.surface === "crisp" || b.surface === "glass" || b.surface === "cozy") {
+            r.dataset.uiStyle = b.surface;
+          }
+          if (typeof b.plugin === "string" && b.plugin) {
+            r.dataset.theme = b.plugin;
+          }
+          return;
+        }
+        if (document.getElementById("thermite-theme-css")) return;
+        try {
+          const raw = localStorage.getItem("thermite-theme-plugin");
+          if (!raw) return;
+          const p = JSON.parse(raw);
+          if (
+            p &&
+            typeof p.plugin === "string" &&
+            p.plugin &&
+            typeof p.cssEntry === "string" &&
+            p.cssEntry.startsWith("/v1/plugins/") &&
+            !p.cssEntry.includes("//") &&
+            !/(?:^|\/)\.\.(?:\/|$)/.test(p.cssEntry)
+          ) {
+            r.dataset.theme = p.plugin;
+            const link = document.createElement("link");
+            link.id = "thermite-theme-css";
+            link.rel = "stylesheet";
+            link.href = p.cssEntry;
+            link.dataset.themePlugin = p.plugin;
+            document.head.appendChild(link);
+          }
+        } catch {}
+      })();
+    </script>
     <div id="root">
       <div class="thermite-splash" role="status" aria-label="Loading Thermite">
         <svg

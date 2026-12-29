@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { lstat, readFile, rm } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { brotliCompressSync, gzipSync, constants as zlibConstants } from "node:zlib";
 import { ThermiteError } from "@thermite/core/errors";
 import {
   compareSemver,
@@ -186,6 +188,34 @@ export type LoadedThemeMeta = Readonly<{
   theme?: ThemeMeta;
 }>;
 
+export type LoadedUiAssetMeta = Readonly<{
+  uiEntry: string;
+  hash: string;
+  routePath: string;
+}>;
+
+export type CachedUiAssetOptions = Readonly<{
+  filePath?: string | URL;
+  content?: string | Uint8Array;
+  fallbackContent?: string;
+  contentType?: string;
+  extraHeaders?: Readonly<Record<string, string>>;
+  minCompressBytes?: number;
+}>;
+
+export type MountPluginUiAssetOptions = CachedUiAssetOptions &
+  Readonly<{
+    pluginName?: string;
+    routePath?: string;
+  }>;
+
+export type CachedUiAssetHandle = Readonly<{
+  hash: string;
+  etag: string;
+  rawBytes: number;
+  handler: PluginRoute;
+}>;
+
 export type LoadedPluginSummary = Readonly<{
   name: string;
   version: string;
@@ -194,7 +224,199 @@ export type LoadedPluginSummary = Readonly<{
   theme?: ThemeMeta;
 }>;
 
+const MIN_PLUGIN_ASSET_COMPRESS_BYTES = 1024;
 const themeRouteMeta = new WeakMap<PluginRoute, LoadedThemeMeta>();
+const uiAssetRouteMeta = new WeakMap<PluginRoute, LoadedUiAssetMeta>();
+const pluginUiAssetHashes = new Map<string, string>();
+
+function negotiateAssetEncoding(acceptEncoding: string | undefined): "br" | "gzip" | null {
+  if (!acceptEncoding) return null;
+  let brQ = -1;
+  let gzipQ = -1;
+  for (const part of acceptEncoding.split(",")) {
+    const segs = part.trim().split(";");
+    const token = segs[0]?.trim().toLowerCase();
+    if (token !== "br" && token !== "gzip") continue;
+    let q = 1;
+    for (let i = 1; i < segs.length; i += 1) {
+      const m = /^q\s*=\s*([0-9.]+)$/i.exec(segs[i]?.trim() ?? "");
+      if (m?.[1] !== undefined) {
+        const parsed = Number(m[1]);
+        if (Number.isFinite(parsed)) q = parsed;
+      }
+    }
+    if (token === "br") brQ = Math.max(brQ, q);
+    else gzipQ = Math.max(gzipQ, q);
+  }
+  if (brQ > 0 && brQ >= gzipQ) return "br";
+  if (gzipQ > 0) return "gzip";
+  return null;
+}
+
+function assetEtagMatches(ifNoneMatch: string | undefined, etag: string): boolean {
+  if (!ifNoneMatch) return false;
+  for (const part of ifNoneMatch.split(",")) {
+    const token = part.trim();
+    if (!token) continue;
+    if (token === "*" || token === etag || token === `W/${etag}`) return true;
+  }
+  return false;
+}
+
+function precompressAssetBuffer(
+  raw: Buffer,
+  minBytes: number,
+): Readonly<{ br?: Buffer; gzip?: Buffer }> {
+  if (raw.byteLength < minBytes) return {};
+  const br = brotliCompressSync(raw, {
+    params: {
+      [zlibConstants.BROTLI_PARAM_QUALITY]: 4,
+      [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+    },
+  });
+  const gzip = gzipSync(raw, { level: 6 });
+  return {
+    ...(br.byteLength < raw.byteLength ? { br } : {}),
+    ...(gzip.byteLength < raw.byteLength ? { gzip } : {}),
+  };
+}
+
+/**
+ * Loads a plugin browser asset once into memory, hashes it (SHA-256 12-char), pre-compresses
+ * `br` (q=4) and `gzip` (level=6) variants, and returns a zero-disk-I/O `PluginRoute` handler
+ * serving immutable responses when `?v=<hash>` matches and `no-cache` + `ETag`/`304` otherwise.
+ */
+export async function createCachedUiAssetHandler(
+  opts: CachedUiAssetOptions,
+): Promise<CachedUiAssetHandle> {
+  let raw: Buffer;
+  if (opts.content !== undefined) {
+    raw =
+      typeof opts.content === "string"
+        ? Buffer.from(opts.content, "utf8")
+        : Buffer.from(opts.content.buffer, opts.content.byteOffset, opts.content.byteLength);
+  } else if (opts.filePath !== undefined) {
+    try {
+      raw = await readFile(opts.filePath);
+    } catch (err) {
+      if (opts.fallbackContent !== undefined) {
+        raw = Buffer.from(opts.fallbackContent, "utf8");
+      } else {
+        throw err;
+      }
+    }
+  } else if (opts.fallbackContent !== undefined) {
+    raw = Buffer.from(opts.fallbackContent, "utf8");
+  } else {
+    throw new ThermiteError(
+      "VALIDATION_ERROR",
+      "createCachedUiAssetHandler requires content, filePath, or fallbackContent.",
+    );
+  }
+
+  const hash = createHash("sha256").update(raw).digest("hex").slice(0, 12);
+  const etag = `"${hash}"`;
+  const contentType = opts.contentType ?? "text/javascript; charset=utf-8";
+  const minCompressBytes = opts.minCompressBytes ?? MIN_PLUGIN_ASSET_COMPRESS_BYTES;
+  const compressed = precompressAssetBuffer(raw, minCompressBytes);
+  const extraHeaders = opts.extraHeaders ?? {};
+
+  const handler: PluginRoute = (req) => {
+    const versioned = req.query.v === hash;
+    const cacheControl = versioned ? "public, max-age=31536000, immutable" : "no-cache";
+    if (assetEtagMatches(req.headers["if-none-match"], etag)) {
+      return {
+        status: 304,
+        headers: {
+          ...extraHeaders,
+          etag,
+          "cache-control": cacheControl,
+          vary: "Accept-Encoding",
+          "x-content-type-options": "nosniff",
+        },
+        body: "",
+      };
+    }
+    const enc = negotiateAssetEncoding(req.headers["accept-encoding"]);
+    const body =
+      enc === "br" && compressed.br
+        ? compressed.br
+        : enc === "gzip" && compressed.gzip
+          ? compressed.gzip
+          : raw;
+    const contentEncoding =
+      body === compressed.br ? "br" : body === compressed.gzip ? "gzip" : undefined;
+    return {
+      status: 200,
+      headers: {
+        ...extraHeaders,
+        "content-type": contentType,
+        "content-length": String(body.byteLength),
+        "x-content-type-options": "nosniff",
+        etag,
+        "cache-control": cacheControl,
+        vary: "Accept-Encoding",
+        ...(contentEncoding ? { "content-encoding": contentEncoding } : {}),
+      },
+      body,
+    };
+  };
+
+  return { hash, etag, rawBytes: raw.byteLength, handler };
+}
+
+/**
+ * Mounts a public cached static UI asset route (default `GET /ui.js`) on a `PluginApi`,
+ * recording its content hash in both the per-route `WeakMap` and plugin-name hash registry.
+ */
+export async function mountPluginUiAssetRoute(
+  api: PluginApi,
+  opts: MountPluginUiAssetOptions,
+): Promise<LoadedUiAssetMeta> {
+  const routePath = opts.routePath ?? "/ui.js";
+  const handle = await createCachedUiAssetHandler(opts);
+  const pluginName = opts.pluginName?.trim();
+  const uiEntry = pluginName
+    ? `/v1/plugins/${pluginName}${routePath}?v=${handle.hash}`
+    : `${routePath}?v=${handle.hash}`;
+  const meta: LoadedUiAssetMeta = { uiEntry, hash: handle.hash, routePath };
+  uiAssetRouteMeta.set(handle.handler, meta);
+  if (pluginName) {
+    pluginUiAssetHashes.set(pluginName, handle.hash);
+  }
+  api.route("GET", routePath, handle.handler, { auth: "public" });
+  return meta;
+}
+
+export function getLoadedPluginUiAssetMeta(
+  pluginHost: PluginHost | undefined,
+  pluginName: string,
+  routePath = "/ui.js",
+): LoadedUiAssetMeta | null {
+  if (!pluginHost) return null;
+  const ep = pluginHost.routes.get(`GET /v1/plugins/${pluginName}${routePath}`);
+  if (!ep) return null;
+  return uiAssetRouteMeta.get(ep.handler) ?? null;
+}
+
+export function getPluginUiAssetHash(
+  pluginName: string,
+  pluginHost?: PluginHost,
+  routePath = "/ui.js",
+): string | undefined {
+  if (pluginHost) {
+    return getLoadedPluginUiAssetMeta(pluginHost, pluginName, routePath)?.hash;
+  }
+  return pluginUiAssetHashes.get(pluginName);
+}
+
+export function getLoadedPluginUiEntry(
+  pluginHost: PluginHost | undefined,
+  pluginName: string,
+  routePath = "/ui.js",
+): string | undefined {
+  return getLoadedPluginUiAssetMeta(pluginHost, pluginName, routePath)?.uiEntry;
+}
 
 export function getLoadedPluginThemeMeta(
   pluginHost: PluginHost | undefined,
@@ -714,25 +936,39 @@ function mountThemeCssRoute(
   theme?: ThemeMeta,
 ): void {
   const etag = `"${sanitized.hash}"`;
+  const raw = Buffer.from(sanitized.css, "utf8");
+  const compressed = precompressAssetBuffer(raw, MIN_PLUGIN_ASSET_COMPRESS_BYTES);
   const handler: PluginRoute = (req) => {
     const versioned = req.query.v === sanitized.hash;
     const cacheControl = versioned ? "public, max-age=31536000, immutable" : "no-cache";
-    const inm = req.headers["if-none-match"]?.trim();
-    if (inm === etag || inm === `W/${etag}`) {
+    if (assetEtagMatches(req.headers["if-none-match"], etag)) {
       const headers: Record<string, string> = {
         etag,
         "cache-control": cacheControl,
+        vary: "Accept-Encoding",
         "x-content-type-options": "nosniff",
       };
       return { status: 304, headers, body: "" };
     }
+    const enc = negotiateAssetEncoding(req.headers["accept-encoding"]);
+    const body =
+      enc === "br" && compressed.br
+        ? compressed.br
+        : enc === "gzip" && compressed.gzip
+          ? compressed.gzip
+          : raw;
+    const contentEncoding =
+      body === compressed.br ? "br" : body === compressed.gzip ? "gzip" : undefined;
     const headers: Record<string, string> = {
       "content-type": "text/css; charset=utf-8",
+      "content-length": String(body.byteLength),
       "x-content-type-options": "nosniff",
       etag,
       "cache-control": cacheControl,
+      vary: "Accept-Encoding",
+      ...(contentEncoding ? { "content-encoding": contentEncoding } : {}),
     };
-    return { status: 200, headers, body: sanitized.css };
+    return { status: 200, headers, body };
   };
   themeRouteMeta.set(handler, {
     cssEntry,

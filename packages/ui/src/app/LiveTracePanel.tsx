@@ -1,15 +1,17 @@
+import { useIsMobile } from "@iammrduncan/magnesium/hooks/use-mobile";
+import * as M from "@iammrduncan/magnesium/parts";
+import * as P from "@iammrduncan/magnesium/primitives";
 import {
   MessageScroller,
   MessageScrollerButton,
   MessageScrollerContent,
+  MessageScrollerItem,
   MessageScrollerProvider,
   MessageScrollerViewport,
-} from "@iammrduncan/magnesium/chat";
-import { useIsMobile } from "@iammrduncan/magnesium/hooks/use-mobile";
-import * as M from "@iammrduncan/magnesium/parts";
-import * as P from "@iammrduncan/magnesium/primitives";
+} from "@iammrduncan/magnesium/primitives/message-scroller";
 import { ArrowDownIcon, PlayIcon, SearchIcon, XIcon } from "lucide-react";
 import {
+  memo,
   type RefObject,
   useCallback,
   useEffect,
@@ -20,6 +22,7 @@ import {
 } from "react";
 import { AgentThreadView, type SavedScrollPosition } from "./AgentThreadView.tsx";
 import {
+  createInitialThreadState,
   DEFAULT_VISIBLE_EVENT_LIMIT,
   type EventCategory,
   type EventRow,
@@ -40,8 +43,25 @@ import type * as Api from "./api.ts";
 import {
   type RunLiveStore,
   useLaneTraceHydration,
-  useRunLiveStreamState,
+  useRunLiveSelector,
 } from "./useRunLiveStream.ts";
+
+const EMPTY_EVENTS: readonly EventRow[] = Object.freeze([]);
+const EMPTY_CATEGORY_COUNTS: Readonly<Record<"all" | EventCategory, number>> = Object.freeze({
+  all: 0,
+  agent: 0,
+  jobs: 0,
+  control: 0,
+  kb: 0,
+  needs: 0,
+  machines: 0,
+});
+const EMPTY_EVENTS_WINDOW = Object.freeze({
+  rows: EMPTY_EVENTS,
+  hiddenCount: 0,
+  totalCount: 0,
+});
+const INITIAL_EMPTY_STATE = createInitialThreadState();
 
 const VIEW_MODE_STORAGE_KEY = "thermite.liveTrace.viewMode";
 
@@ -190,7 +210,7 @@ function streamStatusIndicator(
   return { tone: "needs", text: "CONNECTING", textClass: "text-needs" };
 }
 
-function EventsStreamView({
+const EventsStreamView = memo(function EventsStreamView({
   rows,
   hiddenCount,
   totalCount,
@@ -277,7 +297,7 @@ function EventsStreamView({
                 </div>
               ) : (
                 rows.map((row) => (
-                  <div
+                  <MessageScrollerItem
                     key={row.id}
                     data-ev-category={row.category}
                     className="border-b last:border-b-0"
@@ -291,7 +311,7 @@ function EventsStreamView({
                       meta={formatEventTime(row.atMs)}
                       body={row.body}
                     />
-                  </div>
+                  </MessageScrollerItem>
                 ))
               )}
             </MessageScrollerContent>
@@ -309,7 +329,7 @@ function EventsStreamView({
       </MessageScrollerProvider>
     </div>
   );
-}
+});
 
 export function LiveTracePanel({
   runId,
@@ -329,8 +349,20 @@ export function LiveTracePanel({
   onLoadEarlier,
 }: LiveTracePanelProps) {
   const isMobile = useIsMobile();
-  const threadState = useRunLiveStreamState(liveStore);
   const [viewMode, setViewMode] = useState<ThreadViewMode>(readStoredViewMode);
+  const turns = useRunLiveSelector(liveStore, (s) => s.turns);
+  const sseStatus = useRunLiveSelector(liveStore, (s) => s.sseStatus);
+  const events = useRunLiveSelector(liveStore, (s) =>
+    viewMode === "events" ? s.events : EMPTY_EVENTS,
+  );
+  const turnsViewState = useMemo(
+    () => ({ ...INITIAL_EMPTY_STATE, turns, sseStatus }),
+    [turns, sseStatus],
+  );
+  const eventsViewState = useMemo(
+    () => (viewMode === "events" ? { ...INITIAL_EMPTY_STATE, events, sseStatus } : null),
+    [viewMode, events, sseStatus],
+  );
   const [selectedAgentLane, setSelectedAgentLane] = useState<string>(() => {
     if (typeof window === "undefined") return "";
     const q = window.location.hash.split("?")[1] ?? "";
@@ -379,12 +411,12 @@ export function LiveTracePanel({
 
   // Merge reducer-derived active lanes with configured/known lanes for single-lane Agent view.
   const agentLanes = useMemo<readonly LaneDescriptor[]>(() => {
-    const derived = selectLanes(threadState);
+    const derived = selectLanes(turnsViewState);
     const byId = new Map<string, LaneDescriptor>();
     const isSyntheticControl =
       derived.length === 1 &&
       derived[0]?.id === "control" &&
-      !threadState.turns.some((t) => t.laneKey === "control");
+      !turns.some((t) => t.laneKey === "control");
     for (const lane of derived) {
       if (isSyntheticControl) continue;
       byId.set(lane.id, lane);
@@ -433,7 +465,7 @@ export function LiveTracePanel({
       const [bp, bn, bs] = laneOrderTuple(b.id);
       return ap - bp || an - bn || as.localeCompare(bs);
     });
-  }, [threadState, knownLanes, isTerminal, onTriggerTeacher, includeTeacherLane]);
+  }, [turnsViewState, turns, knownLanes, isTerminal, onTriggerTeacher, includeTeacherLane]);
 
   const activeAgentLane = useMemo<LaneDescriptor>(() => {
     const found = agentLanes.find((l) => l.id === selectedAgentLane);
@@ -494,8 +526,8 @@ export function LiveTracePanel({
   );
 
   const agentTurns = useMemo(
-    () => selectTurnsForLane(threadState, activeAgentLane.id),
-    [threadState, activeAgentLane.id],
+    () => (viewMode === "agent" ? selectTurnsForLane(turnsViewState, activeAgentLane.id) : []),
+    [viewMode, turnsViewState, activeAgentLane.id],
   );
 
   const laneHydration = useLaneTraceHydration(liveStore, activeAgentLane.id);
@@ -529,12 +561,10 @@ export function LiveTracePanel({
     void liveStore.ensureLaneTraceHydrated(runId, activeAgentLane.id, { force: true });
   }, [liveStore, runId, activeAgentLane.id, laneHydration.loaded, laneHydration.nextCursor]);
 
-  const activeRunnerJob = useMemo(
-    () =>
-      runStatus === "running" && !activeAgentLane.streaming
-        ? selectActiveRunnerJob(threadState, activeAgentLane.id)
-        : null,
-    [runStatus, activeAgentLane.streaming, activeAgentLane.id, threadState],
+  const hasActiveRunnerJob = useRunLiveSelector(liveStore, (s) =>
+    viewMode === "agent" && runStatus === "running" && !activeAgentLane.streaming
+      ? Boolean(selectActiveRunnerJob(s, activeAgentLane.id))
+      : false,
   );
 
   const handleViewRunnerLogs = useCallback(() => {
@@ -544,17 +574,22 @@ export function LiveTracePanel({
     handleViewModeChange("events");
   }, [handleViewModeChange]);
 
-  const categoryCounts = useMemo(() => selectEventCategoryCounts(threadState), [threadState]);
+  const categoryCounts = useMemo(
+    () => (eventsViewState ? selectEventCategoryCounts(eventsViewState) : EMPTY_CATEGORY_COUNTS),
+    [eventsViewState],
+  );
 
   const eventsWindow = useMemo(
     () =>
-      selectEventRows(threadState, {
-        category: eventCategory,
-        laneFilter: eventLaneFilter,
-        search: eventSearch,
-        visibleLimit: visibleEventLimit,
-      }),
-    [threadState, eventCategory, eventLaneFilter, eventSearch, visibleEventLimit],
+      eventsViewState
+        ? selectEventRows(eventsViewState, {
+            category: eventCategory,
+            laneFilter: eventLaneFilter,
+            search: eventSearch,
+            visibleLimit: visibleEventLimit,
+          })
+        : EMPTY_EVENTS_WINDOW,
+    [eventsViewState, eventCategory, eventLaneFilter, eventSearch, visibleEventLimit],
   );
 
   const composerLaneOptions = useMemo<readonly M.SteeringLaneOption[]>(
@@ -565,7 +600,7 @@ export function LiveTracePanel({
     [agentLanes],
   );
 
-  const statusInfo = streamStatusIndicator(threadState.sseStatus, runStatus);
+  const statusInfo = streamStatusIndicator(sseStatus, runStatus);
   const disabledReason =
     runStatus === "completed"
       ? "Run is completed — steering is unavailable."
@@ -888,13 +923,13 @@ export function LiveTracePanel({
           turns={agentTurns}
           laneLabel={activeAgentLane.label}
           runStatus={runStatus}
-          sseStatus={threadState.sseStatus}
+          sseStatus={sseStatus}
           compact={readOnly}
           scrollKey={agentScrollKey}
           savedScroll={scrollMemoryRef.current[agentScrollKey]}
           onSaveScroll={handleSaveScroll}
           onOpenDiff={onOpenDiff}
-          runnerEvaluating={Boolean(activeRunnerJob)}
+          runnerEvaluating={hasActiveRunnerJob}
           onViewRunnerLogs={handleViewRunnerLogs}
           hasEarlierHistory={effectiveHasEarlierHistory}
           loadingHistory={effectiveLoadingHistory}

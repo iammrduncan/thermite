@@ -19,6 +19,10 @@ import {
 } from "./nbformat.ts";
 
 const INIT_SQL = readFileSync(new URL("../migrations/001_init.sql", import.meta.url), "utf8");
+const CELL_COUNT_SQL = readFileSync(
+  new URL("../migrations/002_cell_count.sql", import.meta.url),
+  "utf8",
+);
 const MAX_REVISIONS_PER_NOTEBOOK = 25;
 
 export type NotebookScope = "workspace" | "run" | "campaign";
@@ -106,6 +110,8 @@ export interface ListNotebooksFilter {
   readonly scopeId?: string;
   readonly runId?: string;
   readonly machineId?: string;
+  readonly limit?: number;
+  readonly offset?: number;
 }
 
 export interface CreateNotebookInput {
@@ -147,7 +153,7 @@ export interface ImportNotebookInput {
   readonly ipynb: unknown;
 }
 
-type NotebookRow = {
+type NotebookSummaryRow = {
   id: string;
   title: string;
   description: string;
@@ -156,13 +162,17 @@ type NotebookRow = {
   scope_run_ids: string[] | null;
   scope_campaign_ids: string[] | null;
   default_target_json: unknown;
-  doc_json: unknown;
+  cell_count: number | string;
   revision: number | string;
   html_trusted: boolean;
   workspace_volume: string;
   created_by: string | null;
   created_at: string | Date;
   updated_at: string | Date;
+};
+
+type NotebookRow = NotebookSummaryRow & {
+  doc_json: unknown;
 };
 
 type BlobRow = {
@@ -415,10 +425,9 @@ function assertWriteTargetInScope(
   }
 }
 
-function mapSummary(row: NotebookRow): NotebookSummary {
+function mapSummary(row: NotebookSummaryRow): NotebookSummary {
   const defaultTarget = parseJsonValue<NotebookTargetDefaults>(row.default_target_json, {});
-  const docRaw = parseJsonValue<Record<string, unknown>>(row.doc_json, {});
-  const cells = Array.isArray(docRaw.cells) ? docRaw.cells : [];
+  const cellCount = Math.max(0, Number(row.cell_count) || 0);
   return {
     id: String(row.id),
     title: String(row.title),
@@ -431,7 +440,7 @@ function mapSummary(row: NotebookRow): NotebookSummary {
     revision: Math.max(1, Number(row.revision) || 1),
     htmlTrusted: Boolean(row.html_trusted),
     workspaceVolume: String(row.workspace_volume),
-    cellCount: cells.length,
+    cellCount,
     createdBy: row.created_by ?? null,
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
@@ -531,10 +540,13 @@ export type NotebooksStore = Readonly<{
 export function createNotebooksStore(sql: PluginSql, now: () => number = Date.now): NotebooksStore {
   async function init(): Promise<void> {
     await runTx(sql, async (tx) => {
-      for (const stmt of INIT_SQL.split(";")
-        .map((s) => s.trim())
-        .filter(Boolean)) {
-        await qSql(tx, stmt);
+      for (const migrationSql of [INIT_SQL, CELL_COUNT_SQL]) {
+        for (const stmt of migrationSql
+          .split(";")
+          .map((s) => s.trim())
+          .filter(Boolean)) {
+          await qSql(tx, stmt);
+        }
       }
     });
   }
@@ -599,14 +611,34 @@ export function createNotebooksStore(sql: PluginSql, now: () => number = Date.no
       clauses.push(`scope_id = $${params.length}`);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const rows = await qSql<NotebookRow>(
+    const limit =
+      typeof filter?.limit === "number" && Number.isFinite(filter.limit)
+        ? Math.max(1, Math.min(200, Math.floor(filter.limit)))
+        : undefined;
+    const offset =
+      typeof filter?.offset === "number" && Number.isFinite(filter.offset)
+        ? Math.max(0, Math.floor(filter.offset))
+        : 0;
+    const canPushPaginationToSql = !isGrantScoped(grant) && !filter?.runId && !filter?.machineId;
+    let sqlPagination = "";
+    if (canPushPaginationToSql) {
+      if (limit !== undefined) {
+        params.push(limit);
+        sqlPagination += ` LIMIT $${params.length}`;
+      }
+      if (offset > 0) {
+        params.push(offset);
+        sqlPagination += ` OFFSET $${params.length}`;
+      }
+    }
+    const rows = await qSql<NotebookSummaryRow>(
       sql,
       `SELECT id, title, description, scope, scope_id, scope_run_ids, scope_campaign_ids,
-              default_target_json, doc_json, revision, html_trusted, workspace_volume,
+              default_target_json, cell_count, revision, html_trusted, workspace_volume,
               created_by, created_at, updated_at
          FROM notebooks
          ${where}
-        ORDER BY updated_at DESC, id ASC`,
+        ORDER BY updated_at DESC, id ASC${sqlPagination}`,
       params,
     );
     const visible: NotebookSummary[] = [];
@@ -625,6 +657,9 @@ export function createNotebooksStore(sql: PluginSql, now: () => number = Date.no
       }
       visible.push(summary);
     }
+    if (!canPushPaginationToSql && (limit !== undefined || offset > 0)) {
+      return limit !== undefined ? visible.slice(offset, offset + limit) : visible.slice(offset);
+    }
     return visible;
   }
 
@@ -632,7 +667,7 @@ export function createNotebooksStore(sql: PluginSql, now: () => number = Date.no
     const rows = await qSql<NotebookRow>(
       sql,
       `SELECT id, title, description, scope, scope_id, scope_run_ids, scope_campaign_ids,
-              default_target_json, doc_json, revision, html_trusted, workspace_volume,
+              default_target_json, doc_json, cell_count, revision, html_trusted, workspace_volume,
               created_by, created_at, updated_at
          FROM notebooks
         WHERE id = $1`,
@@ -649,10 +684,10 @@ export function createNotebooksStore(sql: PluginSql, now: () => number = Date.no
   }
 
   async function getRawSummaryUnscoped(notebookId: string): Promise<NotebookSummary | null> {
-    const rows = await qSql<NotebookRow>(
+    const rows = await qSql<NotebookSummaryRow>(
       sql,
       `SELECT id, title, description, scope, scope_id, scope_run_ids, scope_campaign_ids,
-              default_target_json, doc_json, revision, html_trusted, workspace_volume,
+              default_target_json, cell_count, revision, html_trusted, workspace_volume,
               created_by, created_at, updated_at
          FROM notebooks
         WHERE id = $1`,
@@ -714,19 +749,20 @@ export function createNotebooksStore(sql: PluginSql, now: () => number = Date.no
           [blob.sha256, blob.mime, blob.byteSize, blob.data, nowIso],
         );
       }
+      const cellCount = Array.isArray(storedDoc.cells) ? storedDoc.cells.length : 0;
       const inserted = await qSql<NotebookRow>(
         tx,
         `INSERT INTO notebooks (
           id, title, description, scope, scope_id, scope_run_ids, scope_campaign_ids,
-          default_target_json, doc_json, revision, html_trusted, workspace_volume,
+          default_target_json, doc_json, cell_count, revision, html_trusted, workspace_volume,
           created_by, created_at, updated_at
         ) VALUES (
           $1, $2, $3, $4, $5, $6::text[], $7::text[],
-          $8::jsonb, $9::jsonb, 1, FALSE, $10,
+          $8::jsonb, $9::jsonb, $13, 1, FALSE, $10,
           $11, $12::timestamptz, $12::timestamptz
         )
         RETURNING id, title, description, scope, scope_id, scope_run_ids, scope_campaign_ids,
-                  default_target_json, doc_json, revision, html_trusted, workspace_volume,
+                  default_target_json, doc_json, cell_count, revision, html_trusted, workspace_volume,
                   created_by, created_at, updated_at`,
         [
           id,
@@ -741,6 +777,7 @@ export function createNotebooksStore(sql: PluginSql, now: () => number = Date.no
           workspaceVolume,
           principalId,
           nowIso,
+          cellCount,
         ],
       );
       await qSql(
@@ -811,7 +848,7 @@ export function createNotebooksStore(sql: PluginSql, now: () => number = Date.no
       const existingRows = await qSql<NotebookRow>(
         tx,
         `SELECT id, title, description, scope, scope_id, scope_run_ids, scope_campaign_ids,
-                default_target_json, doc_json, revision, html_trusted, workspace_volume,
+                default_target_json, doc_json, cell_count, revision, html_trusted, workspace_volume,
                 created_by, created_at, updated_at
            FROM notebooks
           WHERE id = $1`,
@@ -901,6 +938,7 @@ export function createNotebooksStore(sql: PluginSql, now: () => number = Date.no
         );
       }
 
+      const nextCellCount = Array.isArray(storedDoc.cells) ? storedDoc.cells.length : 0;
       const updatedRows = await qSql<NotebookRow>(
         tx,
         `UPDATE notebooks
@@ -912,12 +950,13 @@ export function createNotebooksStore(sql: PluginSql, now: () => number = Date.no
                 scope_campaign_ids = $7::text[],
                 default_target_json = $8::jsonb,
                 doc_json = $9::jsonb,
+                cell_count = $14,
                 revision = $10,
                 html_trusted = $11,
                 updated_at = $12::timestamptz
           WHERE id = $1 AND revision = $13
         RETURNING id, title, description, scope, scope_id, scope_run_ids, scope_campaign_ids,
-                  default_target_json, doc_json, revision, html_trusted, workspace_volume,
+                  default_target_json, doc_json, cell_count, revision, html_trusted, workspace_volume,
                   created_by, created_at, updated_at`,
         [
           input.notebookId,
@@ -933,6 +972,7 @@ export function createNotebooksStore(sql: PluginSql, now: () => number = Date.no
           nextTrusted,
           nowIso,
           currentRevision,
+          nextCellCount,
         ],
       );
       const updated = updatedRows[0];
@@ -982,7 +1022,7 @@ export function createNotebooksStore(sql: PluginSql, now: () => number = Date.no
       const rows = await qSql<NotebookRow>(
         tx,
         `SELECT id, title, description, scope, scope_id, scope_run_ids, scope_campaign_ids,
-                default_target_json, doc_json, revision, html_trusted, workspace_volume,
+                default_target_json, doc_json, cell_count, revision, html_trusted, workspace_volume,
                 created_by, created_at, updated_at
            FROM notebooks
           WHERE id = $1`,
@@ -1020,17 +1060,19 @@ export function createNotebooksStore(sql: PluginSql, now: () => number = Date.no
         );
       }
 
+      const nextCellCount = Array.isArray(storedDoc.cells) ? storedDoc.cells.length : 0;
       const updatedRows = await qSql<NotebookRow>(
         tx,
         `UPDATE notebooks
             SET doc_json = $2::jsonb,
+                cell_count = $5,
                 revision = $3,
                 updated_at = $4::timestamptz
           WHERE id = $1
         RETURNING id, title, description, scope, scope_id, scope_run_ids, scope_campaign_ids,
-                  default_target_json, doc_json, revision, html_trusted, workspace_volume,
+                  default_target_json, doc_json, cell_count, revision, html_trusted, workspace_volume,
                   created_by, created_at, updated_at`,
-        [notebookId, JSON.stringify(storedDoc), nextRevision, nowIso],
+        [notebookId, JSON.stringify(storedDoc), nextRevision, nowIso, nextCellCount],
       );
       await qSql(
         tx,
@@ -1062,10 +1104,10 @@ export function createNotebooksStore(sql: PluginSql, now: () => number = Date.no
     notebookId: string,
   ): Promise<{ deleted: true; notebookId: string; workspaceVolume: string; machineId?: string }> {
     return runTx(sql, async (tx) => {
-      const rows = await qSql<NotebookRow>(
+      const rows = await qSql<NotebookSummaryRow>(
         tx,
         `SELECT id, title, description, scope, scope_id, scope_run_ids, scope_campaign_ids,
-                default_target_json, doc_json, revision, html_trusted, workspace_volume,
+                default_target_json, cell_count, revision, html_trusted, workspace_volume,
                 created_by, created_at, updated_at
            FROM notebooks
           WHERE id = $1`,
@@ -1108,7 +1150,7 @@ export function createNotebooksStore(sql: PluginSql, now: () => number = Date.no
       const nbRows = await qSql<NotebookRow>(
         sql,
         `SELECT id, title, description, scope, scope_id, scope_run_ids, scope_campaign_ids,
-                default_target_json, doc_json, revision, html_trusted, workspace_volume,
+                default_target_json, doc_json, cell_count, revision, html_trusted, workspace_volume,
                 created_by, created_at, updated_at
            FROM notebooks`,
       );

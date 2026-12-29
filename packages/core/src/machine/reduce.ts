@@ -1148,6 +1148,7 @@ function reducePersisted(
         pendingRejudges: [],
         lanes: {},
         hypotheses: {},
+        createdAt: now,
         ...(status === "running" ? { startedAt: now } : {}),
         ...(startup ? { startup } : {}),
         ...(bootstrap ? { bootstrap } : {}),
@@ -2338,7 +2339,7 @@ function reducePersisted(
       const p = {
         ...(rUpd ? { r: rUpd } : {}),
         m: { ...m, activeJobs },
-        j: { ...spec, machineId, status: "running" as const },
+        j: { ...spec, machineId, status: "running" as const, dispatchedAt: now },
       };
       const extra: Effect[] = [
         { kind: "dispatch_job", machineId, job: { ...spec, commitRef: a?.commitRef } },
@@ -2356,6 +2357,7 @@ function reducePersisted(
       const f1 = {
         ...j,
         status: "finished" as const,
+        finishedAt: now,
         outcome,
         errorHash,
         ...(error !== undefined ? { error } : {}),
@@ -2454,6 +2456,7 @@ function reducePersisted(
         ...(campaignRevision !== undefined ? { campaignRevision } : {}),
         ...(judgeEpoch !== undefined ? { judgeEpoch } : {}),
         status: "submitted",
+        submittedAt: now,
         verdicts: [],
         rejudges: [],
       };

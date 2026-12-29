@@ -1190,10 +1190,12 @@ function CampaignsIndexView({
   const [query, setQuery] = useState("");
   const [archivingRunId, setArchivingRunId] = useState("");
   const [archiveErr, setArchiveErr] = useState("");
-  const runs = useAsync(async () => {
+  const runs = useAsync(async (signal) => {
     const [runsRes, needsRes] = await Promise.all([
-      Api.listRuns(client),
-      Api.listNeeds(client, { status: "open" }).catch(() => ({ needs: [] as Api.NeedSummary[] })),
+      Api.listRuns(client, { includeCost: false }, { signal }),
+      Api.listNeeds(client, { status: "open" }, { signal }).catch(() => ({
+        needs: [] as Api.NeedSummary[],
+      })),
     ]);
     return { runs: runsRes.runs, needs: needsRes.needs };
   });
@@ -1210,7 +1212,6 @@ function CampaignsIndexView({
     void Api.setRunArchived(client, run.runId, !run.archivedAt)
       .then(() => {
         notifyRunsChanged();
-        return runs.refresh();
       })
       .catch((err) => setArchiveErr(Api.errMsg(err)))
       .finally(() => setArchivingRunId(""));
@@ -2199,17 +2200,28 @@ function NewCampaignWorkbench({
     prevIsNewRef.current = Boolean(isNew);
   }, [isNew]);
 
-  const runs = useAsync(async () => (await Api.listRuns(client)).runs);
-  const compute = useAsync(async () => {
+  const runs = useAsync(
+    async (signal) =>
+      (await Api.listRuns(client, { archived: false, includeCost: false }, { signal })).runs,
+  );
+  const compute = useAsync(async (signal) => {
     const [m, localHost, p, c, kbCols, gitCreds] = await Promise.all([
-      client.call("machines.list", {}).catch(() => ({ machines: [] })),
+      Api.listMachines(client, {}, { signal }).catch(() => ({
+        machines: [] as Api.MachineSummary[],
+      })),
       Api.getLocalHost().catch(() => null),
-      Api.listProviders().catch(() => ({ providers: [] as Api.ProviderRecord[] })),
-      Api.getProviderCatalog().catch(() => ({ providers: [] as Api.ProviderCatalogItem[] })),
+      Api.listProviders({ signal }, client).catch(() => ({
+        providers: [] as Api.ProviderRecord[],
+      })),
+      Api.getProviderCatalog({ signal }, client).catch(() => ({
+        providers: [] as Api.ProviderCatalogItem[],
+      })),
       client
-        .call("kb.collections_list", {})
+        .call("kb.collections_list", {}, { signal })
         .catch(() => ({ collections: [] as Api.KbCollection[] })),
-      Api.listGitCredentials().catch(() => ({ credentials: [] as Api.GitCredentialSummary[] })),
+      Api.listGitCredentials({ signal }, client).catch(() => ({
+        credentials: [] as Api.GitCredentialSummary[],
+      })),
     ]);
     return {
       machines: m.machines,

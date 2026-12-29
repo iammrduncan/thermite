@@ -1,5 +1,5 @@
 import { CircleAlertIcon, CircleCheckIcon, LoaderCircleIcon, WrenchIcon } from "lucide-react";
-import { type ComponentType, type ReactNode, useState } from "react";
+import { type ComponentType, memo, type ReactNode, useMemo, useState } from "react";
 import {
   Trace,
   TraceCollapsible,
@@ -97,7 +97,7 @@ function formatDurationMs(durationMs: number | undefined): string | undefined {
  * of the stock `Trace` primitive. Reasoning starts folded with user-controlled expansion, while
  * compact 1-line tool rows stay stably visible across `turn_end` without violent auto-collapse.
  */
-export function TraceSteps({
+export const TraceSteps = memo(function TraceSteps({
   steps,
   working = false,
   toolLabels,
@@ -126,16 +126,22 @@ export function TraceSteps({
         key={step.id}
         call={step}
         known={toolLabels?.[step.name]}
-        customBody={renderToolBody?.(step)}
+        renderToolBody={renderToolBody}
         maxOutputChars={maxOutputChars}
       />
     ),
   );
 
   return <Trace>{rows}</Trace>;
-}
+});
 
-function ThinkingRow({ text, running }: { text: string; running: boolean }) {
+const ThinkingRow = memo(function ThinkingRow({
+  text,
+  running,
+}: {
+  text: string;
+  running: boolean;
+}) {
   const [open, setOpen] = useState(false);
   return (
     <TraceCollapsible open={open} onOpenChange={setOpen}>
@@ -147,26 +153,32 @@ function ThinkingRow({ text, running }: { text: string; running: boolean }) {
           <TraceTitle>{running ? "Thinking" : "Thought"}</TraceTitle>
         </TraceLine>
       </TraceCollapsibleTrigger>
-      <TraceCollapsibleContent className="whitespace-pre-wrap">{text}</TraceCollapsibleContent>
+      <TraceCollapsibleContent className="whitespace-pre-wrap">
+        {open ? text : null}
+      </TraceCollapsibleContent>
     </TraceCollapsible>
   );
-}
+});
 
-function ToolCallRow({
+const ToolCallRow = memo(function ToolCallRow({
   call,
   known,
-  customBody,
+  renderToolBody,
   maxOutputChars,
 }: {
   call: TraceToolStep;
   known?: ToolLabelSpec;
-  customBody?: ReactNode;
+  renderToolBody?: (call: TraceToolStep) => ReactNode | undefined;
   maxOutputChars: number;
 }) {
-  const input =
-    call.input && typeof call.input === "object"
-      ? (call.input as Record<string, unknown>)
-      : parsePreviewObject(call.inputPreview);
+  const [open, setOpen] = useState(false);
+  const input = useMemo(
+    () =>
+      call.input && typeof call.input === "object"
+        ? (call.input as Record<string, unknown>)
+        : parsePreviewObject(call.inputPreview),
+    [call.input, call.inputPreview],
+  );
   const failed = isFailedCall(call);
   const Icon = !call.done
     ? LoaderCircleIcon
@@ -189,21 +201,32 @@ function ToolCallRow({
   ) : (
     <>Ran {nameEl}</>
   );
-  const gistValue = known?.gist ? known.gist(input) : firstText(input);
-  const gist =
-    gistValue != null && String(gistValue).trim() !== ""
+  const gist = useMemo(() => {
+    const gistValue = known?.gist ? known.gist(input) : firstText(input);
+    return gistValue != null && String(gistValue).trim() !== ""
       ? String(gistValue).replace(/\s+/g, " ").trim()
       : gistFromPreview(call.inputPreview);
+  }, [known, input, call.inputPreview]);
   const duration = formatDurationMs(call.durationMs);
-  const inputText =
-    call.inputPreview !== undefined ? call.inputPreview : JSON.stringify(call.input ?? {}, null, 2);
-  const shown =
-    call.output !== undefined && call.output.length > maxOutputChars
-      ? `${call.output.slice(0, maxOutputChars)}…`
-      : call.output;
+
+  // Compute formatted JSON input & truncated output lazily ONLY when expanded.
+  const expandedContent = useMemo(() => {
+    if (!open) return null;
+    const customBody = renderToolBody?.(call);
+    if (customBody !== undefined) return { customBody, inputText: "", shown: undefined };
+    const inputText =
+      call.inputPreview !== undefined
+        ? call.inputPreview
+        : JSON.stringify(call.input ?? {}, null, 2);
+    const shown =
+      call.output !== undefined && call.output.length > maxOutputChars
+        ? `${call.output.slice(0, maxOutputChars)}…`
+        : call.output;
+    return { customBody: undefined, inputText, shown };
+  }, [open, renderToolBody, call, maxOutputChars]);
 
   return (
-    <TraceCollapsible>
+    <TraceCollapsible open={open} onOpenChange={setOpen}>
       <TraceCollapsibleTrigger>
         <TraceLine status={!call.done ? "running" : failed ? "error" : undefined}>
           <TraceIcon>
@@ -223,23 +246,31 @@ function ToolCallRow({
         </TraceLine>
       </TraceCollapsibleTrigger>
       <TraceCollapsibleContent className="grid gap-2">
-        {customBody !== undefined ? (
-          customBody
-        ) : (
+        {open && expandedContent ? (
           <>
-            <ToolOutput label="Input" text={inputText} />
-            {shown !== undefined && (
-              <ToolOutput label={call.error ? "Error" : "Result"} text={shown} error={call.error} />
+            {expandedContent.customBody !== undefined ? (
+              expandedContent.customBody
+            ) : (
+              <>
+                <ToolOutput label="Input" text={expandedContent.inputText} />
+                {expandedContent.shown !== undefined && (
+                  <ToolOutput
+                    label={call.error ? "Error" : "Result"}
+                    text={expandedContent.shown}
+                    error={call.error}
+                  />
+                )}
+              </>
+            )}
+            {call.done && call.output === undefined && (
+              <p className="text-sm text-destructive">The turn ended before this tool returned.</p>
             )}
           </>
-        )}
-        {call.done && call.output === undefined && (
-          <p className="text-sm text-destructive">The turn ended before this tool returned.</p>
-        )}
+        ) : null}
       </TraceCollapsibleContent>
     </TraceCollapsible>
   );
-}
+});
 
 function ToolOutput({ label, text, error }: { label: string; text: string; error?: boolean }) {
   return (

@@ -177,6 +177,10 @@ export const ThermySessionDetailSchema = z.object({
   runId: z.string().optional().describe("Associated run ID, if any."),
   compactedFrom: z.string().optional().describe("Prior session ID compacted into this session."),
   turns: z.array(ThermyChatTurnSchema).describe("Ordered conversation turns in this session."),
+  hasMore: z
+    .boolean()
+    .optional()
+    .describe("True when older turns precede the returned page of turns."),
 });
 
 export const ThermyPermissionAskSchema = z.object({
@@ -511,6 +515,19 @@ export const THERMY_PLUGIN_ACTIONS = {
     cli: { path: "thermite plugin thermy session" },
     input: z.object({
       sessionId: z.string().min(1).max(128).describe("Identifier of the Thermy session to fetch."),
+      limit: z.coerce
+        .number()
+        .int()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe("Maximum number of most-recent turns to return (1-200)."),
+      beforeTurnId: z
+        .string()
+        .min(1)
+        .max(128)
+        .optional()
+        .describe("Pagination cursor returning turns strictly older than this turn ID."),
     }),
     output: z.object({
       session: ThermySessionDetailSchema.describe("Full session metadata and turn history."),

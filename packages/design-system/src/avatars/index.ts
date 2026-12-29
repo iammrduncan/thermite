@@ -1,4 +1,3 @@
-export { Blob, type BlobProps } from "./blob.tsx";
 export {
   AVATAR_COLORS,
   AVATAR_FACES,
@@ -18,8 +17,11 @@ export {
   type AvatarTint,
   FLAME_AVATAR_LOOK,
   normalizeAvatarLook,
-  outlines as AVATAR_OUTLINES,
   PLAIN_AVATAR_LOOK,
+} from "./avatar-look.ts";
+export { Blob, type BlobProps } from "./blob.tsx";
+export {
+  outlines as AVATAR_OUTLINES,
   tones as AVATAR_TONES,
 } from "./blob-data.ts";
 export {

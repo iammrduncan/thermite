@@ -116,8 +116,38 @@ export function DeviceCodePanel({
   useEffect(() => {
     if (!signIn) return;
     setNow(Date.now());
-    const tick = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(tick);
+    let tick: ReturnType<typeof setInterval> | null = null;
+    const start = () => {
+      if (tick !== null) return;
+      tick = setInterval(() => {
+        if (typeof document !== "undefined" && document.hidden) return;
+        setNow(Date.now());
+      }, 1000);
+    };
+    const stop = () => {
+      if (tick !== null) {
+        clearInterval(tick);
+        tick = null;
+      }
+    };
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && document.hidden) {
+        stop();
+      } else {
+        setNow(Date.now());
+        start();
+      }
+    };
+    if (typeof document === "undefined" || !document.hidden) start();
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
+    return () => {
+      stop();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
+    };
   }, [signIn]);
 
   async function handleSubmit(event: FormEvent) {

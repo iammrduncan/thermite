@@ -37,7 +37,7 @@ import {
 } from "./campaign-draft.ts";
 import * as MP from "./ModelPicker.tsx";
 import { PluginErrorBoundary, usePluginSlots } from "./plugin-bridge.ts";
-import { formatUsageCompact, formatUsageTooltip, notifyRunsChanged } from "./ui.tsx";
+import { ElapsedTime, formatUsageCompact, formatUsageTooltip, notifyRunsChanged } from "./ui.tsx";
 
 const DEFAULT_STAGES = [
   { id: "mirroring", label: "Mirroring repo" },
@@ -64,13 +64,6 @@ interface ParsedBootstrapStream {
   tools: readonly ToolCallRow[];
   error: string;
   ready: boolean;
-}
-
-function formatElapsed(startedAtMs: number, nowMs: number): string {
-  const sec = Math.max(0, Math.floor((nowMs - startedAtMs) / 1000));
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
 function stringifyCompact(v: unknown, maxLen = 120): string {
@@ -369,7 +362,7 @@ export function BootstrapView({
 
   const [entries, setEntries] = useState<Api.LiveMessage[]>([]);
   const [liveStatus, setLiveStatus] = useState<Api.LiveStatus>("connecting");
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [fallbackStartMs] = useState(() => Date.now());
   const [edits, setEdits] = useState<ProposalEditDraft>(() => proposalToDraft(proposal, run.mode));
   const [rawYamlMode, setRawYamlMode] = useState(false);
   const [rawYaml, setRawYaml] = useState(proposal?.yaml ?? "");
@@ -452,9 +445,14 @@ export function BootstrapView({
       },
     );
 
-    // Fallback poll so UI never stalls if SSE drops during transition
+    // Fallback poll so UI never stalls if SSE drops during transition (paused while tab hidden)
+    let pollInFlight = false;
     const poll = window.setInterval(() => {
-      onRefreshRef.current();
+      if (document.hidden || pollInFlight) return;
+      pollInFlight = true;
+      void Promise.resolve(onRefreshRef.current()).finally(() => {
+        pollInFlight = false;
+      });
     }, 5000);
 
     return () => {
@@ -463,13 +461,6 @@ export function BootstrapView({
       window.clearInterval(poll);
     };
   }, [run.runId, isBootstrapping]);
-
-  // Live elapsed timer on Screen 2
-  useEffect(() => {
-    if (!isBootstrapping) return;
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [isBootstrapping]);
 
   const stream = useMemo(
     () => reduceBootstrapStream(entries, bootstrap?.stage),
@@ -567,7 +558,7 @@ export function BootstrapView({
       .finally(() => setSubmitting(""));
   };
 
-  const startedAtMs = bootstrap?.startedAt ?? (Date.parse(run.createdAt) || nowMs);
+  const startedAtMs = bootstrap?.startedAt ?? (Date.parse(run.createdAt) || fallbackStartMs);
   const teacherError = bootstrap?.error || stream.error;
   const usageCompact = formatUsageCompact(run.usage);
 
@@ -589,7 +580,7 @@ export function BootstrapView({
                     Teacher is building your campaign setup
                   </h2>
                   <P.Badge variant="outline" className="font-mono text-xs tabular-nums">
-                    {formatElapsed(startedAtMs, nowMs)}
+                    <ElapsedTime startedAtMs={startedAtMs} active={isBootstrapping} />
                   </P.Badge>
                 </div>
                 <p className="text-xs text-quiet">
@@ -679,13 +670,15 @@ export function BootstrapView({
                             ? "Failed"
                             : "Queued",
                     meta:
-                      status === "active"
-                        ? formatElapsed(startedAtMs, nowMs)
-                        : status === "failed"
-                          ? "ERR"
-                          : status === "done"
-                            ? "OK"
-                            : "—",
+                      status === "active" ? (
+                        <ElapsedTime startedAtMs={startedAtMs} active={isBootstrapping} />
+                      ) : status === "failed" ? (
+                        "ERR"
+                      ) : status === "done" ? (
+                        "OK"
+                      ) : (
+                        "—"
+                      ),
                     testId: `bootstrap-stage-${st.id}`,
                   };
                 })}

@@ -900,20 +900,24 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       { resolution: "dismiss", label: "Dismiss", primary: false },
     ]);
 
-    // 3. Validate H4: providers.models fetches once per providerId and caches
+    // 3. Validate H4: providers.models fetches once per providerId and caches (Decision 3A: boot no longer blocks on providers.models)
     const modelsCallCountBefore = coreCalls.filter((c) => c.action === "providers.models").length;
+    const firstModels = await store.loadProviderModels("prov_anthropic");
+    assert.deepEqual(firstModels, ["claude-sonnet-4-6", "claude-haiku-4-5-live"]);
+    const afterFirstCount = coreCalls.filter((c) => c.action === "providers.models").length;
+    assert.equal(afterFirstCount, modelsCallCountBefore + 1);
     const cachedModels = await store.loadProviderModels("prov_anthropic");
     assert.deepEqual(cachedModels, ["claude-sonnet-4-6", "claude-haiku-4-5-live"]);
     assert.equal(
       coreCalls.filter((c) => c.action === "providers.models").length,
-      modelsCallCountBefore,
+      afterFirstCount,
       "second loadProviderModels for same providerId must hit cache",
     );
     const openaiModels = await store.loadProviderModels("prov_openai");
     assert.deepEqual(openaiModels, ["gpt-5.4", "gpt-5.4-mini"]);
     assert.equal(
       coreCalls.filter((c) => c.action === "providers.models").length,
-      modelsCallCountBefore + 1,
+      afterFirstCount + 1,
     );
 
     store.dispose();
@@ -1007,7 +1011,7 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
         reviewerEffort: "low",
       },
     });
-    const dispose = ThermyUiClient.registerThermyUi(rt);
+    const dispose = ThermyUiClient.registerThermyUi(rt, { eagerBootstrap: true });
     try {
       // Let bootstrap() hydrate status, briefing, sessions, config, providers, models, inbox
       await new Promise((r) => setTimeout(r, 25));
@@ -1980,7 +1984,9 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
         idleCompactTokens: 30000,
       },
     });
-    const disposeDefault = ThermyUiClient.registerThermyUi(defaultCase.rt);
+    const disposeDefault = ThermyUiClient.registerThermyUi(defaultCase.rt, {
+      eagerBootstrap: true,
+    });
     try {
       await new Promise((r) => setTimeout(r, 25));
 
@@ -2055,7 +2061,9 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
           idleCompactTokens: 25000,
         },
       });
-      const disposeCustom = ThermyUiClient.registerThermyUi(customCase.rt);
+      const disposeCustom = ThermyUiClient.registerThermyUi(customCase.rt, {
+        eagerBootstrap: true,
+      });
       try {
         await new Promise((r) => setTimeout(r, 25));
         const setupSlot = customCase.slots.get("thermy");
@@ -2472,7 +2480,7 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
         ],
       }),
     });
-    const unregister = ThermyUiClient.registerThermyUi(wbCase.rt);
+    const unregister = ThermyUiClient.registerThermyUi(wbCase.rt, { eagerBootstrap: true });
     try {
       await new Promise((r) => setTimeout(r, 25));
       const wbTab = wbCase.tabs.get("thermy");
@@ -2973,7 +2981,7 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
         },
       ],
     });
-    const dispose = ThermyUiClient.registerThermyUi(rt);
+    const dispose = ThermyUiClient.registerThermyUi(rt, { eagerBootstrap: true });
     const store = ThermyUiClient.createThermyStore(rt);
     try {
       await new Promise((r) => setTimeout(r, 20));
