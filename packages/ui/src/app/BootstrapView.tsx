@@ -4,6 +4,7 @@ import { ProviderMark } from "@iammrduncan/magnesium/providers";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
   CheckIcon,
+  CompassIcon,
   CopyIcon,
   FileCode2Icon,
   LoaderCircleIcon,
@@ -16,6 +17,7 @@ import * as Api from "./api.ts";
 import {
   applyProposalEditsToYaml,
   buildConfirmBootstrapPayload,
+  campaignYamlToFallbackProposal,
   mergeBootstrapLogEntries,
   type ProposalEditDraft,
   proposalToDraft,
@@ -29,6 +31,7 @@ import {
   RuntimeFields,
 } from "./CampaignFields.tsx";
 import {
+  explainYamlBootstrap,
   isAllEditablePaths,
   mergeRuntimeSlotIntoDraft,
   parseEditablePathsFromYaml,
@@ -37,6 +40,7 @@ import {
 } from "./campaign-draft.ts";
 import * as MP from "./ModelPicker.tsx";
 import { PluginErrorBoundary, usePluginSlots } from "./plugin-bridge.ts";
+import { saveCloneCampaignDraft } from "./run-config-errors.ts";
 import { ElapsedTime, formatUsageCompact, formatUsageTooltip, notifyRunsChanged } from "./ui.tsx";
 
 const DEFAULT_STAGES = [
@@ -46,7 +50,7 @@ const DEFAULT_STAGES = [
   { id: "validating", label: "Validating YAML" },
 ] as const;
 
-interface ToolCallRow {
+export interface ToolCallRow {
   key: string;
   name: string;
   argsPreview: string;
@@ -55,7 +59,7 @@ interface ToolCallRow {
   body?: string;
 }
 
-interface ParsedBootstrapStream {
+export interface ParsedBootstrapStream {
   thinking: string;
   output: string;
   stage: string;
@@ -83,7 +87,7 @@ function normalizeStageKey(raw: string): string {
   return s;
 }
 
-function reduceBootstrapStream(
+export function reduceBootstrapStream(
   entries: readonly Api.LiveMessage[],
   initialStage?: string,
 ): ParsedBootstrapStream {
@@ -155,7 +159,7 @@ function reduceBootstrapStream(
         (obj && typeof obj.name === "string" && obj.name) ||
         (obj && typeof obj.tool === "string" && obj.tool) ||
         "tool";
-      const argsVal = obj?.args ?? obj?.input ?? obj?.arguments;
+      const argsVal = obj?.args ?? obj?.input ?? obj?.arguments ?? obj?.inputPreview;
       const argsPreview = stringifyCompact(argsVal, 100);
       const row: ToolCallRow = {
         key: `${callId}-${tools.length}`,
@@ -185,12 +189,12 @@ function reduceBootstrapStream(
         (obj && typeof obj.name === "string" && obj.name) ||
         (obj && typeof obj.tool === "string" && obj.tool) ||
         "tool";
-      const ok = obj?.ok !== false && !obj?.error;
+      const ok = obj?.isError !== true && obj?.ok !== false && !obj?.error;
       const durationMs =
         typeof obj?.durationMs === "number" && Number.isFinite(obj.durationMs)
           ? Math.round(obj.durationMs)
           : undefined;
-      const outVal = obj?.error ?? obj?.output ?? obj?.result;
+      const outVal = obj?.error ?? obj?.output ?? obj?.result ?? obj?.outputPreview;
       const outText =
         outVal !== undefined
           ? typeof outVal === "string"
@@ -237,7 +241,7 @@ function reduceBootstrapStream(
       error =
         (obj && typeof obj.error === "string" && obj.error) ||
         (obj && typeof obj.message === "string" && obj.message) ||
-        "Teacher bootstrap failed.";
+        "Campaign setup failed.";
     }
   }
 
@@ -247,9 +251,11 @@ function reduceBootstrapStream(
 function BootstrapThinkingLog({
   stream,
   streaming,
+  actorLabel = "Teacher",
 }: {
   stream: ParsedBootstrapStream;
   streaming: boolean;
+  actorLabel?: string;
 }) {
   const thinkRef = useRef<HTMLPreElement>(null);
 
@@ -262,39 +268,37 @@ function BootstrapThinkingLog({
 
   return (
     <div className="flex flex-col gap-4">
-      <section className="overflow-hidden rounded-md border bg-card">
-        <div className="flex items-center justify-between gap-2 border-b bg-surface-header px-3.5 py-2">
-          <span className="inline-flex items-center gap-2 text-xs font-semibold text-foreground">
-            {streaming ? (
-              <LoaderCircleIcon className="size-3.5 animate-spin text-brand-accent" />
-            ) : (
-              <FileCode2Icon className="size-3.5 text-brand-accent" />
-            )}
-            Teacher thinking
-          </span>
-          <span className="font-mono text-[11px] text-quiet">
-            {stream.thinking
-              ? `${stream.thinking.length.toLocaleString()} chars`
-              : streaming
-                ? "Waiting for stream…"
-                : "No reasoning tokens"}
-          </span>
-        </div>
-        <pre
-          ref={thinkRef}
-          className="m-0 max-h-[280px] overflow-auto bg-background px-3.5 py-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-soft"
-        >
-          {stream.thinking ||
-            (streaming
-              ? "Teacher is inspecting the repository and preparing its reasoning…"
-              : "No reasoning trace recorded for this bootstrap attempt.")}
-        </pre>
-      </section>
+      {(streaming || stream.thinking) && (
+        <section className="overflow-hidden rounded-md border bg-card">
+          <div className="flex items-center justify-between gap-2 border-b bg-surface-header px-3.5 py-2">
+            <span className="inline-flex items-center gap-2 text-xs font-semibold text-foreground">
+              {streaming ? (
+                <LoaderCircleIcon className="size-3.5 animate-spin text-brand-accent" />
+              ) : (
+                <FileCode2Icon className="size-3.5 text-brand-accent" />
+              )}
+              {actorLabel} thinking
+            </span>
+            <span className="font-mono text-[11px] text-quiet">
+              {stream.thinking
+                ? `${stream.thinking.length.toLocaleString()} chars`
+                : "Waiting for stream…"}
+            </span>
+          </div>
+          <pre
+            ref={thinkRef}
+            className="m-0 max-h-[280px] overflow-auto bg-background px-3.5 py-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-soft"
+          >
+            {stream.thinking ||
+              `${actorLabel} is inspecting the repository and preparing its reasoning…`}
+          </pre>
+        </section>
+      )}
 
       {stream.output && (
         <section className="overflow-hidden rounded-md border bg-card">
           <div className="border-b bg-surface-header px-3.5 py-2 text-xs font-semibold text-foreground">
-            Teacher output
+            {actorLabel} output
           </div>
           <pre className="m-0 max-h-[220px] overflow-auto bg-background px-3.5 py-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-foreground">
             {stream.output}
@@ -309,7 +313,11 @@ function BootstrapThinkingLog({
           </span>
         </div>
         <M.TraceList
-          emptyText={streaming ? "Waiting for Teacher tool calls…" : "No tool calls recorded."}
+          emptyText={
+            streaming
+              ? `Waiting for ${actorLabel.toLowerCase()} tool calls…`
+              : "No tool calls recorded."
+          }
         >
           {stream.tools.map((t) => (
             <M.TraceItem
@@ -354,18 +362,30 @@ export function BootstrapView({
   const id = useId();
   const effectiveClient = useMemo(() => client ?? Api.createAppClient(), [client]);
   const artifactSlots = usePluginSlots("runtime.artifacts");
+  const guidedSlots = usePluginSlots("campaign.guided");
+  const guidedAvailable = guidedSlots.length > 0;
+  const guidedName = guidedSlots[0]?.label?.trim() || "Assistant";
   const isBootstrapping = run.status === "bootstrapping";
   const bootstrap = run.bootstrap;
   const proposal = bootstrap?.proposal;
-  const isGoalMode = run.mode === "goal" || Boolean(proposal?.goals?.length);
+  const bootstrapFailed = !isBootstrapping && bootstrap?.status === "failed" && !proposal;
+  const [fallbackCampaignYaml, setFallbackCampaignYaml] = useState("");
+  const fallbackProposal = useMemo(
+    () => (proposal ? undefined : campaignYamlToFallbackProposal(fallbackCampaignYaml, run.mode)),
+    [proposal, fallbackCampaignYaml, run.mode],
+  );
+  const effectiveProposal = proposal ?? fallbackProposal;
+  const isGoalMode = run.mode === "goal" || Boolean(effectiveProposal?.goals?.length);
   const modeReqs = run.modeRequirements ?? Api.resolveModeRuntimeRequirements(run.mode);
 
   const [entries, setEntries] = useState<Api.LiveMessage[]>([]);
   const [liveStatus, setLiveStatus] = useState<Api.LiveStatus>("connecting");
   const [fallbackStartMs] = useState(() => Date.now());
-  const [edits, setEdits] = useState<ProposalEditDraft>(() => proposalToDraft(proposal, run.mode));
+  const [edits, setEdits] = useState<ProposalEditDraft>(() =>
+    proposalToDraft(effectiveProposal, run.mode),
+  );
   const [rawYamlMode, setRawYamlMode] = useState(false);
-  const [rawYaml, setRawYaml] = useState(proposal?.yaml ?? "");
+  const [rawYaml, setRawYaml] = useState(effectiveProposal?.yaml ?? "");
   const [copiedYaml, setCopiedYaml] = useState(false);
   const [showRevise, setShowRevise] = useState(false);
   const [feedback, setFeedback] = useState("");
@@ -383,12 +403,31 @@ export function BootstrapView({
     [],
   );
 
-  // Reset editable draft when a new proposal arrives (e.g. after retry)
+  // When setup failed without a proposal (including transient error while bootstrapping), load the run's starting YAML.
+  const hasBootstrapError = Boolean(bootstrap?.error);
   useEffect(() => {
-    setEdits(proposalToDraft(proposal, run.mode));
-    setRawYaml(proposal?.yaml ?? "");
+    if (proposal?.yaml || (isBootstrapping && !hasBootstrapError)) {
+      setFallbackCampaignYaml("");
+      return;
+    }
+    let active = true;
+    void effectiveClient
+      .call("runs.get_campaign", { runId: run.runId, includeHistory: false })
+      .then((res) => {
+        if (active && typeof res.yaml === "string") setFallbackCampaignYaml(res.yaml);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [effectiveClient, run.runId, isBootstrapping, hasBootstrapError, proposal?.yaml]);
+
+  // Reset editable draft when a new proposal or fallback starting YAML arrives
+  useEffect(() => {
+    setEdits(proposalToDraft(effectiveProposal, run.mode));
+    setRawYaml(effectiveProposal?.yaml ?? "");
     setRawYamlMode(false);
-  }, [proposal, run.mode]);
+  }, [effectiveProposal, run.mode]);
 
   // Hydrate persisted/buffered bootstrap log + subscribe to live SSE while bootstrapping
   useEffect(() => {
@@ -498,10 +537,45 @@ export function BootstrapView({
   }, [bootstrap?.model, providers, catalog, run.models, run.mode, run.live, run.activeModel]);
 
   const generatedYaml = useMemo(
-    () => (proposal?.yaml ? applyProposalEditsToYaml(proposal.yaml, edits, run.mode) : ""),
-    [proposal?.yaml, edits, run.mode],
+    () =>
+      effectiveProposal?.yaml
+        ? applyProposalEditsToYaml(effectiveProposal.yaml, edits, run.mode)
+        : "",
+    [effectiveProposal?.yaml, edits, run.mode],
   );
   const activeYaml = rawYamlMode ? rawYaml : generatedYaml;
+  const activeSetupInfo = useMemo(() => explainYamlBootstrap(activeYaml), [activeYaml]);
+  const canConfirmYaml = Boolean(activeYaml.trim()) && !activeSetupInfo.setupIncomplete;
+  const teacherError = bootstrap?.error || stream.error;
+
+  const handleOpenInGuidedStudio = () => {
+    const seedYaml = activeYaml.trim() || effectiveProposal?.yaml?.trim() || "";
+    const excerpt = stream.output.trim();
+    const promptParts =
+      bootstrapFailed || teacherError
+        ? [
+            `Campaign setup for "${run.campaignName}" (${run.runId}) failed before launch. I loaded the starting YAML (with runtime.bootstrap removed) into this draft.`,
+            ...(teacherError ? [`Failure: ${teacherError}`] : []),
+            ...(excerpt
+              ? [`Setup output:\n${excerpt.length > 420 ? `${excerpt.slice(0, 417)}...` : excerpt}`]
+              : []),
+            `Please help me fix the issue and finish concrete ${isGoalMode ? "goals[]" : "build/run/check commands"} and runtime configuration directly in thermite.yaml without runtime.bootstrap: true.`,
+          ]
+        : [];
+    if (seedYaml) {
+      saveCloneCampaignDraft({
+        yaml: seedYaml,
+        name: run.campaignName,
+        ...(bootstrap?.repoUrl ? { repoUrl: bootstrap.repoUrl } : {}),
+        sourceRunId: run.runId,
+        preferredStep: guidedAvailable ? "guided" : "manual",
+        ...(promptParts.length > 0 ? { initialPrompt: promptParts.join("\n\n") } : {}),
+      });
+    }
+    const target = guidedAvailable ? "#/campaigns/new?path=guided" : "#/campaigns/new?path=manual";
+    if (onNavigate) onNavigate(target);
+    else if (typeof window !== "undefined") window.location.hash = target;
+  };
   const activeEditablePaths = useMemo(() => {
     const raw = rawYamlMode
       ? parseEditablePathsFromYaml(rawYaml)
@@ -559,8 +633,34 @@ export function BootstrapView({
   };
 
   const startedAtMs = bootstrap?.startedAt ?? (Date.parse(run.createdAt) || fallbackStartMs);
-  const teacherError = bootstrap?.error || stream.error;
   const usageCompact = formatUsageCompact(run.usage);
+  const failedGuidedPrimary = bootstrapFailed && guidedAvailable;
+  const confirmBtn = (primary: boolean) => (
+    <M.Act
+      type="button"
+      look={primary ? "main" : undefined}
+      icon={PlayIcon}
+      data-testid="btn-confirm-bootstrap"
+      disabled={Boolean(submitting || busyAction) || !canConfirmYaml}
+      onClick={handleConfirm}
+      className={primary ? "w-full justify-center" : "flex-1 justify-center"}
+    >
+      {submitting === "confirm" ? "Starting run…" : "Confirm & start run"}
+    </M.Act>
+  );
+  const guidedBtn = (primary: boolean) => (
+    <M.Act
+      type="button"
+      look={primary ? "main" : undefined}
+      icon={CompassIcon}
+      data-testid="btn-bootstrap-fix-with-guided"
+      disabled={Boolean(submitting || busyAction)}
+      onClick={handleOpenInGuidedStudio}
+      className={primary ? "w-full justify-center" : "flex-1 justify-center"}
+    >
+      {primary ? `Fix setup with ${guidedName}` : `Edit with ${guidedName}`}
+    </M.Act>
+  );
 
   // Screen 2: Live Teacher bootstrap ("Building setup")
   if (isBootstrapping) {
@@ -577,7 +677,9 @@ export function BootstrapView({
                 <div className="flex flex-wrap items-center gap-2">
                   <LoaderCircleIcon className="size-4 animate-spin text-brand-accent" />
                   <h2 className="text-base font-semibold text-foreground">
-                    Teacher is building your campaign setup
+                    {guidedAvailable
+                      ? "Building your campaign setup"
+                      : "Teacher is building your campaign setup"}
                   </h2>
                   <P.Badge variant="outline" className="font-mono text-xs tabular-nums">
                     <ElapsedTime startedAtMs={startedAtMs} active={isBootstrapping} />
@@ -604,14 +706,16 @@ export function BootstrapView({
                     </span>
                   </span>
                 )}
-                <M.Act
-                  type="button"
-                  disabled={Boolean(busyAction || submitting)}
-                  onClick={onOpenModelPicker}
-                  className="h-8 px-2.5 text-xs"
-                >
-                  Switch model
-                </M.Act>
+                {!guidedAvailable && (
+                  <M.Act
+                    type="button"
+                    disabled={Boolean(busyAction || submitting)}
+                    onClick={onOpenModelPicker}
+                    className="h-8 px-2.5 text-xs"
+                  >
+                    Switch model
+                  </M.Act>
+                )}
                 <M.Act
                   type="button"
                   look="red"
@@ -704,19 +808,30 @@ export function BootstrapView({
                 <M.Act
                   type="button"
                   look="main"
-                  icon={RefreshCwIcon}
-                  disabled={submitting === "retry"}
-                  onClick={handleRetry}
+                  icon={guidedAvailable ? CompassIcon : RefreshCwIcon}
+                  data-testid={guidedAvailable ? "btn-bootstrap-live-fix-with-guided" : undefined}
+                  disabled={
+                    guidedAvailable ? Boolean(busyAction || submitting) : submitting === "retry"
+                  }
+                  onClick={guidedAvailable ? handleOpenInGuidedStudio : handleRetry}
                   className="h-8 px-3 text-xs"
                 >
-                  {submitting === "retry" ? "Retrying…" : "Retry bootstrap"}
+                  {guidedAvailable
+                    ? `Fix setup with ${guidedName}`
+                    : submitting === "retry"
+                      ? "Retrying…"
+                      : "Retry bootstrap"}
                 </M.Act>
               </M.Wrong>
             )}
             {err && <M.Wrong said={err} />}
           </section>
 
-          <BootstrapThinkingLog stream={stream} streaming={!teacherError} />
+          <BootstrapThinkingLog
+            stream={stream}
+            streaming={!teacherError}
+            actorLabel={guidedAvailable ? "Setup" : "Teacher"}
+          />
         </div>
       </div>
     );
@@ -731,9 +846,17 @@ export function BootstrapView({
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <h2 className="text-base font-semibold text-foreground">
-                Review Teacher&apos;s proposed setup
+                {bootstrapFailed
+                  ? guidedAvailable
+                    ? "Campaign setup did not complete"
+                    : "Teacher bootstrap did not produce a setup"
+                  : guidedAvailable
+                    ? "Review proposed setup"
+                    : "Review Teacher's proposed setup"}
               </h2>
-              <M.Status tone="needs">Awaiting confirmation</M.Status>
+              <M.Status tone={bootstrapFailed ? "wrong" : "needs"}>
+                {bootstrapFailed ? "Failed" : "Awaiting confirmation"}
+              </M.Status>
             </div>
 
             <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-quiet">
@@ -758,11 +881,39 @@ export function BootstrapView({
                   {usageCompact}
                 </span>
               )}
+              {bootstrapFailed && (
+                <M.Act
+                  type="button"
+                  look={guidedAvailable ? "main" : undefined}
+                  icon={guidedAvailable ? CompassIcon : undefined}
+                  data-testid={guidedAvailable ? "btn-bootstrap-header-fix-with-guided" : undefined}
+                  disabled={Boolean(busyAction || submitting)}
+                  onClick={guidedAvailable ? handleOpenInGuidedStudio : onOpenModelPicker}
+                  className="h-7 px-2.5 font-sans text-xs"
+                >
+                  {guidedAvailable ? `Fix setup with ${guidedName}` : "Switch model"}
+                </M.Act>
+              )}
             </div>
           </div>
 
+          {bootstrapFailed && (
+            <M.Wrong
+              said={
+                teacherError ||
+                (guidedAvailable
+                  ? `Campaign setup did not complete. Push back to ${guidedName} to fix the setup, or edit the starting YAML directly below.`
+                  : "Teacher finished without calling propose_campaign_config. Review Teacher's output below, revise with guidance, or edit the starting YAML directly.")
+              }
+            />
+          )}
+
           {(proposal?.summary || proposal?.rationale) && (
-            <M.Callout tone="info" eyebrow="Teacher proposal" title={proposal.summary || undefined}>
+            <M.Callout
+              tone="info"
+              eyebrow={guidedAvailable ? "Proposed setup" : "Teacher proposal"}
+              title={proposal.summary || undefined}
+            >
               {proposal.rationale}
             </M.Callout>
           )}
@@ -805,6 +956,30 @@ export function BootstrapView({
           )}
         </section>
 
+        {bootstrapFailed && (
+          <section
+            className="rounded-md border bg-card px-5 py-2"
+            data-testid="bootstrap-failed-output"
+          >
+            <M.Fold
+              title={
+                guidedAvailable
+                  ? "Setup output & inspection log"
+                  : "Teacher output & inspection log"
+              }
+              defaultOpen
+            >
+              <div className="pb-3">
+                <BootstrapThinkingLog
+                  stream={stream}
+                  streaming={false}
+                  actorLabel={guidedAvailable ? "Setup" : "Teacher"}
+                />
+              </div>
+            </M.Fold>
+          </section>
+        )}
+
         {err && <M.Wrong said={err} />}
 
         <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[minmax(0,1fr)_380px]">
@@ -812,13 +987,15 @@ export function BootstrapView({
           <div className="@container flex min-w-0 flex-col gap-5 rounded-md border bg-card p-5">
             <div className="flex items-center justify-between gap-2">
               <strong className="text-sm font-semibold text-foreground">
-                {modeReqs.supportsRuntimeConfig
-                  ? isGoalMode
-                    ? "Proposed runtime, goals & verifier configuration"
-                    : "Proposed runtime, benchmark & verifier configuration"
-                  : isGoalMode
-                    ? "Proposed goals & verifier configuration"
-                    : "Proposed benchmark & verifier configuration"}
+                {bootstrapFailed
+                  ? "Starting configuration (edit to launch directly)"
+                  : modeReqs.supportsRuntimeConfig
+                    ? isGoalMode
+                      ? "Proposed runtime, goals & verifier configuration"
+                      : "Proposed runtime, benchmark & verifier configuration"
+                    : isGoalMode
+                      ? "Proposed goals & verifier configuration"
+                      : "Proposed benchmark & verifier configuration"}
               </strong>
               <M.Act
                 type="button"
@@ -852,8 +1029,8 @@ export function BootstrapView({
                       onChange={(runtime) => setEdits((p) => ({ ...p, runtime }))}
                       disabled={Boolean(submitting)}
                       allowBootstrapToggle={false}
-                      chosenByBootstrapMode={edits.chosenRuntimeMode}
-                      showJudgeSnapshotNotice
+                      chosenByBootstrapMode={bootstrapFailed ? undefined : edits.chosenRuntimeMode}
+                      showJudgeSnapshotNotice={!bootstrapFailed}
                       testIdPrefix="boot-rt"
                     />
                     {artifactSlots.length > 0 && (
@@ -891,6 +1068,11 @@ export function BootstrapView({
                     idPrefix={id}
                     items={edits.goals}
                     disabled={Boolean(submitting)}
+                    emptyText={
+                      guidedAvailable
+                        ? `No goals defined yet — add explicit verifiable goals below, or click Fix setup with ${guidedName}.`
+                        : "No goals defined — add explicit verifiable goals below, or ask Teacher to revise."
+                    }
                     onChange={(goals) => setEdits((p) => ({ ...p, goals }))}
                   />
                 )}
@@ -946,9 +1128,15 @@ export function BootstrapView({
               </>
             )}
 
-            <M.Fold title="Teacher thinking log">
-              <BootstrapThinkingLog stream={stream} streaming={false} />
-            </M.Fold>
+            {!bootstrapFailed && (
+              <M.Fold title={guidedAvailable ? "Setup inspection log" : "Teacher thinking log"}>
+                <BootstrapThinkingLog
+                  stream={stream}
+                  streaming={false}
+                  actorLabel={guidedAvailable ? "Setup" : "Teacher"}
+                />
+              </M.Fold>
+            )}
           </div>
 
           {/* Right sticky live thermite.yaml preview & confirmation actions */}
@@ -984,29 +1172,40 @@ export function BootstrapView({
             </div>
 
             <div className="flex flex-col gap-3 rounded-md border bg-card p-4">
-              <M.Act
-                type="button"
-                look="main"
-                icon={PlayIcon}
-                data-testid="btn-confirm-bootstrap"
-                disabled={Boolean(submitting || busyAction) || !activeYaml.trim()}
-                onClick={handleConfirm}
-                className="w-full justify-center"
-              >
-                {submitting === "confirm" ? "Starting run…" : "Confirm & start run"}
-              </M.Act>
+              {failedGuidedPrimary ? guidedBtn(true) : confirmBtn(true)}
+              {!canConfirmYaml && activeSetupInfo.setupBlockers[0] && (
+                <p className="text-[11px] leading-relaxed text-quiet">
+                  {activeSetupInfo.setupBlockers[0]} to confirm directly
+                  {failedGuidedPrimary && (
+                    <>
+                      , or click{" "}
+                      <strong className="font-semibold text-foreground">
+                        Fix setup with {guidedName}
+                      </strong>
+                    </>
+                  )}
+                  .
+                </p>
+              )}
 
               {!showRevise ? (
                 <div className="flex flex-wrap gap-2">
-                  <M.Act
-                    type="button"
-                    icon={RefreshCwIcon}
-                    disabled={Boolean(submitting || busyAction)}
-                    onClick={() => setShowRevise(true)}
-                    className="flex-1 justify-center"
-                  >
-                    Ask Teacher to revise
-                  </M.Act>
+                  {failedGuidedPrimary ? (
+                    confirmBtn(false)
+                  ) : guidedAvailable ? (
+                    guidedBtn(false)
+                  ) : (
+                    <M.Act
+                      type="button"
+                      icon={RefreshCwIcon}
+                      data-testid="btn-bootstrap-revise"
+                      disabled={Boolean(submitting || busyAction)}
+                      onClick={() => setShowRevise(true)}
+                      className="flex-1 justify-center"
+                    >
+                      Ask Teacher to revise
+                    </M.Act>
+                  )}
                   <M.Act
                     type="button"
                     look="red"

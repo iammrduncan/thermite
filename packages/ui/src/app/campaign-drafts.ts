@@ -17,6 +17,8 @@ export interface CampaignDraftStructuredState {
   readonly extensions?: CampaignExtensions;
   readonly gitAuthChoice?: string;
   readonly step?: "guided" | "manual";
+  readonly parentRunId?: string;
+  readonly parentHandoffRef?: string;
 }
 
 export function parseDraftStructuredState(
@@ -32,6 +34,8 @@ export function parseDraftStructuredState(
     extensions?: CampaignExtensions;
     gitAuthChoice?: string;
     step?: "guided" | "manual";
+    parentRunId?: string;
+    parentHandoffRef?: string;
   } = {};
   if (typeof raw.rawYamlMode === "boolean") out.rawYamlMode = raw.rawYamlMode;
   if (typeof raw.device === "string" && raw.device.trim()) out.device = raw.device.trim();
@@ -51,6 +55,12 @@ export function parseDraftStructuredState(
     out.gitAuthChoice = raw.gitAuthChoice.trim();
   }
   if (raw.step === "guided" || raw.step === "manual") out.step = raw.step;
+  if (typeof raw.parentRunId === "string" && raw.parentRunId.trim()) {
+    out.parentRunId = raw.parentRunId.trim();
+  }
+  if (typeof raw.parentHandoffRef === "string" && raw.parentHandoffRef.trim()) {
+    out.parentHandoffRef = raw.parentHandoffRef.trim();
+  }
   return out;
 }
 

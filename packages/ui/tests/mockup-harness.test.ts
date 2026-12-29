@@ -1174,3 +1174,92 @@ test("bundled Control plugins stay in sync with mockup harness (scenarios, serve
     );
   }
 });
+
+test("mock-control campaigns.dry_run passes ThermiteClient Zod output validation with and without repoUrl", async () => {
+  const makeClient = (scenario: (typeof MOCKUP_SCENARIOS)[number]["id"]) => {
+    const ctrl = createMockControlHandler({ scenario });
+    return createThermiteClient({
+      baseUrl: "http://mockup.local",
+      fetch: async (input, init) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const handled = await ctrl.handleRequest(url, init);
+        assert.ok(handled, `Expected mock handler response for ${url}`);
+        return new Response(JSON.stringify(handled.body), {
+          status: handled.status ?? 200,
+          headers: { "content-type": "application/json", ...handled.headers },
+        });
+      },
+    });
+  };
+
+  const activeClient = makeClient("active-lab");
+
+  // 1. With explicit repoUrl -> internal_mirror gitCheck + modelCheck + modeRequirements + readiness
+  const withRepo = await activeClient.call("campaigns.dry_run", {
+    yaml: MOCK_MATMUL_YAML,
+    repoUrl: "https://github.com/thermite-examples/matmul-cpu",
+  });
+  assertMatchesActionOutput("campaigns.dry_run", withRepo);
+  assert.equal(withRepo.valid, true);
+  assert.equal(withRepo.mode, "hill_climb");
+  assert.equal(withRepo.modeRequirements?.devicePolicy, "optional");
+  assert.equal(withRepo.modeRequirements?.wallPolicy, "required");
+  assert.equal(withRepo.modeRequirements?.supportsRuntimeConfig, true);
+  assert.equal(withRepo.modeRequirements?.supportsBootstrapRuntime, true);
+  assert.equal(withRepo.modelCheck?.ok, true);
+  assert.equal(withRepo.modelCheck?.source, "workspace_default");
+  assert.ok(withRepo.modelCheck?.summary.length);
+  assert.equal(withRepo.gitCheck?.ok, true);
+  assert.equal(withRepo.gitCheck?.resolvedGitMode, "internal_mirror");
+  assert.equal(withRepo.gitCheck?.scheme, "https");
+  assert.ok(withRepo.gitCheck?.summary.length);
+  assert.ok((withRepo.gitCheck?.warnings?.length ?? 0) >= 1);
+  assert.equal(withRepo.readiness?.ready, true);
+  assert.ok(withRepo.matchedMachines.length >= 1);
+
+  // 2. Without repoUrl (and YAML without repo:) -> internal_managed gitCheck
+  const noRepoYaml = [
+    "name: local-goal",
+    "mode: goal",
+    "device: cpu",
+    "goals:",
+    '  - { id: unit, run: "ctest" }',
+  ].join("\n");
+  const withoutRepo = await activeClient.call("campaigns.dry_run", {
+    yaml: noRepoYaml,
+  });
+  assertMatchesActionOutput("campaigns.dry_run", withoutRepo);
+  assert.equal(withoutRepo.valid, true);
+  assert.equal(withoutRepo.mode, "goal");
+  assert.equal(withoutRepo.gitCheck?.ok, true);
+  assert.equal(withoutRepo.gitCheck?.resolvedGitMode, "internal_managed");
+  assert.ok(withoutRepo.gitCheck?.summary.includes("internal managed repository"));
+  assert.deepEqual(withoutRepo.gitCheck?.warnings, []);
+  assert.deepEqual(withoutRepo.errors, []);
+
+  // 3. Invalid repoUrl with embedded credentials -> fails cleanly while conforming to Zod schema
+  const badRepo = await activeClient.call("campaigns.dry_run", {
+    yaml: noRepoYaml,
+    repoUrl: "https://user:secret@github.com/example/repo.git",
+  });
+  assertMatchesActionOutput("campaigns.dry_run", badRepo);
+  assert.equal(badRepo.valid, false);
+  assert.equal(badRepo.gitCheck?.ok, false);
+  assert.ok(badRepo.gitCheck?.summary.length);
+  assert.ok((badRepo.errors?.length ?? 0) >= 1);
+
+  // 4. Fresh install (0 providers) + research mode -> modelCheck.source="none", devicePolicy="none"
+  const freshClient = makeClient("fresh-install");
+  const researchRes = await freshClient.call("campaigns.dry_run", {
+    yaml: "name: lit-survey\nmode: research\nobjective: Survey quantization papers.\n",
+  });
+  assertMatchesActionOutput("campaigns.dry_run", researchRes);
+  assert.equal(researchRes.mode, "research");
+  assert.equal(researchRes.modeRequirements?.devicePolicy, "none");
+  assert.deepEqual(researchRes.matchedMachines, []);
+  assert.equal(researchRes.readiness?.ready, true);
+  assert.equal(researchRes.modelCheck?.ok, false);
+  assert.equal(researchRes.modelCheck?.source, "none");
+  assert.ok(researchRes.modelCheck?.summary.length);
+});

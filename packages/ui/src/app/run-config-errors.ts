@@ -29,6 +29,8 @@ export interface CloneCampaignPayload {
   readonly name?: string;
   readonly repoUrl?: string;
   readonly sourceRunId?: string;
+  readonly preferredStep?: "guided" | "manual";
+  readonly initialPrompt?: string;
 }
 
 export const CLONE_DRAFT_STORAGE_KEY = "thermite:clone-campaign-draft";
@@ -307,12 +309,9 @@ export function saveCloneCampaignDraft(payload: CloneCampaignPayload): void {
   }
 }
 
-export function consumeCloneCampaignDraft(): CloneCampaignPayload | null {
+function parseCloneCampaignPayload(raw: string | null): CloneCampaignPayload | null {
+  if (!raw) return null;
   try {
-    if (typeof window === "undefined") return null;
-    const raw = window.sessionStorage.getItem(CLONE_DRAFT_STORAGE_KEY);
-    if (!raw) return null;
-    window.sessionStorage.removeItem(CLONE_DRAFT_STORAGE_KEY);
     const parsed = JSON.parse(raw) as Partial<CloneCampaignPayload> | null;
     if (!parsed || typeof parsed !== "object" || typeof parsed.yaml !== "string") return null;
     return {
@@ -320,7 +319,35 @@ export function consumeCloneCampaignDraft(): CloneCampaignPayload | null {
       ...(typeof parsed.name === "string" ? { name: parsed.name } : {}),
       ...(typeof parsed.repoUrl === "string" ? { repoUrl: parsed.repoUrl } : {}),
       ...(typeof parsed.sourceRunId === "string" ? { sourceRunId: parsed.sourceRunId } : {}),
+      ...(parsed.preferredStep === "guided" || parsed.preferredStep === "manual"
+        ? { preferredStep: parsed.preferredStep }
+        : {}),
+      ...(typeof parsed.initialPrompt === "string" && parsed.initialPrompt.trim()
+        ? { initialPrompt: parsed.initialPrompt }
+        : {}),
     };
+  } catch {
+    return null;
+  }
+}
+
+export function peekCloneCampaignDraft(): CloneCampaignPayload | null {
+  try {
+    return typeof window !== "undefined"
+      ? parseCloneCampaignPayload(window.sessionStorage.getItem(CLONE_DRAFT_STORAGE_KEY))
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function consumeCloneCampaignDraft(): CloneCampaignPayload | null {
+  try {
+    if (typeof window === "undefined") return null;
+    const raw = window.sessionStorage.getItem(CLONE_DRAFT_STORAGE_KEY);
+    if (!raw) return null;
+    window.sessionStorage.removeItem(CLONE_DRAFT_STORAGE_KEY);
+    return parseCloneCampaignPayload(raw);
   } catch {
     return null;
   }

@@ -53,6 +53,7 @@ import {
   applyGuidedDraftPatch,
   buildStructuredYaml,
   EMPTY_KNOWLEDGE,
+  explainYamlBootstrap,
   filterCampaignReadableCollections,
   GUARD_OPS,
   hasAnyModelConfig,
@@ -74,7 +75,6 @@ import {
   type System1TargetDraft,
   summarizeRuntimeDraft,
   validateSystem1Draft,
-  willDraftBootstrap,
 } from "./campaign-draft.ts";
 import {
   buildDraftRouteHash,
@@ -109,6 +109,7 @@ import {
   CLONE_DRAFT_STORAGE_KEY,
   canGrantEditRun,
   consumeCloneCampaignDraft,
+  peekCloneCampaignDraft,
 } from "./run-config-errors.ts";
 import { notifyRunsChanged, RunList, sortRunsActiveFirst, useAsync } from "./ui.tsx";
 
@@ -1516,6 +1517,8 @@ export function parseNewCampaignQuery(query?: string): {
   draftId: string;
   prompt: string;
   repoUrl: string;
+  parentRunId: string;
+  parentHandoffRef: string;
   focus: string;
   raw: boolean;
   advanced: boolean;
@@ -1534,6 +1537,8 @@ export function parseNewCampaignQuery(query?: string): {
     draftId: sp.get("draft")?.trim() ?? "",
     prompt: sp.get("prompt")?.trim() ?? "",
     repoUrl: (sp.get("repo") ?? sp.get("repoUrl"))?.trim() ?? "",
+    parentRunId: sp.get("parentRunId")?.trim() ?? "",
+    parentHandoffRef: sp.get("parentHandoffRef")?.trim() ?? "",
     focus: sp.get("focus")?.trim() ?? "",
     raw: sp.get("raw") === "1",
     advanced: sp.get("advanced") === "1",
@@ -1653,6 +1658,8 @@ export function buildCampaignDraftSaveInput(
     blankMode?: "hill_climb" | "goal" | "research" | null;
     guidedSessionId: string;
     guidedScopeId: string;
+    parentRunId?: string;
+    parentHandoffRef?: string;
     dryRun: Api.DryRunOut | null;
     lastPatchSummary: string;
   }>,
@@ -1698,6 +1705,10 @@ export function buildCampaignDraftSaveInput(
       ...(effectiveExtensions ? { extensions: effectiveExtensions } : {}),
       gitAuthChoice: effectiveGitAuthChoice,
       step: currentStep,
+      ...(state.parentRunId?.trim() ? { parentRunId: state.parentRunId.trim() } : {}),
+      ...(state.parentHandoffRef?.trim()
+        ? { parentHandoffRef: state.parentHandoffRef.trim() }
+        : {}),
     },
     guidedSessionId: overrides?.guidedSessionId ?? (state.guidedSessionId || null),
     guidedScopeId: overrides?.guidedScopeId ?? (state.guidedScopeId || null),
@@ -1774,6 +1785,29 @@ export function selectCpuPoolValidationMachines(input: {
   return machines.filter((m) => m.status === "online" && Api.machineMatchesDevicePool(m, device));
 }
 
+export function evaluateCampaignLaunchGate(
+  input: Readonly<{
+    activeYaml: string;
+    draft: StructuredDraft;
+    guidedAvailable: boolean;
+    computeReady: boolean;
+    repoAuthInvalid: boolean;
+    busy: boolean;
+    bootstrapInfo?: ReturnType<typeof explainYamlBootstrap>;
+  }>,
+) {
+  const bootstrapInfo = input.bootstrapInfo ?? explainYamlBootstrap(input.activeYaml, input.draft);
+  const legacyTeacherBootstrap = !input.guidedAvailable && bootstrapInfo.willBootstrap;
+  const blockedForAssistantSetup = input.guidedAvailable && bootstrapInfo.setupIncomplete;
+  const canCreate =
+    !input.busy &&
+    Boolean(input.draft.name.trim() && input.activeYaml.trim()) &&
+    input.computeReady &&
+    !input.repoAuthInvalid &&
+    !blockedForAssistantSetup;
+  return { bootstrapInfo, legacyTeacherBootstrap, blockedForAssistantSetup, canCreate };
+}
+
 function hasPendingCloneDraft(): boolean {
   try {
     return Boolean(
@@ -1801,10 +1835,11 @@ function NewCampaignWorkbench({
   const artifactSlots = usePluginSlots("runtime.artifacts");
   const guidedSlots = usePluginSlots("campaign.guided");
   const guidedSlot = guidedSlots[0] ?? null;
-  const guidedName = guidedSlot?.label || "Assistant";
+  const guidedName = guidedSlot?.label?.trim() || "Assistant";
   const guidedAvailable = Boolean(guidedSlot);
   const guidedReady = guidedSlot ? guidedSlot.ready !== false : false;
   const initialQuery = useMemo(() => parseNewCampaignQuery(routeQuery), [routeQuery]);
+  const initialClone = useMemo(() => (isNew === false ? null : peekCloneCampaignDraft()), [isNew]);
 
   const [step, setStep] = useState<NewCampaignStep>(() => {
     if (initialQuery.advanced) return "manual";
@@ -1813,7 +1848,9 @@ function NewCampaignWorkbench({
     if (initialQuery.path === "guided" || initialQuery.path === "template-guided") {
       return guidedAvailable ? "guided" : "manual";
     }
-    if (hasPendingCloneDraft()) return "manual";
+    if (initialClone) {
+      return initialClone.preferredStep === "guided" && guidedAvailable ? "guided" : "manual";
+    }
     return guidedAvailable ? "pick" : "manual";
   });
   const [savedDrafts, setSavedDrafts] = useState<readonly CampaignDraftSummary[]>([]);
@@ -1831,6 +1868,7 @@ function NewCampaignWorkbench({
   const [missingDraftId, setMissingDraftId] = useState<string>("");
   const [hydratedDraftId, setHydratedDraftId] = useState<string>("");
   const hydratedDraftIdRef = useRef<string>("");
+  const hydratedDraftEntryRef = useRef<"guided" | "template_guided" | "manual" | "">("");
   const pendingDraftHydration =
     Boolean(initialQuery.draftId) && hydratedDraftId !== initialQuery.draftId;
   const pendingDraftHydrationRef = useRef<boolean>(pendingDraftHydration);
@@ -1869,12 +1907,29 @@ function NewCampaignWorkbench({
   );
   const prevIsNewRef = useRef<boolean>(Boolean(isNew));
   const [selectedTemplateLabel, setSelectedTemplateLabel] = useState<string>("");
-  const [draft, setDraft] = useState<StructuredDraft>(() =>
-    initialQuery.repoUrl ? { ...INITIAL_DRAFT, repoUrl: initialQuery.repoUrl } : INITIAL_DRAFT,
+  const [draft, setDraft] = useState<StructuredDraft>(() => {
+    if (initialClone) {
+      const parsed = parseYamlToStructured(initialClone.yaml, INITIAL_DRAFT);
+      if (initialClone.name) parsed.name = initialClone.name;
+      if (initialClone.repoUrl && !parsed.repoUrl) parsed.repoUrl = initialClone.repoUrl;
+      return parsed;
+    }
+    return initialQuery.repoUrl
+      ? { ...INITIAL_DRAFT, repoUrl: initialQuery.repoUrl }
+      : INITIAL_DRAFT;
+  });
+  const [rawYamlMode, setRawYamlMode] = useState(
+    () =>
+      initialQuery.raw ||
+      Boolean(initialClone && /^\s*(?:cases|limits)\s*:/m.test(initialClone.yaml)),
   );
-  const [rawYamlMode, setRawYamlMode] = useState(initialQuery.raw);
-  const [rawYaml, setRawYaml] = useState("");
-  const [clonedFromRunId, setClonedFromRunId] = useState("");
+  const [rawYaml, setRawYaml] = useState(() => initialClone?.yaml ?? "");
+  const [clonedFromRunId, setClonedFromRunId] = useState(() => initialClone?.sourceRunId ?? "");
+  const [parentRunId, setParentRunId] = useState(() => initialQuery.parentRunId);
+  const [parentHandoffRef, setParentHandoffRef] = useState(() => initialQuery.parentHandoffRef);
+  const [pendingGuidedPrompt, setPendingGuidedPrompt] = useState(
+    () => initialClone?.initialPrompt ?? "",
+  );
   const [dryRun, setDryRun] = useState<Api.DryRunOut | null>(null);
   const [formErr, setFormErr] = useState("");
   const [busy, setBusy] = useState<"dry" | "create" | null>(null);
@@ -1944,7 +1999,12 @@ function NewCampaignWorkbench({
       setStep1ModalTarget(null);
       setTemplatePickerOpen(false);
       setGuidedEntry("guided");
-      if (!preserveDraft && !parsed.draftId) {
+      if (
+        !preserveDraft &&
+        !parsed.draftId &&
+        !hasPendingCloneDraft() &&
+        !hydratedCloneRef.current
+      ) {
         saveGenRef.current += 1;
         activeDraftIdRef.current = "";
         hydratedDraftIdRef.current = "";
@@ -2063,12 +2123,35 @@ function NewCampaignWorkbench({
     };
   }, [client, step]);
 
+  useEffect(() => {
+    const parsed = parseNewCampaignQuery(routeQuery);
+    if (parsed.parentRunId || parsed.parentHandoffRef) {
+      setParentRunId(parsed.parentRunId);
+      setParentHandoffRef(parsed.parentHandoffRef);
+    } else if (!parsed.draftId && !hasPendingCloneDraft()) {
+      setParentRunId("");
+      setParentHandoffRef("");
+    }
+  }, [routeQuery]);
+
   // Hydrate `?draft=<draftId>` into Guided or Manual studio (handling launched drafts cleanly per 2A).
   useEffect(() => {
     const parsed = parseNewCampaignQuery(routeQuery);
     if (!parsed.draftId) return;
-    if (hydratedDraftIdRef.current === parsed.draftId) return;
+    if (hydratedDraftIdRef.current === parsed.draftId) {
+      if (
+        guidedAvailable &&
+        parsed.path !== "manual" &&
+        (hydratedDraftEntryRef.current === "guided" ||
+          hydratedDraftEntryRef.current === "template_guided")
+      ) {
+        setStep("guided");
+      }
+      return;
+    }
     let cancelled = false;
+    hydratedDraftEntryRef.current = "";
+    setPendingGuidedPrompt("");
     saveGenRef.current += 1;
     activeDraftIdRef.current = "";
     draftDirtyRef.current = false;
@@ -2141,6 +2224,8 @@ function NewCampaignWorkbench({
       } else if (detail.gitCredentialId) {
         setGitAuthChoice(detail.gitCredentialId);
       }
+      setParentRunId(parsed.parentRunId || structuredState.parentRunId || "");
+      setParentHandoffRef(parsed.parentHandoffRef || structuredState.parentHandoffRef || "");
       setDraft(structured);
       setRawYaml(detail.yaml || "");
       setRawYamlMode(Boolean(structuredState.rawYamlMode));
@@ -2148,6 +2233,7 @@ function NewCampaignWorkbench({
       setDryRun(parseDraftDryRun(detail.lastDryRun));
       setFormErr("");
       setGuidedEntry(detail.entry === "template_guided" ? "template_guided" : "guided");
+      hydratedDraftEntryRef.current = detail.entry;
       const preferManual =
         parsed.path === "manual" || detail.entry === "manual" || !guidedAvailable;
       setStep(preferManual ? "manual" : "guided");
@@ -2171,7 +2257,9 @@ function NewCampaignWorkbench({
       setTemplatePickerOpen(false);
       setSelectedTemplateLabel("");
       setSelectedTemplateDetail(null);
-      setStep("manual");
+      setStep(cloned.preferredStep === "guided" && guidedAvailable ? "guided" : "manual");
+      if (cloned.preferredStep === "guided") setGuidedEntry("guided");
+      if (cloned.initialPrompt) setPendingGuidedPrompt(cloned.initialPrompt);
       const parsed = parseYamlToStructured(cloned.yaml, INITIAL_DRAFT);
       if (cloned.name) parsed.name = cloned.name;
       if (cloned.repoUrl && !parsed.repoUrl) parsed.repoUrl = cloned.repoUrl;
@@ -2198,7 +2286,7 @@ function NewCampaignWorkbench({
       return;
     }
     prevIsNewRef.current = Boolean(isNew);
-  }, [isNew]);
+  }, [isNew, guidedAvailable]);
 
   const runs = useAsync(
     async (signal) =>
@@ -2483,7 +2571,54 @@ function NewCampaignWorkbench({
       ? (poolValidation.errors[0] ?? `Selected compute does not satisfy "${draft.device}" pool.`)
       : null;
 
-  const isTeacherBootstrap = !rawYamlMode && willDraftBootstrap(draft);
+  const bootstrapInfo = useMemo(() => explainYamlBootstrap(activeYaml, draft), [activeYaml, draft]);
+  const legacyTeacherBootstrap = !guidedAvailable && bootstrapInfo.willBootstrap;
+  const blockedForAssistantSetup = guidedAvailable && bootstrapInfo.setupIncomplete;
+
+  const triggerGuidedFinishSetup = (switchToGuided: boolean) => {
+    const namePart = draft.name.trim() ? ` for "${draft.name.trim()}"` : "";
+    const reasonText =
+      bootstrapInfo.setupBlockers.join("; ") ||
+      (draft.mode === "goal"
+        ? 'add at least one concrete goal milestone in "goals:"'
+        : 'add a concrete measure/run command in "run:"');
+    setPendingGuidedPrompt(
+      `This draft${namePart} cannot launch yet (${reasonText}). Please help me finish concrete ${
+        draft.mode === "goal" ? "goals[] and runtime" : "commands and runtime"
+      } directly in thermite.yaml without runtime.bootstrap: true.`,
+    );
+    if (switchToGuided) {
+      setGuidedEntry("guided");
+      setStep("guided");
+    }
+  };
+
+  const renderIncompleteSetupCallout = (
+    testId: string,
+    btnTestId: string,
+    heading: string,
+    btnLabel: string,
+    switchToGuided: boolean,
+  ) => (
+    <M.Callout tone="needs" data-testid={testId} className="px-3 py-2.5">
+      <div className="flex flex-col items-start gap-2 text-xs text-foreground">
+        <span>
+          <strong className="font-semibold">{heading}:</strong>{" "}
+          {bootstrapInfo.setupBlockers.join("; ")}.
+        </span>
+        <M.Act
+          type="button"
+          icon={MessageSquareIcon}
+          data-testid={btnTestId}
+          disabled={busy !== null}
+          onClick={() => triggerGuidedFinishSetup(switchToGuided)}
+          className="h-7 px-2.5 text-xs"
+        >
+          {btnLabel}
+        </M.Act>
+      </div>
+    </M.Callout>
+  );
 
   const toggleRawMode = () => {
     if (!rawYamlMode) {
@@ -2593,6 +2728,9 @@ function NewCampaignWorkbench({
     setGuidedScopeId("");
     setLaunchedDraftInfo(null);
     setMissingDraftId("");
+    setPendingGuidedPrompt("");
+    setParentRunId("");
+    setParentHandoffRef("");
   };
 
   const onSelectTemplate = (tpl: Api.TemplateDetail, targetStep?: "guided" | "manual") => {
@@ -2863,6 +3001,8 @@ function NewCampaignWorkbench({
                 blankMode: selectedBlankMode ?? null,
                 guidedSessionId,
                 guidedScopeId,
+                parentRunId,
+                parentHandoffRef,
                 dryRun,
                 lastPatchSummary,
               },
@@ -2914,6 +3054,8 @@ function NewCampaignWorkbench({
             gitAuthChoice,
             guidedSessionId,
             guidedScopeId,
+            parentRunId,
+            parentHandoffRef,
           ]),
     [
       step,
@@ -2928,6 +3070,8 @@ function NewCampaignWorkbench({
       gitAuthChoice,
       guidedSessionId,
       guidedScopeId,
+      parentRunId,
+      parentHandoffRef,
     ],
   );
 
@@ -3075,6 +3219,13 @@ function NewCampaignWorkbench({
       setFormErr(poolValidation.errors[0] ?? "Attach matching compute before launching.");
       return;
     }
+    if (blockedForAssistantSetup) {
+      setFormErr(
+        bootstrapInfo.setupBlockers[0] ??
+          `Finish campaign setup with ${guidedName} before launching.`,
+      );
+      return;
+    }
     if (needsDevice && !Api.isGpuDevicePool(draft.device) && allocation.pools?.length) {
       const targetMachines = selectCpuPoolValidationMachines({
         machines: compute.data?.machines ?? [],
@@ -3140,6 +3291,8 @@ function NewCampaignWorkbench({
           ? { briefingItemIds: knowledge.briefingItemIds }
           : {}),
         ...(briefText ? { briefingText: briefText } : {}),
+        ...(parentRunId ? { parentRunId } : {}),
+        ...(parentHandoffRef ? { parentHandoffRef } : {}),
         ...(launchDraftId ? { draftId: launchDraftId } : {}),
       });
       saveGenRef.current += 1;
@@ -3153,11 +3306,15 @@ function NewCampaignWorkbench({
 
   const computeReady = !needsDevice || (!compute.loading && poolValidation.ok);
   const repoAuthInvalid = gitAuth.hasRepo && (!gitAuth.urlValid || Boolean(gitAuth.matchError));
-  const canCreate =
-    busy === null &&
-    Boolean(draft.name.trim() && activeYaml.trim()) &&
-    computeReady &&
-    !repoAuthInvalid;
+  const { canCreate } = evaluateCampaignLaunchGate({
+    activeYaml,
+    draft,
+    guidedAvailable,
+    computeReady,
+    repoAuthInvalid,
+    busy: busy !== null,
+    bootstrapInfo,
+  });
   const dryErrors = dryRun?.errors ?? [];
   const dryGitWarnings = dryRun?.gitCheck?.warnings ?? [];
   const dryWarnings = useMemo(() => {
@@ -3204,6 +3361,18 @@ function NewCampaignWorkbench({
                       label: `${totalDryWarnings} warning${totalDryWarnings === 1 ? "" : "s"}`,
                     };
 
+  const hasNamedYamlDraft = Boolean(draft.name.trim() && activeYaml.trim());
+  const guidedDryStatus: { tone: M.StatusTone; label: string } =
+    blockedForAssistantSetup &&
+    hasNamedYamlDraft &&
+    dryStatus.tone !== "working" &&
+    dryStatus.tone !== "wrong"
+      ? { tone: "needs", label: bootstrapInfo.statusLabel || "Setup incomplete" }
+      : legacyTeacherBootstrap &&
+          (dryStatus.tone === "good" || (dryStatus.tone === "none" && hasNamedYamlDraft))
+        ? { tone: "needs", label: "Teacher bootstrap" }
+        : dryStatus;
+
   const kbSelectedCount =
     knowledge.readableCollectionIds.length +
     knowledge.briefingItemIds.length +
@@ -3226,8 +3395,9 @@ function NewCampaignWorkbench({
       failedQueryTemplateKey !== requestedTemplateLoadKey,
   );
   const effectiveGuidedTemplate = pendingTemplateLoad ? null : selectedTemplateDetail;
-  const effectiveInitialPrompt =
-    !pendingTemplateLoad && initialQuery.prompt ? initialQuery.prompt : undefined;
+  const effectiveInitialPrompt = !pendingTemplateLoad
+    ? pendingGuidedPrompt || initialQuery.prompt || undefined
+    : undefined;
 
   const guidedCampaignContext: PluginGuidedCampaignContext = {
     entry: guidedEntry,
@@ -3836,7 +4006,7 @@ function NewCampaignWorkbench({
                       </P.Badge>
                     )}
                   </div>
-                  <M.Status tone={dryStatus.tone}>{dryStatus.label}</M.Status>
+                  <M.Status tone={guidedDryStatus.tone}>{guidedDryStatus.label}</M.Status>
                 </div>
 
                 {lastPatchSummary && (
@@ -3891,6 +4061,15 @@ function NewCampaignWorkbench({
                             : `${draft.metric || "time_ms"} (${draft.direction})`}
                       </span>
                     </div>
+                    {parentRunId && (
+                      <div className="flex flex-col gap-0.5 sm:col-span-2">
+                        <span className="text-[11px] text-quiet">Chained from run</span>
+                        <span className="truncate font-mono text-soft">
+                          {parentRunId}
+                          {parentHandoffRef ? ` · ${parentHandoffRef}` : ""}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="rounded-sm border border-dashed border-border bg-sidebar/40 px-3.5 py-4 text-xs text-quiet">
@@ -4005,7 +4184,7 @@ function NewCampaignWorkbench({
                   <strong className="text-xs font-semibold text-foreground">
                     Preflight Dry Run
                   </strong>
-                  <M.Status tone={dryStatus.tone}>{dryStatus.label}</M.Status>
+                  <M.Status tone={guidedDryStatus.tone}>{guidedDryStatus.label}</M.Status>
                 </div>
 
                 {dryRun && (
@@ -4067,6 +4246,16 @@ function NewCampaignWorkbench({
                     ))}
                   </ul>
                 )}
+
+                {blockedForAssistantSetup &&
+                  guidedDraftReady &&
+                  renderIncompleteSetupCallout(
+                    "guided-setup-incomplete-notice",
+                    "btn-ask-guided-finish-setup",
+                    `Finish setup with ${guidedName}`,
+                    `Ask ${guidedName} to finish setup`,
+                    false,
+                  )}
 
                 {poolValidationError && (
                   <M.Callout tone="wrong" className="px-3 py-2">
@@ -4418,10 +4607,15 @@ function NewCampaignWorkbench({
                             idPrefix={`${id}-goal`}
                             items={draft.goals}
                             disabled={busy !== null}
+                            emptyText={
+                              guidedAvailable
+                                ? `No goals defined yet — add explicit verifiable goals below, or finish setup with ${guidedName}.`
+                                : undefined
+                            }
                             onChange={(goals) => patchDraft({ goals })}
                           />
                           {!draft.goals.some((g) => g.id.trim() && g.run.trim()) &&
-                            !isTeacherBootstrap && (
+                            !legacyTeacherBootstrap && (
                               <p
                                 data-testid="manual-missing-commands-hint"
                                 className="text-xs text-quiet"
@@ -4429,7 +4623,9 @@ function NewCampaignWorkbench({
                                 Add at least one goal milestone to launch manually
                                 {onOpenCorner
                                   ? `, or click Ask ${guidedName} above for help.`
-                                  : ", or enable runtime bootstrap in Advanced to infer goals on launch."}
+                                  : guidedAvailable
+                                    ? `, or finish setup with ${guidedName}.`
+                                    : ", or enable runtime bootstrap in Advanced to infer goals on launch."}
                               </p>
                             )}
                         </>
@@ -4545,7 +4741,7 @@ function NewCampaignWorkbench({
                                 />
                               </div>
                             </div>
-                            {!draft.run.trim() && !isTeacherBootstrap && (
+                            {!draft.run.trim() && !legacyTeacherBootstrap && (
                               <p
                                 data-testid="manual-missing-commands-hint"
                                 className="text-xs text-quiet"
@@ -4553,7 +4749,9 @@ function NewCampaignWorkbench({
                                 Add a measure/run command to launch manually
                                 {onOpenCorner
                                   ? `, or click Ask ${guidedName} above for help.`
-                                  : ", or enable runtime bootstrap in Advanced to infer commands on launch."}
+                                  : guidedAvailable
+                                    ? `, or finish setup with ${guidedName}.`
+                                    : ", or enable runtime bootstrap in Advanced to infer commands on launch."}
                               </p>
                             )}
                           </div>
@@ -5079,7 +5277,9 @@ function NewCampaignWorkbench({
                           value={draft.runtime}
                           onChange={(runtime) => patchDraft({ runtime })}
                           disabled={busy !== null}
-                          allowBootstrapToggle={Boolean(modeReqs.supportsBootstrapRuntime)}
+                          allowBootstrapToggle={
+                            Boolean(modeReqs.supportsBootstrapRuntime) && !guidedAvailable
+                          }
                           availableArtifacts={matchedMachineArtifacts}
                           testIdPrefix="rt"
                         />
@@ -5232,7 +5432,7 @@ function NewCampaignWorkbench({
                           : "Leave blank (**) or e.g. src/**, zig/**"
                       }
                       hint={
-                        needsWall
+                        needsWall && !guidedAvailable
                           ? "Leave blank so Teacher bootstrap proposes editable paths automatically (or allows ** if non-bootstrap). Enter comma-separated globs to restrict edits."
                           : "Leave blank to allow **, or enter comma-separated globs to restrict edits."
                       }
@@ -5284,7 +5484,7 @@ function NewCampaignWorkbench({
                   <strong className="text-sm font-semibold text-foreground">
                     Preflight Dry Run
                   </strong>
-                  <M.Status tone={dryStatus.tone}>{dryStatus.label}</M.Status>
+                  <M.Status tone={guidedDryStatus.tone}>{guidedDryStatus.label}</M.Status>
                 </div>
                 <p className="text-xs text-quiet">
                   Validates manifest YAML, matched online machines, and compute headroom before
@@ -5441,6 +5641,29 @@ function NewCampaignWorkbench({
                   </ul>
                 )}
 
+                {blockedForAssistantSetup &&
+                  hasNamedYamlDraft &&
+                  renderIncompleteSetupCallout(
+                    "manual-setup-incomplete-notice",
+                    "btn-manual-finish-with-guided",
+                    "Finish setup before launching",
+                    `Finish setup with ${guidedName}`,
+                    true,
+                  )}
+
+                {legacyTeacherBootstrap && hasNamedYamlDraft && (
+                  <M.Callout
+                    tone="needs"
+                    data-testid="manual-bootstrap-notice"
+                    className="px-3 py-2.5"
+                  >
+                    <span className="text-xs text-foreground">
+                      <strong className="font-semibold">Launches via Teacher Bootstrap:</strong>{" "}
+                      {bootstrapInfo.reasons.join("; ")}.
+                    </span>
+                  </M.Callout>
+                )}
+
                 {poolValidationError && (
                   <M.Callout tone="wrong" className="px-3 py-2">
                     <span className="text-xs text-wrong">{poolValidationError}</span>
@@ -5463,15 +5686,16 @@ function NewCampaignWorkbench({
                   <M.Act
                     look="main"
                     type="submit"
-                    icon={isTeacherBootstrap ? CompassIcon : PlayIcon}
+                    icon={legacyTeacherBootstrap ? CompassIcon : PlayIcon}
                     disabled={!canCreate}
+                    data-testid="manual-launch-campaign-btn"
                     className="flex-1"
                   >
                     {busy === "create"
-                      ? isTeacherBootstrap
+                      ? legacyTeacherBootstrap
                         ? "Starting Teacher..."
                         : "Launching..."
-                      : isTeacherBootstrap
+                      : legacyTeacherBootstrap
                         ? "Build setup with Teacher"
                         : "Launch campaign"}
                   </M.Act>

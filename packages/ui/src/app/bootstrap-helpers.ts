@@ -1,4 +1,8 @@
-import { normalizeCampaignRuntime, parseSimpleYaml } from "@thermite/core/campaign";
+import {
+  normalizeCampaignRuntime,
+  parseCampaignYaml,
+  parseSimpleYaml,
+} from "@thermite/core/campaign";
 import * as Api from "./api.ts";
 import {
   isAllEditablePaths,
@@ -90,6 +94,46 @@ export function extractProposalRuntime(
     }
   }
   return null;
+}
+
+export function campaignYamlToFallbackProposal(
+  yaml: string | undefined,
+  mode?: Api.RunDetail["mode"],
+): Api.BootstrapProposal | undefined {
+  const trimmed = typeof yaml === "string" ? yaml.trim() : "";
+  if (!trimmed) return undefined;
+  const m = parseCampaignYaml(trimmed).manifest;
+  const cleanRuntime = m?.runtime
+    ? (({ bootstrap: _b, guidance: _g, ...rest }) => (Object.keys(rest).length ? rest : undefined))(
+        m.runtime as Record<string, unknown>,
+      )
+    : undefined;
+  const baseProposal: Api.BootstrapProposal = {
+    yaml: trimmed,
+    summary: "",
+    rationale: "",
+    inspectedFiles: [],
+    ...(m?.build ? { build: m.build } : {}),
+    ...(m?.run ? { run: m.run } : {}),
+    ...(m?.check ? { check: m.check } : {}),
+    ...(m?.mode !== "goal" && mode !== "goal" && m?.score?.metric
+      ? { metric: m.score.metric, direction: m.score.direction }
+      : {}),
+    ...(m?.goals?.length ? { goals: m.goals } : {}),
+    ...(m?.secondaryMetrics?.length ? { secondaryMetrics: m.secondaryMetrics } : {}),
+    ...(m?.tertiaryMetrics?.length ? { tertiaryMetrics: m.tertiaryMetrics } : {}),
+    ...(m?.guards?.length ? { guards: m.guards } : {}),
+    editablePaths: m?.editable_paths ?? parseEditablePathsFromYaml(trimmed),
+    ...(m?.device ? { device: m.device } : {}),
+    ...(cleanRuntime ? { runtime: cleanRuntime as Api.CampaignRuntimeSpec } : {}),
+  };
+  if (!m) return baseProposal;
+  const effectiveMode = m.mode ?? mode ?? "hill_climb";
+  const cleanDraft = proposalToDraft(
+    { ...baseProposal, runtime: (cleanRuntime ?? {}) as Api.CampaignRuntimeSpec },
+    effectiveMode,
+  );
+  return { ...baseProposal, yaml: applyProposalEditsToYaml(trimmed, cleanDraft, effectiveMode) };
 }
 
 export function proposalToDraft(

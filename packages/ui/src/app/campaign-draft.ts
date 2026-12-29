@@ -251,6 +251,7 @@ export type StructuredDraft = {
   name: string;
   device: string;
   repoUrl: string;
+  baseRef?: string;
   objective: string;
   thesis: string;
   build: string;
@@ -340,6 +341,7 @@ export const INITIAL_DRAFT: StructuredDraft = {
   name: "",
   device: "cpu",
   repoUrl: "",
+  baseRef: "",
   objective: "",
   thesis: "",
   build: "",
@@ -940,6 +942,7 @@ export function parseYamlToStructured(
 ): StructuredDraft {
   const next: StructuredDraft = {
     ...fallback,
+    baseRef: "",
     objective: "",
     thesis: "",
     build: "",
@@ -1112,6 +1115,7 @@ export function parseYamlToStructured(
       const dev = unquoteYaml(valRaw);
       next.device = dev === "mps" || dev === "mlx" ? "metal" : dev;
     } else if (key === "repo") next.repoUrl = unquoteYaml(valRaw);
+    else if (key === "base_ref" || key === "baseRef") next.baseRef = unquoteYaml(valRaw);
     else if (key === "objective") next.objective = unquoteYaml(valRaw);
     else if (key === "thesis") next.thesis = unquoteYaml(valRaw);
     else if (key === "build") next.build = unquoteYaml(valRaw);
@@ -1194,6 +1198,11 @@ export function parseYamlToStructured(
   try {
     const raw = parseSimpleYaml(yaml);
     if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      if (typeof raw.objective === "string") next.objective = raw.objective;
+      const rawBaseRef = raw.base_ref ?? raw.baseRef;
+      if (typeof rawBaseRef === "string" && rawBaseRef.trim()) {
+        next.baseRef = rawBaseRef.trim();
+      }
       if (raw.runtime) {
         next.runtime = runtimeSpecToDraft(raw.runtime as Record<string, unknown>, {
           defaultBootstrap: false,
@@ -1639,6 +1648,74 @@ function renderSystem1YamlLines(s1: System1JudgeDraft): string[] {
   return ["judge:", `  system1: { ${parts.join(", ")} }`];
 }
 
+export type BootstrapExplanation = Readonly<{
+  willBootstrap: boolean;
+  reasons: readonly string[];
+  setupIncomplete: boolean;
+  setupBlockers: readonly string[];
+  statusLabel: string;
+}>;
+
+const EMPTY_BOOTSTRAP_EXPLANATION: BootstrapExplanation = {
+  willBootstrap: false,
+  reasons: [],
+  setupIncomplete: false,
+  setupBlockers: [],
+  statusLabel: "",
+};
+
+export function explainYamlBootstrap(
+  yaml: string,
+  fallbackDraft?: StructuredDraft,
+): BootstrapExplanation {
+  const m = yaml.trim() ? parseCampaignYaml(yaml.trim()).manifest : undefined;
+  if (!m && !fallbackDraft) return EMPTY_BOOTSTRAP_EXPLANATION;
+  const mode: CampaignMode = m?.mode ?? fallbackDraft?.mode ?? "hill_climb";
+  const modeReqs = Api.resolveModeRuntimeRequirements(mode);
+  const hasObjective = Boolean((m ? m.objective : fallbackDraft?.objective)?.trim());
+  const hasBootstrapRuntime = Boolean(
+    modeReqs.supportsBootstrapRuntime &&
+      (m ? m.runtime?.bootstrap === true : fallbackDraft?.runtime.bootstrap),
+  );
+  const hasGoals = m
+    ? Boolean(m.goals?.length)
+    : Boolean(fallbackDraft?.goals.some((g) => Boolean(g.id.trim() && g.run.trim())));
+  const hasRun = Boolean((m ? m.run : fallbackDraft?.run)?.trim());
+  const missingGoals = mode === "goal" && !hasGoals;
+  const missingRun = mode === "hill_climb" && !hasRun;
+  const reasons: string[] = [];
+  const setupBlockers: string[] = [];
+  if (missingGoals) {
+    setupBlockers.push('Add at least one concrete goal milestone in "goals:"');
+    if (hasObjective) {
+      reasons.push('Goal campaign has an objective but no "goals" milestones defined');
+    }
+  }
+  if (missingRun) {
+    setupBlockers.push('Add a concrete measure/run command in "run:"');
+    if (hasObjective) {
+      reasons.push('Hill-Climb campaign has an objective but no "run" command defined');
+    }
+  }
+  if (hasBootstrapRuntime) {
+    reasons.unshift("runtime.bootstrap: true is set");
+    setupBlockers.push('Remove "runtime.bootstrap: true" and set an explicit runtime');
+  }
+  return {
+    willBootstrap: reasons.length > 0,
+    reasons,
+    setupIncomplete: setupBlockers.length > 0,
+    setupBlockers,
+    statusLabel: missingGoals
+      ? "Needs goals"
+      : missingRun
+        ? "Needs run command"
+        : hasBootstrapRuntime
+          ? "Setup incomplete"
+          : "",
+  };
+}
+
 export function willDraftCommandBootstrap(d: StructuredDraft): boolean {
   if (!d.objective.trim()) return false;
   if (d.mode === "hill_climb") return !d.run.trim();
@@ -1671,6 +1748,7 @@ export function buildStructuredYaml(
     lines.push(`device: ${yamlScalar(d.device.trim() || "cpu")}`);
   }
   if (d.repoUrl.trim()) lines.push(`repo: ${yamlScalar(d.repoUrl.trim())}`);
+  if (d.baseRef?.trim()) lines.push(`base_ref: ${yamlScalar(d.baseRef.trim())}`);
 
   if (modeReqs.supportsRuntimeConfig) {
     lines.push(

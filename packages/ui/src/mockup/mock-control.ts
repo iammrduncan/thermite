@@ -17,7 +17,12 @@ import {
   validateSafeRepoUrl,
 } from "@thermite/core/git";
 import { normalizeKbPath, validateKbPath } from "@thermite/core/kb";
-import { type IdeaState, validateMachineCpuPools } from "@thermite/core/machine";
+import {
+  deviceMatchesPool,
+  type IdeaState,
+  resolveModeRuntimeRequirements,
+  validateMachineCpuPools,
+} from "@thermite/core/machine";
 import { PLUGIN_NAME_RE, SEMVER_RE } from "@thermite/core/plugin";
 import { resolvePricingSettings } from "@thermite/core/providers";
 import {
@@ -1057,53 +1062,135 @@ function handleCoreAction(
         res.mode === "hill_climb" || res.mode === "goal" || res.mode === "research"
           ? res.mode
           : "goal";
+      const modeRequirements = resolveModeRuntimeRequirements(mode);
+      const dev = res.manifest?.device ?? "cpu";
       const errors = [...res.errors];
       const warnings = [...res.warnings];
       const onlineMachines = state.machines.filter((m) => m.status === "online");
-      const online = onlineMachines.map((m) => m.machineId);
+      const matched =
+        modeRequirements.devicePolicy === "none"
+          ? []
+          : onlineMachines.filter((m) => m.devices.some((d) => deviceMatchesPool(d, dev)));
+      const matchedMachines = matched.map((m) => m.machineId);
       const parsedPools = res.manifest?.resources?.pools ?? [];
       if (parsedPools.length > 0) {
-        for (const m of onlineMachines) {
+        for (const m of matched) {
           const cpuCheck = validateMachineCpuPools(parsedPools, m, { mode });
           errors.push(...cpuCheck.errors);
           warnings.push(...cpuCheck.warnings);
         }
       }
-      const gitValid = !repoUrl || validateSafeRepoUrl(repoUrl).ok;
-      const parsedRepo = repoUrl ? parseGitRemoteUrl(repoUrl) : null;
-      const gitCheck = repoUrl
-        ? {
-            ok: gitValid,
-            repoUrl,
-            mode: (gitValid ? "internal_mirror" : "internal_mirror") as "internal_mirror",
-            readable: gitValid,
-            pushable: false,
-            ...(parsedRepo ? { host: parsedRepo.host } : {}),
-            ...(gitValid
-              ? { warnings: ["Read-only upstream; Control will use an internal mirror."] }
-              : { error: "Repository URL is not valid or embeds credentials." }),
-          }
+      if (res.valid && modeRequirements.devicePolicy !== "none" && matchedMachines.length === 0) {
+        warnings.push(`No online machines match device "${dev}".`);
+      }
+      const effectiveRepoUrl = repoUrl || (res.manifest?.repo?.trim() ?? "");
+      const gitValidation = effectiveRepoUrl ? validateSafeRepoUrl(effectiveRepoUrl) : null;
+      const gitValid = !gitValidation || gitValidation.ok;
+      const parsedRepo = gitValidation?.ok
+        ? gitValidation.parsed
+        : effectiveRepoUrl
+          ? parseGitRemoteUrl(effectiveRepoUrl)
+          : null;
+      const gitScheme =
+        parsedRepo?.transport === "https" ||
+        parsedRepo?.transport === "ssh" ||
+        parsedRepo?.transport === "local"
+          ? parsedRepo.transport
+          : undefined;
+      if (!gitValid) {
+        const gitErr = gitValidation?.error || "Repository URL is not valid or embeds credentials.";
+        if (!errors.includes(gitErr)) errors.push(gitErr);
+        if (!warnings.includes(gitErr)) warnings.push(gitErr);
+      }
+      const gitCheck = effectiveRepoUrl
+        ? gitValid
+          ? {
+              ok: true,
+              repoUrl: effectiveRepoUrl,
+              ...(gitScheme ? { scheme: gitScheme } : {}),
+              readable: true,
+              pushable: false,
+              resolvedGitMode: "internal_mirror" as const,
+              pushCheckMethod: "none" as const,
+              clonePath: "/git/runs/<runId>.git",
+              summary: "Read-only upstream; Control will use an internal mirror.",
+              warnings: ["Read-only upstream; Control will use an internal mirror."],
+            }
+          : {
+              ok: false,
+              repoUrl: effectiveRepoUrl,
+              ...(gitScheme ? { scheme: gitScheme } : {}),
+              readable: false,
+              pushable: false,
+              summary: gitValidation?.error || "Repository URL is not valid or embeds credentials.",
+              warnings: [
+                gitValidation?.error || "Repository URL is not valid or embeds credentials.",
+              ],
+            }
         : {
             ok: true,
-            mode: "internal_managed" as const,
             readable: true,
             pushable: true,
+            resolvedGitMode: "internal_managed" as const,
+            pushCheckMethod: "local_fs" as const,
+            clonePath: "/git/runs/<runId>.git",
+            summary:
+              "No repository URL configured; Thermite will initialize an internal managed repository.",
+            warnings: [] as string[],
           };
+      const defaultProv =
+        state.providers.find((p) => p.enabled && p.isDefault) ??
+        state.providers.find((p) => p.enabled) ??
+        state.providers[0];
+      const modelCheck = defaultProv
+        ? {
+            ok: true,
+            source: "workspace_default" as const,
+            providerId: defaultProv.id,
+            providerKind: defaultProv.kind,
+            providerName: defaultProv.name,
+            ...(defaultProv.defaultModel ? { modelId: defaultProv.defaultModel } : {}),
+            ...(defaultProv.defaultEffort ? { effort: defaultProv.defaultEffort } : {}),
+            summary: `Workspace default ${defaultProv.name}${defaultProv.defaultModel ? ` / ${defaultProv.defaultModel}` : ""}.`,
+          }
+        : {
+            ok: false,
+            source: "none" as const,
+            summary: "No enabled model provider connected in Setup.",
+          };
+      const readinessIssues =
+        modeRequirements.devicePolicy !== "none" && matchedMachines.length === 0
+          ? [`No online machines match device "${dev}".`]
+          : [];
+      const readiness = {
+        ready: modeRequirements.devicePolicy === "none" || matchedMachines.length > 0,
+        requiredArtifacts: [] as string[],
+        machines: matched.map((m) => ({
+          machineId: m.machineId,
+          name: m.name,
+          ready: true,
+          deviceReady: true,
+          artifactsReady: true,
+          missingArtifacts: [] as string[],
+          fetchableArtifacts: [] as string[],
+          cachedArtifacts: [] as string[],
+          estimatedDownloadBytes: 0,
+          issues: [] as string[],
+        })),
+        issues: readinessIssues,
+      };
       return {
         body: {
-          valid: errors.length === 0 && gitValid,
+          valid: res.valid && errors.length === 0 && gitValid,
           mode,
-          planSummary: `Mockup dry-run (${mode}): ${online.length} online machine(s) matched.`,
-          matchedMachines: online,
+          planSummary: `Mockup dry-run (${mode}): ${matchedMachines.length} online machine(s) matched.`,
+          matchedMachines,
           warnings,
           errors,
-          modelCheck: {
-            ok: state.providers.length > 0,
-            ...(state.providers.length === 0
-              ? { error: "No model provider connected yet." }
-              : { providerId: state.providers[0]?.id, modelId: state.providers[0]?.defaultModel }),
-          },
+          modelCheck,
           gitCheck,
+          modeRequirements,
+          readiness,
         },
       };
     }
