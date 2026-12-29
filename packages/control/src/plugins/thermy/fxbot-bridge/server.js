@@ -324,7 +324,7 @@ export default async function setup(fx) {
     fx.tool({
       name: "campaign_draft_update",
       description:
-        '[ui.campaign_draft_update] Inside Campaign Setup (surface="campaign_setup"), strictly validate thermite.yaml + run campaigns.dry_run and push the verified draft to the live side-by-side Draft pane. Never mutates Postgres or launches runs; returns validation/dry-run errors for self-correction if invalid.',
+        '[ui.campaign_draft_update] Inside Campaign Setup (surface="campaign_setup"), strictly validate thermite.yaml + run campaigns.dry_run and push the verified draft to the live side-by-side Draft pane. Rejects runtime.bootstrap: true and reports readyToLaunch: false if goals:/run: are still missing. Never mutates Postgres or launches runs.',
       inputSchema: {
         type: "object",
         properties: {
@@ -390,7 +390,7 @@ export default async function setup(fx) {
     fx.tool({
       name: "open_campaign_setup",
       description:
-        "[ui.open_campaign_setup] Open the side-by-side Guided Campaign Studio (#/campaigns/new) from main Thermy chat, Home, or Corner overlay with an optional starter template, prompt handoff, and repository URL. Read-only navigation; never creates or launches runs.",
+        "[ui.open_campaign_setup] Open the side-by-side Guided Campaign Studio (#/campaigns/new) from main Thermy chat, Home, or Corner overlay with an optional starter template, prompt handoff, repository URL, and parent run lineage (parentRunId / parentHandoffRef). Read-only navigation; never creates or launches runs.",
       inputSchema: {
         type: "object",
         properties: {
@@ -411,6 +411,14 @@ export default async function setup(fx) {
           repoUrl: {
             type: "string",
             description: "Optional Git repository URL to pre-fill in Campaign Studio.",
+          },
+          parentRunId: {
+            type: "string",
+            description: "Optional parent run ID to chain this campaign from.",
+          },
+          parentHandoffRef: {
+            type: "string",
+            description: "Optional parent handoff artifact or ref to carry into the new run.",
           },
         },
         additionalProperties: false,

@@ -1,6 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { type ActionDef, type DoorExecutor, sanitizeJsonSchema } from "@thermite/core/api";
-import { parseCampaignYaml } from "@thermite/core/campaign";
+import {
+  type CampaignManifest,
+  needsTeacherBootstrap,
+  parseCampaignYaml,
+} from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
 import {
   type Capability,
@@ -145,6 +149,8 @@ export const OpenCampaignSetupInputSchema = z
     templateId: z.string().trim().min(1).max(128).optional(),
     prompt: z.string().trim().min(1).max(4000).optional(),
     repoUrl: z.string().trim().min(1).max(2048).optional(),
+    parentRunId: z.string().trim().min(1).max(128).optional(),
+    parentHandoffRef: z.string().trim().min(1).max(512).optional(),
   })
   .strict();
 
@@ -216,11 +222,41 @@ const UiNavigationCommandSchema = z.discriminatedUnion("kind", [
       templateId: z.string().trim().min(1).max(128).optional(),
       prompt: z.string().trim().min(1).max(4000).optional(),
       repoUrl: z.string().trim().min(1).max(2048).optional(),
+      parentRunId: z.string().trim().min(1).max(128).optional(),
+      parentHandoffRef: z.string().trim().min(1).max(512).optional(),
     })
     .strict(),
 ]);
 
 export type ThermyUiNavigationCommand = z.infer<typeof UiNavigationCommandSchema>;
+
+const GUIDED_BOOTSTRAP_RUNTIME_ERROR =
+  "Do not set runtime.bootstrap: true in Guided Campaign Studio — draft concrete runtime, goals, or run commands directly with the owner.";
+
+function explainGuidedDraftBootstrap(manifest: CampaignManifest) {
+  const willBootstrap = needsTeacherBootstrap(manifest);
+  const missingGoals = manifest.mode === "goal" && !manifest.goals?.length;
+  const missingRun = manifest.mode === "hill_climb" && !manifest.run?.trim();
+  const bootstrapReasons: string[] = [];
+  if (manifest.runtime?.bootstrap === true) bootstrapReasons.push("runtime.bootstrap: true is set");
+  if (missingGoals && manifest.objective?.trim()) {
+    bootstrapReasons.push('Goal campaign has an objective but no "goals" milestones defined');
+  }
+  if (missingRun && manifest.objective?.trim()) {
+    bootstrapReasons.push('Hill-Climb campaign has an objective but no "run" command defined');
+  }
+  const incompleteWarning = missingGoals
+    ? 'Draft preview applied, but Launch is blocked in Guided Campaign Studio until concrete "goals:" milestones are defined — finish drafting concrete goals with the owner before inviting launch.'
+    : missingRun
+      ? 'Draft preview applied, but Launch is blocked in Guided Campaign Studio until a concrete "run:" command is defined — finish drafting concrete commands with the owner before inviting launch.'
+      : undefined;
+  return {
+    willBootstrap,
+    bootstrapReasons,
+    readyToLaunch: !willBootstrap && !missingGoals && !missingRun,
+    ...(incompleteWarning ? { incompleteWarning } : {}),
+  };
+}
 
 export type ThermyCampaignDraftUpdateResult = Readonly<{
   ok: boolean;
@@ -229,6 +265,9 @@ export type ThermyCampaignDraftUpdateResult = Readonly<{
   stage?: "surface" | "policy" | "input" | "yaml_validation" | "dry_run" | "dispatch";
   mode?: string;
   name?: string;
+  readyToLaunch?: boolean;
+  willBootstrap?: boolean;
+  bootstrapReasons?: readonly string[];
   errors?: readonly string[];
   warnings?: readonly string[];
   dryRun?: unknown;
@@ -243,6 +282,8 @@ export type ThermyOpenCampaignSetupResult = Readonly<{
   offline?: boolean;
   path?: "guided" | "template-guided";
   templateId?: string;
+  parentRunId?: string;
+  parentHandoffRef?: string;
   reason?: string;
   error?: string;
   view?: Readonly<Record<string, unknown>>;
@@ -2019,6 +2060,18 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
         };
       }
 
+      if (yamlCheck.manifest.runtime?.bootstrap === true) {
+        return {
+          ok: false,
+          stage: "yaml_validation",
+          mode: yamlCheck.mode,
+          errors: [GUIDED_BOOTSTRAP_RUNTIME_ERROR],
+          error: GUIDED_BOOTSTRAP_RUNTIME_ERROR,
+        };
+      }
+
+      const bootstrapInfo = explainGuidedDraftBootstrap(yamlCheck.manifest);
+
       const effectiveRepoUrl =
         data.repoUrl !== undefined ? data.repoUrl : (yamlCheck.manifest.repo ?? "");
       let dryRunResult: Record<string, unknown> | undefined;
@@ -2103,12 +2156,23 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
             )
           : []),
       ];
+      if (
+        bootstrapInfo.incompleteWarning &&
+        !combinedWarnings.includes(bootstrapInfo.incompleteWarning)
+      ) {
+        combinedWarnings.push(bootstrapInfo.incompleteWarning);
+      }
 
       return {
         ok: true,
         applied: true,
         mode: yamlCheck.mode,
         ...(resolvedName ? { name: resolvedName } : {}),
+        readyToLaunch: bootstrapInfo.readyToLaunch,
+        willBootstrap: bootstrapInfo.willBootstrap,
+        ...(bootstrapInfo.bootstrapReasons.length
+          ? { bootstrapReasons: bootstrapInfo.bootstrapReasons }
+          : {}),
         ...(combinedWarnings.length ? { warnings: combinedWarnings } : {}),
         ...(dryRunResult ? { dryRun: dryRunResult } : {}),
         ...(uiRes.view ? { view: uiRes.view } : {}),
@@ -2141,6 +2205,8 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
           ...(raw.templateId ? { templateId: raw.templateId } : {}),
           ...(raw.prompt ? { prompt: raw.prompt } : {}),
           ...(raw.repoUrl ? { repoUrl: raw.repoUrl } : {}),
+          ...(raw.parentRunId ? { parentRunId: raw.parentRunId } : {}),
+          ...(raw.parentHandoffRef ? { parentHandoffRef: raw.parentHandoffRef } : {}),
         },
         dispatchOpts,
       );
@@ -2148,6 +2214,8 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
         ...uiRes,
         path: normalizedPath,
         ...(raw.templateId ? { templateId: raw.templateId } : {}),
+        ...(raw.parentRunId ? { parentRunId: raw.parentRunId } : {}),
+        ...(raw.parentHandoffRef ? { parentHandoffRef: raw.parentHandoffRef } : {}),
       };
     },
     resolveUiCommandResult(ownerPrincipalId, result) {

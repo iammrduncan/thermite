@@ -217,6 +217,8 @@ export declare function buildCampaignSetupHash(cmd: {
   templateId?: string;
   prompt?: string;
   repoUrl?: string;
+  parentRunId?: string;
+  parentHandoffRef?: string;
 }): string;
 export declare function parseRequestedTemplateIdFromHash(hash?: string): string;
 export declare function isGuidedTemplateHydrating(

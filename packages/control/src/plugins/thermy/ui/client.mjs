@@ -856,6 +856,7 @@ export function resolveOverlayScope(routeContext, uiView) {
 
 const THERMY_ROUTE_PATH_MAX_LEN = 512;
 const THERMY_EPHEMERAL_QUERY_KEYS = ["prompt", "repo", "repoUrl"];
+const THERMY_OVERFLOW_QUERY_KEYS = ["parentHandoffRef", "parentRunId"];
 
 export function normalizeThermyRoutePath(rawHashOrPath, fallback = "#/") {
   const safeFallback =
@@ -875,8 +876,16 @@ export function normalizeThermyRoutePath(rawHashOrPath, fallback = "#/") {
     for (const key of THERMY_EPHEMERAL_QUERY_KEYS) {
       params.delete(key);
     }
-    const qs = params.toString();
+    let qs = params.toString();
     cleaned = qs ? `${base}?${qs}` : base;
+    if (cleaned.length > THERMY_ROUTE_PATH_MAX_LEN) {
+      for (const key of THERMY_OVERFLOW_QUERY_KEYS) {
+        params.delete(key);
+        qs = params.toString();
+        cleaned = qs ? `${base}?${qs}` : base;
+        if (cleaned.length <= THERMY_ROUTE_PATH_MAX_LEN) break;
+      }
+    }
   } catch {
     cleaned = base;
   }
@@ -913,9 +922,14 @@ export function buildCampaignSetupHash(cmd) {
   const templateId = typeof cmd?.templateId === "string" ? cmd.templateId.trim() : "";
   const prompt = typeof cmd?.prompt === "string" ? cmd.prompt.trim() : "";
   const repoUrl = typeof cmd?.repoUrl === "string" ? cmd.repoUrl.trim() : "";
+  const parentRunId = typeof cmd?.parentRunId === "string" ? cmd.parentRunId.trim() : "";
+  const parentHandoffRef =
+    typeof cmd?.parentHandoffRef === "string" ? cmd.parentHandoffRef.trim() : "";
   if (templateId) parts.push(`template=${encodeURIComponent(templateId)}`);
   if (prompt) parts.push(`prompt=${encodeURIComponent(prompt)}`);
   if (repoUrl) parts.push(`repo=${encodeURIComponent(repoUrl)}`);
+  if (parentRunId) parts.push(`parentRunId=${encodeURIComponent(parentRunId)}`);
+  if (parentHandoffRef) parts.push(`parentHandoffRef=${encodeURIComponent(parentHandoffRef)}`);
   return `#/campaigns/new?${parts.join("&")}`;
 }
 

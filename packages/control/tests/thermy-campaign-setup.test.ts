@@ -55,6 +55,8 @@ guards:
 
 interface FakeBridgeTool {
   name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
   safe: boolean;
   idempotent: boolean;
   execute: (input: unknown, call: Record<string, unknown>) => Promise<unknown>;
@@ -156,6 +158,10 @@ describe("Thermy Campaign Setup: RouteContext, Soul, Skills & Manifest", () => {
   it("updates Soul, Mental Model, and bundled campaign-setup & template-guide skills for new-campaign-v3", () => {
     assert.match(DEFAULT_THERMY_SOUL, /surface=campaign_setup/);
     assert.match(DEFAULT_THERMY_SOUL, /thermite_campaign_draft_update/);
+    assert.match(DEFAULT_THERMY_SOUL, /setup builder/i);
+    assert.match(DEFAULT_THERMY_SOUL, /ref:\s*base_ref/);
+    assert.match(DEFAULT_THERMY_SOUL, /Never emit `runtime\.bootstrap: true`/);
+    assert.match(DEFAULT_THERMY_SOUL, /failed-setup handoffs/i);
     assert.match(
       DEFAULT_THERMY_SOUL,
       /Never call.*thermite_campaigns_create.*thermite_runs_start.*explicitly confirms launch/i,
@@ -170,6 +176,14 @@ describe("Thermy Campaign Setup: RouteContext, Soul, Skills & Manifest", () => {
     const templateSkill = skills.find((s) => s.slug === "template-guide");
     assert.ok(setupSkill, "campaign-setup skill must exist");
     assert.ok(templateSkill, "template-guide skill must exist");
+
+    assert.match(setupSkill.body, /you are the setup builder/i);
+    assert.match(setupSkill.body, /ref:\s*base_ref/);
+    assert.match(setupSkill.body, /runtime\.bootstrap:\s*true/);
+    assert.match(setupSkill.body, /failed-setup handoffs/i);
+    assert.match(setupSkill.body, /parentRunId/);
+    assert.match(setupSkill.body, /parentHandoffRef/);
+    assert.match(setupSkill.body, /readyToLaunch:\s*false/);
 
     for (const skill of [setupSkill, templateSkill]) {
       assert.match(skill.body, /thermite_campaigns_inspect_repo/);
@@ -463,6 +477,9 @@ describe("Thermy Campaign Setup: fxbot-bridge campaign_draft_update & open_campa
       assert.equal(okRes.applied, true);
       assert.equal(okRes.mode, "hill_climb");
       assert.equal(okRes.name, "matmul-simd-opt");
+      assert.equal(okRes.readyToLaunch, true);
+      assert.equal(okRes.willBootstrap, false);
+      assert.equal(okRes.bootstrapReasons, undefined);
       assert.deepEqual(calledActions, ["campaigns.dry_run"]);
       assert.equal(dispatched.length, 1);
       assert.equal(dispatched[0]?.clientId, "tab_setup_42");
@@ -542,6 +559,223 @@ describe("Thermy Campaign Setup: fxbot-bridge campaign_draft_update & open_campa
       // Zero DB writes occurred anywhere across all calls
       assert.equal(calledActions.includes("campaigns.create"), false);
       assert.equal(calledActions.includes("runs.start"), false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("rejects runtime.bootstrap: true, signals readyToLaunch: false on incomplete previews, and forwards lineage params", async () => {
+    const calledActions: string[] = [];
+    const door = createDoorExecutor({
+      actions: Object.values(CORE_ACTIONS),
+      handlers: {
+        "campaigns.dry_run": async (raw: unknown) => {
+          calledActions.push("campaigns.dry_run");
+          const yaml = String((raw as { yaml?: string }).yaml ?? "");
+          return {
+            valid: true,
+            mode: yaml.includes("mode: goal") ? ("goal" as const) : ("hill_climb" as const),
+            planSummary: "Dry-run ok",
+            matchedMachines: ["cpu-runner-01"],
+            warnings: [],
+            errors: [],
+          };
+        },
+      },
+    });
+
+    const bridge = createThermyDoorBridge({ door });
+    const dispatched: Array<{ clientId: string; command: Record<string, unknown> }> = [];
+    bridge.setUiCommandDispatcher((ownerPrincipalId, clientId, commandId, command) => {
+      dispatched.push({ clientId, command });
+      queueMicrotask(() => {
+        bridge.resolveUiCommandResult(ownerPrincipalId, {
+          clientId,
+          commandId,
+          ok: true,
+          view: { route: { kind: "campaigns", path: "#/campaigns/new?path=guided" } },
+        });
+      });
+      return true;
+    });
+
+    const { tools, cleanup } = await mountRealFxbotBridge(bridge);
+    try {
+      const draftTool = tools.get("campaign_draft_update");
+      const openTool = tools.get("open_campaign_setup");
+      assert.ok(draftTool);
+      assert.ok(openTool);
+
+      const openProps = (openTool.inputSchema?.properties ?? {}) as Record<string, unknown>;
+      assert.ok(
+        "parentRunId" in openProps,
+        "server.js open_campaign_setup must expose parentRunId",
+      );
+      assert.ok(
+        "parentHandoffRef" in openProps,
+        "server.js open_campaign_setup must expose parentHandoffRef",
+      );
+
+      const setupCall = { session: "s_w1", messageId: "m_w1", bot: "b1" };
+      const setupCtx = { sessionId: "s_w1", messageId: "m_w1", botId: "b1" };
+      bridge.bindTurnGrant(setupCtx, makeOwnerGrant());
+      bridge.bindTurnClient(setupCtx, "owner", "tab_w1");
+      bridge.setScreenContext(setupCtx, {
+        path: "#/campaigns/new?path=guided",
+        surface: "campaign_setup",
+      });
+
+      // 1. Hard-reject runtime.bootstrap: true (Goal and Hill-Climb) before dry_run / dispatch
+      for (const bootstrapYaml of [
+        "name: boot-goal\nmode: goal\ndevice: cpu\nobjective: Reach 100 tok/s\nruntime:\n  bootstrap: true\n",
+        `${VALID_HILL_CLIMB_YAML}runtime:\n  bootstrap: true\n`,
+      ]) {
+        const rej = (await draftTool.execute({ yaml: bootstrapYaml }, setupCall)) as Record<
+          string,
+          unknown
+        >;
+        assert.equal(rej.ok, false);
+        assert.equal(rej.stage, "yaml_validation");
+        assert.equal(
+          rej.error,
+          "Do not set runtime.bootstrap: true in Guided Campaign Studio — draft concrete runtime, goals, or run commands directly with the owner.",
+        );
+        assert.deepEqual(rej.errors, [rej.error]);
+      }
+      assert.equal(calledActions.length, 0, "runtime.bootstrap: true must reject before dry_run");
+      assert.equal(dispatched.length, 0, "runtime.bootstrap: true must never apply a draft patch");
+
+      // 2. Allow 0-goal Goal preview with readyToLaunch: false, willBootstrap: true, bootstrapReasons, and warning
+      const wipGoalYaml =
+        "name: wip-goal\nmode: goal\ndevice: cpu\nobjective: Port FP8 kernel and pass tests\n";
+      const wipGoalRes = (await draftTool.execute({ yaml: wipGoalYaml }, setupCall)) as Record<
+        string,
+        unknown
+      >;
+      assert.equal(wipGoalRes.ok, true);
+      assert.equal(wipGoalRes.applied, true);
+      assert.equal(wipGoalRes.readyToLaunch, false);
+      assert.equal(wipGoalRes.willBootstrap, true);
+      assert.deepEqual(wipGoalRes.bootstrapReasons, [
+        'Goal campaign has an objective but no "goals" milestones defined',
+      ]);
+      assert.ok(
+        Array.isArray(wipGoalRes.warnings) &&
+          wipGoalRes.warnings.some(
+            (w) => typeof w === "string" && /Launch is blocked.*goals:/i.test(w),
+          ),
+        "0-goal preview must warn Thermy that launch is blocked until concrete goals: are defined",
+      );
+      assert.equal(dispatched.length, 1);
+
+      // 3. Allow no-run Hill-Climb preview with readyToLaunch: false, willBootstrap: true, bootstrapReasons, and warning
+      const wipHcYaml =
+        "name: wip-hc\nmode: hill_climb\ndevice: cpu\nobjective: Minimize matmul latency\n";
+      const wipHcRes = (await draftTool.execute({ yaml: wipHcYaml }, setupCall)) as Record<
+        string,
+        unknown
+      >;
+      assert.equal(wipHcRes.ok, true);
+      assert.equal(wipHcRes.applied, true);
+      assert.equal(wipHcRes.readyToLaunch, false);
+      assert.equal(wipHcRes.willBootstrap, true);
+      assert.deepEqual(wipHcRes.bootstrapReasons, [
+        'Hill-Climb campaign has an objective but no "run" command defined',
+      ]);
+      assert.ok(
+        Array.isArray(wipHcRes.warnings) &&
+          wipHcRes.warnings.some(
+            (w) => typeof w === "string" && /Launch is blocked.*run:/i.test(w),
+          ),
+        "no-run Hill-Climb preview must warn Thermy that launch is blocked until run: is defined",
+      );
+      assert.equal(dispatched.length, 2);
+
+      // 4. Concrete Goal draft switches to readyToLaunch: true, willBootstrap: false
+      const concreteGoalYaml = `name: wip-goal
+mode: goal
+device: cpu
+objective: Port FP8 kernel and pass tests
+editable_paths:
+  - src/**
+goals:
+  - id: unit-tests
+    run: pytest -q
+`;
+      const readyGoalRes = (await draftTool.execute(
+        { yaml: concreteGoalYaml },
+        setupCall,
+      )) as Record<string, unknown>;
+      assert.equal(readyGoalRes.ok, true);
+      assert.equal(readyGoalRes.applied, true);
+      assert.equal(readyGoalRes.readyToLaunch, true);
+      assert.equal(readyGoalRes.willBootstrap, false);
+      assert.equal(readyGoalRes.bootstrapReasons, undefined);
+      assert.equal(readyGoalRes.warnings, undefined);
+      assert.equal(dispatched.length, 3);
+
+      // 5. Concrete Hill-Climb draft switches to readyToLaunch: true, willBootstrap: false
+      const readyHcRes = (await draftTool.execute(
+        { yaml: VALID_HILL_CLIMB_YAML },
+        setupCall,
+      )) as Record<string, unknown>;
+      assert.equal(readyHcRes.ok, true);
+      assert.equal(readyHcRes.readyToLaunch, true);
+      assert.equal(readyHcRes.willBootstrap, false);
+      assert.equal(readyHcRes.bootstrapReasons, undefined);
+      assert.equal(dispatched.length, 4);
+
+      // 6. open_campaign_setup forwards parentRunId and parentHandoffRef and validates length bounds
+      const openLineageRes = (await openTool.execute(
+        {
+          path: "guided",
+          repoUrl: "https://example.org/org/repo.git",
+          prompt: "Implement the top research recommendation",
+          parentRunId: "run_research_42",
+          parentHandoffRef: "artifacts/handoffs/rubric-v1.md",
+        },
+        setupCall,
+      )) as Record<string, unknown>;
+      assert.equal(openLineageRes.ok, true);
+      assert.equal(openLineageRes.path, "guided");
+      assert.equal(openLineageRes.parentRunId, "run_research_42");
+      assert.equal(openLineageRes.parentHandoffRef, "artifacts/handoffs/rubric-v1.md");
+      assert.deepEqual(dispatched.at(-1)?.command, {
+        kind: "campaign_setup.open",
+        path: "guided",
+        repoUrl: "https://example.org/org/repo.git",
+        prompt: "Implement the top research recommendation",
+        parentRunId: "run_research_42",
+        parentHandoffRef: "artifacts/handoffs/rubric-v1.md",
+      });
+
+      const tooLongParentRun = (await openTool.execute(
+        { path: "guided", parentRunId: "r".repeat(129) },
+        setupCall,
+      )) as Record<string, unknown>;
+      assert.equal(tooLongParentRun.ok, false);
+      const tooLongHandoffRef = (await openTool.execute(
+        { path: "guided", parentHandoffRef: "h".repeat(513) },
+        setupCall,
+      )) as Record<string, unknown>;
+      assert.equal(tooLongHandoffRef.ok, false);
+      assert.equal(
+        validateUiNavigationCommand({
+          kind: "campaign_setup.open",
+          path: "guided",
+          parentRunId: "run_1",
+          parentHandoffRef: "handoff/a.md",
+        }).ok,
+        true,
+      );
+      assert.equal(
+        validateUiNavigationCommand({
+          kind: "campaign_setup.open",
+          path: "guided",
+          parentRunId: "r".repeat(129),
+        }).ok,
+        false,
+      );
     } finally {
       cleanup();
     }
@@ -632,6 +866,16 @@ describe("Thermy Campaign Setup: UI client.mjs briefings, hash builder, slot & S
         prompt: "Check Hopper",
       }),
       "#/campaigns/new?path=template-guided&template=cuda-fp8-gemm&prompt=Check%20Hopper",
+    );
+    assert.equal(
+      ThermyUiClient.buildCampaignSetupHash({
+        path: "guided",
+        prompt: "Follow up on findings",
+        repoUrl: "https://example.org/org/repo.git",
+        parentRunId: "run_res_99",
+        parentHandoffRef: "artifacts/handoffs/summary #1.md",
+      }),
+      "#/campaigns/new?path=guided&prompt=Follow%20up%20on%20findings&repo=https%3A%2F%2Fexample.org%2Forg%2Frepo.git&parentRunId=run_res_99&parentHandoffRef=artifacts%2Fhandoffs%2Fsummary%20%231.md",
     );
 
     // Template-guided + prompt handoff hydration helpers prevent firing initialPrompt before template loads
@@ -955,6 +1199,24 @@ describe("Thermy Campaign Setup: UI client.mjs briefings, hash builder, slot & S
           "#/campaigns/new?path=template-guided&template=matmul-cpu&prompt=Tune%20SIMD%20%26%20guards",
         );
         assert.equal(acks.at(-1)?.commandId, "cmd_open_1");
+        assert.equal(acks.at(-1)?.ok, true);
+
+        emitUiCommand({
+          commandId: "cmd_open_lineage",
+          clientId: store.clientId,
+          command: {
+            kind: "campaign_setup.open",
+            path: "guided",
+            parentRunId: "run_res_12",
+            parentHandoffRef: "artifacts/handoff.md",
+          },
+        });
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(
+          navigated.at(-1),
+          "#/campaigns/new?path=guided&parentRunId=run_res_12&parentHandoffRef=artifacts%2Fhandoff.md",
+        );
+        assert.equal(acks.at(-1)?.commandId, "cmd_open_lineage");
         assert.equal(acks.at(-1)?.ok, true);
 
         // Guided sendMessage forwards routeContext.campaignSetup & isolates guidedSessionId on a fresh page scope
@@ -1500,6 +1762,33 @@ describe("Thermy Campaign Setup: UI client.mjs briefings, hash builder, slot & S
           ThermyUiClient.normalizeThermyRoutePath(`#/explorer?q=${"x".repeat(700)}`),
           "#/explorer",
         );
+
+        // Lineage query params stay preserved when compact and drop cleanly under overflow <= 512 chars
+        const compactLineageHash = ThermyUiClient.buildCampaignSetupHash({
+          path: "guided",
+          prompt: longPrompt,
+          repoUrl: "https://example.org/org/repo.git",
+          parentRunId: "run_parent_7",
+          parentHandoffRef: "handoffs/rubric.md",
+        });
+        assert.equal(
+          ThermyUiClient.normalizeThermyRoutePath(compactLineageHash),
+          "#/campaigns/new?path=guided&parentRunId=run_parent_7&parentHandoffRef=handoffs%2Frubric.md",
+        );
+        const hugeLineageHash = ThermyUiClient.buildCampaignSetupHash({
+          path: "guided",
+          prompt: longPrompt,
+          parentRunId: "run_parent_7",
+          parentHandoffRef: `artifacts/${"seg/".repeat(120)}handoff.md`,
+        });
+        const normalizedHugeLineage = ThermyUiClient.normalizeThermyRoutePath(hugeLineageHash);
+        assert.equal(normalizedHugeLineage, "#/campaigns/new?path=guided&parentRunId=run_parent_7");
+        assert.ok(normalizedHugeLineage.length <= 512);
+        const hugeBothLineage = ThermyUiClient.normalizeThermyRoutePath(
+          `#/campaigns/new?path=guided&template=${"t".repeat(420)}&parentRunId=${"r".repeat(120)}&parentHandoffRef=${"h".repeat(500)}`,
+        );
+        assert.ok(hugeBothLineage.length <= 512);
+        assert.match(hugeBothLineage, /^#\/campaigns\/new\?path=guided&template=t+$/);
 
         // Backend prompt context prefix also strips duplicated handoff query params if passed directly
         const prefix = formatThermyRouteContextPrefix({
