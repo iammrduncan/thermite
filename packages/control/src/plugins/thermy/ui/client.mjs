@@ -4025,8 +4025,9 @@ function makeSharedUi(rt, store) {
         .then((m) => {
           if (alive) setMod(m);
         })
-        .catch(() => {
+        .catch((err) => {
           cachedChatPromise = null;
+          console.error("[thermy] Failed to load chat module:", err);
         });
       return () => {
         alive = false;

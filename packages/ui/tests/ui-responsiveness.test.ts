@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { createServer, type ViteDevServer } from "vite";
+import { gzipSync } from "node:zlib";
+import { build as buildVite, createServer, type ViteDevServer } from "vite";
 import { computeVirtualRange } from "../../design-system/src/hooks/use-virtual-list.ts";
 import type * as AppMod from "../src/App.tsx";
 import {
@@ -452,5 +453,118 @@ describe("M3 UI responsiveness invariants", () => {
     );
     assert.deepEqual(retried, { recovered: true });
     assert.equal(attempts, 2);
+  });
+
+  it("production Vite bundle has zero static import cycles, keeps streamdown/mermaid off eager boot, and keeps mermaid lazy", async () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    let built: Awaited<ReturnType<typeof buildVite>>;
+    try {
+      built = await buildVite({
+        root: UI_ROOT,
+        mode: "production",
+        logLevel: "silent",
+        build: { write: false },
+      });
+    } finally {
+      if (prevNodeEnv === undefined) {
+        delete process.env.NODE_ENV;
+      } else {
+        process.env.NODE_ENV = prevNodeEnv;
+      }
+    }
+    const outputs = Array.isArray(built)
+      ? built.flatMap((b) => ("output" in b ? b.output : []))
+      : "output" in built
+        ? built.output
+        : [];
+    const chunks = outputs.filter((o) => o.type === "chunk");
+    assert.ok(chunks.length > 0, "expected emitted JS chunks");
+
+    const byName = new Map(chunks.map((c) => [c.fileName, c]));
+
+    // 1. Every emitted chunk graph must be 100% acyclic across static ESM imports
+    //    (cycles like chat <-> markdown-vendor break dynamic import evaluation at runtime).
+    const visited = new Set<string>();
+    const onStack = new Set<string>();
+    const stack: string[] = [];
+    const cycles: string[][] = [];
+    const dfs = (name: string) => {
+      visited.add(name);
+      onStack.add(name);
+      stack.push(name);
+      for (const dep of byName.get(name)?.imports ?? []) {
+        if (!byName.has(dep)) continue;
+        if (!visited.has(dep)) {
+          dfs(dep);
+        } else if (onStack.has(dep)) {
+          cycles.push([...stack.slice(stack.indexOf(dep)), dep]);
+        }
+      }
+      stack.pop();
+      onStack.delete(name);
+    };
+    for (const chunk of chunks) {
+      if (!visited.has(chunk.fileName)) dfs(chunk.fileName);
+    }
+    assert.deepEqual(
+      cycles,
+      [],
+      `static ESM import cycle(s) detected in production UI bundle: ${JSON.stringify(cycles)}`,
+    );
+
+    const collectStaticClosure = (entryName: string): Set<string> => {
+      const seen = new Set<string>();
+      const queue = [entryName];
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        if (seen.has(cur)) continue;
+        seen.add(cur);
+        for (const dep of byName.get(cur)?.imports ?? []) {
+          if (byName.has(dep) && !seen.has(dep)) queue.push(dep);
+        }
+      }
+      return seen;
+    };
+
+    // 2. Chat chunk loads streamdown lazily and keeps @streamdown/mermaid strictly dynamic
+    const chatChunk = chunks.find((c) => c.fileName.startsWith("assets/chat-"));
+    assert.ok(chatChunk, "expected async assets/chat-*.js chunk");
+    const chatClosure = collectStaticClosure(chatChunk.fileName);
+    const chatModuleIds = [...chatClosure].flatMap((n) => byName.get(n)?.moduleIds ?? []);
+    assert.ok(
+      chatModuleIds.some((id) => id.includes("/node_modules/streamdown/")),
+      "chat chunk closure should include streamdown",
+    );
+    assert.equal(
+      chatModuleIds.some(
+        (id) =>
+          id.includes("/node_modules/@streamdown/mermaid/") ||
+          id.includes("/node_modules/mermaid/"),
+      ),
+      false,
+      "chat chunk must not statically pull in @streamdown/mermaid or mermaid",
+    );
+
+    // 3. Eager SPA entry stays free of streamdown/chat/mermaid and within 250 KiB gzip budget
+    const indexChunk = chunks.find((c) => c.isEntry && c.fileName.startsWith("assets/index-"));
+    assert.ok(indexChunk, "expected assets/index-*.js entry chunk");
+    const eagerClosure = collectStaticClosure(indexChunk.fileName);
+    const eagerModuleIds = [...eagerClosure].flatMap((n) => byName.get(n)?.moduleIds ?? []);
+    assert.equal(
+      eagerModuleIds.some(
+        (id) => id.includes("/node_modules/streamdown/") || id.includes("/node_modules/mermaid/"),
+      ),
+      false,
+      "eager SPA entry must not statically import streamdown or mermaid",
+    );
+    const eagerGzipBytes = [...eagerClosure].reduce(
+      (sum, name) => sum + gzipSync(Buffer.from(byName.get(name)?.code ?? "", "utf8")).length,
+      0,
+    );
+    assert.ok(
+      eagerGzipBytes <= 250 * 1024,
+      `eager SPA JS gzipped size (${(eagerGzipBytes / 1024).toFixed(1)} KiB) exceeded 250 KiB budget`,
+    );
   });
 });

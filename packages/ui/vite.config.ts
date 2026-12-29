@@ -150,11 +150,6 @@ export default defineConfig({
               test: /\/node_modules\/(?:react|react-dom|scheduler)\//,
             },
             {
-              name: "markdown-vendor",
-              priority: 25,
-              test: /\/node_modules\/(?:streamdown|@streamdown|remark|rehype|micromark|mdast|hast|unist|unified)/,
-            },
-            {
               name: "core-vendor",
               priority: 20,
               test: /\/node_modules\/zod\//,

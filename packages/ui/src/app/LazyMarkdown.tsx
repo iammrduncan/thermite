@@ -31,8 +31,10 @@ export const LazyMarkdown = memo(function LazyMarkdown({
         cachedMarkdown = mod.Markdown;
         if (active) setResolved(() => mod.Markdown);
       })
-      .catch(() => {
-        // Keep readable plain-text fallback if the optional Markdown chunk fails to load.
+      .catch((err) => {
+        // Keep readable plain-text fallback if the optional Markdown chunk fails to load,
+        // but surface the error so broken bundles never degrade silently.
+        console.error("[thermite] Failed to load Markdown module:", err);
       });
     return () => {
       active = false;
