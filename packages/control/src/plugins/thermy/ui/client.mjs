@@ -1899,6 +1899,78 @@ export function createThermyStore(rt) {
     return merged;
   }
 
+  let optimisticSeq = 0;
+  function nextOptimisticId() {
+    optimisticSeq += 1;
+    return `opt_${Date.now().toString(36)}_${optimisticSeq}`;
+  }
+
+  // The server's `turn` event carries no client-side id, so before the send response names the real
+  // id only the text can pair it with an optimistic turn. Two pending turns with the same text are
+  // ambiguous: leave both for sendMessage()/replyInbox() to settle by messageId.
+  function findOptimisticTurnIndex(turns, userText) {
+    if (typeof userText !== "string" || !userText) return -1;
+    const isMatch = (t) => String(t?.id).startsWith("opt_") && !t.done && t.userText === userText;
+    const idx = turns.findIndex(isMatch);
+    return idx >= 0 && idx === turns.findLastIndex(isMatch) ? idx : -1;
+  }
+
+  function reconcileOptimisticTurn(
+    nextDetails,
+    {
+      optimisticKey,
+      optimisticId,
+      optimisticTurn,
+      sid,
+      sentMsgId,
+      wasHandled,
+      isSlashContextCmd,
+      fallbackTitle,
+    },
+  ) {
+    if (isSlashContextCmd) return;
+    if (
+      optimisticKey &&
+      nextDetails[optimisticKey] &&
+      (optimisticKey !== sid || wasHandled || !sentMsgId)
+    ) {
+      const sentFrom = nextDetails[optimisticKey];
+      nextDetails[optimisticKey] = {
+        ...sentFrom,
+        turns: (sentFrom.turns ?? []).filter((t) => t?.id !== optimisticId),
+      };
+    }
+    if (wasHandled || !sentMsgId) {
+      if (sid && sid !== optimisticKey && nextDetails[sid]) {
+        const dest = nextDetails[sid];
+        nextDetails[sid] = {
+          ...dest,
+          turns: (dest.turns ?? []).filter((t) => t?.id !== optimisticId),
+        };
+      }
+      return;
+    }
+    // Settle the optimistic turn now so a slow post-send loadSession() never leaves a duplicate.
+    const cur = nextDetails[sid] ?? {
+      id: sid,
+      title: fallbackTitle,
+      updatedAt: new Date().toISOString(),
+      current: true,
+      turns: [],
+    };
+    const curTurns = cur.turns ?? [];
+    const sentTurn = { ...optimisticTurn, id: sentMsgId };
+    const hasReal = curTurns.some((t) => t?.id === sentMsgId);
+    const shownId = hasReal ? sentMsgId : optimisticId;
+    const kept = hasReal ? curTurns.filter((t) => t?.id !== optimisticId) : curTurns;
+    nextDetails[sid] = {
+      ...cur,
+      turns: kept.some((t) => t?.id === shownId)
+        ? kept.map((t) => (t?.id === shownId ? { ...sentTurn, ...t, id: sentMsgId } : t))
+        : [...kept, sentTurn],
+    };
+  }
+
   function loadSession(sessionId, opts) {
     if (!sessionId) return Promise.resolve(null);
     const key = opts?.beforeTurnId
@@ -2660,7 +2732,9 @@ export function createThermyStore(rt) {
           current: true,
           turns: [],
         };
-        const idx = (cur.turns ?? []).findIndex((t) => t.id === turn.id);
+        const sameIdIdx = (cur.turns ?? []).findIndex((t) => t.id === turn.id);
+        const idx =
+          sameIdIdx >= 0 ? sameIdIdx : findOptimisticTurnIndex(cur.turns ?? [], turn.userText);
         const nextTurns =
           idx >= 0
             ? cur.turns.map((t, i) => (i === idx ? { ...t, ...turn } : t))
@@ -3028,7 +3102,7 @@ export function createThermyStore(rt) {
             : state.activeSessionId;
     const optimisticKey =
       targetSessionId || (isGuided ? "__guided_pending__" : isOverlay ? "__overlay_pending__" : "");
-    const optimisticId = `opt_${Date.now().toString(36)}`;
+    const optimisticId = nextOptimisticId();
     const isSlashFresh = /^\/fresh(?:\s|$)/i.test(text);
     const isSlashCompact = /^\/compact(?:\s|$)/i.test(text);
     const isSlashClear = /^\/(?:clear|new)(?:\s|$)/i.test(text);
@@ -3146,6 +3220,7 @@ export function createThermyStore(rt) {
       const sid = res?.sessionId ?? targetSessionId;
       const movedFrom = res?.movedFromSessionId;
       const wasHandled = Boolean(res?.handled);
+      const sentMsgId = typeof res?.messageId === "string" ? res.messageId : "";
       if (sid) {
         update((prev) => {
           const nextDetails = { ...prev.sessionDetails };
@@ -3155,6 +3230,16 @@ export function createThermyStore(rt) {
           if (nextDetails.__guided_pending__) {
             delete nextDetails.__guided_pending__;
           }
+          reconcileOptimisticTurn(nextDetails, {
+            optimisticKey,
+            optimisticId,
+            optimisticTurn,
+            sid,
+            sentMsgId,
+            wasHandled,
+            isSlashContextCmd,
+            fallbackTitle: isOverlay ? prev.overlayScopeLabel || "Current chat" : "Current chat",
+          });
           return {
             ...prev,
             ...(isOverlay
@@ -3195,7 +3280,6 @@ export function createThermyStore(rt) {
           refreshPermissions(),
         ]);
         const loadedTurns = Array.isArray(loaded?.turns) ? loaded.turns : [];
-        const sentMsgId = typeof res?.messageId === "string" ? res.messageId : "";
         const matchedTurn = sentMsgId
           ? loadedTurns.find((t) => t && t.id === sentMsgId)
           : undefined;
@@ -3239,24 +3323,48 @@ export function createThermyStore(rt) {
           };
         });
       } else {
-        update((prev) => ({
-          ...prev,
-          streamingSessionId:
-            prev.streamingSessionId === "__overlay_pending__" ||
-            prev.streamingSessionId === "__guided_pending__"
-              ? ""
-              : prev.streamingSessionId,
-        }));
+        update((prev) => {
+          const nextDetails = { ...prev.sessionDetails };
+          if (nextDetails.__overlay_pending__) delete nextDetails.__overlay_pending__;
+          if (nextDetails.__guided_pending__) delete nextDetails.__guided_pending__;
+          if (!isSlashContextCmd && targetSessionId && nextDetails[targetSessionId]) {
+            const cur = nextDetails[targetSessionId];
+            nextDetails[targetSessionId] = {
+              ...cur,
+              turns: (cur.turns ?? []).filter((t) => t?.id !== optimisticId),
+            };
+          }
+          return {
+            ...prev,
+            streamingSessionId:
+              prev.streamingSessionId === "__overlay_pending__" ||
+              prev.streamingSessionId === "__guided_pending__" ||
+              prev.streamingSessionId === targetSessionId
+                ? ""
+                : prev.streamingSessionId,
+            sessionDetails: nextDetails,
+          };
+        });
       }
       return res;
     } catch (e) {
+      const errorText = errMsg(e);
       update((prev) => {
         const nextDetails = { ...prev.sessionDetails };
         if (nextDetails.__overlay_pending__) delete nextDetails.__overlay_pending__;
         if (nextDetails.__guided_pending__) delete nextDetails.__guided_pending__;
+        if (!isSlashContextCmd && targetSessionId && nextDetails[targetSessionId]) {
+          const cur = nextDetails[targetSessionId];
+          nextDetails[targetSessionId] = {
+            ...cur,
+            turns: (cur.turns ?? []).map((t) =>
+              t?.id === optimisticId ? { ...t, done: true, error: errorText } : t,
+            ),
+          };
+        }
         return {
           ...prev,
-          sendingError: errMsg(e),
+          sendingError: errorText,
           streamingSessionId: "",
           sessionDetails: nextDetails,
         };
@@ -3399,7 +3507,7 @@ export function createThermyStore(rt) {
     const existingItem = state.inbox.find((i) => i.id === itemId);
     const existingSid = existingItem?.sessionId || "";
     const optimisticKey = existingSid || "__inbox_pending__";
-    const optimisticId = `opt_${Date.now().toString(36)}`;
+    const optimisticId = nextOptimisticId();
     const isSlashStop = /^\/stop(?:\s|$)/i.test(effectiveText);
     const isSlashContextCmd =
       isSlashStop || /^\/(?:fresh|compact|clear|new)(?:\s|$)/i.test(effectiveText);
@@ -3454,21 +3562,16 @@ export function createThermyStore(rt) {
           const nextInbox = prev.inbox.map((item) =>
             item.id === itemId ? { ...item, sessionId: sid, unread: false } : item,
           );
-          if (!isSlashContextCmd && sentMsgId) {
-            const cur = nextDetails[sid] ?? {
-              id: sid,
-              title: existingItem ? `Inbox: ${existingItem.campaignName}` : "Inbox thread",
-              updatedAt: new Date().toISOString(),
-              current: true,
-              turns: [],
-            };
-            const baseTurns = (cur.turns ?? []).filter((t) => t && t.id !== optimisticId);
-            const hasReal = baseTurns.some((t) => t && t.id === sentMsgId);
-            nextDetails[sid] = {
-              ...cur,
-              turns: hasReal ? baseTurns : [...baseTurns, { ...optimisticTurn, id: sentMsgId }],
-            };
-          }
+          reconcileOptimisticTurn(nextDetails, {
+            optimisticKey,
+            optimisticId,
+            optimisticTurn,
+            sid,
+            sentMsgId,
+            wasHandled,
+            isSlashContextCmd,
+            fallbackTitle: existingItem ? `Inbox: ${existingItem.campaignName}` : "Inbox thread",
+          });
           return {
             ...prev,
             inbox: nextInbox,

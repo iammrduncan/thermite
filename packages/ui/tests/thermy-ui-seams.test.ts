@@ -460,11 +460,13 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       rawBody: Record<string, unknown> | undefined,
     ) => Array<Record<string, unknown>>;
     sessionGetHandler?: (sessionId: string) => Record<string, unknown> | null;
-    sendHandler?: (rawBody: Record<string, unknown> | undefined) => Record<string, unknown>;
+    sendHandler?: (
+      rawBody: Record<string, unknown> | undefined,
+    ) => Record<string, unknown> | Promise<Record<string, unknown>>;
     inboxReplyHandler?: (
       itemId: string,
       rawBody: Record<string, unknown> | undefined,
-    ) => Record<string, unknown>;
+    ) => Record<string, unknown> | Promise<Record<string, unknown>>;
     newSessionHandler?: (rawBody: Record<string, unknown> | undefined) => Record<string, unknown>;
     getUiView?: () => PluginBridgeMod.UiViewSnapshot;
     subscribeUiView?: (listener: () => void) => () => void;
@@ -1199,24 +1201,58 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       // 5. Corner popover: popover surface, var(--elev-dialog), no dead hardcoded suppression check
       const cornerSlot = slots.get("thermy-corner");
       assert.ok(cornerSlot);
-      const cornerHtml = renderToStaticMarkup(
-        createElement(
-          "div",
-          null,
-          cornerSlot.render({
-            client: MOCK_CLIENT,
-            pluginId: "thermy-corner",
-            cornerOpen: true,
-            onCornerOpenChange: () => {},
-            routeContext: {
-              kind: "plugin",
-              pluginId: "thermy",
-              hash: "#/plugins/thermy",
-              label: "Thermy",
-            },
-          }),
-        ),
-      );
+      const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+      Object.defineProperty(globalThis, "navigator", {
+        value: { platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; Linux x86_64)" },
+        configurable: true,
+        writable: true,
+      });
+      let cornerHtml = "";
+      let closedCornerHtml = "";
+      try {
+        cornerHtml = renderToStaticMarkup(
+          createElement(
+            "div",
+            null,
+            cornerSlot.render({
+              client: MOCK_CLIENT,
+              pluginId: "thermy-corner",
+              cornerOpen: true,
+              onCornerOpenChange: () => {},
+              routeContext: {
+                kind: "plugin",
+                pluginId: "thermy",
+                hash: "#/plugins/thermy",
+                label: "Thermy",
+              },
+            }),
+          ),
+        );
+        // Closed corner button adapts shortcut hint to viewer platform (Windows/Linux -> Ctrl+J, macOS -> ⌘J)
+        closedCornerHtml = renderToStaticMarkup(
+          createElement(
+            "div",
+            null,
+            cornerSlot.render({
+              client: MOCK_CLIENT,
+              pluginId: "thermy-corner",
+              cornerOpen: false,
+              onCornerOpenChange: () => {},
+              routeContext: {
+                kind: "compute",
+                hash: "#/compute",
+                label: "Compute",
+              },
+            }),
+          ),
+        );
+      } finally {
+        if (prevNavigator) {
+          Object.defineProperty(globalThis, "navigator", prevNavigator);
+        } else {
+          delete (globalThis as { navigator?: unknown }).navigator;
+        }
+      }
       assert.match(
         cornerHtml,
         /data-testid="thermy-corner-popover"/,
@@ -1226,24 +1262,6 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       assert.match(cornerHtml, /var\(--elev-dialog\)/);
       assert.match(cornerHtml, /title="Close \(Ctrl\+J\)"/);
 
-      // Closed corner button adapts shortcut hint to viewer platform (Windows/Linux -> Ctrl+J, macOS -> ⌘J)
-      const closedCornerHtml = renderToStaticMarkup(
-        createElement(
-          "div",
-          null,
-          cornerSlot.render({
-            client: MOCK_CLIENT,
-            pluginId: "thermy-corner",
-            cornerOpen: false,
-            onCornerOpenChange: () => {},
-            routeContext: {
-              kind: "compute",
-              hash: "#/compute",
-              label: "Compute",
-            },
-          }),
-        ),
-      );
       assert.match(closedCornerHtml, /aria-label="Open Thermy \(Ctrl\+J\)"/);
       assert.match(closedCornerHtml, />Ctrl\+J<\/kbd>/);
       assert.doesNotMatch(closedCornerHtml, /⌘J/);
@@ -2681,6 +2699,249 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       );
       assert.match(clientSrc, /store\.connectStream\(selected\.sessionId\)/);
       assert.match(clientSrc, /composerKind:\s*"inbox",\s*\n\s*streaming:\s*isInboxStreaming/);
+    } finally {
+      store.dispose();
+      if (prevES === undefined) {
+        delete (globalThis as { EventSource?: unknown }).EventSource;
+      } else {
+        Object.defineProperty(globalThis, "EventSource", {
+          value: prevES,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
+  });
+
+  it("keeps one bubble per sent message when the SSE turn arrives before thermy.send resolves or the session reloads", async () => {
+    type Turn = {
+      id: string;
+      userText?: string;
+      files?: string[];
+      reply?: string;
+      done?: boolean;
+      error?: string;
+    };
+    class MockTurnEventSource {
+      static last: MockTurnEventSource | null = null;
+      listeners = new Map<string, Array<(ev: { data: string }) => void>>();
+      onerror: (() => void) | null = null;
+      constructor() {
+        MockTurnEventSource.last = this;
+      }
+      addEventListener(type: string, fn: (ev: { data: string }) => void) {
+        this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);
+      }
+      close() {}
+    }
+    const emit = (type: string, payload: unknown) => {
+      for (const fn of MockTurnEventSource.last?.listeners.get(type) ?? []) {
+        fn({ data: JSON.stringify(payload) });
+      }
+    };
+    const emitTurn = (id: string, userText: string, sessionId = "sess_1") =>
+      emit("turn", {
+        sessionId,
+        turn: { id, userText, steps: [], reply: "", done: false },
+      });
+
+    // Each send/reply stays in flight until the test accepts or rejects it, like a slow Control.
+    const sends: Array<{
+      accept: (res: Record<string, unknown>) => void;
+      reject: (err: Error) => void;
+    }> = [];
+    const inboxReplies: Array<{
+      accept: (res: Record<string, unknown>) => void;
+      reject: (err: Error) => void;
+    }> = [];
+    // What the transcript shows when the post-send reload starts, before mergeLoadedTurns() runs.
+    let atReload: Turn[] = [];
+    const { rt } = makeMockRuntime({
+      inboxOverride: [
+        {
+          id: "need_inbox_1",
+          kind: "need",
+          campaignName: "matmul-cpu",
+          runId: "run_42",
+          sessionId: "sess_inbox_old",
+          status: "open",
+          unread: true,
+          archived: false,
+          title: "Hold on attempt",
+          summary: "Needs review",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      sendHandler: () =>
+        new Promise<Record<string, unknown>>((accept, reject) => {
+          sends.push({ accept, reject });
+        }),
+      inboxReplyHandler: () =>
+        new Promise<Record<string, unknown>>((accept, reject) => {
+          inboxReplies.push({ accept, reject });
+        }),
+      sessionGetHandler: (sid) => {
+        atReload = turnsOf(sid);
+        return { id: sid, title: "Chat", updatedAt: "2026-01-01T00:00:00.000Z", turns: atReload };
+      },
+    });
+
+    const prevES = (globalThis as { EventSource?: unknown }).EventSource;
+    Object.defineProperty(globalThis, "EventSource", {
+      value: MockTurnEventSource,
+      configurable: true,
+      writable: true,
+    });
+    const store = ThermyUiClient.createThermyStore(rt);
+    const turnsOf = (sid: string) =>
+      (store.getState().sessionDetails as Record<string, { turns?: Turn[] }>)[sid]?.turns ?? [];
+    const shown = () => turnsOf("sess_1").map((t) => `${t.id}:${t.userText}`);
+    const send = async (text: string, opts?: Record<string, unknown>) => {
+      const result = store.sendMessage(text, { sessionId: "sess_1", target: "overlay", ...opts });
+      await Promise.resolve();
+      const inFlight = sends.at(-1);
+      assert.ok(inFlight, "expected thermy.send call");
+      return { result, ...inFlight };
+    };
+    try {
+      await store.bootstrap(); // connects SSE to the active session, "sess_1"
+
+      // 1. SSE turn before the send response: the server turn takes the optimistic turn's place,
+      // keeps the fields only the client has, and a repeated event changes nothing.
+      const first = await send("How is the run?", { files: [{ id: "lib_1", name: "notes.txt" }] });
+      emitTurn("msg_1", "How is the run?");
+      emitTurn("msg_1", "How is the run?");
+      assert.deepEqual(shown(), ["msg_1:How is the run?"]);
+      assert.deepEqual(turnsOf("sess_1")[0]?.files, ["notes.txt"]);
+      first.accept({ sessionId: "sess_1", messageId: "msg_1" });
+      await first.result;
+      assert.deepEqual(
+        atReload.map((t) => t.id),
+        ["msg_1"],
+      );
+
+      // 2. A turn whose text does not match (another tab, or text the server rewrote) never takes
+      // the place of an unconfirmed message; the send response settles it by messageId.
+      const second = await send("Pause it");
+      emitTurn("msg_other", "Sent from another tab");
+      assert.equal(shown().length, 3);
+      assert.ok(
+        turnsOf("sess_1").some((t) => t.id.startsWith("opt_") && t.userText === "Pause it"),
+      );
+      second.accept({ sessionId: "sess_1", messageId: "msg_2" });
+      await second.result;
+      assert.deepEqual(
+        atReload.map((t) => t.id),
+        ["msg_1", "msg_2", "msg_other"],
+      );
+
+      // 3. Two identical messages in flight (even in the same ms) get distinct optimistic IDs and
+      // are ambiguous by text: both stay until their own responses name the turn each one became.
+      const third = await send("Again");
+      const fourth = await send("Again");
+      emitTurn("msg_4", "Again");
+      assert.equal(turnsOf("sess_1").filter((t) => t.id.startsWith("opt_")).length, 2);
+      fourth.accept({ sessionId: "sess_1", messageId: "msg_4" });
+      third.accept({ sessionId: "sess_1", messageId: "msg_3" });
+      await Promise.all([third.result, fourth.result]);
+      assert.deepEqual(
+        turnsOf("sess_1")
+          .filter((t) => t.userText === "Again")
+          .map((t) => t.id)
+          .sort(),
+        ["msg_3", "msg_4"],
+      );
+
+      // 4. A delta can create the server turn without its text: the response adds the text back.
+      const fifth = await send("Summarize");
+      emit("delta", { sessionId: "sess_1", turnId: "msg_5", delta: "Sure" });
+      fifth.accept({ sessionId: "sess_1", messageId: "msg_5" });
+      await fifth.result;
+      const summarized = atReload.filter((t) => t.id === "msg_5" || t.id.startsWith("opt_"));
+      assert.equal(summarized.length, 1);
+      assert.equal(summarized[0]?.userText, "Summarize");
+      assert.equal(summarized[0]?.reply, "Sure");
+
+      // 5. The server continues in another session: no optimistic turn stays behind in the old one.
+      const sixth = await send("Continue");
+      sixth.accept({
+        sessionId: "sess_2",
+        messageId: "msg_6",
+        movedFromSessionId: "sess_1",
+      });
+      await sixth.result;
+      assert.deepEqual(
+        atReload.map((t) => `${t.id}:${t.userText}`),
+        ["msg_6:Continue"],
+      );
+      assert.ok(!turnsOf("sess_1").some((t) => t.id.startsWith("opt_")));
+
+      // 6. A new chat has no session id yet: its message moves from the pending chat to the session.
+      const seventh = await send("Start here", { sessionId: "" });
+      assert.equal(turnsOf("__overlay_pending__").length, 1);
+      seventh.accept({ sessionId: "sess_3", messageId: "msg_7" });
+      await seventh.result;
+      assert.deepEqual(
+        atReload.map((t) => `${t.id}:${t.userText}`),
+        ["msg_7:Start here"],
+      );
+      assert.equal(turnsOf("__overlay_pending__").length, 0);
+
+      // 7. A failed send keeps the user's message visible with done: true + error (no stuck
+      // Thinking…), and retrying the exact same text matches the new pending turn cleanly.
+      const eighth = await send("Not delivered");
+      eighth.reject(new Error("offline"));
+      await eighth.result;
+      const failedTurn = turnsOf("sess_1").find((t) => t.userText === "Not delivered");
+      assert.ok(failedTurn);
+      assert.equal(failedTurn?.done, true);
+      assert.equal(failedTurn?.error, "offline");
+
+      const retry = await send("Not delivered");
+      emitTurn("msg_retry", "Not delivered");
+      assert.equal(
+        turnsOf("sess_1").filter((t) => t.userText === "Not delivered" && !t.done).length,
+        1,
+      );
+      assert.ok(turnsOf("sess_1").some((t) => t.id === "msg_retry" && !t.done));
+      retry.accept({ sessionId: "sess_1", messageId: "msg_retry" });
+      await retry.result;
+      assert.equal(
+        atReload.filter((t) => t.id === "msg_retry" || (t.id.startsWith("opt_") && !t.done)).length,
+        1,
+      );
+
+      // 8. A server-handled non-context slash/skill command removes its optimistic turn right away.
+      const handledCmd = await send("/help");
+      assert.ok(turnsOf("sess_1").some((t) => t.id.startsWith("opt_") && t.userText === "/help"));
+      handledCmd.accept({ sessionId: "sess_1", handled: true });
+      await handledCmd.result;
+      assert.ok(!atReload.some((t) => t.id.startsWith("opt_") && t.userText === "/help"));
+
+      // 9. replyInbox() shares the same reconciliation: a delta arriving before the response keeps
+      // userText/files, and moving to a new session leaves no optimistic turn on the old session.
+      const inboxReplyP = store.replyInbox("need_inbox_1", "Approve with caveat", [
+        { id: "lib_2", name: "proof.txt" },
+      ]);
+      await Promise.resolve();
+      const inFlightInbox = inboxReplies.at(-1);
+      assert.ok(inFlightInbox, "expected thermy.inbox_reply call");
+      emit("delta", { sessionId: "sess_inbox_new", turnId: "msg_inbox_9", delta: "Noted" });
+      inFlightInbox.accept({
+        itemId: "need_inbox_1",
+        sessionId: "sess_inbox_new",
+        messageId: "msg_inbox_9",
+      });
+      await inboxReplyP;
+      assert.ok(!turnsOf("sess_inbox_old").some((t) => t.id.startsWith("opt_")));
+      const settledInbox = atReload.filter(
+        (t) => t.id === "msg_inbox_9" || t.id.startsWith("opt_"),
+      );
+      assert.equal(settledInbox.length, 1);
+      assert.equal(settledInbox[0]?.userText, "Approve with caveat");
+      assert.deepEqual(settledInbox[0]?.files, ["proof.txt"]);
+      assert.equal(settledInbox[0]?.reply, "Noted");
     } finally {
       store.dispose();
       if (prevES === undefined) {
