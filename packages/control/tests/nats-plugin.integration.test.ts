@@ -252,6 +252,12 @@ describe("Real NATS 2.15.1 bundled nats plugin integration", () => {
         }
         await Promise.all(batch);
       }
+      const totalErrSubjects = 40;
+      await Promise.all(
+        Array.from({ length: totalErrSubjects }, (_, i) =>
+          bus.publishLive(`t.run.ci-s${i}.live.err`, { i }),
+        ),
+      );
 
       const boundedRes = await client2.callAction(NATS_PLUGIN_ACTIONS.streams, {
         stream: "LIVE",
@@ -261,21 +267,23 @@ describe("Real NATS 2.15.1 bundled nats plugin integration", () => {
       const liveWithSubj = boundedRes.streams[0];
       assert.ok(liveWithSubj);
       assert.ok(
-        liveWithSubj.state.numSubjects >= totalPublished,
-        `Expected >= ${totalPublished} subjects, got ${liveWithSubj.state.numSubjects}`,
+        liveWithSubj.state.numSubjects >= totalPublished + totalErrSubjects,
+        `Expected >= ${totalPublished + totalErrSubjects} subjects, got ${liveWithSubj.state.numSubjects}`,
       );
       assert.equal(liveWithSubj.topSubjects?.length, 50);
       assert.equal(liveWithSubj.subjectsTruncated, true);
-      assert.ok((liveWithSubj.totalSubjects ?? 0) >= totalPublished);
+      assert.ok((liveWithSubj.totalSubjects ?? 0) >= totalPublished + totalErrSubjects);
 
+      // NATS subject wildcards match whole dot-separated tokens (not substring prefixes like ci-s1*).
       const filtered = await bus.natsAdmin.getStreamSubjectsBounded("LIVE", {
         maxSubjects: 25,
-        filter: "t.run.ci-s1*.live.out",
+        filter: "t.run.*.live.err",
       });
-      assert.ok(Object.keys(filtered.subjects).length > 0);
-      assert.ok(Object.keys(filtered.subjects).length <= 25);
+      assert.equal(Object.keys(filtered.subjects).length, 25);
+      assert.equal(filtered.truncated, true);
+      assert.ok(filtered.total >= totalErrSubjects);
       for (const subj of Object.keys(filtered.subjects)) {
-        assert.match(subj, /^t\.run\.ci-s1.*\.live\.out$/);
+        assert.match(subj, /^t\.run\.ci-s\d+\.live\.err$/);
       }
     } finally {
       if (rt) await rt.close();
