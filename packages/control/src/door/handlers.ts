@@ -4627,6 +4627,68 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     },
     "runs.pause": (i, c) => setRun(i.runId, "paused", c.actor, i.reason),
     "runs.resume": (i, c) => setRun(i.runId, "running", c.actor, i.reason),
+    "runs.wrap_up": async ({ runId, mode, reason }, { actor, nowMs }) => {
+      const run = reqRun(runId);
+      check(
+        run.mode === "research",
+        "CONFLICT",
+        "runs.wrap_up is only supported for Research runs.",
+      );
+      check(
+        run.status !== "completed" && run.status !== "closed",
+        "CONFLICT",
+        `Run "${runId}" is already ${run.status}.`,
+      );
+      check(
+        run.status !== "bootstrapping" && run.status !== "awaiting_confirmation",
+        "CONFLICT",
+        `Run "${runId}" is ${run.status}; confirm or cancel bootstrap before wrapping up.`,
+      );
+      const requestedMode: M.ResearchWrapUpMode = mode ?? "drain";
+      const prevClock = run.researchProgressClock;
+      const alreadyRequested = prevClock?.wrapUpRequestedAt !== undefined;
+      const resumedFromPause = run.status === "paused";
+      const effectiveMode: M.ResearchWrapUpMode =
+        resumedFromPause || requestedMode === "immediate" || prevClock?.wrapUpMode === "immediate"
+          ? "immediate"
+          : "drain";
+      const activeElapsedMs = prevClock ? M.computeActiveResearchElapsedMs(prevClock, nowMs) : 0;
+      const shouldEmitWrapUp =
+        !alreadyRequested ||
+        (effectiveMode === "immediate" && prevClock?.wrapUpMode !== "immediate");
+      const cleanNote = trimOpt(reason);
+      if (shouldEmitWrapUp) {
+        await disp({
+          type: "research.wrap_up_requested",
+          runId,
+          reason: "operator_requested",
+          activeElapsedMs,
+          mode: effectiveMode,
+          ...(cleanNote ? { note: cleanNote } : {}),
+          actor,
+        });
+      }
+      if (resumedFromPause) {
+        await disp({
+          type: "run.status_changed",
+          runId,
+          status: "running",
+          reason: cleanNote ? `operator_wrap_up: ${cleanNote}` : "operator_wrap_up",
+          actor,
+        });
+      }
+      const post = st().runs[runId] ?? run;
+      const postClock = post.researchProgressClock;
+      return {
+        runId,
+        status: post.status,
+        wrapUpRequestedAt: postClock?.wrapUpRequestedAt ?? nowMs,
+        wrapUpReason: postClock?.wrapUpReason ?? "operator_requested",
+        mode: postClock?.wrapUpMode ?? effectiveMode,
+        alreadyRequested,
+        resumedFromPause,
+      };
+    },
     "runs.close": (i, c) => setRun(i.runId, "closed", c.actor, i.reason),
     "runs.archive": (i, c) => setRunArchived(i.runId, true, c.actor),
     "runs.unarchive": (i, c) => setRunArchived(i.runId, false, c.actor),
@@ -5356,6 +5418,18 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
               ...(pendingArtifactSync ? { artifactSyncRequired: true, pendingArtifactSync } : {}),
             });
           }
+          const researchMinDurChanged =
+            run.mode === "research" && changedSet.has("research.minDurationMs");
+          const researchCooldownChanged =
+            run.mode === "research" && changedSet.has("research.noProgressCooldownMs");
+          const researchTargetGradeChanged =
+            run.mode === "research" && changedSet.has("research.targetGrade");
+          const researchQuestionsChanged =
+            run.mode === "research" &&
+            (changedSet.has("questions") || changedSet.has("research.questions"));
+          const nextResearchQuestions = researchQuestionsChanged
+            ? normalizeManifestResearchQuestions(nextManifest)
+            : undefined;
           await disp({
             type: "run.campaign_updated",
             runId,
@@ -5375,6 +5449,20 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
               ? { configPatch: configPatch as M.RunConfigPatch }
               : {}),
             ...(applyMode !== undefined ? { applyMode } : {}),
+            ...(researchMinDurChanged
+              ? { researchMinDurationMs: nextManifest.research?.minDurationMs ?? null }
+              : {}),
+            ...(researchCooldownChanged
+              ? {
+                  researchNoProgressCooldownMs: nextManifest.research?.noProgressCooldownMs ?? null,
+                }
+              : {}),
+            ...(researchTargetGradeChanged
+              ? { researchTargetGrade: nextManifest.research?.targetGrade ?? null }
+              : {}),
+            ...(nextResearchQuestions !== undefined
+              ? { researchQuestions: nextResearchQuestions }
+              : {}),
             ...(reason !== undefined ? { reason } : {}),
             actor,
           });
@@ -6433,6 +6521,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             summary: n.summary,
             status: n.status,
             ...(hasScope ? { scope: scopeOut } : {}),
+            ...(n.advisory !== undefined ? { advisory: n.advisory } : {}),
             ...(n.questionProposal !== undefined
               ? { questionProposal: { ...n.questionProposal } }
               : {}),

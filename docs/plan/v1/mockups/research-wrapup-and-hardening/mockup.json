@@ -1,0 +1,141 @@
+{
+  "id": "research-wrapup-and-hardening",
+  "title": "Research Wrap-Up, Live Clock Sync & Oscillation Escalation",
+  "summary": "Graceful operator wrap-up (`runs.wrap_up`, drain or immediate, from running or paused Research runs), live `run.campaign_updated` Research clock/target sync, honest Judge-owned `lastProgressAt`, durable synthesis citation hydration, and non-blocking persistent `research_oscillation` escalation with clear NeedCard & Thermy Inbox actions.",
+  "phaseDoc": "docs/plan/v1/phases/research-wrapup-and-hardening.md",
+  "baseCommit": "5a5e31c0f3807fbfcecdbc09cb09534aff016e21",
+  "defaultScenario": "active-lab",
+  "tabs": [
+    {
+      "id": "home-desk",
+      "label": "0. Home & Inbox",
+      "hash": "#/"
+    },
+    {
+      "id": "research-run",
+      "label": "1. Research Run",
+      "hash": "#/runs/run_res_attention"
+    },
+    {
+      "id": "thermy-inbox",
+      "label": "2. Inbox",
+      "hash": "#/plugins/inbox"
+    },
+    {
+      "id": "live-config",
+      "label": "3. Live Config",
+      "hash": "#/runs/run_res_attention?config=limits"
+    }
+  ],
+  "toggles": [
+    {
+      "id": "researchState",
+      "label": "Run State",
+      "options": [
+        {
+          "value": "oscillating",
+          "label": "Oscillating (Advisory)"
+        },
+        {
+          "value": "running",
+          "label": "Running (Clean)"
+        },
+        {
+          "value": "wrapping_drain",
+          "label": "Wrapping Up (Drain)"
+        },
+        {
+          "value": "paused",
+          "label": "Paused"
+        },
+        {
+          "value": "stalled_explicit",
+          "label": "Stalled (Explicit)"
+        }
+      ],
+      "defaultValue": "oscillating"
+    },
+    {
+      "id": "surfaceStyle",
+      "label": "Style",
+      "options": [
+        {
+          "value": "cozy",
+          "label": "Cozy"
+        },
+        {
+          "value": "glass",
+          "label": "Glass"
+        },
+        {
+          "value": "crisp",
+          "label": "Crisp"
+        }
+      ],
+      "defaultValue": "cozy"
+    }
+  ],
+  "notes": [
+    {
+      "tabId": "research-run",
+      "title": "Research Wrap-Up CTA, Wrapping-Up Status & Oscillation NeedCard",
+      "req": "REQ-173 · REQ-174 · REQ-176",
+      "surface": "packages/ui/src/app/RunView.tsx · RunSummaryViews.tsx · research-wrapup.tsx",
+      "slots": [
+        "run.summary.main"
+      ],
+      "whatChanges": "Adds a Research-only `Wrap up & synthesize` (`Synthesize now` / `Synthesizing…`) entry inside the `...` overflow menu (Decision 4B, keeping the topbar identical to Hill-Climb/Goal) opening `WrapUpDialog` with `Finish current round & synthesize` (drain, recommended) vs `Stop active round now & synthesize` (immediate), or direct zero-round synthesis on paused runs. Header status pill renders `Wrapping up` while `wrapUpRequestedAt` is set, the Research clock bar displays `Last grade progress` + wrap-up reason, and `research_oscillation` NeedCard renders `Research oscillating`, a `Non-blocking` or `Hypothesis stalled` badge, and explicit `Accept grade & settle`, `Keep researching`, and `Wrap up & synthesize` buttons.",
+      "why": "Operators had no way to wrap up and synthesize a plateaued Research run without losing synthesis (Pause/Close skipped `runResearchSynthesis()`), and `research_oscillation` fell through to a lone ambiguous `Dismiss` button.",
+      "checks": [
+        "Click `Wrap up` in `Oscillating (Advisory)` or `Running (Clean)` to verify `WrapUpDialog` mode radio cards, evidence summary, and live transition to `Wrapping up` + `Synthesize now`.",
+        "Switch Run State to `Paused` and click `Wrap up` to confirm paused-run direct synthesis modal (no extra worker rounds).",
+        "Click `Keep researching` or `Accept grade & settle` on the `Research oscillating` NeedCard and verify live state resolution.",
+        "Verify zero horizontal overflow and crisp alignment at 1440px and 390px in both Light and Dark modes."
+      ],
+      "openQuestion": "Gate 5 #4: Keep dedicated `Wrap up` button in the Research topbar (4A, recommended) or place only in the `...` overflow menu (4B)?"
+    },
+    {
+      "tabId": "home-desk",
+      "title": "Morning Desk & Non-Blocking Oscillation Triage",
+      "req": "REQ-176",
+      "surface": "packages/ui/src/app/HomeView.tsx · packages/control/src/plugins/thermy/",
+      "slots": [
+        "home.main"
+      ],
+      "whatChanges": "Surfaces persistent default Research oscillation (`advisory: true`, keeping the hypothesis active without hidden caps) in the Morning Desk Inbox with explicit `Keep researching` and `Accept grade & settle` actions instead of a bare `Dismiss` button.",
+      "why": "Follows 'Tight truth, loose flow': operators are alerted after 3 unproductive oscillation Teacher cycles without silently stopping runs or spinning 1,000+ rounds invisibly.",
+      "checks": [
+        "Confirm the Morning Desk Inbox card displays clear actions matching RunNeedCard.",
+        "Switch Run State to `Wrapping Up (Drain)` and verify the active Research run status stays legible."
+      ],
+      "openQuestion": "Gate 5 #2: Open a non-blocking advisory Need after 3 unproductive oscillation Teacher cycles (2A, recommended) or Teacher backoff only with zero default Needs (2B)?"
+    },
+    {
+      "tabId": "thermy-inbox",
+      "title": "Thermy Inbox Explicit Oscillation Actions",
+      "req": "REQ-176",
+      "surface": "packages/control/src/plugins/thermy/src/index.ts (`defaultInboxActions`)",
+      "slots": [
+        "nav.item"
+      ],
+      "whatChanges": "Adds an explicit `case \"research_oscillation\":` branch to `defaultInboxActions` so Thermy Inbox displays `Keep researching` (`resume`) and `Accept grade & settle` (`dismiss`) instead of falling through to bare `Dismiss`.",
+      "why": "Keeps Thermy Inbox 100% consistent with `RunNeedCard` (`api.ts:getNeedResolutionActions`) so operators always understand what each resolution button does before clicking.",
+      "checks": [
+        "Inspect the open `Research oscillating` Inbox item in Light & Dark modes at 1440px and 390px.",
+        "Verify clicking an action resolves the item cleanly."
+      ]
+    },
+    {
+      "tabId": "live-config",
+      "title": "Live Research Clock & Target Grade Config Sync",
+      "req": "REQ-174",
+      "surface": "packages/core/src/machine/reduce.ts · packages/control/src/door/handlers.ts",
+      "slots": [],
+      "whatChanges": "Editing `research.no_progress_cooldown_ms`, `research.min_duration_ms`, or `research.target_grade` via Config sheet / YAML now syncs directly onto the live `researchProgressClock` and `researchQuestions` without wiping earned Judge grades.",
+      "why": "Previously `runs.update_campaign` accepted Tier-2 `research.*` edits and bumped `campaignRevision`, but `reduce.ts` never copied them into `researchProgressClock`.",
+      "checks": [
+        "Verify the Config sheet renders Research limits cleanly and pairs with the live Research clock bar."
+      ]
+    }
+  ]
+}

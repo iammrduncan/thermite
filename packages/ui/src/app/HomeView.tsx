@@ -327,7 +327,15 @@ export function HomeView({
                           key={need.needId}
                           who={
                             <>
-                              <span className="font-semibold">{need.kind}</span>
+                              <span className="font-semibold">
+                                {need.kind === "research_oscillation"
+                                  ? "Research oscillating"
+                                  : need.kind === "research_question_proposal"
+                                    ? "Proposed research question"
+                                    : need.kind === "worker_blocked"
+                                      ? "Worker blocked"
+                                      : need.kind}
+                              </span>
                               <span className="text-quiet">
                                 {" · "}
                                 {campName ? `${campName} / ${need.runId}` : need.runId}

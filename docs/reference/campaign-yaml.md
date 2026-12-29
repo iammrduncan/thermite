@@ -172,7 +172,7 @@ Each item in `goals[]`:
 | `questions` | `(string \| ResearchQuestion)[]` (max `64`) | Plain strings or `{ id, text, kind?: "question" \| "hypothesis" \| "claim", target_grade?: AnswerGrade, proposed_by? }`. Grades: `"unanswered"`, `"minimal"`, `"solid"`, `"thorough"`, `"verified"`. |
 | `seeds` | `string[]` | Starting `http://` or `https://` primary-source URLs. |
 | `max_rounds` | `integer > 0` | Optional explicit round budget. |
-| `research` | `object` | Structured research controls: `min_duration_ms`, `no_progress_cooldown_ms`, `target_grade`, `allow_agent_proposed_questions`, `output_kind` (`"paper" \| "report" \| "brief" \| "notes"`), and `questions`. |
+| `research` | `object` | Structured research controls: `min_duration_ms`, `no_progress_cooldown_ms`, `target_grade`, `allow_agent_proposed_questions`, `output_kind` (`"paper" \| "report" \| "brief" \| "notes"`), and `questions`. Editing `min_duration_ms`, `no_progress_cooldown_ms`, `target_grade`, or `questions` mid-run via `runs.update_campaign` syncs immediately onto the live Research progress clock and question set without erasing earned Judge grades. |
 
 ## `judge` (hidden suites and System-1)
 

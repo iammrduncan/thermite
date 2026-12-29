@@ -8658,6 +8658,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         continue;
       }
       if (turn.turnEnd?.stopReason === "error" || turn.turnEnd?.stopReason === "cancelled") {
+        if (
+          turn.turnEnd.stopReason === "cancelled" &&
+          (req.runSignal?.aborted ||
+            req.turnSignal?.aborted ||
+            st().runs[runId]?.researchProgressClock?.wrapUpRequestedAt !== undefined)
+        ) {
+          break;
+        }
         throw new ThermiteError(
           "INTERNAL",
           turn.turnEnd.error
@@ -8870,8 +8878,16 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const promptQuestions = questions.map((q) =>
       typeof q === "string" ? q : `${q.id}: ${q.text}`,
     );
+    const wrapReason = run.researchProgressClock?.wrapUpReason;
+    const wrapContext =
+      wrapReason === "operator_requested"
+        ? "Wrap-up triggered by operator request: synthesize the strongest verified findings collected so far and clearly note any remaining gaps."
+        : wrapReason === "no_progress_cooldown"
+          ? "Wrap-up triggered after no-progress cooldown: synthesize verified findings collected so far and document unresolved evidence gaps."
+          : undefined;
     const prompt = [
       `Synthesize the final research report for "${topic}".`,
+      ...(wrapContext ? [wrapContext] : []),
       ...(req.thesis?.trim() ? [`Thesis: ${req.thesis.trim()}`] : []),
       `Questions:\n${promptQuestions.map((q) => `- ${q}`).join("\n")}`,
       ...(hypSummaryLines.length ? [`Hypotheses:\n${hypSummaryLines.join("\n")}`] : []),

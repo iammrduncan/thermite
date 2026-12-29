@@ -9,10 +9,10 @@ Thermite v1 defines one typed action surface across `packages/core/src/api/actio
 | Metric | Value |
 | --- | --- |
 | Schema / Core version | `1.0.0-alpha.3` |
-| Core actions (`CORE_ACTIONS`) | **94** |
+| Core actions (`CORE_ACTIONS`) | **95** |
 | Bundled Control plugin actions (6 default-on plugins) | **56** |
-| Total default-on actions | **150** |
-| MCP tool coverage | **150 / 150 (100%)** |
+| Total default-on actions | **151** |
+| MCP tool coverage | **151 / 151 (100%)** |
 | Special non-MCP endpoints | **33** |
 | First-class ergonomic CLI commands | **20** |
 | Host wrapper lifecycle commands | **4** |
@@ -23,15 +23,15 @@ Every Core and bundled plugin action checks a single capability through `@thermi
 
 | Profile / Principal | Kind | Allowed Actions | Coverage | Summary |
 | --- | --- | --- | --- | --- |
-| `viewer` | Read-only token | **57 / 150** | 38% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
-| `operator` | Day-to-day operator | **114 / 150** | 76% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
-| `autonomous_delegate` | Full campaign delegation | **121 / 150** | 81% | End-to-end campaign operations (including promotions, needs, settings, terminal, and plugins) excluding `tokens:manage` and `plugins:manage`. |
-| `owner` | Full control (`*`) | **150 / 150** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
-| `run_worker` | Internal agent (blocked) | **0 / 150** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
-| `run_advisor` | Internal agent (blocked) | **0 / 150** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
+| `viewer` | Read-only token | **57 / 151** | 38% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
+| `operator` | Day-to-day operator | **115 / 151** | 76% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
+| `autonomous_delegate` | Full campaign delegation | **122 / 151** | 81% | End-to-end campaign operations (including promotions, needs, settings, terminal, and plugins) excluding `tokens:manage` and `plugins:manage`. |
+| `owner` | Full control (`*`) | **151 / 151** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
+| `run_worker` | Internal agent (blocked) | **0 / 151** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
+| `run_advisor` | Internal agent (blocked) | **0 / 151** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
 
 <details>
-<summary>Per-action PolicyGrant matrix (150 actions across 4 profiles + 2 blocked internal principals)</summary>
+<summary>Per-action PolicyGrant matrix (151 actions across 4 profiles + 2 blocked internal principals)</summary>
 
 | Action | Capability | `viewer` | `operator` | `autonomous_delegate` | `owner` | `run_worker` | `run_advisor` |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -55,6 +55,7 @@ Every Core and bundled plugin action checks a single capability through `@thermi
 | `runs.start` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `runs.pause` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `runs.resume` | `runs:write` | — | Yes | Yes | Yes | — | — |
+| `runs.wrap_up` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `runs.close` | `runs:close` | — | — | Yes | Yes | — | — |
 | `runs.archive` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `runs.unarchive` | `runs:write` | — | Yes | Yes | Yes | — | — |
@@ -188,7 +189,7 @@ Every Core and bundled plugin action checks a single capability through `@thermi
 
 </details>
 
-## Core Actions (94)
+## Core Actions (95)
 
 All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mcp`, filtered per caller `PolicyGrant`), and CLI (`thermite <group> <subcommand>` with `--json` output and `--camelCase` / `--kebab-case` / `--snake_case` flags).
 
@@ -210,7 +211,7 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 
 ### `runs`
 
-*17 actions.*
+*18 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
@@ -219,6 +220,7 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`runs.start`**<br>Start a campaign run. | `POST /v1/campaigns/:campaignId/runs` | `runs_start` | `thermite runs start` | `runs:write`<br>mutating | `campaignId` (string, required) — Saved campaign ID to launch a run from.<br>`live` (boolean, optional) — Enable live streaming updates for this run.<br>`resources` (object, optional) — Override compute resource limits, pinned machine(s), or role-scoped GPU pools.<br>`parallelism` (object, optional) — Override worker lane count, judge concurrency, per-job demand, and submission policy.<br>`models` (object, optional) — Override default, fallback, per-role, per-lane, or advisor model routing.<br>`configOverrides` (Record<string, unknown>, optional) — Additional run-level configuration key/value overrides merged at launch.<br>`readableCollectionIds` (string[], optional) — Additional Knowledge Base collection IDs readable by agents in this run.<br>`briefingItemIds` (integer[], optional) — Up to 50 Knowledge Base item IDs injected into the run's initial briefing.<br>`briefingText` (string, optional) — Free-form operator briefing text provided to workers at run startup (up to 16,000 chars).<br>`ownRunOnly` (boolean, optional) — Restrict agent Knowledge Base reads strictly to this run's own items.<br>`parentRunId` (string, optional) — Optional upstream run ID this run chains from.<br>`parentHandoffRef` (string, optional) — Optional handoff artifact path or ref produced by parentRunId.<br>`workflowGroupId` (string, optional) — Optional workflow identifier grouping related chained runs.<br>`requireRemotePush` (boolean, optional) — Fail preflight if the remote Git repository cannot be pushed to when champion delivery is configured.<br>`draftId` (string, optional) — Optional Campaign Studio draft ID to link with the launched runId and mark as launched. |
 | **`runs.pause`**<br>Pause an active run. | `POST /v1/runs/:runId/pause` | `runs_pause` | `thermite runs pause` | `runs:write`<br>idempotent | `runId` (string, required) — Unique run identifier.<br>`reason` (string, optional) — Optional audit reason recorded with this lifecycle transition. |
 | **`runs.resume`**<br>Resume a paused run. | `POST /v1/runs/:runId/resume` | `runs_resume` | `thermite runs resume` | `runs:write`<br>idempotent | `runId` (string, required) — Unique run identifier.<br>`reason` (string, optional) — Optional audit reason recorded with this lifecycle transition. |
+| **`runs.wrap_up`**<br>Wrap up a Research run and synthesize. | `POST /v1/runs/:runId/wrap-up` | `runs_wrap_up` | `thermite runs wrap-up` | `runs:write`<br>idempotent | `runId` (string, required) — Research run ID.<br>`mode` (`drain` \| `immediate`, optional) — drain (default) or immediate.<br>`reason` (string, optional) — Optional wrap-up note. |
 | **`runs.close`**<br>Permanently close a run. | `POST /v1/runs/:runId/close` | `runs_close` | `thermite runs close` | `runs:close`<br>idempotent, destructive | `runId` (string, required) — Unique run identifier.<br>`reason` (string, optional) — Optional audit reason recorded with this lifecycle transition. |
 | **`runs.archive`**<br>Archive a run to hide it from the left navigation rail. | `POST /v1/runs/:runId/archive` | `runs_archive` | `thermite runs archive` | `runs:write`<br>idempotent | `runId` (string, required) — Unique run identifier. |
 | **`runs.unarchive`**<br>Restore an archived run to the left navigation rail. | `POST /v1/runs/:runId/unarchive` | `runs_unarchive` | `thermite runs unarchive` | `runs:write`<br>idempotent | `runId` (string, required) — Unique run identifier. |
@@ -577,7 +579,7 @@ The Control server exposes 33 non-MCP HTTP/WebSocket endpoints for unauthenticat
 
 ## First-Class Ergonomic CLI & Host Commands (20 CLI + 4 Host)
 
-In addition to auto-generating commands for all 150 default-on actions (94 Core + 56 Bundled Plugins), the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
+In addition to auto-generating commands for all 151 default-on actions (95 Core + 56 Bundled Plugins), the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
 
 | Command | Usage | Layer | Purpose |
 | --- | --- | --- | --- |

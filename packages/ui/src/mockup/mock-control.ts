@@ -1430,6 +1430,71 @@ function handleCoreAction(
       return { body: { runId: run.runId, status: "running" } };
     }
 
+    case "runs.wrap_up": {
+      const run = state.runs[str(input.runId)];
+      if (!run)
+        return { status: 404, body: { error: { code: "NOT_FOUND", message: "Run not found." } } };
+      if (run.mode !== "research") {
+        return {
+          status: 409,
+          body: {
+            error: {
+              code: "CONFLICT",
+              message: "runs.wrap_up is only supported for Research runs.",
+            },
+          },
+        };
+      }
+      if (run.status === "completed" || run.status === "closed") {
+        return {
+          status: 409,
+          body: {
+            error: { code: "CONFLICT", message: `Run "${run.runId}" is already ${run.status}.` },
+          },
+        };
+      }
+      const now = Date.parse(nowIso) || Date.now();
+      const prevClock = run.researchProgressClock;
+      const alreadyRequested = prevClock?.wrapUpRequestedAt !== undefined;
+      const resumedFromPause = run.status === "paused";
+      const requestedMode = input.mode === "immediate" ? "immediate" : "drain";
+      const effectiveMode =
+        resumedFromPause || requestedMode === "immediate" || prevClock?.wrapUpMode === "immediate"
+          ? "immediate"
+          : "drain";
+      const wrapUpRequestedAt = prevClock?.wrapUpRequestedAt ?? now;
+      const wrapUpReason = prevClock?.wrapUpReason ?? "operator_requested";
+      state.runs[run.runId] = {
+        ...run,
+        status: "running",
+        researchProgressClock: {
+          activeElapsedMs: prevClock?.activeElapsedMs ?? 0,
+          lastResumedAt: prevClock?.lastResumedAt ?? now,
+          lastProgressAt: prevClock?.lastProgressAt ?? now,
+          ...(prevClock?.minDurationMs !== undefined
+            ? { minDurationMs: prevClock.minDurationMs }
+            : {}),
+          ...(prevClock?.noProgressCooldownMs !== undefined
+            ? { noProgressCooldownMs: prevClock.noProgressCooldownMs }
+            : {}),
+          wrapUpRequestedAt,
+          wrapUpReason,
+          wrapUpMode: effectiveMode,
+        },
+      };
+      return {
+        body: {
+          runId: run.runId,
+          status: "running",
+          wrapUpRequestedAt,
+          wrapUpReason,
+          mode: effectiveMode,
+          alreadyRequested,
+          resumedFromPause,
+        },
+      };
+    }
+
     case "runs.close": {
       const run = state.runs[str(input.runId)];
       if (!run)
@@ -3003,7 +3068,12 @@ function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRout
         needId: n.needId,
         runId: n.runId,
         campaignName: campName,
-        kindLabel: n.kind === "audit_hold" ? "Audit hold" : n.kind.replace(/_/g, " "),
+        kindLabel:
+          n.kind === "audit_hold"
+            ? "Audit hold"
+            : n.kind === "research_oscillation"
+              ? "Oscillation"
+              : n.kind.replace(/_/g, " "),
         subject: summary,
         preview: summary.slice(0, 140),
         body: summary,
@@ -3016,10 +3086,15 @@ function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRout
         actions:
           n.kind === "audit_hold"
             ? [
-                { resolution: "approve", label: "Promote anyway", primary: true },
-                { resolution: "decline", label: "Reject candidate" },
+                { resolution: "approve", label: "Override hold & allow attempt", primary: true },
+                { resolution: "decline", label: "Decline attempt & continue" },
               ]
-            : [{ resolution: "resume", label: "Resume run", primary: true }],
+            : n.kind === "research_oscillation"
+              ? [
+                  { resolution: "resume", label: "Keep researching", primary: true },
+                  { resolution: "dismiss", label: "Accept grade & settle" },
+                ]
+              : [{ resolution: "resume", label: "Resume run", primary: true }],
       };
     });
     const baseSessions =

@@ -657,6 +657,12 @@ export const ResearchQuestionSpecSchema = o({
   grade: AnswerGradeSchema.optional().describe("Current achieved evidence grade."),
   proposedBy: opt.describe("Originating role or principal that proposed this question."),
 }).describe("Structured research question with evidence grading criteria.");
+export const ResearchWrapUpModeSchema = e(["drain", "immediate"]);
+export const ResearchWrapUpReasonSchema = e([
+  "target_grades_met",
+  "no_progress_cooldown",
+  "operator_requested",
+]);
 export const ResearchProgressClockSchema = o({
   activeElapsedMs: nnInt.describe("Active wall-clock research time elapsed in milliseconds."),
   lastResumedAt: uInt.describe("Unix epoch milliseconds when the research clock last resumed."),
@@ -664,6 +670,12 @@ export const ResearchProgressClockSchema = o({
   minDurationMs: uInt.describe("Minimum active research duration before auto-completion."),
   noProgressCooldownMs: uInt.describe("Inactivity cooldown before triggering research wrap-up."),
   wrapUpRequestedAt: uInt.describe("Unix epoch milliseconds when wrap-up was requested, if any."),
+  wrapUpReason: ResearchWrapUpReasonSchema.optional().describe(
+    "Reason research wrap-up was requested (target_grades_met, no_progress_cooldown, or operator_requested).",
+  ),
+  wrapUpMode: ResearchWrapUpModeSchema.optional().describe(
+    "Wrap-up drain mode (drain finishes active rounds before synthesis; immediate aborts active turns).",
+  ),
 }).describe("Research-mode duration and progress tracking clock.");
 export const ResearchOutputKindSchema = e(["paper", "report", "brief", "notes"]);
 export const ResearchConfigSchema = o({
@@ -2041,6 +2053,9 @@ const Need = o({
   scope: NeedScopeSchema.optional().describe(
     "Optional attempt, lane, hypothesis, question, or goal scope.",
   ),
+  advisory: ob.describe(
+    "True when this Need is a non-blocking operator advisory that does not stall the target lane or hypothesis.",
+  ),
   questionProposal: ResearchQuestionSpecSchema.optional().describe(
     "Proposed research question awaiting operator approval, when applicable.",
   ),
@@ -2796,6 +2811,20 @@ const rSt = o({
 const rCl = o({
   runId: s.describe("Closed run identifier."),
   status: lit("closed").describe('Terminal status ("closed").'),
+});
+const rWrapI = o({
+  runId: id.describe("Research run ID."),
+  mode: ResearchWrapUpModeSchema.optional().describe("drain (default) or immediate."),
+  reason: opt.describe("Optional wrap-up note."),
+});
+const rWrapO = o({
+  runId: s.describe("Research run ID."),
+  status: RunSt.describe("Updated run status."),
+  wrapUpRequestedAt: nnInt.describe("Wrap-up request timestamp (ms)."),
+  wrapUpReason: ResearchWrapUpReasonSchema.describe("Recorded wrap-up reason."),
+  mode: ResearchWrapUpModeSchema.describe("Effective drain mode."),
+  alreadyRequested: b.describe("True if already requested."),
+  resumedFromPause: b.describe("True if resumed from pause."),
 });
 const rArchI = o({ runId: id.describe("Unique run identifier.") });
 const rArchO = o({
@@ -5003,6 +5032,13 @@ export const CORE_ACTIONS = [
     rWhy,
     rSt,
     "Resumes a paused run so worker lanes and judges continue from the last persisted state and frontier.",
+  ),
+  idem(
+    "runs.wrap_up",
+    "POST /runs/:runId/wrap-up|runs:write|Wrap up a Research run and synthesize.",
+    rWrapI,
+    rWrapO,
+    "Stops new rounds on an active or paused Research run and runs final synthesis (drain or immediate).",
   ),
   ds(
     "runs.close",

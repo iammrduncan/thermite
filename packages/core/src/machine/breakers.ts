@@ -10,6 +10,8 @@ import {
   CERTAINTY_RANK,
   DEFAULT_BREAKER_CONFIG,
   DEFAULT_IDENTICAL_ERROR_TEACHER_CADENCE,
+  DEFAULT_RESEARCH_OSCILLATION_ESCALATION_CYCLES,
+  DEFAULT_RESEARCH_OSCILLATION_MAX_BACKOFF_ROUNDS,
   DEFAULT_RESEARCH_OSCILLATION_TEACHER_WINDOW,
   STAGE1_IDENTICAL_PREVIEW_ERROR_STREAK,
   STAGE1_NO_SUBMIT_TURNS,
@@ -40,6 +42,7 @@ type NeedIn = {
   kind: T.NeedKind;
   scope: T.NeedScope;
   summary: string;
+  advisory?: boolean;
   blocker?: T.NeedBlockerDetail;
 };
 type AdvReq = { role: T.AdvisorRole; reason: string; now: number; tid?: string };
@@ -56,6 +59,7 @@ export function createSyntheticNeed(i: NeedIn, seq: number, now: number): Synthe
     kind: i.kind,
     scope: i.scope,
     summary: i.summary,
+    ...(i.advisory !== undefined ? { advisory: i.advisory } : {}),
     ...(i.blocker !== undefined ? { blocker: i.blocker } : {}),
   };
   const need: S.NeedState = { ...base, status: "open", openedAt: now };
@@ -504,6 +508,14 @@ export function canWrapUpResearch(
   };
 }
 
+export function computeOscillationTeacherBackoffRounds(cycles: number): number {
+  if (!Number.isFinite(cycles) || cycles <= 0) return 0;
+  return Math.min(
+    DEFAULT_RESEARCH_OSCILLATION_MAX_BACKOFF_ROUNDS,
+    DEFAULT_RESEARCH_OSCILLATION_TEACHER_WINDOW * 2 ** Math.min(6, Math.trunc(cycles)),
+  );
+}
+
 export function evaluateResearchRound(ctx: BreakerCtx, r0: S.RunState, ev: ResEv): BreakerOut {
   let run = r0;
   const { runId } = run;
@@ -516,7 +528,6 @@ export function evaluateResearchRound(ctx: BreakerCtx, r0: S.RunState, ev: ResEv
     rejectedCitationsCount,
   } = ev;
   const prev = run.hypotheses[hid];
-  const prevLast = prev?.history.at(-1);
   const entry: T.ResearchRoundEntry = {
     decision,
     certainty,
@@ -538,6 +549,8 @@ export function evaluateResearchRound(ctx: BreakerCtx, r0: S.RunState, ev: ResEv
   const effects: Effect[] = [];
   const syntheticEvents: SyntheticEvent[] = [];
   let stalled: boolean;
+  let oscillationTeacherCycles = prev?.oscillationTeacherCycles;
+  let lastOscillationTeacherRound = prev?.lastOscillationTeacherRound;
   if (explicitOsc !== undefined) {
     const trace = detectResearchOscillation(slice, explicitOsc);
     stalled = trace !== null || prev?.status === "stalled";
@@ -554,13 +567,43 @@ export function evaluateResearchRound(ctx: BreakerCtx, r0: S.RunState, ev: ResEv
     const trace = detectResearchOscillation(slice, DEFAULT_RESEARCH_OSCILLATION_TEACHER_WINDOW);
     if (!stalled) {
       if (trace !== null) {
-        run = pushTeacherTrigger(
-          ctx,
-          run,
-          { reason: "research_oscillation", targetId: hid },
-          effects,
-          syntheticEvents,
-        );
+        const prevCycles = oscillationTeacherCycles ?? 0;
+        const requiredGap = computeOscillationTeacherBackoffRounds(prevCycles);
+        const roundsSinceLast =
+          lastOscillationTeacherRound !== undefined
+            ? history.length - lastOscillationTeacherRound
+            : Number.POSITIVE_INFINITY;
+        if (roundsSinceLast >= requiredGap) {
+          const prevSynLen = syntheticEvents.length;
+          run = pushTeacherTrigger(
+            ctx,
+            run,
+            { reason: "research_oscillation", targetId: hid },
+            effects,
+            syntheticEvents,
+          );
+          if (syntheticEvents.length > prevSynLen) {
+            oscillationTeacherCycles = prevCycles + 1;
+            lastOscillationTeacherRound = history.length;
+            if (
+              !ctx.replayingPersisted &&
+              oscillationTeacherCycles >= DEFAULT_RESEARCH_OSCILLATION_ESCALATION_CYCLES
+            ) {
+              const qSpec = run.researchQuestions?.find((q) => q.id === hid);
+              const gradeNote = qSpec
+                ? ` at ${qSpec.grade ?? "unanswered"} (target: ${qSpec.targetGrade ?? run.researchTargetGrade ?? "solid"})`
+                : "";
+              const msg = `Hypothesis ${hid} has plateaued${gradeNote} across ${oscillationTeacherCycles} oscillation Teacher cycles (${trace}). Non-blocking: worker continues unless you settle or wrap up.`;
+              addNeed(ctx, needs, {
+                runId,
+                kind: "research_oscillation",
+                scope: { hypothesisId: hid },
+                summary: msg,
+                advisory: true,
+              });
+            }
+          }
+        }
       }
       const reason = "research_round_recorded";
       run = pushAdvisor(run, { role: "reviewer", reason, now: ctx.now, tid: hid }, effects);
@@ -574,10 +617,27 @@ export function evaluateResearchRound(ctx: BreakerCtx, r0: S.RunState, ev: ResEv
       ? "settled"
       : "active";
   const rAt = prev?.resumedAtRound;
-  const hyp: S.HypothesisState = { hypothesisId: hid, status, resumedAtRound: rAt, history };
-  const certaintyImproved =
-    !stalled &&
-    (prevLast === undefined || CERTAINTY_RANK[certainty] > CERTAINTY_RANK[prevLast.certainty]);
+  const hyp: S.HypothesisState = {
+    hypothesisId: hid,
+    status,
+    resumedAtRound: rAt,
+    ...(oscillationTeacherCycles !== undefined ? { oscillationTeacherCycles } : {}),
+    ...(lastOscillationTeacherRound !== undefined ? { lastOscillationTeacherRound } : {}),
+    history,
+  };
+  // REQ-174 (Decision 3A): On graded Research runs, only independent Judge grade gains advance
+  // `lastProgressAt` (never worker self-reported `certainty` oscillation). On unstructured runs,
+  // require a strict high-water maximum certainty across all prior rounds on this hypothesis.
+  const hasStructuredQuestions = (run.researchQuestions?.length ?? 0) > 0;
+  let certaintyImproved = false;
+  if (!stalled && !hasStructuredQuestions) {
+    let maxPriorCertainty = -1;
+    for (const past of prev?.history ?? []) {
+      const rank = CERTAINTY_RANK[past.certainty];
+      if (rank > maxPriorCertainty) maxPriorCertainty = rank;
+    }
+    certaintyImproved = CERTAINTY_RANK[certainty] > maxPriorCertainty;
+  }
   const nextClock =
     run.researchProgressClock && certaintyImproved
       ? { ...run.researchProgressClock, lastProgressAt: ctx.now }

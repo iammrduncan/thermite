@@ -773,7 +773,7 @@ resources:
   });
 
   it("registers 4 campaign draft actions (CORE_ACTIONS = 94), DeviceInfo.cpuTopology, and internal-principal denial", () => {
-    assert.equal(CORE_ACTIONS.length, 94);
+    assert.equal(CORE_ACTIONS.length, 95);
 
     const listDef = getCoreAction("campaigns.drafts_list");
     assert.equal(listDef.http.method, "GET");

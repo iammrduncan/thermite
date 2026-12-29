@@ -182,6 +182,8 @@ export type {
   ResearchProgressClock,
   ResearchQuestionKind,
   ResearchQuestionSpec,
+  ResearchWrapUpMode,
+  ResearchWrapUpReason,
   ResolvedPoolCpuSet,
   ResourceLease,
   ResourcePoolEntry,
@@ -1541,6 +1543,23 @@ export function getNeedResolutionActions(
       return [
         { resolution: "dismiss", label: "Dismiss", look: "plain" },
         { resolution: "approve", label: "Add to research", look: "main" },
+      ];
+    case "research_oscillation":
+      return [
+        {
+          resolution: "dismiss",
+          label: "Accept grade & settle",
+          look: "plain",
+          description:
+            "Mark this question settled at its current Judge grade so remaining questions or final synthesis can proceed.",
+        },
+        {
+          resolution: "resume",
+          label: "Keep researching",
+          look: "main",
+          description:
+            "Reset the oscillation streak and keep researching this question without wrapping up.",
+        },
       ];
     case "infra_paused":
       return [

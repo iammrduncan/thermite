@@ -2593,6 +2593,44 @@ export async function bootControlRuntime(
       }
       return entry;
     };
+    const hydrateResearchCitationsFromState = (
+      run: RunState | undefined,
+      entry: ReturnType<typeof getOrCreateResearchEpochEntry>,
+    ) => {
+      if (!run) return;
+      const seenAll = new Set<string>(
+        entry.citations.map((c) => `${c.sourceId}\0${c.quote.replace(/\s+/g, " ").trim()}`),
+      );
+      for (const hyp of Object.values(run.hypotheses)) {
+        const hypList = entry.citationsByHypothesis.get(hyp.hypothesisId) ?? [];
+        const seenHyp = new Set<string>(
+          hypList.map((c) => `${c.sourceId}\0${c.quote.replace(/\s+/g, " ").trim()}`),
+        );
+        let hypChanged = false;
+        for (const round of hyp.history) {
+          for (const vc of round.verifiedCitations ?? []) {
+            const normQuote = vc.quote.replace(/\s+/g, " ").trim();
+            if (!vc.sourceId || !normQuote) continue;
+            const key = `${vc.sourceId}\0${normQuote}`;
+            const cite: ResearchCitation = {
+              sourceId: vc.sourceId,
+              quote: normQuote,
+              ...(vc.claim ? { claim: vc.claim } : {}),
+            };
+            if (!seenAll.has(key)) {
+              seenAll.add(key);
+              entry.citations.push(cite);
+            }
+            if (!seenHyp.has(key)) {
+              seenHyp.add(key);
+              hypList.push(cite);
+              hypChanged = true;
+            }
+          }
+        }
+        if (hypChanged) entry.citationsByHypothesis.set(hyp.hypothesisId, hypList);
+      }
+    };
     const clearResearchEpochCache = (runId: string) => {
       const prefix = `${runId}:`;
       for (const key of [...researchEpochCache.keys()]) {
@@ -5396,6 +5434,7 @@ export async function bootControlRuntime(
             }
             const finalArchivedUrls = new Set(epochSeeds.archived.map((s) => s.url));
             epochSeeds.blocked = fetched.blocked.filter((b) => !finalArchivedUrls.has(b.url));
+            hydrateResearchCitationsFromState(curRunForPersist, epochSeeds);
             epochSeeds.seedsHydrated = true;
             if (needsResBase && pendingResBase) {
               await rec.dispatch({
@@ -5501,6 +5540,9 @@ export async function bootControlRuntime(
           r: RunState,
           mf: CampaignManifest,
         ): LaneTopologyEntry[] => {
+          if (r.researchProgressClock?.wrapUpRequestedAt !== undefined) {
+            return [];
+          }
           const planned = planResearchLanes(mf, r.config, r.researchQuestions);
           const explicit = r.config.parallelism?.workerLanes ?? mf.parallelism?.workerLanes;
           const desiredCount = Math.max(
@@ -5853,12 +5895,20 @@ export async function bootControlRuntime(
             ? postRun.researchQuestions
             : normalizeManifestResearchQuestions(postMf);
           const synthTopic = postMf.objective ?? postMf.topic ?? postMf.name;
+          hydrateResearchCitationsFromState(postRun, epochSeeds);
+          const wrapUpReason = postRun.researchProgressClock?.wrapUpReason;
+          const completionReason =
+            wrapUpReason === "operator_requested"
+              ? "operator_wrap_up"
+              : wrapUpReason === "no_progress_cooldown"
+                ? "no_progress_cooldown"
+                : "research_completed";
           const draftHandoff = buildRunHandoffV1({
             run: postRun,
             state: rec.getState(),
             manifest: postMf,
             completedAt: clock.now(),
-            completionReason: "research_completed",
+            completionReason,
           });
           const synthRes = await engine.runResearchSynthesis({
             runId,
@@ -5907,7 +5957,7 @@ export async function bootControlRuntime(
               type: "run.status_changed",
               runId,
               status: "completed",
-              reason: "research_completed",
+              reason: completionReason,
               actor: CONTROL_ACTOR,
             });
           }
@@ -9652,17 +9702,25 @@ export async function bootControlRuntime(
         } else if (ev.type === "research.wrap_up_requested") {
           if (!closed && postState.runs[ev.runId]?.status === "running") {
             const targetRunId = ev.runId;
-            void rootScope.spawn(
-              `reconcile-research-wrapup:${targetRunId}`,
-              async () => {
-                reconcileRunTopology(targetRunId, "next_attempt");
-              },
-              {
-                onError: (err) => {
-                  if (!closed) log(`research wrap-up wake error (${targetRunId}): ${errMsg(err)}`);
+            const wrapApplyMode: ModelApplyMode =
+              ev.mode === "immediate" ? "apply_now" : "next_attempt";
+            if (!runSlots.has(targetRunId)) {
+              startRunLoop(targetRunId);
+            } else {
+              void rootScope.spawn(
+                `reconcile-research-wrapup:${targetRunId}`,
+                async () => {
+                  reconcileRunTopology(targetRunId, wrapApplyMode);
                 },
-              },
-            );
+                {
+                  onError: (err) => {
+                    if (!closed) {
+                      log(`research wrap-up wake error (${targetRunId}): ${errMsg(err)}`);
+                    }
+                  },
+                },
+              );
+            }
           }
         } else if (ev.type === "attempt.promoted") {
           const rec = recordRef;

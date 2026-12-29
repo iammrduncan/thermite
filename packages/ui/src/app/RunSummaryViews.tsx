@@ -10,8 +10,9 @@ import type {
 import type { ThermiteClient } from "@thermite/core/client";
 import { CheckIcon, CopyIcon, FileTextIcon, RotateCcwIcon, XIcon } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import type * as Api from "./api.ts";
+import * as Api from "./api.ts";
 import { type PluginRunSlotContext, registerSlot } from "./plugin-bridge.ts";
+import { formatWrapUpReasonLabel } from "./research-wrapup.tsx";
 import {
   deltaTone,
   formatDeltaPct,
@@ -1670,6 +1671,9 @@ export function ResearchSummaryMain({
   const minDurationMet = Boolean(
     clock?.minDurationMs && clock.activeElapsedMs >= clock.minDurationMs,
   );
+  const lastProgressLabel = clock?.lastProgressAt
+    ? Api.formatRelativeAge(clock.lastProgressAt)
+    : "";
   const heroHeadline = hasStructuredGrades
     ? `${gradedMetCount} / ${totalQ} questions at target grade`
     : `${supported} / ${totalQ} questions supported`;
@@ -1730,9 +1734,20 @@ export function ResearchSummaryMain({
                   Cooldown {formatResearchDuration(clock.noProgressCooldownMs)}
                 </span>
               )}
+              {lastProgressLabel && (
+                <span data-testid="research-last-progress" className="text-quiet">
+                  Last grade progress {lastProgressLabel}
+                </span>
+              )}
             </div>
             {clock.wrapUpRequestedAt !== undefined && (
-              <M.Status tone="working">Wrap-up requested</M.Status>
+              <span data-testid="research-wrap-up-status" className="inline-flex">
+                <M.Status tone="working">
+                  {clock.wrapUpReason
+                    ? `Wrap-up requested · ${formatWrapUpReasonLabel(clock.wrapUpReason)}`
+                    : "Wrap-up requested"}
+                </M.Status>
+              </span>
             )}
           </div>
         )}

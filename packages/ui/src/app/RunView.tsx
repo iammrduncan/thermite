@@ -76,6 +76,7 @@ import {
   HillClimbSummaryMain,
   registerBuiltInRunSummaryViews,
 } from "./RunSummaryViews.tsx";
+import { WrapUpDialog } from "./research-wrapup.tsx";
 import { evaluateNoiseBreakers, NON_BLOCKING_NEED_KINDS } from "./run-breakers.ts";
 import {
   buildCloneCampaignPayload,
@@ -1231,9 +1232,18 @@ export function resolveAttemptSelection(
 export function classifyRunNeedStatus(
   runStatus: string | undefined,
   openNeeds: readonly Pick<Api.NeedSummary, "kind">[],
+  wrapUpRequestedAt?: number,
 ): { isBlocked: boolean; needsReview: boolean; label: string; tone: M.Tone } {
   const activeStatus = runStatus ?? "";
   const isTerminal = activeStatus === "closed" || activeStatus === "completed";
+  if (activeStatus === "running" && wrapUpRequestedAt !== undefined) {
+    return {
+      isBlocked: false,
+      needsReview: false,
+      label: "Wrapping up",
+      tone: "working",
+    };
+  }
   if (isTerminal || openNeeds.length === 0) {
     return {
       isBlocked: false,
@@ -4092,15 +4102,20 @@ export function RunNeedCard({
   onNoteChange,
   busy = false,
   onResolve,
+  onWrapUp,
 }: {
   need: Api.NeedSummary;
   note: string;
   onNoteChange: (next: string) => void;
   busy?: boolean;
   onResolve: (resolution: Api.NeedResolution) => void;
+  onWrapUp?: () => void;
 }) {
   const isQuestionProposal = need.kind === "research_question_proposal";
   const isWorkerBlocked = need.kind === "worker_blocked";
+  const isResearchOscillation = need.kind === "research_oscillation";
+  const advisoryOscillation = isResearchOscillation && need.advisory === true;
+  const oscillationHypothesisId = need.scope?.hypothesisId;
   const blocker = need.blocker;
   const blockerLaneId = blocker?.laneId ?? need.scope?.laneId;
   const blockerGoalId = blocker?.goalId ?? need.scope?.goalId;
@@ -4181,8 +4196,22 @@ export function RunNeedCard({
               ? "Proposed research question"
               : isWorkerBlocked
                 ? "Worker blocked"
-                : need.kind}
+                : isResearchOscillation
+                  ? "Research oscillating"
+                  : need.kind}
           </span>
+          {isResearchOscillation && oscillationHypothesisId && (
+            <span className="font-mono text-quiet"> · {oscillationHypothesisId}</span>
+          )}
+          {isResearchOscillation && (
+            <P.Badge
+              variant="outline"
+              data-testid={`need-oscillation-mode-${need.needId}`}
+              className="ml-1.5 h-4.5 px-1.5 font-mono text-[10px] font-normal text-soft"
+            >
+              {advisoryOscillation ? "Non-blocking" : "Hypothesis stalled"}
+            </P.Badge>
+          )}
           {isWorkerBlocked && blockerLaneId && (
             <span className="text-quiet"> · {blockerLaneId}</span>
           )}
@@ -4221,6 +4250,19 @@ export function RunNeedCard({
           {actSpec.label}
         </M.Act>
       ))}
+      {isResearchOscillation && onWrapUp && (
+        <M.Act
+          look="plain"
+          icon={FlagIcon}
+          disabled={busy}
+          title="Stop spawning new rounds and synthesize the final research report now."
+          data-testid={`need-action-${need.needId}-wrap-up`}
+          onClick={onWrapUp}
+          className="h-7.5 px-2.5 text-xs"
+        >
+          Wrap up &amp; synthesize
+        </M.Act>
+      )}
     </M.NeedCard>
   );
 }
@@ -4485,6 +4527,7 @@ export function RunView({
   const [ideaBusyId, setIdeaBusyId] = useState("");
   const [ideaErr, setIdeaErr] = useState("");
   const [confirmClose, setConfirmClose] = useState(false);
+  const [confirmWrapUp, setConfirmWrapUp] = useState(false);
   const [needNotes, setNeedNotes] = useState<Record<string, string>>({});
   const [blockedLiveMsgs, setBlockedLiveMsgs] = useState<Api.LiveMessage[]>([]);
   const [copiedKey, setCopiedKey] = useState("");
@@ -4830,6 +4873,15 @@ export function RunView({
   const life = (k: "runs.pause" | "runs.resume" | "runs.close") =>
     act(k, () => client.call(k, { runId }));
 
+  const handleWrapUpConfirm = (opts: { mode: Api.ResearchWrapUpMode; reason?: string }) =>
+    act("runs.wrap_up", () =>
+      client.call("runs.wrap_up", {
+        runId,
+        mode: opts.mode,
+        ...(opts.reason ? { reason: opts.reason } : {}),
+      }),
+    )();
+
   const toggleLive = (next: boolean) => {
     setBusy("live");
     setActErr("");
@@ -5071,9 +5123,11 @@ export function RunView({
       .finally(() => setRemovingDirId(""));
   };
 
+  const wrapUpRequestedAt = run?.researchProgressClock?.wrapUpRequestedAt;
+  const wrapUpMode = run?.researchProgressClock?.wrapUpMode;
   const needStatus = useMemo(
-    () => classifyRunNeedStatus(run?.status, openNeeds),
-    [run?.status, openNeeds],
+    () => classifyRunNeedStatus(run?.status, openNeeds, wrapUpRequestedAt),
+    [run?.status, openNeeds, wrapUpRequestedAt],
   );
   const isBlocked = needStatus.isBlocked;
   const hasRepository = run?.hasRepository !== false;
@@ -5492,6 +5546,18 @@ export function RunView({
   const canWriteRun = useMemo(
     () => (grant ? canGrantEditRun(grant, runId, run?.campaignId) : true),
     [grant, runId, run?.campaignId],
+  );
+  const canWrapUpResearchRun = Boolean(
+    run &&
+      run.mode === "research" &&
+      canWriteRun &&
+      (run.status === "running" || run.status === "paused"),
+  );
+  const isResearchWrappingUp = Boolean(
+    run && run.mode === "research" && run.status === "running" && wrapUpRequestedAt !== undefined,
+  );
+  const isResearchSynthesizingImmediate = Boolean(
+    isResearchWrappingUp && wrapUpMode === "immediate",
   );
   const pendingConfigRev = useMemo(() => {
     const detected = detectPendingCampaignRevision(run, chronologicalAttempts, persistedEvents);
@@ -6013,6 +6079,27 @@ export function RunView({
               )}
               <span>{run.archivedAt ? "Unarchive" : "Archive"}</span>
             </P.DropdownMenuItem>
+            {canWrapUpResearchRun && (
+              <P.DropdownMenuItem
+                data-testid="menu-item-wrap-up-run"
+                disabled={Boolean(busy) || isResearchSynthesizingImmediate}
+                onSelect={() => setConfirmWrapUp(true)}
+                className="h-9 gap-2 rounded-none px-3.5 text-xs font-medium [&_svg]:size-3.5 [&_svg]:text-quiet"
+              >
+                {isResearchSynthesizingImmediate ? (
+                  <LoaderCircleIcon className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <FlagIcon aria-hidden="true" />
+                )}
+                <span>
+                  {isResearchSynthesizingImmediate
+                    ? "Synthesizing…"
+                    : isResearchWrappingUp
+                      ? "Synthesize now"
+                      : "Wrap up & synthesize"}
+                </span>
+              </P.DropdownMenuItem>
+            )}
             {run.status !== "closed" && (
               <P.DropdownMenuItem
                 data-testid="menu-item-close-run"
@@ -6630,6 +6717,11 @@ export function RunView({
                         onNoteChange={(val) => setNeedNotes((p) => ({ ...p, [need.needId]: val }))}
                         busy={Boolean(busy)}
                         onResolve={(resolution) => resolveNeed(need, resolution)()}
+                        onWrapUp={
+                          canWrapUpResearchRun && !isResearchSynthesizingImmediate
+                            ? () => setConfirmWrapUp(true)
+                            : undefined
+                        }
                       />
                     ))}
                   </section>
@@ -7034,6 +7126,16 @@ export function RunView({
           }
           onSaved={handleConfigSaved}
           onNavigate={onNavigate}
+        />
+      )}
+
+      {run && run.mode === "research" && (
+        <WrapUpDialog
+          open={confirmWrapUp}
+          onOpenChange={setConfirmWrapUp}
+          run={run}
+          busy={Boolean(busy)}
+          onConfirm={handleWrapUpConfirm}
         />
       )}
 

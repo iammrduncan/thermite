@@ -343,6 +343,15 @@ function buildAllCoreHandlers(): CoreActionHandlers {
     "runs.start": (i) => ({ runId: "run-1", campaignId: i.campaignId, status: "running" }),
     "runs.pause": (i) => ({ runId: i.runId, status: "paused" }),
     "runs.resume": (i) => ({ runId: i.runId, status: "running" }),
+    "runs.wrap_up": (i) => ({
+      runId: i.runId,
+      status: "running",
+      wrapUpRequestedAt: NOW,
+      wrapUpReason: "operator_requested" as const,
+      mode: i.mode ?? ("drain" as const),
+      alreadyRequested: false,
+      resumedFromPause: false,
+    }),
     "runs.close": (i) => ({ runId: i.runId, status: "closed" }),
     "runs.archive": (i) => ({
       runId: i.runId,
@@ -997,6 +1006,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "runs.start": { campaignId: "camp-1", live: true },
   "runs.pause": { runId: "run-1", reason: "maintenance" },
   "runs.resume": { runId: "run-1" },
+  "runs.wrap_up": { runId: "run-1", mode: "drain", reason: "solid findings gathered" },
   "runs.close": { runId: "run-1", reason: "target reached" },
   "runs.update_config": { runId: "run-1", patch: { live: true } },
   "runs.get_campaign": { runId: "run-1", includeHistory: true },
@@ -1122,7 +1132,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 94);
+    assert.equal(CORE_ACTIONS.length, 95);
 
     const names = new Set<string>();
     const routes = new Set<string>();

@@ -2844,7 +2844,9 @@ function applyDomainEvent(
         ? "target grades met"
         : reason === "no_progress_cooldown"
           ? "no-progress cooldown elapsed"
-          : (reason ?? "ready");
+          : reason === "operator_requested"
+            ? "requested by operator"
+            : (reason ?? "ready");
     appendEvent(d, {
       id: eventId,
       atMs,

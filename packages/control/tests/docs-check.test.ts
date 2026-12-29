@@ -216,7 +216,7 @@ describe("Ratchet-free docs check (scripts/checks/docs.mjs)", () => {
     assert.ok(result.summary.checkedReadmes >= 28);
     assert.ok(result.summary.checkedYamlBlocks >= 5);
     assert.ok(result.summary.checkedScreenshots >= 40);
-    assert.equal(result.summary.checkedApiActions, 150);
+    assert.equal(result.summary.checkedApiActions, 151);
     assert.ok(result.summary.checkedApiInputFields >= 800);
   });
 

@@ -344,6 +344,12 @@ const BASE_THERMY_TOOL_LABELS = {
     failed: "Could not pause run",
     gist: (i) => i?.runId,
   },
+  runs_wrap_up: {
+    doing: "Wrapping up research run",
+    done: "Requested research wrap-up",
+    failed: "Could not wrap up research run",
+    gist: (i) => i?.runId,
+  },
   screen_read: {
     doing: "Reading current screen",
     done: "Read current screen",

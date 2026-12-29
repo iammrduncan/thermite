@@ -170,6 +170,10 @@ export type DomainEvent =
         pendingArtifactSync?: T.PendingArtifactSyncState;
         configPatch?: T.RunConfigPatch;
         applyMode?: T.ModelApplyMode;
+        researchMinDurationMs?: number | null;
+        researchNoProgressCooldownMs?: number | null;
+        researchTargetGrade?: T.AnswerGrade | null;
+        researchQuestions?: readonly T.ResearchQuestionSpec[];
         reason?: string;
         actor: ActorRef;
       }
@@ -499,8 +503,11 @@ export type DomainEvent =
   | REv<
       "research.wrap_up_requested",
       {
-        reason: "target_grades_met" | "no_progress_cooldown";
+        reason: T.ResearchWrapUpReason;
         activeElapsedMs: number;
+        mode?: T.ResearchWrapUpMode;
+        note?: string;
+        actor?: ActorRef;
       }
     >
   | REv<
@@ -525,6 +532,7 @@ export type DomainEvent =
       "need.opened",
       NeedOp & {
         deadlineAt?: number;
+        advisory?: boolean;
         questionProposal?: T.ResearchQuestionSpec;
         blocker?: T.NeedBlockerDetail;
       }

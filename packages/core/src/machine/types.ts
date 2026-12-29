@@ -163,6 +163,8 @@ export const DEFAULT_TEACHER_INTERVAL_MS = 3_600_000;
 export const DEFAULT_TEACHER_LEASE_MS = 300_000;
 export const DEFAULT_IDENTICAL_ERROR_TEACHER_CADENCE = 5;
 export const DEFAULT_RESEARCH_OSCILLATION_TEACHER_WINDOW = 3;
+export const DEFAULT_RESEARCH_OSCILLATION_ESCALATION_CYCLES = 3;
+export const DEFAULT_RESEARCH_OSCILLATION_MAX_BACKOFF_ROUNDS = 24;
 export const DEFAULT_BREAKER_CONFIG = {
   infraCrashLimit: 3,
   auditTimeoutMs: 600_000,
@@ -519,6 +521,9 @@ export type ResearchQuestionSpec = R<{
   grade?: AnswerGrade;
   proposedBy?: string;
 }>;
+export type ResearchWrapUpMode = "drain" | "immediate";
+export type ResearchWrapUpReason =
+  "target_grades_met" | "no_progress_cooldown" | "operator_requested";
 export type ResearchProgressClock = R<{
   activeElapsedMs: number;
   lastResumedAt?: number;
@@ -526,6 +531,8 @@ export type ResearchProgressClock = R<{
   minDurationMs?: number;
   noProgressCooldownMs?: number;
   wrapUpRequestedAt?: number;
+  wrapUpReason?: ResearchWrapUpReason;
+  wrapUpMode?: ResearchWrapUpMode;
 }>;
 export type GitPreflightResult = R<{
   readable: boolean;

@@ -196,6 +196,11 @@ export function defaultInboxActions(
         { resolution: "approve", label: "Add to research", primary: true },
         { resolution: "dismiss", label: "Dismiss" },
       ];
+    case "research_oscillation":
+      return [
+        { resolution: "resume", label: "Keep researching", primary: true },
+        { resolution: "dismiss", label: "Accept grade & settle" },
+      ];
     case "worker_blocked":
       return need.scope.goalId
         ? [

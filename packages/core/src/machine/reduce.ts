@@ -616,6 +616,7 @@ function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
           runId: r.runId,
           reason: wrap.reason,
           activeElapsedMs: wrap.activeElapsedMs,
+          mode: "drain",
         };
         const stEv: StoredEvent = { seq, at: t, event: wrapEv };
         tickStored.push(stEv);
@@ -627,6 +628,8 @@ function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
             activeElapsedMs: wrap.activeElapsedMs,
             lastResumedAt: t,
             wrapUpRequestedAt: t,
+            wrapUpReason: wrap.reason,
+            wrapUpMode: "drain",
           },
         };
         effects.push(liveEffect(`run.${r.runId}.research`, wrapEv, r.runId, S.isPublicLiveRun(r)));
@@ -894,10 +897,15 @@ function resolveNeedRun(
   if (kind === "research_oscillation" && scope.hypothesisId) {
     const h = run.hypotheses[scope.hypothesisId];
     if (!h) return undefined;
+    const {
+      oscillationTeacherCycles: _dropCycles,
+      lastOscillationTeacherRound: _dropRound,
+      ...hRest
+    } = h;
     const res: S.HypothesisState =
       resolution === "dismiss"
-        ? { ...h, status: "settled" }
-        : { ...h, status: "active", resumedAtRound: h.history.length };
+        ? { ...hRest, status: "settled" }
+        : { ...hRest, status: "active", resumedAtRound: h.history.length };
     return { ...run, hypotheses: S.put(run.hypotheses, h.hypothesisId, res) };
   }
   return undefined;
@@ -1059,6 +1067,9 @@ function reducePersisted(
       const se: StoredEvent = { seq: item.seq, at: now, event: item.event };
       stored.push(se);
       pubs.push(buildEventPublishEffect(se, item.runId));
+    }
+    if (stored.length > 2) {
+      stored.sort((a, b) => a.seq - b.seq);
     }
     const nextSeq = replayingPersisted ? pSeq : seq;
     const next: S.ControlState = {
@@ -1227,6 +1238,22 @@ function reducePersisted(
             });
           }
         }
+        let hypotheses = run.hypotheses;
+        if (run.mode === "research") {
+          for (const h of Object.values(run.hypotheses)) {
+            if (
+              h.oscillationTeacherCycles !== undefined ||
+              h.lastOscillationTeacherRound !== undefined
+            ) {
+              const {
+                oscillationTeacherCycles: _dropCycles,
+                lastOscillationTeacherRound: _dropRound,
+                ...hRest
+              } = h;
+              hypotheses = S.put(hypotheses, h.hypothesisId, hRest);
+            }
+          }
+        }
         const nextClock =
           run.mode === "research" && run.status !== "running" && run.researchProgressClock
             ? B.resumeResearchClock(run.researchProgressClock, now)
@@ -1246,6 +1273,7 @@ function reducePersisted(
             ? { blockedGoalIds: remainingBlockedGoals }
             : {}),
           lanes,
+          ...(hypotheses !== run.hypotheses ? { hypotheses } : {}),
           ...(nextClock ? { researchProgressClock: nextClock } : {}),
         };
       } else {
@@ -1409,8 +1437,91 @@ function reducePersisted(
         runtimePrepare: prevRuntimePrepare,
         workerBaselines: prevWorkerBaselines,
         blockedGoalIds: prevBlockedGoalIds,
+        researchProgressClock: prevResearchClock,
+        researchTargetGrade: prevResearchTargetGrade,
+        researchQuestions: prevResearchQuestions,
         ...withoutCarry
       } = patched;
+      let nextResearchClock = prevResearchClock;
+      if (
+        run.mode === "research" &&
+        (e.researchMinDurationMs !== undefined || e.researchNoProgressCooldownMs !== undefined)
+      ) {
+        const baseClock: T.ResearchProgressClock = prevResearchClock ?? {
+          activeElapsedMs: 0,
+          ...(patched.status === "running" ? { lastResumedAt: now } : {}),
+          lastProgressAt: now,
+        };
+        const {
+          minDurationMs: prevMinDur,
+          noProgressCooldownMs: prevCooldown,
+          ...clockRest
+        } = baseClock;
+        const nextMinDur =
+          e.researchMinDurationMs === null
+            ? undefined
+            : e.researchMinDurationMs !== undefined
+              ? e.researchMinDurationMs
+              : prevMinDur;
+        const nextCooldown =
+          e.researchNoProgressCooldownMs === null
+            ? undefined
+            : e.researchNoProgressCooldownMs !== undefined
+              ? e.researchNoProgressCooldownMs
+              : prevCooldown;
+        nextResearchClock = {
+          ...clockRest,
+          ...(nextMinDur !== undefined ? { minDurationMs: nextMinDur } : {}),
+          ...(nextCooldown !== undefined ? { noProgressCooldownMs: nextCooldown } : {}),
+        };
+      }
+      const nextResearchTargetGrade: T.AnswerGrade | undefined =
+        run.mode === "research"
+          ? e.researchTargetGrade === null
+            ? undefined
+            : e.researchTargetGrade !== undefined
+              ? e.researchTargetGrade
+              : prevResearchTargetGrade
+          : prevResearchTargetGrade;
+      let nextResearchQuestions = prevResearchQuestions;
+      if (run.mode === "research" && e.researchQuestions !== undefined) {
+        const prevById = new Map((prevResearchQuestions ?? []).map((q) => [q.id, q]));
+        nextResearchQuestions = e.researchQuestions.map((q) => {
+          const prior = prevById.get(q.id);
+          const preserveGrade =
+            !epochBumped && prior?.grade !== undefined && prior.text.trim() === q.text.trim();
+          return {
+            ...q,
+            grade: preserveGrade ? prior.grade : (q.grade ?? ("unanswered" as const)),
+          };
+        });
+      }
+      let nextHypotheses = patched.hypotheses;
+      const settledQuestionIds = new Set<string>();
+      if (
+        run.mode === "research" &&
+        (e.researchTargetGrade !== undefined || e.researchQuestions !== undefined)
+      ) {
+        const effTarget: T.AnswerGrade = nextResearchTargetGrade ?? "solid";
+        for (const q of nextResearchQuestions ?? []) {
+          const curGrade = q.grade ?? "unanswered";
+          const qTarget = q.targetGrade ?? effTarget;
+          const met =
+            curGrade !== "unanswered" && ANSWER_GRADE_RANK[curGrade] >= ANSWER_GRADE_RANK[qTarget];
+          if (met) {
+            settledQuestionIds.add(q.id);
+            const h = nextHypotheses[q.id];
+            if (h && h.status !== "settled") {
+              const {
+                oscillationTeacherCycles: _dc,
+                lastOscillationTeacherRound: _dr,
+                ...hRest
+              } = h;
+              nextHypotheses = S.put(nextHypotheses, q.id, { ...hRest, status: "settled" });
+            }
+          }
+        }
+      }
       const runtimeChanged = e.changedFields.some(
         (f) => f === "runtime" || f.startsWith("runtime."),
       );
@@ -1449,11 +1560,19 @@ function reducePersisted(
             : {}),
         mode: run.mode,
         lanes,
+        hypotheses: nextHypotheses,
         campaignYaml: e.yaml,
         campaignRevision: nextRev,
         judgeEpoch: nextEpoch,
         judgeContractDigest: e.judgeContractDigest,
         campaignRevisions,
+        ...(nextResearchClock !== undefined ? { researchProgressClock: nextResearchClock } : {}),
+        ...(nextResearchTargetGrade !== undefined
+          ? { researchTargetGrade: nextResearchTargetGrade }
+          : {}),
+        ...(nextResearchQuestions !== undefined
+          ? { researchQuestions: nextResearchQuestions }
+          : {}),
         ...(nextStartup !== undefined ? { startup: nextStartup } : {}),
         ...(keepRuntimePrepare !== undefined ? { runtimePrepare: keepRuntimePrepare } : {}),
         ...(epochChampions ? { epochChampions } : {}),
@@ -1469,6 +1588,19 @@ function reducePersisted(
       let draft = S.mergeState(s, { r: nextRun });
       if (resetBuildStreaks) {
         draft = autoResolveNeeds(draft, e.runId, (n) => n.kind === "build_loop", e.actor, now);
+      }
+      if (settledQuestionIds.size > 0) {
+        draft = autoResolveNeeds(
+          draft,
+          e.runId,
+          (n) =>
+            n.kind === "research_oscillation" &&
+            n.scope.hypothesisId !== undefined &&
+            settledQuestionIds.has(n.scope.hypothesisId),
+          e.actor,
+          now,
+          "dismiss",
+        );
       }
       return fin("campaign", { draft });
     }
@@ -2948,11 +3080,29 @@ function reducePersisted(
         ...(focusTopic ? { focusTopic } : {}),
         ...(consumedIds ? { consumedResearchRequestIds: consumedIds } : {}),
       };
+      let nextHypothesesForTeacher = run.hypotheses;
+      if (
+        e.reason === "research_oscillation" &&
+        e.targetId !== undefined &&
+        run.hypotheses[e.targetId]
+      ) {
+        const targetHyp = run.hypotheses[e.targetId];
+        if (targetHyp) {
+          nextHypothesesForTeacher = S.put(run.hypotheses, e.targetId, {
+            ...targetHyp,
+            oscillationTeacherCycles: (targetHyp.oscillationTeacherCycles ?? 0) + 1,
+            lastOscillationTeacherRound: targetHyp.history.length,
+          });
+        }
+      }
       const nextRun: S.RunState = {
         ...run,
         teacherRun,
         teacherLastStartedAt: now,
         advisorLastAt: { ...run.advisorLastAt, teacher: now },
+        ...(nextHypothesesForTeacher !== run.hypotheses
+          ? { hypotheses: nextHypothesesForTeacher }
+          : {}),
         ...(mergedRequests.length ? { researchRequests: mergedRequests } : {}),
       };
       const extra: Effect[] = replayingPersisted
@@ -3075,10 +3225,23 @@ function reducePersisted(
           : "active";
       const nextHyps =
         prevHyp !== undefined
-          ? S.put(run.hypotheses, e.questionId, {
-              ...prevHyp,
-              status: nextHypStatus,
-            })
+          ? S.put(
+              run.hypotheses,
+              e.questionId,
+              gradeImproved || meetsTarget
+                ? (() => {
+                    const {
+                      oscillationTeacherCycles: _dc,
+                      lastOscillationTeacherRound: _dr,
+                      ...hRest
+                    } = prevHyp;
+                    return { ...hRest, status: nextHypStatus };
+                  })()
+                : {
+                    ...prevHyp,
+                    status: nextHypStatus,
+                  },
+            )
           : run.hypotheses;
       const nextClock = run.researchProgressClock
         ? {
@@ -3093,22 +3256,41 @@ function reducePersisted(
         ...(nextHyps !== run.hypotheses ? { hypotheses: nextHyps } : {}),
         ...(nextClock ? { researchProgressClock: nextClock } : {}),
       };
-      return fin("research", { p: { r: nextRun } });
+      let draft = S.mergeState(s, { r: nextRun });
+      if (meetsTarget) {
+        draft = autoResolveNeeds(
+          draft,
+          e.runId,
+          (n) => n.kind === "research_oscillation" && n.scope.hypothesisId === e.questionId,
+          SYSTEM_ACTOR,
+          now,
+          "dismiss",
+        );
+      }
+      return fin("research", { draft });
     }
     case "research.wrap_up_requested": {
       if (!run || S.isTerminalRun(run) || run.mode !== "research") return noop(s);
       const baseClock = run.researchProgressClock ?? {
         activeElapsedMs: e.activeElapsedMs,
-        lastResumedAt: now,
+        ...(run.status === "running" ? { lastResumedAt: now } : {}),
         lastProgressAt: now,
       };
+      const wrapUpRequestedAt = baseClock.wrapUpRequestedAt ?? now;
+      const wrapUpReason = baseClock.wrapUpReason ?? e.reason;
+      const wrapUpMode: T.ResearchWrapUpMode | undefined =
+        e.mode === "immediate" || baseClock.wrapUpMode === "immediate"
+          ? "immediate"
+          : (e.mode ?? baseClock.wrapUpMode);
       const nextRun: S.RunState = {
         ...run,
         researchProgressClock: {
           ...baseClock,
-          activeElapsedMs: e.activeElapsedMs,
+          activeElapsedMs: Math.max(baseClock.activeElapsedMs, e.activeElapsedMs),
           ...(baseClock.lastResumedAt !== undefined ? { lastResumedAt: now } : {}),
-          wrapUpRequestedAt: now,
+          wrapUpRequestedAt,
+          wrapUpReason,
+          ...(wrapUpMode !== undefined ? { wrapUpMode } : {}),
         },
       };
       return fin("research", { p: { r: nextRun } });
@@ -3241,7 +3423,17 @@ function reducePersisted(
     }
     case "need.opened": {
       if (!run || s.needs[e.needId]) return noop(s);
-      const { needId, runId, kind, scope, summary, deadlineAt, questionProposal, blocker } = e;
+      const {
+        needId,
+        runId,
+        kind,
+        scope,
+        summary,
+        deadlineAt,
+        advisory,
+        questionProposal,
+        blocker,
+      } = e;
       if (kind === "worker_blocked" && S.hasOpenNeed(s, runId, "worker_blocked", scope)) {
         return noop(s);
       }
@@ -3252,6 +3444,7 @@ function reducePersisted(
         scope,
         summary,
         ...(deadlineAt !== undefined ? { deadlineAt } : {}),
+        ...(advisory !== undefined ? { advisory } : {}),
         ...(questionProposal !== undefined ? { questionProposal } : {}),
         ...(blocker !== undefined ? { blocker } : {}),
       };
@@ -3330,7 +3523,12 @@ function reducePersisted(
         }
         r = curR;
       }
-      if (kind === "research_oscillation" && scope.hypothesisId && !S.isTerminalRun(run)) {
+      if (
+        kind === "research_oscillation" &&
+        advisory !== true &&
+        scope.hypothesisId &&
+        !S.isTerminalRun(run)
+      ) {
         const curR = r ?? run;
         const curH = curR.hypotheses[scope.hypothesisId];
         if (curH && curH.status === "active") {

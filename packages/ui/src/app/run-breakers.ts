@@ -318,6 +318,16 @@ export function evaluateNoiseBreakers(input: NoiseBreakersInput): NoiseBreakersS
   // 6. Research oscillation breaker
   const oscNeed = activeNeeds.find((n) => n.kind === "research_oscillation");
   if (oscNeed) {
+    if (oscNeed.advisory === true) {
+      return {
+        value: "Advisory",
+        delta: "oscillation",
+        deltaTone: "needs",
+        sub: `Research oscillating (active) · ${baseCounters}`,
+        detail: oscNeed.summary,
+        tripped: false,
+      };
+    }
     return {
       value: "Tripped",
       delta: "oscillation",

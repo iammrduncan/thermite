@@ -61,7 +61,13 @@ type LaneWork = {
 export type LaneState = R<
   Lane1 & { identicalInvalidStreak: number; lastAttemptId?: string } & LaneGoal & LaneWork
 >;
-type Hyp1 = { hypothesisId: string; status: HypothesisStatus; resumedAtRound?: number };
+type Hyp1 = {
+  hypothesisId: string;
+  status: HypothesisStatus;
+  resumedAtRound?: number;
+  oscillationTeacherCycles?: number;
+  lastOscillationTeacherRound?: number;
+};
 export type HypothesisState = R<Hyp1 & { history: readonly T.ResearchRoundEntry[] }>;
 type R1 = { runId: string; campaignId: string; mode: T.RunMode; status: T.RunStatus };
 type R2 = { config: T.RunConfig; championAttemptId?: string; infraCrashStreak: number };
@@ -212,6 +218,7 @@ export type NeedState = R<
     N2 & {
       resolution?: T.NeedResolution;
       resolvedBy?: ActorRef;
+      advisory?: boolean;
       questionProposal?: T.ResearchQuestionSpec;
       blocker?: T.NeedBlockerDetail;
     }
