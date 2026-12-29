@@ -1813,6 +1813,15 @@ export function createThermyStore(rt) {
     return merged;
   }
 
+  // The server's `turn` event carries no client-side id, so before the send response names the real
+  // id only the text can pair it with an optimistic turn. Two pending turns with the same text are
+  // ambiguous: leave both for sendMessage()/replyInbox() to settle by messageId.
+  function findOptimisticTurnIndex(turns, userText) {
+    const isMatch = (t) => String(t?.id).startsWith("opt_") && t.userText === userText;
+    const idx = turns.findIndex(isMatch);
+    return idx >= 0 && idx === turns.findLastIndex(isMatch) ? idx : -1;
+  }
+
   async function loadSession(sessionId) {
     if (!sessionId) return null;
     try {
@@ -2352,7 +2361,9 @@ export function createThermyStore(rt) {
           current: true,
           turns: [],
         };
-        const idx = (cur.turns ?? []).findIndex((t) => t.id === turn.id);
+        const sameIdIdx = (cur.turns ?? []).findIndex((t) => t.id === turn.id);
+        const idx =
+          sameIdIdx >= 0 ? sameIdIdx : findOptimisticTurnIndex(cur.turns ?? [], turn.userText);
         const nextTurns =
           idx >= 0
             ? cur.turns.map((t, i) => (i === idx ? { ...t, ...turn } : t))
@@ -2842,6 +2853,7 @@ export function createThermyStore(rt) {
       const sid = res?.sessionId ?? targetSessionId;
       const movedFrom = res?.movedFromSessionId;
       const wasHandled = Boolean(res?.handled);
+      const sentMsgId = typeof res?.messageId === "string" ? res.messageId : "";
       if (sid) {
         update((prev) => {
           const nextDetails = { ...prev.sessionDetails };
@@ -2850,6 +2862,34 @@ export function createThermyStore(rt) {
           }
           if (nextDetails.__guided_pending__) {
             delete nextDetails.__guided_pending__;
+          }
+          if (!wasHandled && !isSlashContextCmd && sentMsgId) {
+            // Settle the optimistic turn now: the loadSession() below can take minutes.
+            const sentFrom = nextDetails[optimisticKey];
+            if (sentFrom && optimisticKey !== sid) {
+              nextDetails[optimisticKey] = {
+                ...sentFrom,
+                turns: (sentFrom.turns ?? []).filter((t) => t?.id !== optimisticId),
+              };
+            }
+            const cur = nextDetails[sid] ?? {
+              id: sid,
+              title: isOverlay ? prev.overlayScopeLabel || "Current chat" : "Current chat",
+              updatedAt: new Date().toISOString(),
+              current: true,
+              turns: [],
+            };
+            const curTurns = cur.turns ?? [];
+            const sentTurn = { ...optimisticTurn, id: sentMsgId };
+            const hasReal = curTurns.some((t) => t?.id === sentMsgId);
+            const shownId = hasReal ? sentMsgId : optimisticId;
+            const kept = hasReal ? curTurns.filter((t) => t?.id !== optimisticId) : curTurns;
+            nextDetails[sid] = {
+              ...cur,
+              turns: kept.some((t) => t?.id === shownId)
+                ? kept.map((t) => (t?.id === shownId ? { ...sentTurn, ...t, id: sentMsgId } : t))
+                : [...kept, sentTurn],
+            };
           }
           return {
             ...prev,
@@ -2891,7 +2931,6 @@ export function createThermyStore(rt) {
           refreshPermissions(),
         ]);
         const loadedTurns = Array.isArray(loaded?.turns) ? loaded.turns : [];
-        const sentMsgId = typeof res?.messageId === "string" ? res.messageId : "";
         const matchedTurn = sentMsgId
           ? loadedTurns.find((t) => t && t.id === sentMsgId)
           : undefined;
