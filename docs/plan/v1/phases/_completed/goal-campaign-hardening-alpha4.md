@@ -1,8 +1,8 @@
 # Goal Campaign Simplification & Hardening (`v1.0.0-alpha.4`)
 
 **Track:** `Phase / Architecture` *(multi-workstream Core Goal state machine, verification pipeline, multi-node Judge pool scheduler, loop hygiene, and durable Control-restart job re-attachment — guided by **"Tight Truth, Loose Flow"**)*  
-**Status:** `Built (2026-12-29) — Awaiting Owner Human Checks` *(Gate 5 signed off `2026-12-29` — Decisions `1A · 2A · 3A · 4B` locked; W1–W5 + M6 built & verified locally; ready for owner Human Checks before archiving to `phases/_completed/`)*  
-**Intake (Gate 1):** Field forensic investigation (`2026-12-27`) + Owner direction (`2026-12-28`: *"I'm tired of monkey patches. I want goal campaign to be solid."* / *"do we need more loosening than hardening? if we harden it too much the system becomes tight and brutal. We want it to work easily for anyone, not those who walk on eggshells on only the best trodden paths."*) · Refines `REQ-013`, `REQ-018`, `REQ-091`–`REQ-095`, `REQ-097`, `REQ-113`, `REQ-114`, `REQ-131`–`REQ-133` · Requirements **`REQ-168`–`REQ-172`** ([`requirements.md`](../requirements.md) §5.39) · Wave / Goal **`v1.0.0-alpha.4` Goal Campaign Reliability & Multi-Node Convergence**  
+**Status:** `Completed (Archived — Gate 6 Closed)` *(Gate 5 signed off `2026-12-29` — Decisions `1A · 2A · 3A · 4B`; W1–W5 + M6 landed in `5a5e31c0`; archived to `phases/_completed/` on `2026-12-29`)*  
+**Intake (Gate 1):** Field forensic investigation (`2026-12-27`) + Owner direction (`2026-12-28`: *"I'm tired of monkey patches. I want goal campaign to be solid."* / *"do we need more loosening than hardening? if we harden it too much the system becomes tight and brutal. We want it to work easily for anyone, not those who walk on eggshells on only the best trodden paths."*) · Refines `REQ-013`, `REQ-018`, `REQ-091`–`REQ-095`, `REQ-097`, `REQ-113`, `REQ-114`, `REQ-131`–`REQ-133` · Requirements **`REQ-168`–`REQ-172`** ([`requirements.md`](../../requirements.md) §5.39) · Wave / Goal **`v1.0.0-alpha.4` Goal Campaign Reliability & Multi-Node Convergence**  
 **UX Mockup (Gate 4):** `N/A — non-visual` *(zero new UI views, tabs, slots, or controls; `buildGoalProgress` projection fixes keep existing Goal progress rows honest)*  
 **Verified `v1/alpha.4` Baseline (`HEAD cbbc5d6e`):** `CORE_ACTIONS = 94` · `CONTROL_TABLES = 31` (`018_campaign_drafts`) · `PLUGIN_UI_SLOTS = 14` · `BUNDLED_PLUGINS = 6` (`dashboards`, `git-sync`, `nats`, `notebooks`, `thermy`, `web`) · **LOC bound:** **W1–W4:** `<= 1,650` net prod LOC (`W1 Truthful Frontier/Audit/Progress <= 520` incl. shadow-state subtraction, `W2 Loose Goal Flow/Ideas/SessionGen <= 360`, `W3 Dynamic Multi-Pool Judge Allocator <= 480`, `W4 Scoped Reviewer-First Pipeline <= 290`) + `<= 1,300` test LOC · **W5 (Durable Restart Re-Attachment):** `<= 650` prod LOC + `<= 450` test LOC · **Deployment impact:** **Control-only update** (`0` new SQL migrations, `0` new `CORE_ACTIONS`, `0` new `PLUGIN_UI_SLOTS`, `0` new `thermite.yaml` / `RunConfig` settings, `0` new runtime npm deps, `0` Runner protocol breaking changes, `plugin-breaks.json: []`).
 
@@ -33,7 +33,7 @@ Every figure below was observed directly from live Control telemetry (`2026-12-2
 
 ## 0. Core or plugin (Gate 3)
 
-**Placement:** **Core (`packages/core`, `packages/control`)** — strictly following [`README.md`](../README.md) §1, [`decisions.md`](../decisions.md) §1, and `AGENTS.md` Tenets #1–#7.
+**Placement:** **Core (`packages/core`, `packages/control`)** — strictly following [`README.md`](../../README.md) §1, [`decisions.md`](../../decisions.md) §1, and `AGENTS.md` Tenets #1–#7.
 
 | Concern | Placement | Workstream | Rationale (Gate 3) |
 | --- | --- | :---: | --- |
@@ -283,7 +283,7 @@ flowchart LR
 - [x] `< 2 min` checks pass: `npm run check` (`typecheck`, `lint`, `check:public`, `check:design`, `check:boundaries`, `docs:check`, `registries:check`, `check:docs`, `test`) and `node scripts/checks/public.mjs --untracked` (`0` hits).
 - [x] `CONVENTIONS.md` updated (`Code Design & Engineering Discipline`: **"Tight truth, loose flow"** behavioral simplicity rule alongside minimal plain TypeScript).
 - [x] Canonical docs updated in the same commit (`docs/how-to/allocate-compute-and-gpu-pools.md`, `docs/explanation/architecture.md`, `docs/reference/campaign-yaml.md`) and `npm run build:website` passes.
-- [x] Linked `REQ-168`–`REQ-172` entries added and updated in [`requirements.md`](../requirements.md).
+- [x] Linked `REQ-168`–`REQ-172` entries added and updated in [`requirements.md`](../../requirements.md).
 
 **Human checks (owner runs before moving to `phases/_completed/`)**
 - [ ] Resume a single-GPU Goal campaign after declining an `audit_hold`: verify scoreboard rolls back cleanly, worker receives clear Auditor finding + declined diff ref (not `goalId: null`), and makes real forward progress.
@@ -309,7 +309,7 @@ flowchart LR
 
 ## What the build changed
 
-*Built on `v1/alpha.4` (`2026-12-29`), awaiting owner Human Checks before `git mv` to `docs/plan/v1/phases/_completed/goal-campaign-hardening-alpha4.md`.*
+*Built on `v1/alpha.4` (`5a5e31c0`, `2026-12-29`) and archived to `docs/plan/v1/phases/_completed/goal-campaign-hardening-alpha4.md` on `2026-12-29`.*
 - **Plan vs. built deltas:**
   - **Graceful Control shutdown detachment added for W5 (`ControlShutdownDetachError`):** Testing real `bootControlRuntime` restarts uncovered that graceful `rt.close()` (SIGTERM / `docker compose restart control`) previously aborted `waitForJobResult` and immediately wrote `job.finished(cancelled)` + `attempt.aborted(cancelled)` before exit. Added `detachOnShutdown` + `ControlShutdownDetachError` so durable jobs (`evalContinuation !== undefined`) remain `"running"` / `"submitted"` across both graceful restarts and abrupt crashes while keeping `jobToken` / `hiddenJobToken` valid until `job.finished`.
   - **W5 continuation scope:** Implemented full durable re-attachment for `goal_judge`, `goal_clean_room`, and `goal_baseline` (all multi-hour Goal GPU jobs), while preserving legacy `control_restarted` cancellation for jobs without `evalContinuation` (keeping `control.test.ts` `HIGH-08`/`HIGH-10` orphan reconciliation intact). Hill-Climb multi-leg `measureInterleaved` / `rejudge` restart re-attachment was deferred as a clean follow-up.
@@ -322,5 +322,5 @@ flowchart LR
   - **Tests (7 new W1–W5 test files):** `3,937` LOC (`packages/core/tests/goal-hardening-w{1,2}.test.ts` + `packages/control/tests/goal-hardening-w{1,2,3,4,5}.test.ts`), covering all 15 defects (`G4-01`–`G4-15`), live-vs-replay parity, multi-node concurrency, and full two-process Control restart re-attachment.
   - **Docs & Conventions:** Updated `CONVENTIONS.md`, `docs/how-to/allocate-compute-and-gpu-pools.md`, `docs/explanation/architecture.md`, `docs/reference/campaign-yaml.md`, and `docs/plan/v1/requirements.md` (`REQ-168`–`REQ-172` marked `Implemented`).
 - **Not tested / follow-ups:**
-  - **Owner Human Checks (3 items in §4)** remain to be verified on live GPU runners before archiving this phase doc to `docs/plan/v1/phases/_completed/`.
+  - **Archived (`2026-12-29`):** Moved to `docs/plan/v1/phases/_completed/goal-campaign-hardening-alpha4.md` per owner close-out.
   - **Optional follow-up:** Extend `JobEvalContinuation` re-attachment to Hill-Climb `measureInterleaved` / `rejudge` jobs if multi-hour Hill-Climb runs experience frequent mid-leg Control restarts.

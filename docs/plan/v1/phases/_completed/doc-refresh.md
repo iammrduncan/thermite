@@ -1,8 +1,8 @@
 # Documentation Refresh, Single-Source Pipeline & Registry Parity (v1)
 
 **Track:** `Phase / Architecture`  
-**Status:** `Implemented (Gate 6 Verified — Pending Owner Human Checks)`  
-**Intake (Gate 1):** Proposed Requirements `REQ-155`–`REQ-159` ([`requirements.md`](../requirements.md), refining `REQ-001`, `REQ-031`, `REQ-101`–`REQ-102`, `REQ-146`, `REQ-154`) · Wave / Goal `v1.0 / Goal 8 Close-Out`  
+**Status:** `Completed (Archived — Gate 6 Closed)` *(Gate 5 approved `2026-12-24`, Decisions `1A`–`6A`; archived to `phases/_completed/` on `2026-12-29`)*  
+**Intake (Gate 1):** Proposed Requirements `REQ-155`–`REQ-159` ([`requirements.md`](../../requirements.md), refining `REQ-001`, `REQ-031`, `REQ-101`–`REQ-102`, `REQ-146`, `REQ-154`) · Wave / Goal `v1.0 / Goal 8 Close-Out`  
 **UX Mockup (Gate 4):** `N/A for core Control web app` (`0` changes under `packages/ui/src/app/**`); localized Portal `/docs` bug fixes & frontmatter rendering verified live via `npm run dev:portal` at `1440px` / `390px` in Light & Dark (see [§3.6](#36-ux--ia-verification-surface-gate-4) & [Gate 5 Decision #4](#5-open-owner-decisions--gate-5-sign-off-hard-stop))  
 **LOC bound:** `<= 2,200` LOC across code, scripts, Dockerfile, and tests (excluding Markdown prose & auto-generated outputs)
 
@@ -16,7 +16,7 @@
 
 ## 0. Core or plugin (Gate 3)
 
-**Placement:** `Core` (documentation architecture, build/check scripts, public registries, Control Portal `/docs`, and bundled Thermy doc adapter) — satisfies [`README.md`](../README.md) §1 & [`decisions.md`](../decisions.md) §1 Rules 2–3: every workspace package and plugin plugs into the shared manifest, `CORE_ACTIONS` API docs, and registry/CI verification pipeline, and Thermite Control needs accurate registries, update checks, and offline `/docs` + Thermy docs to run.
+**Placement:** `Core` (documentation architecture, build/check scripts, public registries, Control Portal `/docs`, and bundled Thermy doc adapter) — satisfies [`README.md`](../../README.md) §1 & [`decisions.md`](../../decisions.md) §1 Rules 2–3: every workspace package and plugin plugs into the shared manifest, `CORE_ACTIONS` API docs, and registry/CI verification pipeline, and Thermite Control needs accurate registries, update checks, and offline `/docs` + Thermy docs to run.
 
 - **Smallest `PluginApi` hook needed:** `None` (`0` new `CORE_ACTIONS`, `0` new `PLUGIN_UI_SLOTS`, `0` new SQL migrations, `packages/core/src/plugin/plugin-breaks.json: []`).
 - **Idle cost / footprint impact:** `0` new runtime processes, `0` timers, `0` DB tables, `0` new npm **runtime** dependencies (pins transitive `sharp@0.35.6` explicitly in root `devDependencies`, `0` lockfile tarball delta), and `0` image bytes in `packages/ui/dist/`. Adding `.dockerignore` and excluding `packages/website/` + `docs/assets/` from `deploy/Dockerfile` **removes ~155+ MB** (`astro`/`@astrojs`/`starlight-*` `node_modules` + `2.49 MiB` website media) currently leaked into the production Control container image.
@@ -61,7 +61,7 @@ Every metric below was audited directly against the live `v1` working tree:
   2. **No website visual redesign or Dark-mode site toggle:** Keeps the owner-approved light Starlight website shell from `REQ-154` (`Light.astro`).
   3. **No commercial plugin internals in the public repo:** Open-Core boundaries and public catalog names/tiers match existing OSS `plugins/commercial.json` strictly; private commercial implementation docs live outside this public repository.
   4. **No `.github/workflows/release.yml` container pipeline rewrite** *(unless owner opts in at Gate 5 Decision #6)*: Track rewriting v0.2's `release.yml` (`containers/Containerfile`, `thermite-rig`) as a dedicated `v1.0.0` cutover blocker so `doc-refresh` stays bounded.
-  5. **No flaky cross-OS pixel-diff CI & no `--lower` check ratchets:** Strictly obeys [`process.md`](../process.md) Red Line #8 (`DROP-07`).
+  5. **No flaky cross-OS pixel-diff CI & no `--lower` check ratchets:** Strictly obeys [`process.md`](../../process.md) Red Line #8 (`DROP-07`).
 
 ### 1.4 Prior Art (Gate 2)
 
@@ -83,7 +83,7 @@ Every metric below was audited directly against the live `v1` working tree:
 3. **Sever `docs/_site/` cleanly before removing it:** Move `releases.json` to repo root, freeze v0.2.4 archive routes into `packages/website/src/v0-legacy-routes.json`, and point `validateCloudflareHeaders()` at `packages/website/public/_headers` so legacy `docs/_site/` can be deleted without breaking any redirect, registry, or test.
 4. **Fix Control Docker bloat while adding screenshots:** Storing canonical WebP screenshots in `docs/assets/screenshots/` plus adding `.dockerignore` and excluding `packages/website/` + `docs/assets/` from `deploy/Dockerfile` guarantees zero screenshot bytes in Control containers or `packages/ui/dist/` while reclaiming `~155+ MB` immediately.
 
-### Proposed `REQ-NNN` Entries (to append to [`requirements.md`](../requirements.md) at Gate 6)
+### Proposed `REQ-NNN` Entries (to append to [`requirements.md`](../../requirements.md) at Gate 6)
 
 | ID | Wave · Goal · Status | User Story | Verifiable Acceptance Criteria (Surface Parity) | Provenance |
 | --- | --- | --- | --- | --- |
@@ -308,7 +308,7 @@ Follows `.agents/skills/write-docs/SKILL.md` (**One page, one primary type**). E
 | `packages/control/src/plugins/notebooks/README.md` | **Keep (add to Portal manifest)** | Thorough and accurate (15 actions, Jupyter Server API, VS Code remote kernels); wire into `docs/manifest.json` so Portal `/docs` surfaces it. |
 
 #### F. `docs/plan/v1/` Hygiene Rule
-- **Never archive unverified `Implemented` phase docs early:** Per [`process.md`](../process.md) §3 Gate 6 (line 132), phase docs and their commit-pinned mockups move to `phases/_completed/` and `mockups/_completed/` *only* after owner Human Checks pass. `doc-refresh` will not touch or prematurely archive any active phase doc in `docs/plan/v1/phases/`.
+- **Never archive unverified `Implemented` phase docs early:** Per [`process.md`](../../process.md) §3 Gate 6 (line 132), phase docs and their commit-pinned mockups move to `phases/_completed/` and `mockups/_completed/` *only* after owner Human Checks pass. `doc-refresh` will not touch or prematurely archive any active phase doc in `docs/plan/v1/phases/`.
 - **Historical Goal handoff hub (`docs/plan/v1/site/{index,process,handoffs}.html`):** **Keep** intact as historical Goal handoff artifacts (referenced by `process.md:138`; excluded from `check:docs`).
 - **Legacy v0.x plans (`docs/plan/{goals,v030,*.md}` outside `docs/plan/v1/`):** Left untouched by `doc-refresh` (kept out of `docs/manifest.json` and `check:docs` user-doc scope) and handled cleanly as part of `v1.0.0` cutover housekeeping.
 
@@ -395,7 +395,7 @@ Follows `.agents/skills/write-docs/SKILL.md` (**One page, one primary type**). E
 ### 3.5 Future-Phase Governance & Ratchet-Free CI Enforcement
 
 #### A. Ratchet-Free `scripts/checks/docs.mjs` (`npm run check:docs`, `< 1s`, pure Node)
-Strictly obeys [`process.md`](../process.md) Red Line #8: **zero** JSON count baselines, **zero** `--lower` traps, **zero** line-count caps — only crisp binary structural invariants:
+Strictly obeys [`process.md`](../../process.md) Red Line #8: **zero** JSON count baselines, **zero** `--lower` traps, **zero** line-count caps — only crisp binary structural invariants:
 
 1. **Manifest validity:** `docs/manifest.json` passes its Zod schema, every `repoPath` exists on disk, slugs & aliases are unique, and no user-facing entry points to `docs/_site/` or `docs/plan/v1/phases/`.
 2. **Markdown links & `#heading` anchors:** Every relative `.md` link and `#anchor` across active v1 docs (`README.md`, `docs/` excl. `docs/plan/`, `packages/*/README.md`, `plugins/*/README.md`, `packages/control/src/plugins/*/README.md`, `AGENTS.md`, `CONVENTIONS.md`, `CONTRIBUTING.md`, `SECURITY.md`) resolves to an existing file and real slugified heading.
@@ -532,7 +532,7 @@ Execution splits into **4 sequential waves with disjoint parallel slices inside 
 
 ## What the build changed
 
-*Updated during Gate 6 verification and the post-review polish pass (kept in `docs/plan/v1/phases/doc-refresh.md` until owner Human Checks pass).*
+*Updated during Gate 6 verification and the post-review polish pass; archived to `docs/plan/v1/phases/_completed/doc-refresh.md` on `2026-12-29`.*
 - **Plan vs. built deltas:**
   - `docs/manifest.json` (`76` entries: `27` website Diátaxis pages, `67` portal entries, `73` thermy entries) intentionally keeps `packages/website/README.md` out of `portal`/`thermy` surfaces so `.dockerignore` and `deploy/Dockerfile` keep `0` `packages/website/` files in Control images while `builder`'s `npm run build:ui` reads every `portal` entry from disk.
   - Captured **48** WebP screenshot assets (`2.70 MiB / 3.00 MiB`, max desktop `113.7 KiB <= 120 KiB`, max mobile `42.0 KiB <= 60 KiB`, `0` orphans) across all 14 logical shots / 18 targets (36 desktop Light+Dark + 12 mobile Light+Dark for all 6 mobile targets, vs. the `~42` rough plan estimate).
@@ -550,5 +550,5 @@ Execution splits into **4 sequential waves with disjoint parallel slices inside 
     - Declarative `docs/manifest.json`: `+759` lines (`76` entries).
 - **Not tested / follow-ups:**
   - `docker` CLI is unavailable in this environment, so live `docker build -f deploy/Dockerfile .` runs in CI `integration-services`; offline workspace `npm ci` + `npm prune --omit=dev` without `packages/website/` was verified empirically (`382 MB` saved in `node_modules` alone, `0` `astro`/`@astrojs`/`starlight-*`/`sharp`), and Dockerfile `builder`/`runtime` `COPY` rules were verified programmatically to cover `67/67` `portal` entries, `73/73` `thermy` entries, and `releases.json` while excluding `packages/website/` and `docs/assets/`.
-  - Owner Human Checks above remain open before archiving `docs/plan/v1/phases/doc-refresh.md` to `docs/plan/v1/phases/_completed/doc-refresh.md`.
+  - Archived to `docs/plan/v1/phases/_completed/doc-refresh.md` on `2026-12-29` per owner close-out.
   - `.github/workflows/release.yml` v1 container pipeline rewrite remains tracked separately as a `v1.0.0` cutover blocker per Gate 5 Decision #6A.

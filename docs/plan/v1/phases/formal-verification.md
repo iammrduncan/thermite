@@ -26,7 +26,7 @@
    - Validate Tier-2 FV on real compiled / CUDA quantization campaigns (`Bitwuzla`/`SymPy`, `Alive2`, `Faial`, `CBMC`) and run 1–2 soundness-locked OSS `hill_climb` campaigns optimizing upstream verifiers we actively depend on (`quint-co/quint` Rust evaluator, `AliveToolkit/alive2`, `bitwuzla/bitwuzla`, `gitlab.com/umb-svl/faial`, or surgical TS hot paths in `vercel-labs/zerolang`).
 3. **Phase 2 — Optional `plugins/formal-verify` (Default-OFF, Gated on Phase 1 Demand):**
    - Only build if Phase 1 campaigns hit recurring friction: content-addressed cross-attempt solver proof cache (automatically stripped on clean-room promotion), structured counterexample formatter (`Alive2`, `Kani`/`CBMC`, `Quint` ITF JSON, `Bitwuzla`), optional dual-solver crosscheck (`Z3` + `Bitwuzla`), and non-vacuity guard helpers.
-- **Smallest `PluginApi` hook needed:** `None` in Phase 0–1 (Phase 2 would reuse `t.registerHook` from [`plugin-lifecycle-hooks.md`](plugin-lifecycle-hooks.md) if ever opened).
+- **Smallest `PluginApi` hook needed:** `None` in Phase 0–1 (Phase 2 would reuse `t.registerHook` from [`plugin-lifecycle-hooks.md`](_completed/plugin-lifecycle-hooks.md) if ever opened).
 - **Idle cost when unused:** `0` processes, `0` timers, `0` DB tables, `0` bundled solver binaries.
 
 ---

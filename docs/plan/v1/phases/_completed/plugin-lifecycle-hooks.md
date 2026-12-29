@@ -1,8 +1,8 @@
 # Plugin Lifecycle Hooks System (Full Review & Extension Catalog)
 
 **Track:** `Phase / Architecture`  
-**Status:** `Stub (Future Follow-Up — Initial Teacher-Loop Foundation Lands in web-plugin.md)`  
-**Intake (Gate 1):** Owner `/grill-me` direction (`2026-12-20`) · Future `REQ-NNN` (extends `REQ-134` from [`web-plugin.md`](_completed/web-plugin.md)) · Wave / Goal `v1.2+ / Plugin Extensibility`  
+**Status:** `Completed / Archived (2026-12-29)` *(Initial Teacher-loop `t.registerHook` foundation shipped in [`web-plugin.md`](web-plugin.md) as `REQ-139`; future broader hook expansion archived per owner close-out)*  
+**Intake (Gate 1):** Owner `/grill-me` direction (`2026-12-20`) · Future `REQ-NNN` (extends `REQ-134`/`REQ-139` from [`web-plugin.md`](web-plugin.md)) · Wave / Goal `v1.2+ / Plugin Extensibility`  
 **UX Mockup (Gate 4):** `N/A — stub (assess Setup › Plugins hook inspection UI at Gate 2–4)` · **LOC bound:** `TBD`
 
 - **Audit and unify every plugin lifecycle hook across Thermite:** Expand the initial `t.registerHook(...)` Teacher-loop seam (`run.started`, `teacher.before_round`, `teacher.after_round`, `worker.research_requested`) into a cohesive, Claude-Code-inspired hook system covering runs, worker turns, tool pre/post, previews, Judge evaluation, promotions, Knowledge Base writes, and machine/job lifecycle.
@@ -16,8 +16,8 @@
 
 ## 0. Core or plugin (Gate 3 — Preliminary)
 
-**Placement:** `Core` (`packages/core/src/plugin/hooks.ts` + `PluginHost` + Control runtime dispatch points) — core holds what plugins plug into ([`decisions.md`](../decisions.md) §1).
-- **Builds directly on `REQ-134` ([`web-plugin.md`](_completed/web-plugin.md)):** Reuses `t.registerHook(event, handler, opts?)` rather than introducing a second callback API alongside `t.onEvent`.
+**Placement:** `Core` (`packages/core/src/plugin/hooks.ts` + `PluginHost` + Control runtime dispatch points) — core holds what plugins plug into ([`decisions.md`](../../decisions.md) §1).
+- **Builds directly on `REQ-134` ([`web-plugin.md`](web-plugin.md)):** Reuses `t.registerHook(event, handler, opts?)` rather than introducing a second callback API alongside `t.onEvent`.
 - **Clear split between `t.onEvent` and `t.registerHook`:**
   - `t.onEvent` = passive, fire-and-forget post-commit observer of persisted `DomainEvent`s (cannot modify, veto, or enrich execution).
   - `t.registerHook` = typed, priority-ordered, timeout-bounded lifecycle interception/augmentation points (`before_*` / `after_*` / `on_*`) with explicit return contracts.
@@ -58,8 +58,7 @@
 
 ---
 
-## 3. Next Steps (Deferred Until Opened)
+## 3. Archive Note (`2026-12-29`)
 
-- [ ] Run Gate 2 prior-art review (Claude Code hooks, OpenCode plugin hooks, Pi extensions, Git/CI hook models).
-- [ ] Run `/grill-me` to lock the 5 design questions above and pick the exact v1.2 hook set.
-- [ ] Draft full §3 Contract, LOC bound, and Gate 6 checklist; obtain Gate 5 owner sign-off before building.
+- Initial 4-event `t.registerHook` Teacher-loop pipeline (`run.started`, `teacher.before_round`, `teacher.after_round`, `worker.research_requested`) shipped in [`web-plugin.md`](web-plugin.md) (`REQ-139`).
+- Archived to `docs/plan/v1/phases/_completed/plugin-lifecycle-hooks.md` on `2026-12-29` per owner close-out; reopen as a fresh phase doc if concrete plugin demand calls for expanding hooks beyond the Teacher loop.

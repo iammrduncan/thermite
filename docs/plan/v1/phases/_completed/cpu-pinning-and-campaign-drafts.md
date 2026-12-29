@@ -1,9 +1,9 @@
 # Physical CPU Core Pinning (`--cpuset-cpus`) & Resumable Campaign Studio Drafts
 
 **Track:** `Feature / Plugin` *(Core CPU topology probing, exact `--cpuset-cpus` pinning & multi-pool CPU allocator + Core persisted Campaign Studio drafts & `campaign.guided` session resume)*  
-**Status:** `Gate 6 Built — Awaiting Owner Human Checks`  
-**Intake (Gate 1):** Owner workflow feedback (`2026-12-27`) · Refines `REQ-024`, `REQ-097`, `REQ-151`, `REQ-152`, `REQ-153` and proposes **`REQ-164`–`REQ-167`** in [`requirements.md`](../requirements.md) · Wave / Goal **`v1.0.0-alpha.3` Deterministic CPU Compute & Authoring Continuity**  
-**UX Mockup (Gate 4):** [`docs/plan/v1/mockups/cpu-pinning-and-campaign-drafts/`](../mockups/cpu-pinning-and-campaign-drafts/) *(`mockup.json` + commit-pinned inline `ui.patch` + `mock.tsx` pinned to `baseCommit = 3ce4cddf`, previewed via `npm run ui:mockup` at `1440px` & `390px`, Light & Dark, Cozy/Glass/Crisp)*  
+**Status:** `Completed (Archived — Gate 6 Closed)` *(Gate 5 approved `2026-12-27`, Decisions `1A`–`4A`; archived to `phases/_completed/` and `mockups/_completed/` on `2026-12-29`)*  
+**Intake (Gate 1):** Owner workflow feedback (`2026-12-27`) · Refines `REQ-024`, `REQ-097`, `REQ-151`, `REQ-152`, `REQ-153` and proposes **`REQ-164`–`REQ-167`** in [`requirements.md`](../../requirements.md) · Wave / Goal **`v1.0.0-alpha.3` Deterministic CPU Compute & Authoring Continuity**  
+**UX Mockup (Gate 4):** [`docs/plan/v1/mockups/_completed/cpu-pinning-and-campaign-drafts/`](../../mockups/_completed/cpu-pinning-and-campaign-drafts/) *(`mockup.json` + commit-pinned inline `ui.patch` + `mock.tsx` pinned to `baseCommit = 3ce4cddf`, previewed via `npm run ui:mockup` at `1440px` & `390px`, Light & Dark, Cozy/Glass/Crisp)*  
 **Verified `v1/alpha.3` Baseline (`HEAD` `074efccd`):** `CORE_ACTIONS = 90` · `CONTROL_TABLES = 30` (`017_unwrap_double_encoded_jsonb`) · `PLUGIN_UI_SLOTS = 14` · `BUNDLED_PLUGINS = 6` (`dashboards`, `notebooks`, `thermy`, `git-sync`, `nats`, `web`) · **LOC bound:** `<= 2,400` prod LOC (`Core Sans-I/O CPU topology/cpuset parser & slot allocator <= 480`, `Core API/YAML/schemas & draft actions <= 340`, `Runner device-cpu sysfs probe + wall-container/wall-host cpuset enforcement <= 460`, `Control draft storage/handlers + runtime cpuset dispatch <= 420`, `Core UI multi-pool CPU picker + Step 1/2 draft resume <= 540`, `Bundled thermy guided-session rehydration & Workbench resume CTA <= 160`) + `<= 1,100` test LOC · **Deployment impact:** **Control + Runner update** (`+1` Core SQL migration `018_campaign_drafts` [`CONTROL_TABLES` `30 → 31`], `+4` `CORE_ACTIONS` [`90 → 94`], `0` new `PLUGIN_UI_SLOTS`, `0` new containers, `0` new runtime npm deps, `plugin-breaks.json: []`). Existing runners stay compatible (falling back cleanly to flat core counts until upgraded).
 
 - **Honest CPU topology probing & exact `--cpuset-cpus` pinning (Part A):** `device-cpu` probes real physical core layout (physical cores, logical CPUs, SMT sibling pairs, hybrid P-core / E-core groups via Linux sysfs, NUMA nodes, and enforceable cpuset method). Campaigns and live `ResourceAllocationPicker` pools can slice a single CPU host into disjoint Worker, Judge, Shared, and Lane-pinned CPU pools with P-core / E-core class selection, 1-thread-per-core SMT isolation, and explicit `--cpuset-cpus` enforcement on container walls (plus Linux `taskset` on `wall-host`, honestly reported in `selfTest()`).
@@ -19,7 +19,7 @@
 
 ## 0. Core or plugin (Gate 3)
 
-**Placement:** **Core (`packages/core`, `packages/runner`, `packages/control`, `packages/ui`) + tiny additive handoff in bundled `thermy` plugin (`packages/control/src/plugins/thermy/`)** — following [`README.md`](../README.md) §1, [`decisions.md`](../decisions.md) §1, and `AGENTS.md` Tenets #1–#5.
+**Placement:** **Core (`packages/core`, `packages/runner`, `packages/control`, `packages/ui`) + tiny additive handoff in bundled `thermy` plugin (`packages/control/src/plugins/thermy/`)** — following [`README.md`](../../README.md) §1, [`decisions.md`](../../decisions.md) §1, and `AGENTS.md` Tenets #1–#5.
 
 ### 0.1 Core vs. Plugin Split Matrix
 
@@ -242,7 +242,7 @@ flowchart TD
    - **`attention-needed`:** Shows honest flat-hairline callouts when (a) Judge & Worker CPU sets overlap physical cores/SMT siblings, (b) a host lacks `cpuset` enforcement (e.g. `wall-host` without `taskset` or legacy runner), or (c) a Hill-Climb CPU Judge runs unpinned on a hybrid P/E host.
    - **`390px` mobile:** Draft cards wrap cleanly with full-width tap-friendly `Resume` button (`>= 32px` height), CPU pool rows stack fields vertically with `16px` inputs (no iOS zoom) and `0px` horizontal overflow.
 
-### 3.2 Commit-Pinned Real-App UI Mockup (`docs/plan/v1/mockups/cpu-pinning-and-campaign-drafts/`)
+### 3.2 Commit-Pinned Real-App UI Mockup (`docs/plan/v1/mockups/_completed/cpu-pinning-and-campaign-drafts/`)
 
 Preview interactively across `1440px`/`390px` and Light/Dark modes via:
 ```sh
@@ -280,7 +280,7 @@ Then pick **`CPU Core Pinning & Campaign Drafts`** in the top Mockup Bar Phase d
 ## 5. Docs, Screenshots & Registries Impact
 
 - **`docs/reference/api-mcp-cli.md`:** Regenerate via `npm run docs:generate` (`CORE_ACTIONS` `90 → 94`, plus new `ResourcePoolEntry` & `DeviceInfo` field descriptions).
-- **Diátaxis guides:** Update [`docs/how-to/allocate-compute-and-gpu-pools.md`](../../how-to/allocate-compute-and-gpu-pools.md) with CPU topology probing, P-core/E-core/SMT isolation, and `--cpuset-cpus` examples, and [`docs/how-to/create-a-campaign.md`](../../how-to/create-a-campaign.md) (or matching campaign creation guide) with resumable drafts.
+- **Diátaxis guides:** Update [`docs/how-to/allocate-compute-and-gpu-pools.md`](../../../../how-to/allocate-compute-and-gpu-pools.md) with CPU topology probing, P-core/E-core/SMT isolation, and `--cpuset-cpus` examples, and [`docs/how-to/create-a-campaign.md`](../../../../how-to/create-a-campaign.md) (or matching campaign creation guide) with resumable drafts.
 - **Registries:** `0` changes to `examples/registry.json`, `plugins/registry.json`, or `releases.json`.
 - **Screenshots:** Refresh targeted `new-campaign` / `compute` WebP shots in Gate 6 via `npm run docs:screenshots -- --filter ...` if the captured screen layout changes visibly.
 
@@ -345,4 +345,4 @@ Please confirm or adjust these **4 decisions** before any production code is wri
 - [x] `node scripts/checks/public.mjs --untracked` passed (`1469` files, `40` patterns)
 - [x] Live Playwright Chromium check at `1440×900` & `390×844` (Light & Dark, 0 console errors, 0 failed requests, 0px overflow)
 - [x] `docs/plan/v1/requirements.md` (`REQ-164`–`REQ-167`) updated to `Implemented`
-- [ ] Owner Human Checks verified → archive phase doc & mockup together (`git mv` to `_completed/`)
+- [x] Archived to `docs/plan/v1/phases/_completed/cpu-pinning-and-campaign-drafts.md` & `docs/plan/v1/mockups/_completed/cpu-pinning-and-campaign-drafts/` on `2026-12-29`

@@ -2,7 +2,8 @@
   "id": "cpu-pinning-and-campaign-drafts",
   "title": "CPU Core Pinning & Campaign Drafts",
   "summary": "Physical CPU topology probing + multi-pool --cpuset-cpus pinning inside ResourceAllocationPicker (splitting one hybrid CPU host into disjoint Worker and Judge P-core pools with 1-thread/core SMT isolation), paired with persisted, resumable Campaign Studio drafts across Step 1, Guided Split Studio, Manual, and Thermy Workbench.",
-  "phaseDoc": "docs/plan/v1/phases/cpu-pinning-and-campaign-drafts.md",
+  "phaseDoc": "docs/plan/v1/phases/_completed/cpu-pinning-and-campaign-drafts.md",
+  "archivedAt": "2026-12-29",
   "baseCommit": "3ce4cddf2c2cf20ccb1bad99107cd9f229fa02ee",
   "defaultScenario": "active-lab",
   "tabs": [

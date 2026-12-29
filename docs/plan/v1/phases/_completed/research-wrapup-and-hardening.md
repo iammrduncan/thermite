@@ -1,9 +1,9 @@
 # Research Wrap-Up, Live Clock Sync & Oscillation Escalation (`research-wrapup-and-hardening`)
 
 **Track:** `Phase / Architecture` *(Single-action-surface `runs.wrap_up`, live `run.campaign_updated` Research clock/target sync, honest Judge-owned `lastProgressAt`, non-blocking persistent oscillation escalation + Teacher backoff, durable synthesis citation hydration, and Research run wrap-up & Need UX)*  
-**Status:** `Built (2026-12-29)` *(Gate 5 approved `1A, 2A, 3A, 4B`; M1–M3 built & verified — awaiting Owner Human Checks before archiving)*  
-**Intake (Gate 1):** Issue [`#150`](https://github.com/iammrduncan/thermite/issues/150) *(cross-referenced with [`#149`](https://github.com/iammrduncan/thermite/issues/149))* · Proposes provisional **`REQ-173`–`REQ-176`** in [`requirements.md`](../requirements.md) *(next free IDs after `REQ-168`–`REQ-172` landed in `5a5e31c0`; coordinate sequential renumbering at Gate 6 with sibling `v1/alpha.4` Gate 5 draft [`ui-responsiveness.md`](ui-responsiveness.md))* · Wave / Goal **`v1.0.0-alpha.4` Campaign Reliability & Hardening**  
-**UX Mockup (Gate 4):** [`docs/plan/v1/mockups/research-wrapup-and-hardening/`](../mockups/research-wrapup-and-hardening/) (`mockup.json` + commit-pinned inline `ui.patch` + `mock.tsx`, previewed via `npm run ui:mockup` in Light & Dark at `1440px` and `390px`) · **LOC bound:** `<= 1,150` prod LOC (`M1 Core Sans-I/O & Action Surface <= 320`, `M2 Control Handlers, Synthesis Hydration & Runtime <= 360`, `M3 Core UI & Thermy Integration <= 470`) + `<= 750` test LOC  
+**Status:** `Completed (Archived — Gate 6 Closed)` *(Gate 5 approved `1A, 2A, 3A, 4B`; M1–M3 landed in `1eaa16b3`; archived to `phases/_completed/` and `mockups/_completed/` on `2026-12-29`)*  
+**Intake (Gate 1):** Issue [`#150`](https://github.com/iammrduncan/thermite/issues/150) *(cross-referenced with [`#149`](https://github.com/iammrduncan/thermite/issues/149))* · Proposes provisional **`REQ-173`–`REQ-176`** in [`requirements.md`](../../requirements.md) *(next free IDs after `REQ-168`–`REQ-172` landed in `5a5e31c0`; coordinate sequential renumbering at Gate 6 with sibling `v1/alpha.4` Gate 5 draft [`ui-responsiveness.md`](../ui-responsiveness.md))* · Wave / Goal **`v1.0.0-alpha.4` Campaign Reliability & Hardening**  
+**UX Mockup (Gate 4):** [`docs/plan/v1/mockups/_completed/research-wrapup-and-hardening/`](../../mockups/_completed/research-wrapup-and-hardening/) (`mockup.json` + commit-pinned inline `ui.patch` + `mock.tsx`, previewed via `npm run ui:mockup` in Light & Dark at `1440px` and `390px`) · **LOC bound:** `<= 1,150` prod LOC (`M1 Core Sans-I/O & Action Surface <= 320`, `M2 Control Handlers, Synthesis Hydration & Runtime <= 360`, `M3 Core UI & Thermy Integration <= 470`) + `<= 750` test LOC  
 **Verified `v1/alpha.4` Baseline (`HEAD` `5a5e31c0`):** `CORE_ACTIONS = 94 → 95` (`+1` `runs.wrap_up`) · `CONTROL_TABLES = 31` (`0` SQL migrations) · `PLUGIN_UI_SLOTS = 14` (`0` new slots) · `BUNDLED_PLUGINS = 6` · **Deployment impact:** **Control + UI + CLI + bundled Thermy plugin** (`0` Runner changes, `0` new containers, `0` new runtime npm deps, `plugin-breaks.json: []`).
 
 - **Graceful operator wrap-up from `running` or `paused` Research runs (`runs.wrap_up`):** One first-class action across REST (`POST /v1/runs/:runId/wrap-up`), MCP (`runs_wrap_up`), CLI (`thermite runs wrap-up`), Thermy (`thermite_runs_wrap_up`), and the Research run header lets operators finish a plateaued run (`drain` current round or stop `immediate`), preserve all verified citations across pauses/restarts, run `runResearchSynthesis()`, and emit the final report and handoff.
@@ -18,7 +18,7 @@
 
 ## 0. Core or plugin (Gate 3)
 
-**Placement:** **Core (`packages/core`, `packages/control`, `packages/cli`, `packages/ui`) + targeted updates inside bundled Control plugin `thermy` (`packages/control/src/plugins/thermy/`)** — following [`README.md`](../README.md) §1, [`decisions.md`](../decisions.md) §1, and `AGENTS.md` Tenets #1–#7.
+**Placement:** **Core (`packages/core`, `packages/control`, `packages/cli`, `packages/ui`) + targeted updates inside bundled Control plugin `thermy` (`packages/control/src/plugins/thermy/`)** — following [`README.md`](../../README.md) §1, [`decisions.md`](../../decisions.md) §1, and `AGENTS.md` Tenets #1–#7.
 
 - **Why Core:** Research is a first-class core campaign mode owned by `@thermite/core`'s Sans-I/O reducer (`reduce.ts`, `breakers.ts`), `@thermite/core/api`'s `CORE_ACTIONS` registry, `@thermite/control`'s Research coordinator & synthesis engine (`runtime.ts`, `scheduler.ts`), and `@thermite/ui`'s `RunView` / `RunSummaryViews`. Every Research campaign needs live config sync, honest progress accounting, durable citation hydration, and graceful wrap-up.
 - **Why bundled `thermy` touches only its own files:** `defaultInboxActions` (`packages/control/src/plugins/thermy/src/index.ts`), tool status labels (`ui/client.mjs`), and `skills/inspect-run/SKILL.md` live inside the `thermy` plugin boundary. Core UI (`packages/ui/src/`) never imports or names `thermy`.
@@ -31,7 +31,7 @@
 
 ### 1.1 Verification Against Post-Goal-Hardening `v1/alpha.4` (`HEAD 5a5e31c0`)
 
-Commit `5a5e31c0` (`feat(core,control): simplify and harden Goal campaigns (REQ-168..172)`) explicitly left Research untouched ([`goal-campaign-hardening-alpha4.md`](goal-campaign-hardening-alpha4.md#L47)) and codified **"Tight truth, loose flow"** in [`CONVENTIONS.md`](../../../../CONVENTIONS.md#L96): *strictly enforce facts that protect truth, verification, and replay parity, while relaxing friction that slows or blocks human-in-the-loop progress.*
+Commit `5a5e31c0` (`feat(core,control): simplify and harden Goal campaigns (REQ-168..172)`) explicitly left Research untouched ([`goal-campaign-hardening-alpha4.md`](goal-campaign-hardening-alpha4.md#L47)) and codified **"Tight truth, loose flow"** in [`CONVENTIONS.md`](../../../../../CONVENTIONS.md#L96): *strictly enforce facts that protect truth, verification, and replay parity, while relaxing friction that slows or blocks human-in-the-loop progress.*
 
 Re-auditing the entire Research lifecycle on `HEAD 5a5e31c0` confirmed **all 3 defects in Issue `#150` remain open** and uncovered **4 additional defects/edge cases (`R2`, `R4`, `R5a/b`, `R6`)** that must be fixed together so wrap-up works reliably in real runs:
 
@@ -181,7 +181,7 @@ const rwO = z.object({
 - **Schema / migrations:** `None` (`CONTROL_TABLES = 31`; all new state fields are additive JSON event-log fields with full backward replay parity).
 - **Not in this phase:**
   - Changing Hill-Climb or Goal lifecycle/completion semantics.
-  - Fixing Thermy chat streaming duplicate-turn / stuck-`Thinking…` UX (tracked separately in Issue [`#149`](https://github.com/iammrduncan/thermite/issues/149) and [`ui-responsiveness.md`](ui-responsiveness.md)).
+  - Fixing Thermy chat streaming duplicate-turn / stuck-`Thinking…` UX (tracked separately in Issue [`#149`](https://github.com/iammrduncan/thermite/issues/149) and [`ui-responsiveness.md`](../ui-responsiveness.md)).
   - Adding automatic Research round/time/spend caps by default (explicitly forbidden by Tenet #7).
 - **Cut order if LOC bound is pressured:** Drop `Last progress` relative timestamp enrichment in `RunSummaryViews.tsx` and the inline `"Wrap up & synthesize"` shortcut button inside `RunNeedCard` first; **never** cut `runs.wrap_up` (`drain`/`immediate`/`paused`), `run.campaign_updated` live sync, honest `lastProgressAt`, persisted citation hydration, or explicit `research_oscillation` Need action labels.
 
@@ -193,7 +193,7 @@ const rwO = z.object({
 | **Package & Plugin `README.md`s** | Update `packages/control/src/plugins/thermy/README.md` if action/inbox notes list handled Need kinds; no new packages or plugins. |
 | **Portal & Thermy Manifest (`docs/manifest.json`)** | `None` (no new doc pages or Dockerfile root dirs). |
 | **Screenshots (`docs/assets/screenshots/`)** | Run `npm run docs:screenshots -- --filter research` if any documented Research run screenshot captures the updated Research topbar/clock bar; verify `check:docs` zero orphans & byte budgets. |
-| **Registries & API Docs** | Run `npm run docs:generate` to regenerate [`docs/reference/api-mcp-cli.md`](../../../reference/api-mcp-cli.md) for `runs.wrap_up` (`CORE_ACTIONS` `94 -> 95`); `registries:generate -- --check` expected clean. |
+| **Registries & API Docs** | Run `npm run docs:generate` to regenerate [`docs/reference/api-mcp-cli.md`](../../../../reference/api-mcp-cli.md) for `runs.wrap_up` (`CORE_ACTIONS` `94 -> 95`); `registries:generate -- --check` expected clean. |
 
 ---
 
@@ -219,7 +219,7 @@ const rwO = z.object({
 - [x] Implemented approved Decision `4B` UI (`Wrap up & synthesize` / `Synthesize now` / `Synthesizing…` in Research `…` overflow menu + `Wrap up & synthesize` on `research_oscillation` `RunNeedCard`, zero extra topbar button), wired 100% through `client.call("runs.wrap_up", ...)`, updated bundled `thermy` (`defaultInboxActions`, `client.mjs` tool label, `inspect-run/SKILL.md`), and synced `packages/ui/src/mockup/mock-control.ts` and `docs/plan/v1/mockups/research-wrapup-and-hardening/ui.patch`.
 - [x] Live Playwright Chromium check against freshly built `@thermite/ui` + Control (`packages/ui/dist/`) at `1440×900` & `390×844` in Light & Dark modes: `0` console errors, `0` page errors, `0` failed requests, `0px` horizontal overflow; verified `0` topbar wrap-up buttons (`4B`), `Non-blocking` NeedCard badge + 3 actions, `Breakers: Advisory`, `WrapUpDialog` via `…` menu, and live `POST /v1/runs/:runId/wrap-up` transition to `Wrap-up requested · Requested by operator`.
 - [x] Full local pipeline passed: `npm run check -- --all` (18-config `typecheck`, `lint`, `check:public`, `check:design`, `check:boundaries`, `docs:check`, `registries:check`, `check:docs`, full test suite, `build:ui`, `check:plugin-css`, `build:website` [237 pages, 151 API actions]), `node scripts/checks/public.mjs --untracked` (`1491 files`, `0` hits), and `node scripts/mockup-patch.mjs check` (`2 active, 9 archived`).
-- [x] Regenerated [`docs/reference/api-mcp-cli.md`](../../../reference/api-mcp-cli.md), updated [`docs/explanation/campaign-modes.md`](../../../explanation/campaign-modes.md), [`docs/how-to/use-knowledge-and-web-research.md`](../../../how-to/use-knowledge-and-web-research.md), [`docs/reference/campaign-yaml.md`](../../../reference/campaign-yaml.md), and marked `REQ-173`–`REQ-176` as `Implemented` in [`requirements.md`](../requirements.md).
+- [x] Regenerated [`docs/reference/api-mcp-cli.md`](../../../../reference/api-mcp-cli.md), updated [`docs/explanation/campaign-modes.md`](../../../../explanation/campaign-modes.md), [`docs/how-to/use-knowledge-and-web-research.md`](../../../../how-to/use-knowledge-and-web-research.md), [`docs/reference/campaign-yaml.md`](../../../../reference/campaign-yaml.md), and marked `REQ-173`–`REQ-176` as `Implemented` in [`requirements.md`](../../requirements.md).
 
 **Human checks (owner runs before archiving to `phases/_completed/` and `mockups/_completed/`)**
 - [ ] Trigger **Wrap up** (`drain` and `immediate`) on a live multi-round Research run (and on a paused Research run) and confirm synthesis produces a complete report + handoff containing prior verified quotes.
@@ -249,7 +249,7 @@ const rwO = z.object({
 
 ## What the build changed
 
-*Built `2026-12-29` on `v1/alpha.4` following Gate 5 sign-off (`1A, 2A, 3A, 4B`). Leave phase doc and mockup unarchived until owner verifies Human Checks.*
+*Built `2026-12-29` on `v1/alpha.4` (`1eaa16b3`) following Gate 5 sign-off (`1A, 2A, 3A, 4B`). Archived to `docs/plan/v1/phases/_completed/research-wrapup-and-hardening.md` and `docs/plan/v1/mockups/_completed/research-wrapup-and-hardening/` on `2026-12-29`.*
 - **Plan vs. built deltas:**
   - Honored Gate 5 override **`4B`**: placed `Wrap up & synthesize` (`Synthesize now` / `Synthesizing…`) strictly inside the Research `…` overflow menu (plus the shortcut button on `research_oscillation` `RunNeedCard`), keeping the Research topbar identical to Hill-Climb/Goal; updated `docs/plan/v1/mockups/research-wrapup-and-hardening/ui.patch` & `mockup.json` to match.
   - Caught and fixed a genuine synthetic-event replay ordering bug in `packages/core/src/machine/reduce.ts` (`fin()`): when both a synthetic event (`teacher.triggered`, lower `seq`) and a synthetic Need (`need.opened`, higher `seq`) fired on the same `research.round_recorded` turn, `stored` emitted `synNeeds` before `synEvents`, causing `replay()` to skip the lower-`seq` `teacher.triggered`. Sorting `stored` by ascending `seq` guarantees strict replay order across all events.

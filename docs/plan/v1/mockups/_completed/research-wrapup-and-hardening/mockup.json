@@ -2,7 +2,8 @@
   "id": "research-wrapup-and-hardening",
   "title": "Research Wrap-Up, Live Clock Sync & Oscillation Escalation",
   "summary": "Graceful operator wrap-up (`runs.wrap_up`, drain or immediate, from running or paused Research runs), live `run.campaign_updated` Research clock/target sync, honest Judge-owned `lastProgressAt`, durable synthesis citation hydration, and non-blocking persistent `research_oscillation` escalation with clear NeedCard & Thermy Inbox actions.",
-  "phaseDoc": "docs/plan/v1/phases/research-wrapup-and-hardening.md",
+  "phaseDoc": "docs/plan/v1/phases/_completed/research-wrapup-and-hardening.md",
+  "archivedAt": "2026-12-29",
   "baseCommit": "5a5e31c0f3807fbfcecdbc09cb09534aff016e21",
   "defaultScenario": "active-lab",
   "tabs": [
