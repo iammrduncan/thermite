@@ -1,0 +1,214 @@
+{
+  "id": "guided-setup-bootstrap-clarity-and-base-ref",
+  "title": "Guided Setup Clarity, base_ref Pinning & Setup Recovery",
+  "summary": "When a guided assistant (Thermy) is available, Thermy IS the setup builder: zero confusing 'Build setup with Teacher' copy on #/campaigns/new, launch is blocked on 0-goal/no-run/runtime.bootstrap drafts with 1-click push-back to Thermy, and failed setup runs promote 'Fix setup with Thermy' as the primary CTA handing off starting YAML + failure output straight into Guided Studio. When no guided assistant is installed (--no-thermy), full legacy Teacher Bootstrap flow is preserved (with honest raw-YAML detection, visible M.Wrong error, Switch model, fixed libfx tool traces, and seeded fallback YAML). Honors base_ref end-to-end and threads parentRunId/parentHandoffRef lineage.",
+  "phaseDoc": "docs/plan/v1/phases/guided-setup-bootstrap-clarity-and-base-ref.md",
+  "baseCommit": "f908c27452341bb967e28142fe4af57352275a66",
+  "defaultScenario": "active-lab",
+  "tabs": [
+    {
+      "id": "guided-incomplete",
+      "label": "1. 0-goal",
+      "hash": "#/campaigns/new?draft=draft_compiler_goal&parentRunId=run_res_attention&parentHandoffRef=handoff%2Fcampaign-output.v1.json"
+    },
+    {
+      "id": "bootstrap-failed",
+      "label": "2. Failed",
+      "hash": "#/runs/run_boot_failed"
+    },
+    {
+      "id": "guided-ready",
+      "label": "3. Ready",
+      "hash": "#/campaigns/new?draft=draft_compiler_ready&parentRunId=run_res_attention&parentHandoffRef=handoff%2Fcampaign-output.v1.json"
+    }
+  ],
+  "toggles": [
+    {
+      "id": "assistantState",
+      "label": "Thermy",
+      "options": [
+        {
+          "value": "available",
+          "label": "On"
+        },
+        {
+          "value": "disabled",
+          "label": "Off"
+        }
+      ],
+      "defaultValue": "available"
+    },
+    {
+      "id": "draftState",
+      "label": "Draft",
+      "options": [
+        {
+          "value": "incomplete",
+          "label": "0 goals"
+        },
+        {
+          "value": "direct",
+          "label": "3 goals"
+        }
+      ],
+      "defaultValue": "incomplete"
+    },
+    {
+      "id": "bootstrapState",
+      "label": "Setup",
+      "options": [
+        {
+          "value": "failed",
+          "label": "Failed"
+        },
+        {
+          "value": "proposed",
+          "label": "Proposed"
+        },
+        {
+          "value": "running",
+          "label": "Running"
+        }
+      ],
+      "defaultValue": "failed"
+    }
+  ],
+  "notes": [
+    {
+      "tabId": "guided-incomplete",
+      "when": {
+        "assistantState": "disabled",
+        "draftState": "incomplete"
+      },
+      "title": "No Guided Assistant (--no-thermy) — Legacy Teacher Bootstrap Preserved",
+      "req": "REQ-183 · REQ-184",
+      "surface": "packages/ui/src/app/CampaignsView.tsx · campaign-draft.ts",
+      "slots": [],
+      "whatChanges": "When Thermy / campaign.guided is unavailable (--no-thermy), #/campaigns/new lands in Manual mode and preserves legacy Teacher Bootstrap cleanly: Advanced keeps the runtime.bootstrap toggle, Preflight evaluates explainYamlBootstrap directly from active YAML (even in raw YAML mode), displays 'Teacher bootstrap' + exact reason(s), and labels the enabled primary CTA 'Build setup with Teacher'.",
+      "why": "Keeps headless / --no-thermy operators fully supported while isolating Teacher Bootstrap from guided Thermy users.",
+      "checks": [
+        "Confirm Preflight shows 'Teacher bootstrap' and the enabled button reads 'Build setup with Teacher'.",
+        "Switch Assistant back to 'Thermy' to see Teacher Bootstrap disappear completely in favor of pushing back to Thermy."
+      ]
+    },
+    {
+      "tabId": "guided-incomplete",
+      "when": {
+        "draftState": "direct"
+      },
+      "title": "Guided Studio — Direct Launch Ready (Zero Extra Chrome)",
+      "req": "REQ-183 · REQ-184",
+      "surface": "packages/ui/src/app/CampaignsView.tsx · campaign-draft.ts",
+      "slots": [
+        "campaign.guided"
+      ],
+      "whatChanges": "Once concrete goals[] exist and runtime.bootstrap: true is absent, the incomplete-setup notice disappears completely (0 extra DOM), Preflight returns to Verified, and 'Launch campaign' enables cleanly at the pinned base_ref commit.",
+      "why": "Keeps the happy path calm and uncluttered.",
+      "checks": [
+        "Confirm zero setup-incomplete callout appears and 'Launch campaign' is enabled.",
+        "Verify the 'Chained from run' lineage row and base_ref in thermite.yaml render cleanly."
+      ]
+    },
+    {
+      "tabId": "guided-incomplete",
+      "title": "Guided Studio (Thermy Available) — Block 0-Goal Launch & Push Back to Thermy",
+      "req": "REQ-183 · REQ-184",
+      "surface": "packages/ui/src/app/CampaignsView.tsx · campaign-draft.ts",
+      "slots": [
+        "campaign.guided"
+      ],
+      "whatChanges": "When a guided assistant (Thermy) is available, Thermy IS the setup builder. Incomplete drafts (0 goals in Goal mode, missing run: in Hill-Climb, or runtime.bootstrap: true) block 'Launch campaign' (disabled, zero 'Build setup with Teacher' copy!), show a calm 'Needs goals' status, and present a flat-hairline callout with a 1-click 'Ask Thermy to finish setup' button that sends the exact blockers straight into the left Thermy chat. Also hides the legacy runtime.bootstrap checkbox in Manual Advanced and preserves multiline objective + base_ref.",
+      "why": "Users who installed Thermite and use Thermy should never be surprised by 'Build setup with Teacher' or silently dropped into legacy Teacher Bootstrap.",
+      "checks": [
+        "Confirm ZERO 'Build setup with Teacher' or 'Teacher bootstrap' copy appears anywhere on screen.",
+        "Confirm 'Launch campaign' is disabled, Preflight status reads 'Needs goals', and 'Ask Thermy to finish setup' is right inside the calm hairline callout.",
+        "Confirm thermite.yaml shows base_ref and full multiline objective cleanly (never objective: '|').",
+        "Toggle Assistant -> 'Off (--no-thermy)' to verify legacy Teacher Bootstrap stays intact when Thermy is absent."
+      ]
+    },
+    {
+      "tabId": "bootstrap-failed",
+      "when": {
+        "assistantState": "disabled",
+        "bootstrapState": "failed"
+      },
+      "title": "Setup Failed (--no-thermy) — Legacy Teacher Bootstrap Recovery Preserved",
+      "req": "REQ-185",
+      "surface": "packages/ui/src/app/BootstrapView.tsx · bootstrap-helpers.ts",
+      "slots": [
+        "runtime.artifacts"
+      ],
+      "whatChanges": "When no guided assistant is installed (--no-thermy), failed Teacher Bootstrap keeps the full legacy Teacher recovery toolkit: honest 'Teacher bootstrap did not produce a setup' + 'Failed' header, visible M.Wrong error, 'Switch model' button, expanded 'Teacher output & inspection log' (with fixed libfx inputPreview/outputPreview/isError), seeded fallback YAML from runs.get_campaign (runtime.bootstrap stripped), 'Ask Teacher to revise', 'Confirm & start run' (enabled once concrete goals/commands are added), and 'Cancel'.",
+      "why": "Operators running without Thermy keep full in-place Teacher revision and YAML editing recovery instead of a blank disabled dead end.",
+      "checks": [
+        "Confirm 'Switch model' and 'Ask Teacher to revise' are visible and no 'Fix setup with Thermy' button appears.",
+        "Confirm M.Wrong error, expanded Teacher output + fixed tool call traces (with red error badge on forbidden '.thermite'), and seeded thermite.yaml all render cleanly."
+      ]
+    },
+    {
+      "tabId": "bootstrap-failed",
+      "when": {
+        "bootstrapState": "proposed"
+      },
+      "title": "Setup Confirmation — Proposed Setup + Fixed libfx Tool Trace",
+      "req": "REQ-185",
+      "surface": "packages/ui/src/app/BootstrapView.tsx",
+      "slots": [
+        "runtime.artifacts"
+      ],
+      "whatChanges": "Successful setup proposals keep the clean confirmation layout with 'Confirm & start run' primary, 'Edit with Thermy' (when available) or 'Ask Teacher to revise' (when --no-thermy), and fixed libfx tool call previews/error status inside the inspection log.",
+      "why": "Zero regression on successful proposals while unifying edits with Thermy when present.",
+      "checks": [
+        "Expand the thinking log and confirm list_files / read_file arguments, outputs, and the red 'error' badge on forbidden '.thermite' all render accurately."
+      ]
+    },
+    {
+      "tabId": "bootstrap-failed",
+      "when": {
+        "bootstrapState": "running"
+      },
+      "title": "Setup Running — Live Progress + Fixed libfx Tool Trace",
+      "req": "REQ-185",
+      "surface": "packages/ui/src/app/BootstrapView.tsx",
+      "slots": [],
+      "whatChanges": "Live setup progress screen renders libfx tool_start inputPreview, tool_end outputPreview, and accurate error badges in real time.",
+      "why": "Previously libfx harness tool payloads rendered with empty arguments/outputs and marked isError: true calls as ok.",
+      "checks": [
+        "Confirm tool call rows show real arguments and red error badge for forbidden '.thermite'."
+      ]
+    },
+    {
+      "tabId": "bootstrap-failed",
+      "title": "Setup Failed (Thermy Available) — Push Back to Thermy to Fix It",
+      "req": "REQ-185",
+      "surface": "packages/ui/src/app/BootstrapView.tsx · bootstrap-helpers.ts · run-config-errors.ts",
+      "slots": [
+        "runtime.artifacts",
+        "campaign.guided"
+      ],
+      "whatChanges": "When setup fails (bootstrap.status === 'failed', no proposal) and Thermy is available, BootstrapView shows an honest 'Campaign setup did not complete' + 'Failed' header, prominent M.Wrong error, expanded 'Setup output & inspection log' (fixed libfx tool traces), seeded starting YAML (runtime.bootstrap stripped), and makes 'Fix setup with Thermy' the primary CTA — handing off both the starting YAML AND an auto-prompt with the exact failure + output directly into Guided Campaign Studio (#/campaigns/new?path=guided). Secondary 'Confirm & start run' (enabled once concrete goals are added in place) and 'Cancel' sit below, with zero confusing 'Ask Teacher to revise' loop.",
+      "why": "When Thermy is available, failed setup pushes straight back to Thermy to diagnose and fix instead of dropping the user into a blank screen or competing two-AI Teacher loop.",
+      "checks": [
+        "Confirm 'Fix setup with Thermy' is the primary CTA and 'Ask Teacher to revise' / 'Switch model' are hidden while Assistant = Thermy.",
+        "Confirm 'Failed' badge, M.Wrong error, expanded setup output + tool calls, and seeded thermite.yaml appear cleanly.",
+        "Click 'Fix setup with Thermy' and verify it opens Guided Studio (#/campaigns/new?path=guided) with the starting YAML loaded and the failure prompt dispatched to Thermy.",
+        "Toggle Assistant -> 'Off (--no-thermy)' to verify legacy Teacher recovery ('Switch model' + 'Ask Teacher to revise') stays intact."
+      ]
+    },
+    {
+      "tabId": "guided-ready",
+      "title": "Guided Studio — Concrete Goals + base_ref + Lineage Ready to Launch",
+      "req": "REQ-183 · REQ-184",
+      "surface": "packages/ui/src/app/CampaignsView.tsx · campaign-draft.ts",
+      "slots": [
+        "campaign.guided"
+      ],
+      "whatChanges": "Shows a finished Guided Studio Goal draft with 3 concrete deterministic goals[], pinned base_ref, and Research lineage: Preflight shows Verified, zero warning chrome, and 'Launch campaign' starts the run directly at base_ref.",
+      "why": "Demonstrates the clean end-to-end happy path once Thermy authors concrete goals directly.",
+      "checks": [
+        "Verify thermite.yaml shows base_ref and concrete goals[] with no runtime.bootstrap: true.",
+        "Confirm Preflight shows Verified and 'Launch campaign' is enabled."
+      ]
+    }
+  ]
+}
