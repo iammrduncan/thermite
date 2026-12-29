@@ -57,6 +57,53 @@ export type GoalCheckVectorInput = Readonly<{
   actual?: number;
 }>;
 
+export function isUsableAttemptBase(
+  run: S.RunState,
+  att: S.AttemptState | undefined,
+  opts?: Readonly<{ requireSameEpoch?: boolean }>,
+): att is S.AttemptState {
+  if (!att || att.runId !== run.runId) return false;
+  if (
+    att.status === "invalidated" ||
+    att.status === "aborted" ||
+    att.status === "declined" ||
+    att.status === "held"
+  ) {
+    return false;
+  }
+  if (att.pendingNeedId !== undefined) return false;
+  if (run.pendingAudits[att.attemptId] !== undefined) return false;
+  if (opts?.requireSameEpoch) {
+    const effEpoch = att.verdicts.at(-1)?.judgeEpoch ?? att.judgeEpoch ?? 1;
+    if (effEpoch !== (run.judgeEpoch ?? 1)) return false;
+  }
+  return true;
+}
+
+export function isGoalFrontierEligibleAttempt(
+  run: S.RunState,
+  att: S.AttemptState | undefined,
+): att is S.AttemptState {
+  return isUsableAttemptBase(run, att, { requireSameEpoch: true }) && att.verdict !== undefined;
+}
+
+export function isAttemptReferencedByGoalFrontier(run: S.RunState, attemptId: string): boolean {
+  if (
+    run.frontierAttemptId === attemptId ||
+    run.bestFrontierAttemptId === attemptId ||
+    run.wipHeadAttemptId === attemptId ||
+    run.pinnedBaseAttemptId === attemptId
+  ) {
+    return true;
+  }
+  return Object.values(run.lanes).some(
+    (l) =>
+      l.frontierAttemptId === attemptId ||
+      l.wipHeadAttemptId === attemptId ||
+      l.pinnedBaseAttemptId === attemptId,
+  );
+}
+
 export function isGoalFrontierStage(value: unknown): value is T.GoalFrontierStage {
   return (
     value === "build_fail" ||
@@ -210,13 +257,19 @@ export function extractGoalProgressVector(
   const reviewGoalIds = Array.isArray(details.reviewGoalIds)
     ? new Set(details.reviewGoalIds.filter((x): x is string => typeof x === "string"))
     : undefined;
+  const cleanDetOk =
+    !preGateFailed && details.cleanRoomDiverged !== true && details.hiddenPassed !== false;
   const reviewPassed =
-    reviewStatus === "passed" ||
-    (reviewStatus === undefined &&
-      (details.reviewPassed === true || verdict.metrics?.extra?.reviewPassed === 1));
+    cleanDetOk &&
+    (reviewStatus === "passed" ||
+      (reviewStatus === undefined &&
+        (details.reviewPassed === true || verdict.metrics?.extra?.reviewPassed === 1)));
+  const keepDetDuringReview =
+    cleanDetOk &&
+    (reviewStatus === "skipped" || reviewStatus === "failed" || reviewStatus === "pending");
   const includeGoalId = (id: string): boolean => {
     if (reviewPassed) return true;
-    if (reviewStatus === "skipped" && !preGateFailed) {
+    if (keepDetDuringReview) {
       if (reviewGoalIds && reviewGoalIds.size > 0) {
         return !reviewGoalIds.has(id) || detPassedCmdIds.has(id);
       }
@@ -235,7 +288,7 @@ export function extractGoalProgressVector(
         .filter((c) => c.passed === true && !isCheckNotTargeted(c) && typeof c.goalId === "string")
         .map((c) => c.goalId as string);
   const candidatePassedIds =
-    reviewStatus === "skipped" && !preGateFailed && detPassedCmdIds.size > 0
+    keepDetDuringReview && detPassedCmdIds.size > 0
       ? [
           ...basePassedIds,
           ...[...detPassedCmdIds].filter(
@@ -407,7 +460,6 @@ export function evaluateGoalFrontierStep(
   }
 
   const nextNoProgress = (current.noProgressStreak ?? 0) + 1;
-  const nextWipStreak = (current.wipStreak ?? 0) + 1;
   const keepFrontier: GoalFrontierTrackState = {
     ...(current.frontierAttemptId !== undefined
       ? { frontierAttemptId: current.frontierAttemptId }
@@ -419,6 +471,27 @@ export function evaluateGoalFrontierStep(
       : {}),
   };
 
+  // Review/polish iterations that stay cleanly at all_det_pass (zero deterministic regressions)
+  // accumulate as WIP refinements instead of triggering K-step rollback back to an older commit.
+  if (
+    comparison.decision === "unchanged" &&
+    current.frontierStage === "all_det_pass" &&
+    candidate.progress.stage === "all_det_pass"
+  ) {
+    return {
+      action: "wip_repair",
+      comparison,
+      rolledBack: false,
+      next: {
+        ...keepFrontier,
+        wipHeadAttemptId: candidate.attemptId,
+        wipStreak: 0,
+        noProgressStreak: nextNoProgress,
+      },
+    };
+  }
+
+  const nextWipStreak = (current.wipStreak ?? 0) + 1;
   if (maxWip <= 0 || nextWipStreak >= maxWip) {
     return {
       action: "rollback",
@@ -459,12 +532,15 @@ function trackFromRun(run: S.RunState): GoalFrontierTrackState {
 }
 
 function trackFromLane(lane: S.LaneState, run: S.RunState): GoalFrontierTrackState {
-  const hasLaneFrontier =
-    lane.frontierAttemptId !== undefined ||
-    lane.frontierStage !== undefined ||
-    lane.frontierMetMask !== undefined;
+  // Decision 1A: collapse per-lane shadow frontiers into ONE shared run frontier;
+  // honor lane-local frontier fields strictly when an operator explicitly pinned this lane.
+  const hasLanePin =
+    lane.pinnedBaseAttemptId !== undefined &&
+    (lane.frontierAttemptId !== undefined ||
+      lane.frontierStage !== undefined ||
+      lane.frontierMetMask !== undefined);
   return {
-    ...(hasLaneFrontier
+    ...(hasLanePin
       ? {
           ...(lane.frontierAttemptId !== undefined
             ? { frontierAttemptId: lane.frontierAttemptId }
@@ -491,7 +567,11 @@ function trackFromLane(lane: S.LaneState, run: S.RunState): GoalFrontierTrackSta
   };
 }
 
-function withLaneGoalTrack(lane: S.LaneState, next: GoalFrontierTrackState): S.LaneState {
+function withLaneGoalTrack(
+  lane: S.LaneState,
+  next: GoalFrontierTrackState,
+  opts?: Readonly<{ preserveLaneFrontier?: boolean }>,
+): S.LaneState {
   const {
     frontierAttemptId: _fa,
     frontierStage: _fs,
@@ -504,10 +584,18 @@ function withLaneGoalTrack(lane: S.LaneState, next: GoalFrontierTrackState): S.L
   } = lane;
   return {
     ...rest,
-    ...(next.frontierAttemptId !== undefined ? { frontierAttemptId: next.frontierAttemptId } : {}),
-    ...(next.frontierStage !== undefined ? { frontierStage: next.frontierStage } : {}),
-    ...(next.frontierMetMask !== undefined ? { frontierMetMask: next.frontierMetMask } : {}),
-    ...(next.frontierProximity !== undefined ? { frontierProximity: next.frontierProximity } : {}),
+    ...(opts?.preserveLaneFrontier
+      ? {
+          ...(next.frontierAttemptId !== undefined
+            ? { frontierAttemptId: next.frontierAttemptId }
+            : {}),
+          ...(next.frontierStage !== undefined ? { frontierStage: next.frontierStage } : {}),
+          ...(next.frontierMetMask !== undefined ? { frontierMetMask: next.frontierMetMask } : {}),
+          ...(next.frontierProximity !== undefined
+            ? { frontierProximity: next.frontierProximity }
+            : {}),
+        }
+      : {}),
     ...(next.wipHeadAttemptId !== undefined ? { wipHeadAttemptId: next.wipHeadAttemptId } : {}),
     wipStreak: next.wipStreak ?? 0,
     noProgressStreak: next.noProgressStreak ?? 0,
@@ -644,34 +732,11 @@ export function evaluateGoalJudgedOnRun(
     { maxWipStreak },
   );
 
-  let nextLaneTrack = laneStep.next;
-  // On rollback, adopt the run-wide best frontier if it strictly dominates this lane's frontier.
-  if (laneStep.rolledBack && runStep.next.frontierAttemptId !== undefined) {
-    const runBestVec: GoalProgressVector = {
-      stage: runStep.next.frontierStage ?? "build_fail",
-      metGoalIds: runStep.next.frontierMetMask ?? [],
-      thresholdProximity: runStep.next.frontierProximity ?? 0,
-    };
-    const laneVec: GoalProgressVector = {
-      stage: nextLaneTrack.frontierStage ?? "build_fail",
-      metGoalIds: nextLaneTrack.frontierMetMask ?? [],
-      thresholdProximity: nextLaneTrack.frontierProximity ?? 0,
-    };
-    if (
-      nextLaneTrack.frontierAttemptId !== runStep.next.frontierAttemptId &&
-      compareGoalProgress(runBestVec, laneVec).improved
-    ) {
-      nextLaneTrack = {
-        ...nextLaneTrack,
-        frontierAttemptId: runStep.next.frontierAttemptId,
-        frontierStage: runStep.next.frontierStage,
-        frontierMetMask: runStep.next.frontierMetMask,
-        frontierProximity: runStep.next.frontierProximity,
-      };
-    }
-  }
-
-  let updatedLane = withLaneGoalTrack(curLane, nextLaneTrack);
+  const lanePinnedAndNotAdvanced =
+    curLane.pinnedBaseAttemptId !== undefined && laneStep.action !== "advance";
+  let updatedLane = withLaneGoalTrack(curLane, laneStep.next, {
+    preserveLaneFrontier: lanePinnedAndNotAdvanced,
+  });
   if (laneStep.action === "advance" && updatedLane.pinnedBaseAttemptId !== undefined) {
     const { pinnedBaseAttemptId: _clearLanePin, ...laneRest } = updatedLane;
     updatedLane = laneRest;
@@ -759,7 +824,11 @@ export function applyGoalFrontierPin(
     };
     if (opts.laneId !== undefined) {
       const curLane = ensureLane(run, opts.laneId);
-      const { pinnedBaseAttemptId: _lp, ...laneBase } = withLaneGoalTrack(curLane, baseTrack);
+      const { pinnedBaseAttemptId: _lp, ...laneBase } = withLaneGoalTrack(curLane, {
+        wipHeadAttemptId: undefined,
+        wipStreak: 0,
+        noProgressStreak: 0,
+      });
       return {
         ...run,
         lanes: put(run.lanes, opts.laneId, laneBase),
@@ -770,7 +839,11 @@ export function applyGoalFrontierPin(
     const { pinnedBaseAttemptId: _rp, ...runNoPin } = run;
     let lanes = run.lanes;
     for (const [lid, lane] of Object.entries(run.lanes)) {
-      const { pinnedBaseAttemptId: _lp, ...laneBase } = withLaneGoalTrack(lane, baseTrack);
+      const { pinnedBaseAttemptId: _lp, ...laneBase } = withLaneGoalTrack(lane, {
+        wipHeadAttemptId: undefined,
+        wipStreak: 0,
+        noProgressStreak: 0,
+      });
       lanes = put(lanes, lid, laneBase);
     }
     return withRunGoalTrack(runNoPin, baseTrack, {
@@ -782,11 +855,22 @@ export function applyGoalFrontierPin(
   }
 
   const att = state.attempts[opts.attemptId];
-  if (!att || att.runId !== run.runId || att.status === "invalidated" || att.status === "aborted") {
+  if (
+    !att ||
+    att.runId !== run.runId ||
+    att.status === "invalidated" ||
+    att.status === "aborted" ||
+    att.status === "held" ||
+    att.pendingNeedId !== undefined ||
+    run.pendingAudits[att.attemptId] !== undefined
+  ) {
     return null;
   }
   const rawVec = att.verdict
-    ? extractGoalProgressVector(att.verdict)
+    ? extractGoalProgressVector(
+        att.verdict,
+        findGoalAttemptStepResults(state, run.runId, att.attemptId),
+      )
     : { stage: "build_fail" as const, metGoalIds: [], thresholdProximity: 0 };
   const clampedStage: T.GoalFrontierStage = rawVec.stage === "pass" ? "all_det_pass" : rawVec.stage;
   const metMask = canonicalizeGoalMask(rawVec.metGoalIds);
@@ -803,7 +887,7 @@ export function applyGoalFrontierPin(
   if (opts.laneId !== undefined) {
     const curLane = ensureLane(run, opts.laneId);
     const nextLane: S.LaneState = {
-      ...withLaneGoalTrack(curLane, pinTrack),
+      ...withLaneGoalTrack(curLane, pinTrack, { preserveLaneFrontier: true }),
       pinnedBaseAttemptId: att.attemptId,
     };
     return {
@@ -816,7 +900,11 @@ export function applyGoalFrontierPin(
 
   let lanes = run.lanes;
   for (const [lid, lane] of Object.entries(run.lanes)) {
-    const { pinnedBaseAttemptId: _lp, ...laneBase } = withLaneGoalTrack(lane, pinTrack);
+    const { pinnedBaseAttemptId: _lp, ...laneBase } = withLaneGoalTrack(lane, {
+      wipHeadAttemptId: undefined,
+      wipStreak: 0,
+      noProgressStreak: 0,
+    });
     lanes = put(lanes, lid, laneBase);
   }
   const updated = withRunGoalTrack(run, pinTrack, {
@@ -870,7 +958,6 @@ export function clearGoalFrontierForEpochBump(run: S.RunState): S.RunState {
     noProgressStreak: _np,
     bestFrontierAttemptId: _bf,
     pinnedBaseAttemptId: _pb,
-    promotionSweepInFlightAttemptId: _ps,
     goalFootprints: _gf,
     ...rest
   } = run;
@@ -898,26 +985,27 @@ export function clearGoalFrontierForEpochBump(run: S.RunState): S.RunState {
 }
 
 /**
- * Clears/recomputes Goal frontier, WIP, pinned base, and promotion sweep refs after an attempt
- * is invalidated and increments `frontierGeneration`.
+ * Clears/recomputes Goal frontier, WIP, and pinned base refs after an attempt is
+ * invalidated, held, or declined and increments `frontierGeneration`.
  */
 export function recomputeGoalFrontierAfterInvalidation(
   state: S.ControlState,
   run: S.RunState,
   invalidatedAttemptId: string,
+  opts?: Readonly<{ onlyIfReferenced?: boolean }>,
 ): S.RunState {
   const affectedRunRef =
     run.frontierAttemptId === invalidatedAttemptId ||
     run.bestFrontierAttemptId === invalidatedAttemptId ||
     run.wipHeadAttemptId === invalidatedAttemptId ||
-    run.pinnedBaseAttemptId === invalidatedAttemptId ||
-    run.promotionSweepInFlightAttemptId === invalidatedAttemptId;
+    run.pinnedBaseAttemptId === invalidatedAttemptId;
   const affectedLaneRef = Object.values(run.lanes).some(
     (l) =>
       l.frontierAttemptId === invalidatedAttemptId ||
       l.wipHeadAttemptId === invalidatedAttemptId ||
       l.pinnedBaseAttemptId === invalidatedAttemptId,
   );
+  if (opts?.onlyIfReferenced && !affectedRunRef && !affectedLaneRef) return run;
   if (run.mode !== "goal" && !affectedRunRef && !affectedLaneRef) return run;
 
   const curEpoch = run.judgeEpoch ?? 1;
@@ -933,39 +1021,57 @@ export function recomputeGoalFrontierAfterInvalidation(
       ? canonicalizeGoalMask(baseline.passedGoalIds)
       : undefined;
 
-  const surviving = Object.values(state.attempts).filter((a) => {
-    if (a.runId !== run.runId || a.attemptId === invalidatedAttemptId) return false;
-    if (a.status === "invalidated" || a.status === "aborted" || a.status === "declined") {
-      return false;
-    }
-    if (!a.verdict) return false;
-    const effEpoch = a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1;
-    return effEpoch === curEpoch;
-  });
+  const surviving = Object.values(state.attempts).filter(
+    (a) => a.attemptId !== invalidatedAttemptId && isGoalFrontierEligibleAttempt(run, a),
+  );
 
+  // Deterministic total ranking across incomparable surviving branches:
+  // (goalStageRank DESC, metGoalIds.length DESC, thresholdProximity DESC, latestJudgedAt DESC, attemptId ASC).
   const bestFor = (pool: readonly S.AttemptState[]): GoalFrontierTrackState => {
-    let best: GoalFrontierTrackState = {
-      ...(baseStage !== undefined ? { frontierStage: baseStage } : {}),
-      ...(baseMask !== undefined ? { frontierMetMask: baseMask } : {}),
+    const baseVec: GoalProgressVector = {
+      stage: baseStage ?? "build_fail",
+      metGoalIds: baseMask ?? [],
+      thresholdProximity: 0,
     };
+    const ranked: Array<{
+      att: S.AttemptState;
+      vec: GoalProgressVector;
+      judgedAt: number;
+    }> = [];
     for (const att of pool) {
       if (!att.verdict) continue;
-      const vec = extractGoalProgressVector(att.verdict);
-      const curVec: GoalProgressVector = {
-        stage: best.frontierStage ?? "build_fail",
-        metGoalIds: best.frontierMetMask ?? [],
-        thresholdProximity: best.frontierProximity ?? 0,
-      };
-      if (compareGoalProgress(vec, curVec).improved) {
-        best = {
-          frontierAttemptId: att.attemptId,
-          frontierStage: vec.stage,
-          frontierMetMask: canonicalizeGoalMask(vec.metGoalIds),
-          frontierProximity: vec.thresholdProximity,
-        };
-      }
+      const vec = extractGoalProgressVector(
+        att.verdict,
+        findGoalAttemptStepResults(state, run.runId, att.attemptId),
+      );
+      if (!compareGoalProgress(vec, baseVec).improved) continue;
+      const judgedAt = att.verdicts.at(-1)?.judgedAt ?? 0;
+      ranked.push({ att, vec, judgedAt });
     }
-    return best;
+    if (ranked.length === 0) {
+      return {
+        ...(baseStage !== undefined ? { frontierStage: baseStage } : {}),
+        ...(baseMask !== undefined ? { frontierMetMask: baseMask } : {}),
+      };
+    }
+    ranked.sort((a, b) => {
+      const stageDiff = goalStageRank(b.vec.stage) - goalStageRank(a.vec.stage);
+      if (stageDiff !== 0) return stageDiff;
+      const maskDiff = b.vec.metGoalIds.length - a.vec.metGoalIds.length;
+      if (maskDiff !== 0) return maskDiff;
+      const proxDiff = b.vec.thresholdProximity - a.vec.thresholdProximity;
+      if (Math.abs(proxDiff) > PROXIMITY_EPS) return proxDiff > 0 ? 1 : -1;
+      const timeDiff = b.judgedAt - a.judgedAt;
+      if (timeDiff !== 0) return timeDiff;
+      return a.att.attemptId < b.att.attemptId ? -1 : a.att.attemptId > b.att.attemptId ? 1 : 0;
+    });
+    const top = ranked[0]!;
+    return {
+      frontierAttemptId: top.att.attemptId,
+      frontierStage: top.vec.stage,
+      frontierMetMask: canonicalizeGoalMask(top.vec.metGoalIds),
+      frontierProximity: top.vec.thresholdProximity,
+    };
   };
 
   const recomputedRun = bestFor(surviving);
@@ -991,45 +1097,49 @@ export function recomputeGoalFrontierAfterInvalidation(
       lane.wipHeadAttemptId === invalidatedAttemptId ||
       lane.pinnedBaseAttemptId === invalidatedAttemptId;
     if (!laneAffected && !affectedRunRef) continue;
-    const laneSurviving = surviving.filter((a) => a.laneId === lid);
-    const laneBest = bestFor(laneSurviving);
     const keepLaneWip =
-      !laneAffected &&
-      lane.wipHeadAttemptId !== undefined &&
-      lane.wipHeadAttemptId !== invalidatedAttemptId;
+      lane.wipHeadAttemptId !== undefined && lane.wipHeadAttemptId !== invalidatedAttemptId;
     const { pinnedBaseAttemptId: prevLanePin, ...laneNoPin } = lane;
-    const cleanedLane: S.LaneState =
-      prevLanePin !== undefined && prevLanePin !== invalidatedAttemptId
-        ? { ...laneNoPin, pinnedBaseAttemptId: prevLanePin }
-        : laneNoPin;
+    const keepPin = prevLanePin !== undefined && prevLanePin !== invalidatedAttemptId;
+    const cleanedLane: S.LaneState = keepPin
+      ? { ...laneNoPin, pinnedBaseAttemptId: prevLanePin }
+      : laneNoPin;
     lanes = put(
       lanes,
       lid,
-      withLaneGoalTrack(cleanedLane, {
-        ...laneBest,
-        ...(keepLaneWip
-          ? {
-              wipHeadAttemptId: lane.wipHeadAttemptId,
-              wipStreak: lane.wipStreak ?? 0,
-              noProgressStreak: lane.noProgressStreak ?? 0,
-            }
-          : { wipHeadAttemptId: undefined, wipStreak: 0, noProgressStreak: 0 }),
-      }),
+      withLaneGoalTrack(
+        cleanedLane,
+        {
+          ...(keepPin && lane.frontierAttemptId !== undefined
+            ? {
+                frontierAttemptId: lane.frontierAttemptId,
+                ...(lane.frontierStage !== undefined ? { frontierStage: lane.frontierStage } : {}),
+                ...(lane.frontierMetMask !== undefined
+                  ? { frontierMetMask: lane.frontierMetMask }
+                  : {}),
+                ...(lane.frontierProximity !== undefined
+                  ? { frontierProximity: lane.frontierProximity }
+                  : {}),
+              }
+            : {}),
+          ...(keepLaneWip
+            ? {
+                wipHeadAttemptId: lane.wipHeadAttemptId,
+                wipStreak: lane.wipStreak ?? 0,
+                noProgressStreak: lane.noProgressStreak ?? 0,
+              }
+            : { wipHeadAttemptId: undefined, wipStreak: 0, noProgressStreak: 0 }),
+        },
+        { preserveLaneFrontier: keepPin },
+      ),
     );
   }
 
-  const {
-    pinnedBaseAttemptId: prevPin,
-    promotionSweepInFlightAttemptId: prevSweep,
-    ...runBase
-  } = run;
+  const { pinnedBaseAttemptId: prevPin, ...runBase } = run;
   const cleanedRun: S.RunState = {
     ...runBase,
     ...(prevPin !== undefined && prevPin !== invalidatedAttemptId
       ? { pinnedBaseAttemptId: prevPin }
-      : {}),
-    ...(prevSweep !== undefined && prevSweep !== invalidatedAttemptId
-      ? { promotionSweepInFlightAttemptId: prevSweep }
       : {}),
   };
 
@@ -1044,8 +1154,8 @@ export function recomputeGoalFrontierAfterInvalidation(
 /**
  * Resolves the working base attempt ID for the next Goal attempt on an optional lane:
  * - explicit operator pin (`pinnedBaseAttemptId`)
- * - when `laneId` is specified: lane WIP head -> lane frontier -> run best/frontier -> epoch base
- *   (never falls through to another lane's `run.wipHeadAttemptId`)
+ * - when `laneId` is specified: lane WIP head -> shared run best/frontier -> epoch base
+ *   (Decision 1A: never falls back to a stale shadow `lane.frontierAttemptId` or another lane's WIP head)
  * - when `laneId` is omitted: run WIP head -> run best/frontier -> epoch base
  */
 export function resolveGoalBaseAttemptId(run: S.RunState, laneId?: string): string | undefined {
@@ -1054,7 +1164,6 @@ export function resolveGoalBaseAttemptId(run: S.RunState, laneId?: string): stri
     if (lane?.pinnedBaseAttemptId !== undefined) return lane.pinnedBaseAttemptId;
     if (run.pinnedBaseAttemptId !== undefined) return run.pinnedBaseAttemptId;
     if (lane?.wipHeadAttemptId !== undefined) return lane.wipHeadAttemptId;
-    if (lane?.frontierAttemptId !== undefined) return lane.frontierAttemptId;
     return run.bestFrontierAttemptId ?? run.frontierAttemptId ?? run.epochBaseAttemptId;
   }
   if (run.pinnedBaseAttemptId !== undefined) return run.pinnedBaseAttemptId;
@@ -1077,7 +1186,21 @@ export function resolveGoalBaseCommitRef(
   const aid = resolveGoalBaseAttemptId(run, laneId);
   if (aid) {
     const att = state.attempts[aid];
-    if (att && att.runId === run.runId && att.status !== "invalidated" && att.commitRef) {
+    const isExplicitPin =
+      aid === run.pinnedBaseAttemptId ||
+      (laneId !== undefined && aid === run.lanes[laneId]?.pinnedBaseAttemptId);
+    const usable = isExplicitPin
+      ? Boolean(
+          att &&
+            att.runId === run.runId &&
+            att.status !== "invalidated" &&
+            att.status !== "aborted" &&
+            att.status !== "held" &&
+            att.pendingNeedId === undefined &&
+            run.pendingAudits[att.attemptId] === undefined,
+        )
+      : isUsableAttemptBase(run, att);
+    if (usable && att?.commitRef) {
       return att.commitRef;
     }
   }
@@ -1094,7 +1217,7 @@ export type GoalExecutionBase = Readonly<{
   ignoredIdeaBaseAttemptId?: string;
 }>;
 
-function findGoalAttemptStepResults(
+export function findGoalAttemptStepResults(
   state: S.ControlState,
   runId: string,
   attemptId: string,
@@ -1139,13 +1262,37 @@ export function resolveGoalExecutionBase(
   const resolveValidAttempt = (
     attemptId: string | undefined,
     requireSameEpoch: boolean,
+    allowDeclinedPin = false,
   ): S.AttemptState | undefined => {
     if (!attemptId) return undefined;
     const att = state.attempts[attemptId];
     if (!att || att.runId !== run.runId) return undefined;
-    if (att.status === "invalidated" || att.status === "aborted") return undefined;
-    if (requireSameEpoch && (att.judgeEpoch ?? 1) !== judgeEpoch) return undefined;
     if (!att.commitRef) return undefined;
+    if (allowDeclinedPin) {
+      if (
+        att.status === "invalidated" ||
+        att.status === "aborted" ||
+        att.status === "held" ||
+        att.pendingNeedId !== undefined ||
+        run.pendingAudits[att.attemptId] !== undefined
+      ) {
+        return undefined;
+      }
+      if (
+        requireSameEpoch &&
+        (att.verdicts.at(-1)?.judgeEpoch ?? att.judgeEpoch ?? 1) !== judgeEpoch
+      ) {
+        return undefined;
+      }
+      return att;
+    }
+    if (!isUsableAttemptBase(run, att)) return undefined;
+    if (
+      requireSameEpoch &&
+      (att.verdicts.at(-1)?.judgeEpoch ?? att.judgeEpoch ?? 1) !== judgeEpoch
+    ) {
+      return undefined;
+    }
     return att;
   };
 
@@ -1156,7 +1303,7 @@ export function resolveGoalExecutionBase(
   // 1. Explicit operator frontier pin always wins over WIP heads and idea overrides.
   const pinnedId = lane?.pinnedBaseAttemptId ?? run.pinnedBaseAttemptId;
   if (pinnedId !== undefined) {
-    const pinnedAtt = resolveValidAttempt(pinnedId, false);
+    const pinnedAtt = resolveValidAttempt(pinnedId, false, true);
     return {
       baseCommitRef: pinnedAtt?.commitRef ?? epochBaseCommitRef,
       ...(pinnedAtt ? { baseAttemptId: pinnedAtt.attemptId } : {}),
@@ -1236,7 +1383,6 @@ export function resolveGoalExecutionBase(
   if (fallbackAtt !== undefined) {
     const isEpochBase =
       fallbackAid === run.epochBaseAttemptId &&
-      fallbackAid !== lane?.frontierAttemptId &&
       fallbackAid !== run.bestFrontierAttemptId &&
       fallbackAid !== run.frontierAttemptId;
     return {

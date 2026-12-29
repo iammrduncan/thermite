@@ -78,6 +78,7 @@ type O5 = {
   goalChecks?: readonly GoalCheckOutcome[];
   reviewRequired?: boolean;
   reviewStatus?: "passed" | "failed" | "pending" | "skipped";
+  reviewFindingSummary?: string;
   reviewGoalIds?: readonly string[];
   buildPassed?: boolean;
   checkPassed?: boolean;
@@ -536,6 +537,9 @@ function evalGoal(
                 reviewRequired: revReq,
                 reviewPassed: rOk,
                 ...(ctx.reviewStatus ? { reviewStatus: ctx.reviewStatus } : {}),
+                ...(ctx.reviewFindingSummary
+                  ? { reviewFindingSummary: ctx.reviewFindingSummary }
+                  : {}),
                 ...(ctx.reviewGoalIds ? { reviewGoalIds: [...ctx.reviewGoalIds] } : {}),
                 ...(ctx.buildPassed !== undefined ? { buildPassed: ctx.buildPassed } : {}),
                 ...(ctx.checkPassed !== undefined ? { checkPassed: ctx.checkPassed } : {}),

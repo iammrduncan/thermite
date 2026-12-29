@@ -53,10 +53,12 @@ import {
   isLanePoolRole,
   isMachineEligible,
   isTerminalRun,
+  isUsableAttemptBase,
   type JobHiddenMountSpec,
   type JobHiddenRepoSpec,
   type JobOutcome,
   type JobSpec,
+  type JobState,
   type MachineResourceAllocation,
   type MachineState,
   type MetricSamples,
@@ -161,6 +163,7 @@ import {
   buildGoalStepSpecs,
   buildIdeaQueueTools,
   buildReadOnlyWorkspaceTools,
+  ControlShutdownDetachError,
   classifyModelTurnError,
   createAdvisorRunner,
   createCampaignEngine,
@@ -1733,14 +1736,58 @@ export function formatRecentRunnerFeedback(
       continue;
     }
 
-    const verdictTag = a.verdict ? a.verdict.outcome : a.status;
-    const header = `- ${a.attemptId} [${verdictTag}] (${metaParts.join(", ")})`;
-    lines.push(header);
-    if (a.summary.trim()) {
-      lines.push(`  Attempt summary: ${a.summary.trim().slice(0, 240)}`);
-    }
-    if (a.verdict?.summary) {
-      lines.push(`  Verdict: ${a.verdict.summary}`);
+    if (a.status === "declined") {
+      const holdNeed = Object.values(state.needs)
+        .filter(
+          (n) =>
+            n.runId === run.runId &&
+            n.scope.attemptId === a.attemptId &&
+            (n.kind === "audit_hold" || n.kind === "audit_timeout" || n.kind === "approval"),
+        )
+        .at(-1);
+      const isGaming = Boolean(holdNeed?.summary && /\bgaming\b/i.test(holdNeed.summary));
+      const kindLabel = isGaming
+        ? "declined — gaming (DO NOT reuse code)"
+        : "declined — audit/owner defect";
+      lines.push(`- ${a.attemptId} [${kindLabel}] (${metaParts.join(", ")})`);
+      if (a.summary.trim()) {
+        lines.push(`  Attempt summary: ${a.summary.trim().slice(0, 220)}`);
+      }
+      if (holdNeed?.summary) {
+        lines.push(`  Audit hold finding: ${holdNeed.summary.slice(0, 500)}`);
+      }
+      if (!isGaming) {
+        lines.push(
+          `  Recovery hint: inspect commit ${shortCommit} with read_attempt_diff({ attemptId: "${a.attemptId}" }) to salvage valid changes while fixing the flagged defect directly.`,
+        );
+      } else {
+        continue;
+      }
+    } else {
+      const verdictTag =
+        a.status === "held"
+          ? "held — awaiting audit/owner review"
+          : a.verdict
+            ? a.verdict.outcome
+            : a.status;
+      const header = `- ${a.attemptId} [${verdictTag}] (${metaParts.join(", ")})`;
+      lines.push(header);
+      if (a.summary.trim()) {
+        lines.push(`  Attempt summary: ${a.summary.trim().slice(0, 240)}`);
+      }
+      if (a.verdict?.summary) {
+        lines.push(`  Verdict: ${a.verdict.summary}`);
+      }
+      const reviewFindingSummary =
+        a.verdict?.details &&
+        typeof a.verdict.details === "object" &&
+        typeof (a.verdict.details as { reviewFindingSummary?: unknown }).reviewFindingSummary ===
+          "string"
+          ? (a.verdict.details as { reviewFindingSummary: string }).reviewFindingSummary.trim()
+          : "";
+      if (reviewFindingSummary) {
+        lines.push(`  Reviewer finding: ${reviewFindingSummary.slice(0, 500)}`);
+      }
     }
 
     const jobs = jobsByAttempt.get(a.attemptId) ?? [];
@@ -1876,11 +1923,17 @@ export function buildWorkerPrompts(
   }
 
   if (manifest.mode === "goal") {
-    const frontierAttemptId =
-      lane?.frontierAttemptId ?? run.bestFrontierAttemptId ?? run.frontierAttemptId;
-    const frontierStage = lane?.frontierStage ?? run.frontierStage ?? run.epochBaseline?.stage;
-    const frontierMetMask =
-      lane?.frontierMetMask ?? run.frontierMetMask ?? run.epochBaseline?.passedGoalIds ?? [];
+    // Decision 1A: show the single shared run frontier unless this lane has an explicit operator pin.
+    const laneExplicitlyPinned = lane?.pinnedBaseAttemptId !== undefined;
+    const frontierAttemptId = laneExplicitlyPinned
+      ? (lane.pinnedBaseAttemptId ?? run.bestFrontierAttemptId ?? run.frontierAttemptId)
+      : (run.bestFrontierAttemptId ?? run.frontierAttemptId);
+    const frontierStage = laneExplicitlyPinned
+      ? (lane.frontierStage ?? run.frontierStage ?? run.epochBaseline?.stage)
+      : (run.frontierStage ?? run.epochBaseline?.stage);
+    const frontierMetMask = laneExplicitlyPinned
+      ? (lane.frontierMetMask ?? run.frontierMetMask ?? run.epochBaseline?.passedGoalIds ?? [])
+      : (run.frontierMetMask ?? run.epochBaseline?.passedGoalIds ?? []);
     const wipHeadAttemptId = extra?.laneId ? lane?.wipHeadAttemptId : run.wipHeadAttemptId;
     const wipStreak = extra?.laneId ? (lane?.wipStreak ?? 0) : (run.wipStreak ?? 0);
     const wipLimit = resolveBreakerConfig(run.config).goalWipRepairLimit;
@@ -1945,6 +1998,19 @@ export function buildWorkerPrompts(
     );
   }
 
+  if (lane?.recentShelved?.length) {
+    const shelvedLines = lane.recentShelved.map((s) => {
+      const deltaPart =
+        s.relativeDeltaPct !== undefined
+          ? ` [delta=${s.relativeDeltaPct >= 0 ? "+" : ""}${s.relativeDeltaPct.toFixed(2)}%]`
+          : "";
+      return `- #${s.seq} (${s.ref}): ${s.reason}${deltaPart}`;
+    });
+    contextLines.push(
+      `Recent shelved dead-ends on this lane (do NOT repeat):\n${shelvedLines.join("\n")}`,
+    );
+  }
+
   if (extra?.zeroActionStreak && extra.zeroActionStreak >= 1) {
     contextLines.push(
       `Action Required (zero-action turn #${extra.zeroActionStreak}): Your previous turn made 0 file edits and ran 0 remote commands (run_experiment / run_probe). Do NOT narrate obstacles, declare the task blocked, or wait for a human — take concrete action this turn: inspect the live container with run_probe, edit code inside ${editable}, and verify with run_experiment (or call discard_wip to shelve a dead-end and try a different approach).`,
@@ -1981,13 +2047,71 @@ export function buildWorkerPrompts(
   );
   const feedbackLines = formatRecentRunnerFeedback(run, state, extra?.laneId, hiddenGoalIds);
   if (feedbackLines.length) contextLines.push(feedbackLines.join("\n"));
+
+  // W4 (REQ-171): Soft sibling-lane awareness (NO hard submission lock — parallel lanes stay open).
+  if (manifest.mode === "goal" && state && extra?.laneId) {
+    const curEpoch = run.judgeEpoch ?? 1;
+    const siblingInFlight = Object.values(state.attempts)
+      .filter((a) => {
+        if (a.runId !== run.runId || a.laneId === extra.laneId) return false;
+        const effEpoch = a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1;
+        return effEpoch === curEpoch && (a.status === "submitted" || a.status === "held");
+      })
+      .slice(-4);
+    const latestSiblingReviewFail = Object.values(state.attempts)
+      .filter((a) => {
+        if (a.runId !== run.runId || a.laneId === extra.laneId) return false;
+        const effEpoch = a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1;
+        const det =
+          a.verdict?.details && typeof a.verdict.details === "object"
+            ? (a.verdict.details as { reviewStatus?: unknown; reviewFindingSummary?: unknown })
+            : undefined;
+        return (
+          effEpoch === curEpoch &&
+          det?.reviewStatus === "failed" &&
+          typeof det.reviewFindingSummary === "string" &&
+          det.reviewFindingSummary.trim().length > 0
+        );
+      })
+      .at(-1);
+    const sibLines: string[] = [];
+    for (const a of siblingInFlight) {
+      const targets = a.targetGoalIds?.length ? ` goals=[${a.targetGoalIds.join(",")}]` : "";
+      sibLines.push(
+        `- ${a.attemptId} [${a.laneId}, ${a.status}${targets}]: ${a.summary.slice(0, 180)}`,
+      );
+    }
+    if (latestSiblingReviewFail) {
+      const revDetails = latestSiblingReviewFail.verdict?.details;
+      const fs =
+        revDetails &&
+        typeof revDetails === "object" &&
+        typeof (revDetails as { reviewFindingSummary?: unknown }).reviewFindingSummary === "string"
+          ? (revDetails as { reviewFindingSummary: string }).reviewFindingSummary.trim()
+          : "";
+      if (fs) {
+        sibLines.push(
+          `- Latest sibling Reviewer finding (${latestSiblingReviewFail.attemptId}, ${latestSiblingReviewFail.laneId}): ${fs.slice(0, 280)}`,
+        );
+      }
+    }
+    if (sibLines.length > 0) {
+      contextLines.push(
+        `Sibling lane activity (soft awareness — you may still work and submit in parallel):\n${sibLines.join("\n")}`,
+      );
+    }
+  }
   const contextBlock = contextLines.length ? `\n\n${contextLines.join("\n")}` : "";
 
   if (manifest.mode === "goal") {
     const publicGoals = (manifest.goals ?? []).filter((g) => g.hidden !== true);
     const metSet = new Set(run.frontierMetMask ?? run.epochBaseline?.passedGoalIds ?? []);
     const blockedSet = new Set(run.blockedGoalIds ?? []);
-    const allDetMet = publicGoals.filter((g) => g.review !== true).every((g) => metSet.has(g.id));
+    const isEmptyReviewOnly = (g: (typeof publicGoals)[number]) =>
+      g.review === true && g.run.trim().length === 0;
+    const allDetMet = publicGoals
+      .filter((g) => !isEmptyReviewOnly(g))
+      .every((g) => metSet.has(g.id));
     const otherLaneByGoal = new Map<string, string>();
     for (const [lid, otherLane] of Object.entries(run.lanes)) {
       if (lid === extra?.laneId || otherLane.status === "paused" || !otherLane.activeGoalId)
@@ -2001,34 +2125,50 @@ export function buildWorkerPrompts(
         g.metric && g.op && g.value !== undefined ? ` (${g.metric} ${g.op} ${g.value})` : "";
       const cmdDesc = g.run.trim() ? `\`${g.run}\`` : "(LLM review criteria)";
       const unmetDeps = (g.dependsOn ?? []).filter((d) => !metSet.has(d));
-      const statusLabel = metSet.has(g.id)
-        ? "met"
-        : focusGoalId === g.id
-          ? extra?.activeGoalCompeting || lane?.activeGoalCompeting
-            ? "active [this lane, competing]"
-            : "active [this lane]"
-          : blockedSet.has(g.id)
-            ? "blocked"
-            : otherLaneByGoal.has(g.id)
-              ? `active [other lane: ${otherLaneByGoal.get(g.id)}]`
-              : unmetDeps.length > 0
-                ? `waiting on: [${unmetDeps.join(", ")}]`
-                : g.review === true && !allDetMet
-                  ? "review"
-                  : "ready";
+      const statusLabel =
+        focusGoalId === g.id && metSet.has(g.id) && g.review === true
+          ? "review refinement [this lane]"
+          : metSet.has(g.id)
+            ? "met"
+            : focusGoalId === g.id
+              ? extra?.activeGoalCompeting || lane?.activeGoalCompeting
+                ? "active [this lane, competing]"
+                : "active [this lane]"
+              : blockedSet.has(g.id)
+                ? "blocked"
+                : otherLaneByGoal.has(g.id)
+                  ? `active [other lane: ${otherLaneByGoal.get(g.id)}]`
+                  : unmetDeps.length > 0
+                    ? `waiting on: [${unmetDeps.join(", ")}]`
+                    : isEmptyReviewOnly(g) && !allDetMet
+                      ? "review"
+                      : "ready";
       return `- ${g.id} [${statusLabel}]: ${cmdDesc}${th}`;
     });
     const focusSpec = focusGoalId ? publicGoals.find((g) => g.id === focusGoalId) : undefined;
-    const spotlightBlock = focusSpec
-      ? (() => {
-          const th =
-            focusSpec.metric && focusSpec.op && focusSpec.value !== undefined
-              ? ` | threshold: ${focusSpec.metric} ${focusSpec.op} ${focusSpec.value}`
-              : "";
-          const cmd = focusSpec.run.trim() ? `\`${focusSpec.run}\`` : "(LLM review criteria)";
-          return `\n\nSpotlight Focus Goal (${focusSpec.id}):\n- Command: ${cmd}${th}\n- Workflow: implement the fix inside ${editable}, verify with run_experiment({ goalId: "${focusSpec.id}", check: true }), and when passing call submit_attempt({ goalId: "${focusSpec.id}", summary: "..." }).`;
-        })()
-      : "";
+    const focusIsPolishFallback = Boolean(
+      focusSpec &&
+        allDetMet &&
+        metSet.has(focusSpec.id) &&
+        !(focusSpec.review === true && run.frontierStage !== "pass"),
+    );
+    const spotlightBlock =
+      focusSpec && !focusIsPolishFallback
+        ? (() => {
+            const th =
+              focusSpec.metric && focusSpec.op && focusSpec.value !== undefined
+                ? ` | threshold: ${focusSpec.metric} ${focusSpec.op} ${focusSpec.value}`
+                : "";
+            const cmd = focusSpec.run.trim() ? `\`${focusSpec.run}\`` : "(LLM review criteria)";
+            const reviewNote =
+              metSet.has(focusSpec.id) && focusSpec.review === true
+                ? "\n- Status: All deterministic checks already pass; address the Reviewer/Auditor feedback above cleanly without regressing passing checks."
+                : "";
+            return `\n\nSpotlight Focus Goal (${focusSpec.id}):\n- Command: ${cmd}${th}${reviewNote}\n- Workflow: implement the fix inside ${editable}, verify with run_experiment({ goalId: "${focusSpec.id}", check: true }), and when passing call submit_attempt({ goalId: "${focusSpec.id}", summary: "..." }).`;
+          })()
+        : publicGoals.length > 0 && allDetMet
+          ? `\n\nPolish / Verification Repair Mode:\n- All public deterministic goals are met on the frontier, but final verification (hidden checks, clean-room confirmation, or review/audit feedback) is not yet complete.\n- Inspect the recent feedback/directives above, generalize or fix the remaining issue inside ${editable}, verify with run_experiment${focusSpec ? `({ goalId: "${focusSpec.id}", check: true })` : ""}, and submit cleanly${focusSpec ? ` via submit_attempt({ goalId: "${focusSpec.id}", summary: "..." })` : ""}.`
+          : "";
     return {
       instructions: `Thermite worker on goal campaign "${manifest.name}". Editable paths: ${editable}. ${toolGuide} ${remoteExecNote} Focus on your assigned goal until verified and submitted.`,
       prompt: `Turn #${attemptNum} for run ${run.runId}. Goal DAG status:\n${dagLines.join("\n")}${spotlightBlock}${contextBlock}`,
@@ -2474,6 +2614,15 @@ export async function bootControlRuntime(
     const infraRecoverAttempts = new Map<string, number>();
     const infraRecoverInFlight = new Set<string>();
     const bootOrphanJobsByMachine = new Map<string, Set<string>>();
+    const bootReattachJobsByMachine = new Map<string, Set<string>>();
+    const reattachingJobs = new Map<
+      string,
+      { job: JobState; confirmedActive: boolean; timer?: NodeJS.Timeout }
+    >();
+    const pendingReattachResults: Array<{ job: JobState; msg: JobResultMessage }> = [];
+    let bootReady = false;
+    let resumeReattachedJobFn: ((job: JobState, msg: JobResultMessage) => Promise<void>) | null =
+      null;
     const bootOrphanCancelIds = new Set<string>();
     const cancelledJobMirror = new Map<string, number>();
     const hbWaiters = new Set<() => void>();
@@ -3373,6 +3522,39 @@ export async function bootControlRuntime(
         pendingJobs.delete(msg.jobId);
         pending.resolve(msg);
       }
+      // W5 (REQ-172): Check for durable re-attached pre-restart Judge / Clean-Room / Baseline job.
+      if (!pending && !selfTestJobs.has(msg.jobId) && recordRef && !closed) {
+        const reattachEntry = reattachingJobs.get(msg.jobId);
+        const earlyStateJob =
+          !reattachEntry && !bootReady && !coordinatorOwnedJobs.has(msg.jobId)
+            ? recordRef.getState().jobs[msg.jobId]
+            : undefined;
+        const durableJob =
+          reattachEntry?.job ??
+          (earlyStateJob &&
+          earlyStateJob.status === "running" &&
+          earlyStateJob.evalContinuation !== undefined &&
+          !earlyStateJob.jobId.startsWith("preview:") &&
+          earlyStateJob.kind !== "worker_preview" &&
+          earlyStateJob.executionRole !== "worker_preview"
+            ? earlyStateJob
+            : undefined);
+        if (durableJob) {
+          if (reattachEntry?.timer) clearTimeout(reattachEntry.timer);
+          reattachingJobs.delete(msg.jobId);
+          bootReattachJobsByMachine.get(durableJob.machineId)?.delete(msg.jobId);
+          if (bootReady && resumeReattachedJobFn) {
+            void resumeReattachedJobFn(durableJob, msg).catch((err) => {
+              if (!closed) {
+                log(`re-attached job ${msg.jobId} continuation failed: ${errMsg(err)}`);
+              }
+            });
+          } else {
+            pendingReattachResults.push({ job: durableJob, msg });
+          }
+          return;
+        }
+      }
       const probe = selfTestJobs.get(msg.jobId);
       if (probe && probe.machineId === msg.machineId && recordRef && !closed) {
         clearTimeout(probe.timer);
@@ -3505,6 +3687,70 @@ export async function bootControlRuntime(
             await handler(hb);
             for (const wake of [...hbWaiters]) wake();
             if (recordRef && !closed) {
+              // W5 (REQ-172): Reconcile durable re-attachable pre-restart jobs WITHOUT sending control_restarted!
+              const reattachSet = bootReattachJobsByMachine.get(hb.machineId);
+              if (reattachSet) {
+                bootReattachJobsByMachine.delete(hb.machineId);
+                const reported = new Set(hb.activeJobs ?? []);
+                for (const jid of reattachSet) {
+                  const entry = reattachingJobs.get(jid);
+                  if (!entry) continue;
+                  const curJob = recordRef.getState().jobs[jid];
+                  if (!curJob || curJob.status === "finished") {
+                    if (entry.timer) clearTimeout(entry.timer);
+                    reattachingJobs.delete(jid);
+                    continue;
+                  }
+                  if (reported.has(jid)) {
+                    entry.confirmedActive = true;
+                    const remainMs = Math.min(
+                      2_147_483_647,
+                      Math.max(10_000, curJob.deadlineAt - clock.now()),
+                    );
+                    if (entry.timer) clearTimeout(entry.timer);
+                    entry.timer = setTimeout(() => {
+                      const live = reattachingJobs.get(jid);
+                      if (!live || closed || !recordRef) return;
+                      reattachingJobs.delete(jid);
+                      void rawBus.cancelJob(hb.machineId, jid, "timeout").catch(() => {});
+                      void recordRef
+                        .dispatch({
+                          type: "job.finished",
+                          jobId: jid,
+                          runId: curJob.runId,
+                          machineId: hb.machineId,
+                          outcome: "timeout",
+                          error: "Re-attached job timed out after Control restart",
+                        })
+                        .catch(() => {});
+                    }, remainMs);
+                    log(
+                      `Re-attached active pre-restart ${curJob.evalContinuation?.stage ?? "judge"} job ${jid} on ${hb.machineId}`,
+                    );
+                  } else {
+                    // Wait briefly in case a JetStream JobResultMessage is concurrently in delivery.
+                    const settleTimer = setTimeout(() => {
+                      const live = reattachingJobs.get(jid);
+                      if (!live || live.confirmedActive || closed || !recordRef) return;
+                      reattachingJobs.delete(jid);
+                      const freshJob = recordRef.getState().jobs[jid];
+                      if (!freshJob || freshJob.status === "finished") return;
+                      void recordRef
+                        .dispatch({
+                          type: "job.finished",
+                          jobId: jid,
+                          runId: freshJob.runId,
+                          machineId: hb.machineId,
+                          outcome: "cancelled",
+                          error: "orphaned_across_control_restart",
+                        })
+                        .catch(() => {});
+                    }, 150);
+                    if (entry.timer) clearTimeout(entry.timer);
+                    entry.timer = settleTimer;
+                  }
+                }
+              }
               const orphans = bootOrphanJobsByMachine.get(hb.machineId);
               if (orphans) {
                 bootOrphanJobsByMachine.delete(hb.machineId);
@@ -3672,11 +3918,17 @@ export async function bootControlRuntime(
       machineId: string,
       timeoutMs: number,
       signal: AbortSignal,
+      detachOnShutdown = false,
     ): Promise<JobResultMessage> =>
       new Promise<JobResultMessage>((res, rej) => {
         const onAbort = () => {
           cleanup();
           pendingJobs.delete(jobId);
+          if (closed && detachOnShutdown) {
+            // W5 (REQ-172): Graceful Control shutdown detaches durable jobs without cancelling the runner!
+            rej(new ControlShutdownDetachError(jobId));
+            return;
+          }
           void rawBus.cancelJob(machineId, jobId, "run_stopped").catch(() => {});
           rej(new ThermiteError("CONFLICT", `Job "${jobId}" cancelled because run stopped.`));
         };
@@ -4296,6 +4548,17 @@ export async function bootControlRuntime(
             run.epochBaseCommitRef ?? run.epochBaseline?.baseCommitRef ?? attempt.baseCommitRef;
           if (!epochBase) return null;
           return worktrees.readUnifiedDiff(repoId, epochBase, attempt.commitRef, 32_768);
+        },
+        getCumulativeDiffStat: async (
+          run: RunState,
+          attempt: ControlState["attempts"][string],
+        ): Promise<string | null> => {
+          const repoId = run.repoId ?? campaignRepos.get(run.campaignId)?.repoId;
+          if (!repoId || !attempt.commitRef) return null;
+          const epochBase =
+            run.epochBaseCommitRef ?? run.epochBaseline?.baseCommitRef ?? attempt.baseCommitRef;
+          if (!epochBase) return null;
+          return worktrees.diffStat(repoId, epochBase, attempt.commitRef).catch(() => null);
         },
         getAttemptStepDiagnostics: async (
           run: RunState,
@@ -5760,6 +6023,7 @@ export async function bootControlRuntime(
       );
 
       const inFlightJudges = new Set<Promise<void>>();
+      let lastWarmJudgeMachineId: string | undefined;
       let exitingLanesLoop = false;
       try {
         const jobEpoch = randomBytes(3).toString("hex");
@@ -5775,10 +6039,20 @@ export async function bootControlRuntime(
               const tm = stBefore.machines[ev.machineId];
               const r = stBefore.runs[ev.runId];
               let dispatchEv = { ...ev, jobId: scopedId };
+              const runPoolsForLease =
+                r?.config.resources?.pools ?? activeManifest.resources?.pools ?? [];
+              const leasePoolDef =
+                ev.resourceLease?.poolId !== undefined
+                  ? runPoolsForLease.find((p) => p.poolId === ev.resourceLease?.poolId)
+                  : undefined;
+              const leaseMismatchedMachine = Boolean(
+                tm && leasePoolDef?.machineId && leasePoolDef.machineId !== tm.machineId,
+              );
               if (
                 tm &&
                 r &&
                 (!ev.resourceLease ||
+                  leaseMismatchedMachine ||
                   (ev.resourceLease.cpusetCpus === undefined &&
                     isPoolCpuPinnedForLease(r, activeManifest, tm, ev.resourceLease)))
               ) {
@@ -5791,35 +6065,38 @@ export async function bootControlRuntime(
                   run: r,
                   manifest: activeManifest,
                   machine: tm,
-                  deviceIds: ev.deviceIds,
+                  deviceIds: leaseMismatchedMachine ? [] : ev.deviceIds,
                   executionRole: effRole,
                   laneId: ev.laneId,
-                  ...(ev.resourceLease?.poolId ? { poolId: ev.resourceLease.poolId } : {}),
+                  ...(!leaseMismatchedMachine && ev.resourceLease?.poolId
+                    ? { poolId: ev.resourceLease.poolId }
+                    : {}),
                   state: stBefore,
                   externalLeases: realPluginHost?.getExternalMachineLeases(ev.machineId),
                 });
                 if (!built.ok) {
                   return { state: stBefore, effects: [] };
                 }
-                const mergedLease: ResourceLease = ev.resourceLease
-                  ? {
-                      ...ev.resourceLease,
-                      ...(built.lease.cpusetCpus !== undefined
-                        ? { cpusetCpus: built.lease.cpusetCpus }
-                        : {}),
-                      ...(built.lease.cpuSmtExclusive !== undefined
-                        ? { cpuSmtExclusive: built.lease.cpuSmtExclusive }
-                        : {}),
-                      ...(ev.resourceLease.cpuCores === undefined &&
-                      built.lease.cpuCores !== undefined
-                        ? { cpuCores: built.lease.cpuCores }
-                        : {}),
-                      ...(ev.resourceLease.gpuMilliShare === 0 &&
-                      built.lease.cpusetCpus !== undefined
-                        ? { exclusive: false }
-                        : {}),
-                    }
-                  : built.lease;
+                const mergedLease: ResourceLease =
+                  ev.resourceLease && !leaseMismatchedMachine
+                    ? {
+                        ...ev.resourceLease,
+                        ...(built.lease.cpusetCpus !== undefined
+                          ? { cpusetCpus: built.lease.cpusetCpus }
+                          : {}),
+                        ...(built.lease.cpuSmtExclusive !== undefined
+                          ? { cpuSmtExclusive: built.lease.cpuSmtExclusive }
+                          : {}),
+                        ...(ev.resourceLease.cpuCores === undefined &&
+                        built.lease.cpuCores !== undefined
+                          ? { cpuCores: built.lease.cpuCores }
+                          : {}),
+                        ...(ev.resourceLease.gpuMilliShare === 0 &&
+                        built.lease.cpusetCpus !== undefined
+                          ? { exclusive: false }
+                          : {}),
+                      }
+                    : built.lease;
                 dispatchEv = {
                   ...dispatchEv,
                   resourceLease: mergedLease,
@@ -5827,6 +6104,15 @@ export async function bootControlRuntime(
                     ? { deviceIds: [...mergedLease.deviceIds] }
                     : {}),
                 };
+              }
+              if (
+                dispatchEv.kind !== "worker_preview" &&
+                dispatchEv.executionRole !== "worker_preview" &&
+                dispatchEv.executionRole !== "prepare" &&
+                dispatchEv.cleanRoom !== true &&
+                dispatchEv.executionRole !== "clean_room"
+              ) {
+                lastWarmJudgeMachineId = dispatchEv.machineId;
               }
               coordinatorOwnedJobs.add(scopedId);
               try {
@@ -6135,7 +6421,10 @@ export async function bootControlRuntime(
                 })
               : null;
             const jobStartedAt = clock.now();
-            const waiter = waitForJobResult(jobId, targetMid, timeoutMs, signal);
+            const detachOnShutdown =
+              job.evalContinuation !== undefined ||
+              curState.jobs[jobId]?.evalContinuation !== undefined;
+            const waiter = waitForJobResult(jobId, targetMid, timeoutMs, signal, detachOnShutdown);
             // Attach rejection handler immediately so aborting while dispatchJob is awaiting
             // never triggers Node's fatal unhandledRejection event (#341).
             void waiter.catch(() => {});
@@ -6272,10 +6561,139 @@ export async function bootControlRuntime(
             }
             throw err;
           } finally {
-            if (jobToken) srv.jobTokens.revoke(jobToken);
-            if (hiddenJobToken) srv.jobTokens.revoke(hiddenJobToken);
-            await realPluginHost?.revokeArtifactPrepTokensForJob(jobId).catch(() => {});
+            const keepTokensForRestart =
+              closed &&
+              (job.evalContinuation !== undefined ||
+                rec.getState().jobs[jobId]?.evalContinuation !== undefined);
+            if (!keepTokensForRestart) {
+              if (jobToken) srv.jobTokens.revoke(jobToken);
+              if (hiddenJobToken) srv.jobTokens.revoke(hiddenJobToken);
+              await realPluginHost?.revokeArtifactPrepTokensForJob(jobId).catch(() => {});
+            }
           }
+        };
+
+        const resolveJudgeCandidates = (req: {
+          readonly runId: string;
+          readonly laneId: string;
+          readonly executionRole: "judge" | "clean_room";
+          readonly cleanRoom?: boolean;
+          readonly preferredMachineId?: string;
+          readonly excludeJobId?: string;
+        }) => {
+          const stNow = rec.getState();
+          const curR = stNow.runs[req.runId];
+          const mf = activeManifest;
+          const res = curR?.config.resources ?? mf.resources;
+          const pools = res?.pools ?? [];
+          const out: Array<{
+            machineId: string;
+            deviceIds: readonly string[];
+            resourceLease?: ResourceLease;
+            poolId?: string;
+            warmCache?: boolean;
+            activeJobsCount: number;
+          }> = [];
+          const seen = new Set<string>();
+          const pushCand = (
+            m: MachineState,
+            pool: ResourcePoolEntry | undefined,
+            builtLease: ResourceLease,
+            fallbackDeviceIds: readonly string[],
+          ) => {
+            const devIds = builtLease.deviceIds?.length
+              ? [...builtLease.deviceIds]
+              : [...fallbackDeviceIds];
+            const key = `${m.machineId}|${pool?.poolId ?? builtLease.poolId ?? ""}|${devIds.join(",")}`;
+            if (seen.has(key)) return;
+            seen.add(key);
+            const activeCount = Object.values(stNow.jobs).filter(
+              (j) =>
+                j.machineId === m.machineId &&
+                j.status !== "finished" &&
+                j.jobId !== req.excludeJobId &&
+                !j.jobId.startsWith("rejudge:"),
+            ).length;
+            out.push({
+              machineId: m.machineId,
+              deviceIds: devIds,
+              resourceLease: builtLease,
+              ...(pool?.poolId ? { poolId: pool.poolId } : {}),
+              warmCache:
+                req.cleanRoom !== true &&
+                lastWarmJudgeMachineId !== undefined &&
+                lastWarmJudgeMachineId === m.machineId,
+              activeJobsCount: activeCount,
+            });
+          };
+          const eligibleMachines = selectEligibleMachinesForRun(stNow, mf.device, res, req.runId);
+          if (pools.length > 0) {
+            const orderedPools = resolvePoolPrecedence(pools, { role: "judge" });
+            const hasDedicatedJudge = orderedPools.some((p) => p.role === "judge");
+            const candidatePools = hasDedicatedJudge
+              ? orderedPools.filter((p) => p.role === "judge")
+              : orderedPools;
+            for (const pool of candidatePools) {
+              const poolMachines = pool.machineId
+                ? (() => {
+                    const pm = stNow.machines[pool.machineId];
+                    return pm && isMachineEligible(pm) && deviceMatches(pm, mf.device) ? [pm] : [];
+                  })()
+                : eligibleMachines;
+              for (const m of poolMachines) {
+                const slice =
+                  getAllocationForMachine(res, m.machineId) ??
+                  (getMachineAllocations(res).length === 0 ? res : undefined);
+                const rawIds = resolveDeviceIdsForMachine(m, mf.device, slice);
+                const built = buildJobResourceLeaseResult({
+                  run: curR,
+                  manifest: mf,
+                  machine: m,
+                  deviceIds: rawIds,
+                  executionRole: req.executionRole,
+                  laneId: req.laneId,
+                  poolId: pool.poolId,
+                  allocateCpuSet: false,
+                });
+                if (built.ok) pushCand(m, pool, built.lease, rawIds);
+              }
+            }
+          } else {
+            for (const m of eligibleMachines) {
+              const slice =
+                getAllocationForMachine(res, m.machineId) ??
+                (getMachineAllocations(res).length === 0 ? res : undefined);
+              const rawIds = resolveDeviceIdsForMachine(m, mf.device, slice);
+              const built = buildJobResourceLeaseResult({
+                run: curR,
+                manifest: mf,
+                machine: m,
+                deviceIds: rawIds,
+                executionRole: req.executionRole,
+                laneId: req.laneId,
+                allocateCpuSet: false,
+              });
+              if (built.ok) pushCand(m, undefined, built.lease, rawIds);
+            }
+          }
+          out.sort((a, b) => {
+            const loadDiff = a.activeJobsCount - b.activeJobsCount;
+            if (loadDiff !== 0) return loadDiff;
+            if (req.preferredMachineId) {
+              const prefDiff =
+                (a.machineId === req.preferredMachineId ? 0 : 1) -
+                (b.machineId === req.preferredMachineId ? 0 : 1);
+              if (prefDiff !== 0) return prefDiff;
+            }
+            if (req.cleanRoom !== true) {
+              const warmDiff = (a.warmCache ? 0 : 1) - (b.warmCache ? 0 : 1);
+              if (warmDiff !== 0) return warmDiff;
+            }
+            const mDiff = a.machineId.localeCompare(b.machineId);
+            if (mDiff !== 0) return mDiff;
+            return (a.poolId ?? "").localeCompare(b.poolId ?? "");
+          });
+          return out.map(({ activeJobsCount: _drop, ...cand }) => cand);
         };
 
         const engine = createCampaignEngine({
@@ -6285,6 +6703,7 @@ export async function bootControlRuntime(
           wall,
           worktrees,
           runJob,
+          resolveJudgeCandidates,
           ...engineHooks,
           scratchRoot: scratchDir,
         });
@@ -6359,6 +6778,17 @@ export async function bootControlRuntime(
               for (const mid of pendingSync.requiredMachineIds) addTarget(mid);
             } else if (pinnedAllocs.length > 0) {
               for (const alloc of pinnedAllocs) addTarget(alloc.machineId);
+            } else {
+              // W3 (REQ-170): When pools/allocations are unpinned, prepare ALL eligible machines
+              // so dynamic failover to any peer node never hits an unprepared runtime.
+              for (const em of selectEligibleMachinesForRun(
+                stNow,
+                epochManifest.device,
+                syncResources,
+                runId,
+              )) {
+                addTarget(em.machineId);
+              }
             }
             if (targetMachines.length === 0) targetMachines.push(machine);
 
@@ -6570,6 +7000,18 @@ export async function bootControlRuntime(
           }
         }
 
+        // W5 (REQ-172): Wait briefly if a re-attached pre-restart baseline job is still running for this run.
+        while (
+          !signal.aborted &&
+          !closed &&
+          [...reattachingJobs.values()].some(
+            (e) => e.job.runId === runId && e.job.evalContinuation?.stage === "goal_baseline",
+          )
+        ) {
+          await clock.sleep(opts.trialPollMs ?? 200, signal);
+        }
+        if (signal.aborted || closed) return;
+
         // Judge-only Epoch Baseline before dispatching any worker LLM turn
         const curBaselineRun = rec.getState().runs[runId];
         const pendingBaseline = curBaselineRun?.epochBaseline;
@@ -6587,9 +7029,32 @@ export async function bootControlRuntime(
             pendingBaseline.judgeEpoch === coordinatorEpoch) ||
           needsInitialBaseline;
         if (shouldRunBaseline) {
+          // W3 (REQ-170): Pick an eligible Judge candidate for Epoch Baseline rather than hard-pinning `machine`.
+          const baselineCandidates = resolveJudgeCandidates({
+            runId,
+            laneId: "epoch-baseline",
+            executionRole: "judge",
+            cleanRoom: false,
+          });
+          const baselineStateNow = rec.getState();
+          const chosenBaseCand =
+            baselineCandidates.find((c) => {
+              const cm = baselineStateNow.machines[c.machineId];
+              if (!cm || !isMachineEligible(cm)) return false;
+              if (!c.resourceLease) return cm.activeJobs.length === 0;
+              return canAdmitJobOnMachine(
+                baselineStateNow,
+                cm,
+                c.resourceLease,
+                realPluginHost?.getExternalMachineLeases(c.machineId),
+              ).ok;
+            }) ?? baselineCandidates[0];
+          const baselineMachine =
+            (chosenBaseCand ? baselineStateNow.machines[chosenBaseCand.machineId] : undefined) ??
+            machine;
           await emitStartupStage(
             "running_baseline",
-            `Running Epoch ${coordinatorEpoch} baseline on ${machine.machineId}.`,
+            `Running Epoch ${coordinatorEpoch} baseline on ${baselineMachine.machineId}.`,
           );
           const resolvedHeadSha =
             pendingBaseline?.baseCommitRef ||
@@ -6599,13 +7064,11 @@ export async function bootControlRuntime(
           const baseCommitRef = resolvedHeadSha;
           const baseResources = rec.getState().runs[runId]?.config.resources;
           const baseSlice =
-            getAllocationForMachine(baseResources, machine.machineId) ??
+            getAllocationForMachine(baseResources, baselineMachine.machineId) ??
             (getMachineAllocations(baseResources).length === 0 ? baseResources : undefined);
-          const rawBaseDeviceIds = resolveDeviceIdsForMachine(
-            machine,
-            epochManifest.device,
-            baseSlice,
-          );
+          const rawBaseDeviceIds = chosenBaseCand?.deviceIds.length
+            ? [...chosenBaseCand.deviceIds]
+            : resolveDeviceIdsForMachine(baselineMachine, epochManifest.device, baseSlice);
           const baseTimeoutMs =
             opts.jobTimeoutMs ??
             epochManifest.limits?.timeoutMs ??
@@ -6633,18 +7096,20 @@ export async function bootControlRuntime(
           let baseLeaseRes = buildJobResourceLeaseResult({
             run: curBaselineRun,
             manifest: epochManifest,
-            machine,
+            machine: baselineMachine,
             deviceIds: rawBaseDeviceIds,
             executionRole: "judge",
             laneId: "epoch-baseline",
+            ...(chosenBaseCand?.poolId ? { poolId: chosenBaseCand.poolId } : {}),
             state: rec.getState(),
-            externalLeases: realPluginHost?.getExternalMachineLeases(machine.machineId),
+            externalLeases: realPluginHost?.getExternalMachineLeases(baselineMachine.machineId),
           });
           while (!baseLeaseRes.ok && baseLeaseRes.transient && clock.now() < baseLeaseDeadline) {
             if (signal.aborted || closed) return;
             await clock.sleep(75, signal);
             if (signal.aborted || closed) return;
-            const liveMachine = rec.getState().machines[machine.machineId] ?? machine;
+            const liveMachine =
+              rec.getState().machines[baselineMachine.machineId] ?? baselineMachine;
             baseLeaseRes = buildJobResourceLeaseResult({
               run: rec.getState().runs[runId] ?? curBaselineRun,
               manifest: epochManifest,
@@ -6652,8 +7117,9 @@ export async function bootControlRuntime(
               deviceIds: rawBaseDeviceIds,
               executionRole: "judge",
               laneId: "epoch-baseline",
+              ...(chosenBaseCand?.poolId ? { poolId: chosenBaseCand.poolId } : {}),
               state: rec.getState(),
-              externalLeases: realPluginHost?.getExternalMachineLeases(machine.machineId),
+              externalLeases: realPluginHost?.getExternalMachineLeases(baselineMachine.machineId),
             });
           }
           if (!baseLeaseRes.ok) {
@@ -6670,13 +7136,13 @@ export async function bootControlRuntime(
               baseLease.cpusetCpus !== undefined &&
               !hasUnpinnedCpuWorkloadOnMachine(
                 rec.getState(),
-                machine.machineId,
+                baselineMachine.machineId,
                 undefined,
-                realPluginHost?.getExternalMachineLeases(machine.machineId),
+                realPluginHost?.getExternalMachineLeases(baselineMachine.machineId),
               )
             )
           ) {
-            await waitForDevicesDrained(machine.machineId, baseDeviceIds, signal);
+            await waitForDevicesDrained(baselineMachine.machineId, baseDeviceIds, signal);
           }
           if (signal.aborted || closed) return;
 
@@ -6722,16 +7188,24 @@ export async function bootControlRuntime(
               for (;;) {
                 if (signal.aborted || closed) return;
                 deadlineAt = clock.now() + baseTimeoutMs;
+                const baselineContinuation = {
+                  stage: "goal_baseline" as const,
+                  commitRef: baseCommitRef,
+                  judgeDigest: snapshot.digest,
+                  campaignRevision: activeRevision,
+                  judgeEpoch: coordinatorEpoch,
+                };
                 const dispRes = await scopedRecord.dispatch({
                   type: "job.dispatched",
                   jobId: rawBaseJobId,
                   runId,
                   laneId: "epoch-baseline",
-                  machineId: machine.machineId,
+                  machineId: baselineMachine.machineId,
                   deviceIds: activeBaseDeviceIds,
                   kind: "experiment",
                   executionRole: "judge",
                   resourceLease: activeBaseLease,
+                  evalContinuation: baselineContinuation,
                   deadlineAt,
                 });
                 const persistedBaseJob = dispRes.state.jobs[scopedBaseJobId];
@@ -6744,15 +7218,17 @@ export async function bootControlRuntime(
                   break;
                 }
                 const liveState = dispRes.state;
-                const liveMachine = liveState.machines[machine.machineId];
+                const liveMachine = liveState.machines[baselineMachine.machineId];
                 const liveRun = liveState.runs[runId];
-                const liveExtLeases = realPluginHost?.getExternalMachineLeases(machine.machineId);
+                const liveExtLeases = realPluginHost?.getExternalMachineLeases(
+                  baselineMachine.machineId,
+                );
                 const hasActive =
                   liveMachine !== undefined &&
                   (liveMachine.activeJobs.length > 0 ||
                     (liveExtLeases?.length ?? 0) > 0 ||
                     Object.values(liveState.jobs).some(
-                      (j) => j.machineId === machine.machineId && j.status !== "finished",
+                      (j) => j.machineId === baselineMachine.machineId && j.status !== "finished",
                     ));
                 const admitRes =
                   liveMachine && isMachineEligible(liveMachine)
@@ -6786,12 +7262,15 @@ export async function bootControlRuntime(
                 let reallocRes = buildJobResourceLeaseResult({
                   run: rec.getState().runs[runId] ?? curBaselineRun,
                   manifest: epochManifest,
-                  machine: rec.getState().machines[machine.machineId] ?? machine,
+                  machine: rec.getState().machines[baselineMachine.machineId] ?? baselineMachine,
                   deviceIds: rawBaseDeviceIds,
                   executionRole: "judge",
                   laneId: "epoch-baseline",
+                  ...(chosenBaseCand?.poolId ? { poolId: chosenBaseCand.poolId } : {}),
                   state: rec.getState(),
-                  externalLeases: realPluginHost?.getExternalMachineLeases(machine.machineId),
+                  externalLeases: realPluginHost?.getExternalMachineLeases(
+                    baselineMachine.machineId,
+                  ),
                 });
                 while (!reallocRes.ok && reallocRes.transient && clock.now() < baseLeaseDeadline) {
                   if (signal.aborted || closed) return;
@@ -6800,12 +7279,15 @@ export async function bootControlRuntime(
                   reallocRes = buildJobResourceLeaseResult({
                     run: rec.getState().runs[runId] ?? curBaselineRun,
                     manifest: epochManifest,
-                    machine: rec.getState().machines[machine.machineId] ?? machine,
+                    machine: rec.getState().machines[baselineMachine.machineId] ?? baselineMachine,
                     deviceIds: rawBaseDeviceIds,
                     executionRole: "judge",
                     laneId: "epoch-baseline",
+                    ...(chosenBaseCand?.poolId ? { poolId: chosenBaseCand.poolId } : {}),
                     state: rec.getState(),
-                    externalLeases: realPluginHost?.getExternalMachineLeases(machine.machineId),
+                    externalLeases: realPluginHost?.getExternalMachineLeases(
+                      baselineMachine.machineId,
+                    ),
                   });
                 }
                 if (!reallocRes.ok) {
@@ -6818,7 +7300,7 @@ export async function bootControlRuntime(
                   : rawBaseDeviceIds;
               }
               if (!dispatchedBase) {
-                const detail = `Goal epoch baseline dispatch rejected on machine "${machine.machineId}"`;
+                const detail = `Goal epoch baseline dispatch rejected on machine "${baselineMachine.machineId}"`;
                 await recordGoalBaselineFailure(detail);
                 return;
               }
@@ -6830,6 +7312,13 @@ export async function bootControlRuntime(
                 kind: "experiment",
                 executionRole: "judge",
                 resourceLease: activeBaseLease,
+                evalContinuation: {
+                  stage: "goal_baseline",
+                  commitRef: baseCommitRef,
+                  judgeDigest: snapshot.digest,
+                  campaignRevision: activeRevision,
+                  judgeEpoch: coordinatorEpoch,
+                },
                 commitRef: baseCommitRef,
                 deadlineAt,
               };
@@ -6847,13 +7336,14 @@ export async function bootControlRuntime(
                     : {}),
                 });
               } catch (runErr) {
+                if (runErr instanceof ControlShutdownDetachError) return;
                 if (rec.getState().jobs[scopedBaseJobId]?.status !== "finished") {
                   await scopedRecord
                     .dispatch({
                       type: "job.finished",
                       jobId: rawBaseJobId,
                       runId,
-                      machineId: machine.machineId,
+                      machineId: baselineMachine.machineId,
                       outcome: "cancelled",
                     })
                     .catch(() => {});
@@ -6866,7 +7356,7 @@ export async function bootControlRuntime(
                   type: "job.finished",
                   jobId: rawBaseJobId,
                   runId,
-                  machineId: machine.machineId,
+                  machineId: baselineMachine.machineId,
                   outcome: res.outcome,
                   ...(res.errorHash !== undefined ? { errorHash: res.errorHash } : {}),
                   ...(res.error !== undefined ? { error: sanitizeJobError(res.error) } : {}),
@@ -7320,6 +7810,17 @@ export async function bootControlRuntime(
           while (!handle.draining && !laneSignal.aborted && !signal.aborted && !closed) {
             const curRun = rec.getState().runs[runId];
             if (curRun?.status !== "running" || curRun.lanes[laneId]?.status === "paused") break;
+            // W5 (REQ-172): Do not spawn a duplicate turn on a lane whose pre-restart Judge/Clean-Room job is re-attaching.
+            if (
+              [...reattachingJobs.values()].some(
+                (e) =>
+                  e.job.runId === runId &&
+                  (e.job.laneId === laneId || e.job.evalContinuation?.laneId === laneId),
+              )
+            ) {
+              await clock.sleep(opts.trialPollMs ?? 200, laneSignal);
+              continue;
+            }
 
             // Check Tier 3 epoch cutover or judge contract digest change (topology changes are reconciled live!)
             if (
@@ -7367,25 +7868,24 @@ export async function bootControlRuntime(
               break;
             }
 
+            // W3 (REQ-170): Decouple worker turn startup from Judge machine pinning and Judge GPU draining!
+            // Bind only workerMachine + workerPreviewLease here; execJob dynamically selects any idle
+            // Judge/Clean-Room pool at evaluation time via resolveJudgeCandidates.
             const curPools = curRun.config.resources?.pools ?? curManifest.resources?.pools ?? [];
-            const laneJudgePreferredMid = curPools.length
-              ? (resolvePoolPrecedence(curPools, { role: "judge" }).find((p) => p.machineId)
-                  ?.machineId ?? handle.preferredMachineId)
-              : handle.preferredMachineId;
             const midRunReconnectGraceMs = Math.min(
               Math.max(0, opts.bootGraceMs ?? DEFAULT_BOOT_GRACE_MS),
               30_000,
             );
-            const curMachine = await waitForMachineDuringBootGrace(
+            const workerMachine = await waitForMachineDuringBootGrace(
               epochManifest.device,
               curRun.config.resources,
               runId,
-              laneJudgePreferredMid,
+              handle.preferredMachineId,
               laneSignal,
               midRunReconnectGraceMs,
             );
             if (handle.draining || laneSignal.aborted || signal.aborted || closed) break;
-            if (!curMachine) {
+            if (!workerMachine) {
               const summary = explainNoMachine(
                 rec.getState(),
                 epochManifest.device,
@@ -7402,23 +7902,25 @@ export async function bootControlRuntime(
               );
               break;
             }
-            const workerMachine =
-              selectMachineForDevice(
-                rec.getState(),
-                epochManifest.device,
-                curRun.config.resources,
-                runId,
-                handle.preferredMachineId,
-              ) ?? curMachine;
+            const judgeCandidatesNow = resolveJudgeCandidates({
+              runId,
+              laneId,
+              executionRole: "judge",
+              cleanRoom: false,
+              preferredMachineId: handle.preferredMachineId ?? workerMachine.machineId,
+            });
+            const defaultJudgeCand = judgeCandidatesNow[0];
+            const curMachine =
+              (defaultJudgeCand
+                ? rec.getState().machines[defaultJudgeCand.machineId]
+                : undefined) ?? workerMachine;
             const curResources = curRun.config.resources;
             const curSlice =
               getAllocationForMachine(curResources, curMachine.machineId) ??
               (getMachineAllocations(curResources).length === 0 ? curResources : undefined);
-            const rawJudgeDeviceIds = resolveDeviceIdsForMachine(
-              curMachine,
-              epochManifest.device,
-              curSlice,
-            );
+            const rawJudgeDeviceIds = defaultJudgeCand?.deviceIds.length
+              ? [...defaultJudgeCand.deviceIds]
+              : resolveDeviceIdsForMachine(curMachine, epochManifest.device, curSlice);
             const workerSlice =
               getAllocationForMachine(curResources, workerMachine.machineId) ??
               (getMachineAllocations(curResources).length === 0 ? curResources : undefined);
@@ -7427,16 +7929,18 @@ export async function bootControlRuntime(
               epochManifest.device,
               workerSlice,
             );
-            const judgeLeaseRes = buildJobResourceLeaseResult({
-              run: curRun,
-              manifest: curManifest,
-              machine: curMachine,
-              deviceIds: rawJudgeDeviceIds,
-              executionRole: "judge",
-              laneId,
-              ...(handle.poolId ? { poolId: handle.poolId } : {}),
-              allocateCpuSet: false,
-            });
+            const judgeLeaseRes = defaultJudgeCand?.resourceLease
+              ? { ok: true as const, lease: defaultJudgeCand.resourceLease }
+              : buildJobResourceLeaseResult({
+                  run: curRun,
+                  manifest: curManifest,
+                  machine: curMachine,
+                  deviceIds: rawJudgeDeviceIds,
+                  executionRole: "judge",
+                  laneId,
+                  ...(handle.poolId ? { poolId: handle.poolId } : {}),
+                  allocateCpuSet: false,
+                });
             if (!judgeLeaseRes.ok) {
               publishLive(runId, {
                 type: "control.blocked",
@@ -7475,21 +7979,6 @@ export async function bootControlRuntime(
             const deviceIds = judgeLease.deviceIds?.length
               ? [...judgeLease.deviceIds]
               : rawJudgeDeviceIds;
-            if (
-              epochManifest.mode === "hill_climb" &&
-              !isNonExclusiveFractionalLease(judgeLease) &&
-              !(
-                isDisjointCpuPinnedLeaseOrPool(curRun, curManifest, curMachine, judgeLease) &&
-                !hasUnpinnedCpuWorkloadOnMachine(
-                  rec.getState(),
-                  curMachine.machineId,
-                  undefined,
-                  realPluginHost?.getExternalMachineLeases(curMachine.machineId),
-                )
-              )
-            ) {
-              await waitForDevicesDrained(curMachine.machineId, deviceIds, laneSignal);
-            }
             if (handle.draining || laneSignal.aborted || signal.aborted || closed) break;
             const postDrainRun = rec.getState().runs[runId];
             if (
@@ -7539,43 +8028,108 @@ export async function bootControlRuntime(
               ? `${curMachine.machineId} · ${deviceIds.join(",")}`
               : curMachine.machineId;
 
+            // W2 (REQ-169): Evaluate Goal readiness and park-vs-polish BEFORE claiming ideas or
+            // incrementing claimedAttempts so idle/blocked/awaiting-promotion lanes do 0 LLM turns.
+            let curStateSnap = rec.getState();
+            const preClaimRun = curStateSnap.runs[runId] ?? postDrainRun;
+            let precomputedGoalReadySet: ReadonlySet<string> | null = null;
+            if (epochManifest.mode === "goal") {
+              const allGoals = curManifest.goals ?? [];
+              const publicGoals = allGoals.filter((g) => g.hidden !== true);
+              const hiddenGoals = allGoals.filter((g) => g.hidden === true);
+              const preMetGoalIds =
+                preClaimRun.frontierMetMask ?? preClaimRun.epochBaseline?.passedGoalIds ?? [];
+              const preMetSet = new Set(preMetGoalIds);
+              const preReviewCleared = preClaimRun.frontierStage === "pass";
+              const curEpochNum = preClaimRun.judgeEpoch ?? 1;
+              // Park with 0 LLM calls if an audit-cleared pass awaits manual promotions.approve
+              const hasAwaitingManualPromotion = Object.values(curStateSnap.attempts).some(
+                (a) =>
+                  a.runId === runId &&
+                  a.status === "judged" &&
+                  a.verdict?.outcome === "pass" &&
+                  a.pendingNeedId === undefined &&
+                  preClaimRun.pendingAudits[a.attemptId] === undefined &&
+                  (a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1) === curEpochNum,
+              );
+              const hasAnyPendingAudit = Object.keys(preClaimRun.pendingAudits).length > 0;
+              const hasActiveCleanRoom = Object.values(curStateSnap.jobs).some(
+                (j) =>
+                  j.runId === runId &&
+                  j.status !== "finished" &&
+                  (j.cleanRoom === true || j.executionRole === "clean_room"),
+              );
+              const preInFlightGoalIds = asyncJudge
+                ? [
+                    ...new Set(
+                      Object.values(curStateSnap.attempts)
+                        .filter((a) => a.runId === runId && a.status === "submitted")
+                        .flatMap((a) => a.targetGoalIds ?? []),
+                    ),
+                  ]
+                : [];
+              const preActiveLaneGoals: Record<string, string> = {};
+              for (const [otherId, otherLane] of Object.entries(preClaimRun.lanes)) {
+                if (
+                  otherId === laneId ||
+                  otherLane.status === "paused" ||
+                  !isConfiguredWorkerLaneId(preClaimRun, otherId)
+                ) {
+                  continue;
+                }
+                if (otherLane.activeGoalId) preActiveLaneGoals[otherId] = otherLane.activeGoalId;
+              }
+              const preGoalSel = selectNextGoalForLane({
+                goals: allGoals,
+                metGoalIds: preMetGoalIds,
+                laneId,
+                activeLaneGoals: preActiveLaneGoals,
+                blockedGoalIds: [...(preClaimRun.blockedGoalIds ?? []), ...preInFlightGoalIds],
+                reviewCleared: preReviewCleared,
+              });
+              precomputedGoalReadySet = new Set(preGoalSel?.readyGoalIds ?? []);
+              const allPublicInMet =
+                publicGoals.length > 0 && publicGoals.every((g) => preMetSet.has(g.id));
+              if (hasAwaitingManualPromotion) {
+                await clock.sleep(opts.trialPollMs ?? 200, laneSignal);
+                continue;
+              }
+              if (allPublicInMet && (hasAnyPendingAudit || hasActiveCleanRoom)) {
+                await clock.sleep(opts.trialPollMs ?? 200, laneSignal);
+                continue;
+              }
+              if (!preGoalSel && publicGoals.length > 0) {
+                const hasHiddenRepairNeed =
+                  allPublicInMet &&
+                  hiddenGoals.length > 0 &&
+                  preClaimRun.championAttemptId === undefined;
+                const hasPolishNeed =
+                  allPublicInMet &&
+                  !preReviewCleared &&
+                  preClaimRun.championAttemptId === undefined;
+                if (!hasHiddenRepairNeed && !hasPolishNeed) {
+                  // Either all remaining unmet goals are blocked/in-flight, or all goals are met.
+                  await clock.sleep(opts.trialPollMs ?? 200, laneSignal);
+                  continue;
+                }
+              }
+            }
+
             claimedAttempts += 1;
             attemptSeq += 1;
             const thisAttemptSeq = attemptSeq;
             const attemptId = `att_${sanitizeId(runId.slice(-10), "run")}_${thisAttemptSeq}_${randomBytes(3).toString("hex")}`;
 
-            // Priority Idea Queue claim (REQ-094 + REQ-113):
+            // Priority Idea Queue claim (REQ-094 + REQ-113 + REQ-169):
             // Preserve an already-claimed idea across multi-turn WIP iterations (renewing its lease)
             // instead of draining a second idea from the queue; claim fresh only when none is held.
-            // In Goal mode, skip/release ideas whose targetGoalIds are all dependency-blocked so
-            // lanes work ready prerequisite goals first instead of locking onto blocked downstream goals.
-            let curStateSnap = rec.getState();
-            const preClaimRun = curStateSnap.runs[runId] ?? postDrainRun;
-            let goalReadySet: ReadonlySet<string> | null = null;
-            if (epochManifest.mode === "goal") {
-              const preMetSet = new Set(
-                preClaimRun.frontierMetMask ?? preClaimRun.epochBaseline?.passedGoalIds ?? [],
-              );
-              const preBlockedSet = new Set(preClaimRun.blockedGoalIds ?? []);
-              const publicGoals = (curManifest.goals ?? []).filter((g) => g.hidden !== true);
-              const preAllDetMet = publicGoals
-                .filter((g) => g.review !== true)
-                .every((g) => preMetSet.has(g.id));
-              goalReadySet = new Set(
-                publicGoals
-                  .filter(
-                    (g) =>
-                      !preMetSet.has(g.id) &&
-                      !preBlockedSet.has(g.id) &&
-                      (g.review !== true || preAllDetMet) &&
-                      (g.dependsOn ?? []).every((dep) => preMetSet.has(dep)),
-                  )
-                  .map((g) => g.id),
-              );
-            }
+            // In Goal mode, skip/release ideas whose targetGoalIds are not ready (or already met
+            // when goalReadySet is empty — allowing only untargeted polish/hidden-repair ideas).
+            const goalReadySet = precomputedGoalReadySet;
             const isGoalIdeaReady = (idea: IdeaState): boolean => {
-              if (!goalReadySet || goalReadySet.size === 0) return true;
+              if (goalReadySet === null) return true;
               if (idea.payload.mode !== "goal" || !idea.payload.targetGoalIds?.length) return true;
+              if (goalReadySet.size === 0) return false;
               return idea.payload.targetGoalIds.some((gid) => goalReadySet.has(gid));
             };
             let existingClaimed = Object.values(curStateSnap.ideas).find(
@@ -7614,7 +8168,7 @@ export async function bootControlRuntime(
                 .catch(() => null);
               if (renewRes) curStateSnap = renewRes.state;
             } else if (!existingClaimed) {
-              if (goalReadySet && goalReadySet.size > 0) {
+              if (goalReadySet !== null) {
                 const eligibleIdeas: Record<string, IdeaState> = {};
                 for (const [id, idea] of Object.entries(curStateSnap.ideas)) {
                   if (idea.runId !== runId || idea.status !== "queued" || isGoalIdeaReady(idea)) {
@@ -7706,22 +8260,30 @@ export async function bootControlRuntime(
               const inFlightGoalSet = new Set(inFlightGoalIds);
               const curLane = liveRunForIdea.lanes[laneId];
               const publicGoals = (curManifest.goals ?? []).filter((g) => g.hidden !== true);
+              const isEmptyReviewOnlyGoal = (g: (typeof publicGoals)[number]) =>
+                g.review === true && g.run.trim().length === 0;
               const allDetPublicMet = publicGoals
-                .filter((g) => g.review !== true)
+                .filter((g) => !isEmptyReviewOnlyGoal(g))
                 .every((g) => metGoalSet.has(g.id));
+              const reviewCleared = liveRunForIdea.frontierStage === "pass";
               const curGoalDef = curLane?.activeGoalId
                 ? publicGoals.find((g) => g.id === curLane.activeGoalId)
                 : undefined;
               const curGoalDepsMet = Boolean(
                 curGoalDef &&
-                  (curGoalDef.review !== true || allDetPublicMet) &&
+                  (!isEmptyReviewOnlyGoal(curGoalDef) || allDetPublicMet) &&
                   (curGoalDef.dependsOn ?? []).every((dep) => metGoalSet.has(dep)),
+              );
+              const curGoalAlreadySatisfied = Boolean(
+                curLane?.activeGoalId &&
+                  metGoalSet.has(curLane.activeGoalId) &&
+                  !(allDetPublicMet && !reviewCleared && curGoalDef?.review === true),
               );
               const curGoalStillValid = Boolean(
                 curLane?.wipCommitRef &&
                   curLane.activeGoalId &&
                   curGoalDepsMet &&
-                  !metGoalSet.has(curLane.activeGoalId) &&
+                  !curGoalAlreadySatisfied &&
                   !blockedGoalSet.has(curLane.activeGoalId) &&
                   !inFlightGoalSet.has(curLane.activeGoalId),
               );
@@ -7750,6 +8312,7 @@ export async function bootControlRuntime(
                   laneId,
                   activeLaneGoals,
                   blockedGoalIds: [...(liveRunForIdea.blockedGoalIds ?? []), ...inFlightGoalIds],
+                  reviewCleared,
                   ...(preferredGoalIds?.length ? { preferredGoalIds } : {}),
                 });
                 if (!goalSel && asyncJudge && inFlightGoalIds.length > 0) {
@@ -7758,7 +8321,10 @@ export async function bootControlRuntime(
                   await clock.sleep(opts.trialPollMs ?? 200, laneSignal);
                   continue;
                 }
-                assignedGoalId = goalSel?.goalId;
+                // In hidden-goal polish/repair mode (all public goals met), allow fallback to last public goalId
+                // so submit_attempt({ goalId }) works cleanly while prompt spotlights polish/hidden repair.
+                assignedGoalId =
+                  goalSel?.goalId ?? (allDetPublicMet ? publicGoals.at(-1)?.id : undefined);
                 assignedGoalCompeting = goalSel?.competing ?? false;
                 if (
                   (curLane?.activeGoalId ?? undefined) !== assignedGoalId ||
@@ -7827,10 +8393,7 @@ export async function bootControlRuntime(
               : undefined;
             const validIdeaBase =
               ideaBaseAtt &&
-              ideaBaseAtt.runId === runId &&
-              ideaBaseAtt.status !== "invalidated" &&
-              ideaBaseAtt.status !== "aborted" &&
-              (ideaBaseAtt.judgeEpoch ?? 1) === coordinatorEpoch
+              isUsableAttemptBase(liveRunForIdea, ideaBaseAtt, { requireSameEpoch: true })
                 ? ideaBaseAtt
                 : undefined;
 
@@ -8113,7 +8676,16 @@ export async function bootControlRuntime(
                   }
                 } else {
                   zeroActionStreak = 0;
-                  if ("sessionRotateNeeded" in res && res.sessionRotateNeeded === true) {
+                  if (res.turnOutcome === "discarded") {
+                    // Always rotate sessionGen after discard_wip resets the worktree so abandoned
+                    // transcript context never bloats future turns; keep wipHandoffNextTurn=false
+                    // because disk was reset to clean frontier (lane.recentShelved carries memory).
+                    const nextGen = bumpLaneSessionGen(runId, laneId);
+                    wipHandoffNextTurn = false;
+                    log(
+                      `run ${runId} lane ${laneId} rotating worker session after discard_wip to g${nextGen}`,
+                    );
+                  } else if ("sessionRotateNeeded" in res && res.sessionRotateNeeded === true) {
                     const nextGen = bumpLaneSessionGen(runId, laneId);
                     wipHandoffNextTurn = true;
                     const rotReason =
@@ -8191,6 +8763,7 @@ export async function bootControlRuntime(
               const outcomeRes = await handleJudgeOutcome(res, attemptId, laneId, curManifest);
               if (outcomeRes.stopLane) break;
             } catch (err) {
+              if (err instanceof ControlShutdownDetachError) break;
               claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
               await releaseClaimedIdea(errMsg(err).slice(0, 200), true);
               if (laneSignal.aborted || signal.aborted || closed) break;
@@ -8953,10 +9526,15 @@ export async function bootControlRuntime(
             atMs: clock.now(),
           });
           const judgedAtt = postState.attempts[ev.attemptId];
-          if (judgedRun?.mode === "goal" && judgedAtt?.commitRef && !closed) {
-            const lane = judgedRun.lanes[judgedAtt.laneId];
+          if (
+            judgedRun?.mode === "goal" &&
+            judgedAtt?.commitRef &&
+            isUsableAttemptBase(judgedRun, judgedAtt) &&
+            judgedRun.frontierAttemptId === judgedAtt.attemptId &&
+            !closed
+          ) {
             const repoId = resolveEffectiveRepoIdForRun(judgedRun);
-            if (repoId && lane?.frontierAttemptId === judgedAtt.attemptId) {
+            if (repoId) {
               const commitRef = judgedAtt.commitRef;
               const laneId = judgedAtt.laneId;
               void rootScope.spawn(
@@ -8968,6 +9546,35 @@ export async function bootControlRuntime(
                   onError: (err) => {
                     if (!closed) {
                       log(`pin frontier ref error (${judgedRun.runId}/${laneId}): ${errMsg(err)}`);
+                    }
+                  },
+                },
+              );
+            }
+          }
+        } else if (ev.type === "advisor.completed" && ev.role === "auditor" && ev.targetId) {
+          const audRun = postState.runs[ev.runId];
+          const audAtt = postState.attempts[ev.targetId];
+          if (
+            audRun?.mode === "goal" &&
+            audAtt?.commitRef &&
+            isUsableAttemptBase(audRun, audAtt) &&
+            audRun.frontierAttemptId === audAtt.attemptId &&
+            !closed
+          ) {
+            const repoId = resolveEffectiveRepoIdForRun(audRun);
+            if (repoId) {
+              const commitRef = audAtt.commitRef;
+              const laneId = audAtt.laneId;
+              void rootScope.spawn(
+                `pin-frontier:${audRun.runId}:${laneId}`,
+                async () => {
+                  await worktrees.pinFrontierRef(repoId, audRun.runId, laneId, commitRef);
+                },
+                {
+                  onError: (err) => {
+                    if (!closed) {
+                      log(`pin frontier ref error (${audRun.runId}/${laneId}): ${errMsg(err)}`);
                     }
                   },
                 },
@@ -10056,6 +10663,349 @@ export async function bootControlRuntime(
       }
     };
 
+    // W5 (REQ-172): Resume post-job continuation when a pre-restart Judge / Clean-Room / Baseline job finishes.
+    resumeReattachedJobFn = async (job: JobState, msg: JobResultMessage) => {
+      if (closed || !server) return;
+      const srv = server;
+      const rec = srv.record;
+      const cont = job.evalContinuation;
+      if (!cont) return;
+      const runBefore = rec.getState().runs[job.runId];
+      if (!runBefore) return;
+      const parsedMf = runBefore.campaignYaml
+        ? (() => {
+            try {
+              return parseCampaignYaml(runBefore.campaignYaml).manifest;
+            } catch {
+              return undefined;
+            }
+          })()
+        : undefined;
+      const normalizedMetrics = normalizeMetrics(msg.metrics, parsedMf?.score?.metric ?? "time_s");
+      const sanitizedErr = sanitizeJobError(msg.error);
+      const sanitizedSteps = sanitizeJobStepResults(msg.stepResults);
+      if (rec.getState().jobs[job.jobId]?.status !== "finished") {
+        await rec
+          .dispatch({
+            type: "job.finished",
+            jobId: job.jobId,
+            runId: job.runId,
+            machineId: job.machineId,
+            outcome: msg.outcome,
+            ...(msg.errorHash ? { errorHash: msg.errorHash } : {}),
+            ...(sanitizedErr !== undefined ? { error: sanitizedErr } : {}),
+            ...(normalizedMetrics ? { metrics: normalizedMetrics } : {}),
+            ...(msg.artifactsDigest ? { artifactsDigest: msg.artifactsDigest } : {}),
+            ...(msg.runtimeImageDigest ? { runtimeImageDigest: msg.runtimeImageDigest } : {}),
+            ...(msg.runtimeCacheHit !== undefined ? { runtimeCacheHit: msg.runtimeCacheHit } : {}),
+            ...(sanitizedSteps !== undefined ? { stepResults: sanitizedSteps } : {}),
+            ...(msg.uploadedArtifacts?.length ? { uploadedArtifacts: msg.uploadedArtifacts } : {}),
+            ...(msg.artifactWarnings?.length ? { artifactWarnings: msg.artifactWarnings } : {}),
+          })
+          .catch(() => {});
+      }
+      await realPluginHost?.revokeArtifactPrepTokensForJob(job.jobId).catch(() => {});
+
+      const jobResult: JobRunResult = {
+        outcome: msg.outcome,
+        ...(msg.errorHash ? { errorHash: msg.errorHash } : {}),
+        ...(sanitizedErr !== undefined ? { error: sanitizedErr } : {}),
+        ...(normalizedMetrics ? { metrics: normalizedMetrics } : {}),
+        ...(msg.artifactsDigest ? { artifactsDigest: msg.artifactsDigest } : {}),
+        ...(msg.runtimeImageDigest ? { runtimeImageDigest: msg.runtimeImageDigest } : {}),
+        ...(msg.runtimeCacheHit !== undefined ? { runtimeCacheHit: msg.runtimeCacheHit } : {}),
+        ...(sanitizedSteps !== undefined ? { stepResults: sanitizedSteps } : {}),
+        ...(typeof msg.exitCode === "number" ? { exitCode: msg.exitCode } : {}),
+        ...(msg.uploadedArtifacts?.length ? { uploadedArtifacts: msg.uploadedArtifacts } : {}),
+        ...(msg.artifactWarnings?.length ? { artifactWarnings: msg.artifactWarnings } : {}),
+        ...(msg.hiddenFeedbackCategory
+          ? { hiddenFeedbackCategory: msg.hiddenFeedbackCategory }
+          : {}),
+        passed: msg.outcome === "ok",
+      };
+
+      const liveRun = rec.getState().runs[job.runId];
+      if (!liveRun || !parsedMf) return;
+
+      if (cont.stage === "goal_baseline") {
+        const goals = parsedMf.goals ?? [];
+        const evalRes = evaluateGoalSteps(
+          {
+            goals,
+            build: parsedMf.build?.trim() || "",
+            check: parsedMf.check?.trim() || "",
+            reviewPanel: parsedMf.reviewPanel,
+          },
+          jobResult,
+        );
+        if (jobResult.outcome !== "ok" || evalRes.stepAbortedOutcome !== undefined) {
+          await rec
+            .dispatch({
+              type: "run.epoch_baseline_recorded",
+              runId: job.runId,
+              judgeEpoch: cont.judgeEpoch ?? liveRun.judgeEpoch ?? 1,
+              campaignRevision: cont.campaignRevision ?? liveRun.campaignRevision ?? 0,
+              baseCommitRef: cont.commitRef,
+              status: "failed",
+              ...(cont.judgeDigest ? { judgeDigest: cont.judgeDigest } : {}),
+              detail: `Re-attached goal baseline failed (${evalRes.stepAbortedOutcome ?? jobResult.outcome})`,
+            })
+            .catch(() => {});
+          return;
+        }
+        const baselineReviewOnlySet = new Set(
+          goals
+            .filter((g) => !g.run.trim() && (Boolean(g.review) || Boolean(parsedMf.reviewPanel)))
+            .map((g) => g.id),
+        );
+        const passedIds = evalRes.passedGoalIds.filter((gid) => !baselineReviewOnlySet.has(gid));
+        await rec
+          .dispatch({
+            type: "run.epoch_baseline_recorded",
+            runId: job.runId,
+            judgeEpoch: cont.judgeEpoch ?? liveRun.judgeEpoch ?? 1,
+            campaignRevision: cont.campaignRevision ?? liveRun.campaignRevision ?? 0,
+            baseCommitRef: cont.commitRef,
+            status: "measured",
+            ...(evalRes.primary !== undefined ? { primary: evalRes.primary } : {}),
+            ...(cont.judgeDigest ? { judgeDigest: cont.judgeDigest } : {}),
+            stage: evalRes.stage,
+            passedGoalIds: passedIds,
+            metrics: {
+              verifiersPassed: evalRes.vOk,
+              thresholdsPassed: evalRes.tOk,
+              passedCount: passedIds.length,
+              totalGoals: goals.length,
+            },
+            detail: `Goal baseline (re-attached): ${passedIds.length}/${goals.length} verifiers passed`,
+          })
+          .catch(() => {});
+        return;
+      }
+
+      const attemptId = cont.attemptId ?? job.attemptId;
+      const laneId = cont.laneId ?? job.laneId ?? "lane-1";
+      if (!attemptId) return;
+      const liveAtt = rec.getState().attempts[attemptId];
+      if (!liveAtt || liveAtt.status !== "submitted") return;
+
+      const [campRow] = await sql<CampaignRow>`
+        SELECT campaign_id, name, mode, yaml, repo_url, git_credential_id
+        FROM thermite_campaigns WHERE campaign_id = ${liveRun.campaignId}
+      `;
+      const repo = await resolveRepo(campRow, parsedMf, liveRun.repoId, liveRun).catch(() => null);
+      let snapshot: JudgeSnapshot | null = null;
+      const reattachAc = new AbortController();
+      const onRootAbort = () => reattachAc.abort();
+      rootScope.signal.addEventListener("abort", onRootAbort, { once: true });
+      try {
+        if (repo) {
+          const matmulJudge =
+            repo.repoId === "matmul-cpu" ||
+            liveRun.repoId === "matmul-cpu" ||
+            (!liveRun.repoId && parsedMf.name === "matmul-cpu");
+          snapshot = await createJudgeSnapshot(parsedMf, {
+            snapshotRoot: snapshotsDir,
+            repoBarePath: repo.bareRepoPath,
+            repoRef: liveRun.epochBaseCommitRef ?? "HEAD",
+            ...(matmulJudge ? { judgeFiles: MATMUL_CPU_JUDGE_FILES } : {}),
+            forbiddenRoots: [worktreesDir],
+          });
+        }
+        const cleanRoomRuntime = snapshot
+          ? buildJobDispatchRuntime(parsedMf, snapshot, serverUrl, { cleanRoom: true })
+          : undefined;
+        const reattachEpoch = randomBytes(3).toString("hex");
+        const scopeId = (id: string) => (id.startsWith("job:") ? `${id}_ra_${reattachEpoch}` : id);
+        const scopedRecord: ControlRecord = {
+          sql: rec.sql,
+          getState: () => rec.getState(),
+          listEvents: (sinceSeq) => rec.listEvents(sinceSeq),
+          async dispatch(ev) {
+            if (ev.type === "job.dispatched") {
+              const scopedId = scopeId(ev.jobId);
+              coordinatorOwnedJobs.add(scopedId);
+              try {
+                return await rec.dispatch({ ...ev, jobId: scopedId });
+              } catch (err) {
+                coordinatorOwnedJobs.delete(scopedId);
+                throw err;
+              }
+            }
+            if (ev.type === "job.finished") {
+              const scopedId = scopeId(ev.jobId);
+              coordinatorOwnedJobs.delete(scopedId);
+              return rec.dispatch({ ...ev, jobId: scopedId });
+            }
+            return rec.dispatch(ev);
+          },
+        };
+        const runFollowupJob: JobRunner = async (innerJob, ctx) => {
+          if (closed || reattachAc.signal.aborted) return { outcome: "cancelled", passed: false };
+          const innerJobId = scopeId(innerJob.jobId);
+          const stNow = rec.getState();
+          const targetMid = stNow.jobs[innerJobId]?.machineId ?? job.machineId;
+          const targetMachine = stNow.machines[targetMid];
+          if (!targetMachine || !isMachineEligible(targetMachine)) {
+            return {
+              outcome: "crash_infra",
+              passed: false,
+              error: `Machine "${targetMid}" ineligible`,
+            };
+          }
+          const timeoutMs = opts.jobTimeoutMs ?? Math.max(1_000, innerJob.deadlineAt - clock.now());
+          const controlBase = gitBaseUrl();
+          let jobToken = "";
+          try {
+            if (repo) {
+              jobToken = srv.jobTokens.issue({
+                jobId: innerJobId,
+                machineId: targetMid,
+                repoId: repo.repoId,
+                executionRole: innerJob.cleanRoom ? "clean_room" : "judge",
+                ttlMs: Math.max(30_000, timeoutMs + 15_000),
+              });
+            }
+            const repoUrl = repo ? `${controlBase}/git/${encodeURIComponent(repo.repoId)}.git` : "";
+            const payload: JobDispatchPayload = {
+              ...innerJob,
+              jobId: innerJobId,
+              deadlineAt: clock.now() + timeoutMs,
+              executionRole: innerJob.cleanRoom ? "clean_room" : "judge",
+              cleanRoom: innerJob.cleanRoom === true,
+              ...(ctx.commitRef ? { commitRef: ctx.commitRef } : {}),
+              ...(repoUrl ? { repoUrl } : {}),
+              ...(jobToken ? { jobToken } : {}),
+              ...(ctx.steps?.length ? { steps: ctx.steps } : {}),
+              ...(cleanRoomRuntime ? { runtime: cleanRoomRuntime } : {}),
+              env: { THERMITE_JOB_ROLE: ctx.role ?? "goal_check" },
+            };
+            const waiter = waitForJobResult(
+              innerJobId,
+              targetMid,
+              timeoutMs,
+              reattachAc.signal,
+              innerJob.evalContinuation !== undefined,
+            );
+            void waiter.catch(() => {});
+            await rawBus.dispatchJob(targetMid, payload);
+            const r = await waiter;
+            return {
+              outcome: r.outcome,
+              ...(r.errorHash ? { errorHash: r.errorHash } : {}),
+              ...(r.error ? { error: sanitizeJobError(r.error) } : {}),
+              ...(r.metrics
+                ? { metrics: normalizeMetrics(r.metrics, parsedMf.score?.metric ?? "time_s") }
+                : {}),
+              ...(r.artifactsDigest ? { artifactsDigest: r.artifactsDigest } : {}),
+              ...(r.runtimeImageDigest ? { runtimeImageDigest: r.runtimeImageDigest } : {}),
+              ...(r.runtimeCacheHit !== undefined ? { runtimeCacheHit: r.runtimeCacheHit } : {}),
+              ...(r.stepResults ? { stepResults: sanitizeJobStepResults(r.stepResults) } : {}),
+              passed: r.outcome === "ok",
+            };
+          } finally {
+            if (!(closed && innerJob.evalContinuation !== undefined)) {
+              if (jobToken) srv.jobTokens.revoke(jobToken);
+            }
+          }
+        };
+        const harness = makeHarness(job.runId, true);
+        const resolveModel = (req: {
+          runId: string;
+          role: ModelRole;
+          laneId?: string;
+          specOverride?: ModelSpec;
+        }) =>
+          resolveAttemptModel({
+            run: rec.getState().runs[req.runId] ?? liveRun,
+            role: req.role,
+            laneId: req.laneId,
+            specOverride: req.specOverride,
+            harnessId: harness.id,
+            providerStore,
+            modelCache: srv.providerModelCache,
+            authCoordinator: srv.providerAuthCoordinator,
+            fetch: opts.fetch,
+            skipUnmockedProbe: Boolean(opts.harness && !opts.fetch),
+          });
+        const reattachAdvisorRunner = createAdvisorRunner({
+          harness,
+          resolveModel,
+          dispatch: (ev) => rec.dispatch(ev),
+          now: () => clock.now(),
+          runSignal: reattachAc.signal,
+          publishLive,
+          kbToolsForRole,
+          kbBriefForRole,
+          steering: steeringRegistry,
+          pluginHost: realPluginHost ?? pluginHostProxy,
+          getAgentExtensionApprovals,
+          isOfflineMode,
+          getCampaignExtensions,
+          ...makeAdvisorExtras(rec),
+        });
+        const reattachEngine = createCampaignEngine({
+          record: scopedRecord,
+          pluginHost: pluginHostProxy,
+          harness,
+          wall,
+          worktrees,
+          runJob: runFollowupJob,
+          now: () => clock.now(),
+          modelConfig: resolveModel,
+          onAdvisor: reattachAdvisorRunner.onAdvisor,
+          getAgentExtensionApprovals,
+          isOfflineMode,
+          getCampaignExtensions,
+          scratchRoot: scratchDir,
+          runSignal: reattachAc.signal,
+          effectsManagedByRecord: true,
+          awaitPendingAudit: (rid, aid) =>
+            effectRouterRef ? effectRouterRef.awaitPendingAudit(rid, aid) : Promise.resolve(),
+        });
+        const out = await reattachEngine.completeReattachedGoalJob({
+          runId: job.runId,
+          attemptId,
+          laneId,
+          machineId: job.machineId,
+          deviceIds: job.deviceIds,
+          snapshotDir: snapshot?.dir,
+          goals: parsedMf.goals ?? [],
+          ...(parsedMf.guards?.length ? { guards: parsedMf.guards } : {}),
+          reviewPanel: parsedMf.reviewPanel,
+          ...(parsedMf.build ? { build: parsedMf.build } : {}),
+          ...(parsedMf.check ? { check: parsedMf.check } : {}),
+          ...(parsedMf.runtime ? { runtime: parsedMf.runtime } : {}),
+          ...((opts.jobTimeoutMs ?? parsedMf.limits?.timeoutMs)
+            ? { timeoutMs: opts.jobTimeoutMs ?? parsedMf.limits?.timeoutMs }
+            : {}),
+          runSignal: reattachAc.signal,
+          ...(job.resourceLease ? { resourceLease: job.resourceLease } : {}),
+          judgeId: STATISTICAL_JUDGE_ID,
+          continuation: cont,
+          jobResult,
+        });
+        if (out.promoted && rec.getState().runs[job.runId]?.status === "running") {
+          await rec
+            .dispatch({
+              type: "run.status_changed",
+              runId: job.runId,
+              status: "completed",
+              reason: "goal_achieved",
+              actor: CONTROL_ACTOR,
+            })
+            .catch(() => {});
+        }
+      } catch (err) {
+        if (!(err instanceof ControlShutdownDetachError)) {
+          log(`re-attached job ${job.jobId} failed: ${errMsg(err)}`);
+        }
+      } finally {
+        rootScope.signal.removeEventListener("abort", onRootAbort);
+        await snapshot?.cleanup().catch(() => {});
+      }
+    };
+
     const effectRouter = createEffectRouter({
       bus: serverBus,
       clock,
@@ -10687,12 +11637,31 @@ export async function bootControlRuntime(
         }
       }
       const activeJobAttemptIds = new Set<string>();
+      const reattachingAttemptIds = new Set<string>();
       for (const j of Object.values(bootState.jobs)) {
         if (j.status === "running" || j.status === "cancelling") {
-          const set = bootOrphanJobsByMachine.get(j.machineId) ?? new Set<string>();
-          set.add(j.jobId);
-          bootOrphanJobsByMachine.set(j.machineId, set);
-          if (j.attemptId) activeJobAttemptIds.add(j.attemptId);
+          const isDurableReattachable =
+            j.status === "running" &&
+            j.evalContinuation !== undefined &&
+            !j.jobId.startsWith("preview:") &&
+            j.kind !== "worker_preview" &&
+            j.executionRole !== "worker_preview" &&
+            bootState.runs[j.runId]?.status === "running";
+          if (isDurableReattachable) {
+            reattachingJobs.set(j.jobId, { job: j, confirmedActive: false });
+            const rset = bootReattachJobsByMachine.get(j.machineId) ?? new Set<string>();
+            rset.add(j.jobId);
+            bootReattachJobsByMachine.set(j.machineId, rset);
+            if (j.attemptId) {
+              activeJobAttemptIds.add(j.attemptId);
+              reattachingAttemptIds.add(j.attemptId);
+            }
+          } else {
+            const set = bootOrphanJobsByMachine.get(j.machineId) ?? new Set<string>();
+            set.add(j.jobId);
+            bootOrphanJobsByMachine.set(j.machineId, set);
+            if (j.attemptId) activeJobAttemptIds.add(j.attemptId);
+          }
         }
       }
       // Boot orphan cleanup: abort submitted attempts with 0 active jobs so they never stay stuck.
@@ -10709,9 +11678,19 @@ export async function bootControlRuntime(
           })
           .catch(() => undefined);
       }
-      // Boot orphan cleanup for P1 leases: release stale claimed ideas & expire stale teacherRun leases
+      // Boot orphan cleanup for P1 leases: release stale claimed ideas (except those tied to re-attaching jobs)
+      const reattachingIdeaIds = new Set<string>();
+      for (const aid of reattachingAttemptIds) {
+        const iid = bootState.attempts[aid]?.ideaId;
+        if (iid) reattachingIdeaIds.add(iid);
+      }
       for (const idea of Object.values(bootState.ideas)) {
-        if (idea.status !== "claimed" || !idea.claimedByLaneId || idea.claimToken === undefined) {
+        if (
+          idea.status !== "claimed" ||
+          !idea.claimedByLaneId ||
+          idea.claimToken === undefined ||
+          reattachingIdeaIds.has(idea.ideaId)
+        ) {
           continue;
         }
         await server.record
@@ -11146,6 +12125,39 @@ export async function bootControlRuntime(
       }
     }
 
+    bootReady = true;
+    if (pendingReattachResults.length > 0 && resumeReattachedJobFn) {
+      const queued = pendingReattachResults.splice(0, pendingReattachResults.length);
+      for (const item of queued) {
+        void resumeReattachedJobFn(item.job, item.msg).catch((err) => {
+          if (!closed) {
+            log(`queued re-attached job ${item.job.jobId} continuation failed: ${errMsg(err)}`);
+          }
+        });
+      }
+    }
+    const expireUnconfirmedReattachingJobs = async () => {
+      if (closed || !recordRef) return;
+      for (const [jid, entry] of [...reattachingJobs.entries()]) {
+        if (entry.confirmedActive) continue;
+        if (entry.timer) clearTimeout(entry.timer);
+        reattachingJobs.delete(jid);
+        bootReattachJobsByMachine.get(entry.job.machineId)?.delete(jid);
+        const curJob = recordRef.getState().jobs[jid];
+        if (!curJob || curJob.status === "finished") continue;
+        await recordRef
+          .dispatch({
+            type: "job.finished",
+            jobId: jid,
+            runId: curJob.runId,
+            machineId: curJob.machineId,
+            outcome: "cancelled",
+            error: "orphaned_across_control_restart",
+          })
+          .catch(() => {});
+      }
+    };
+
     bootGraceUntil = clock.now() + Math.max(0, opts.bootGraceMs ?? DEFAULT_BOOT_GRACE_MS);
     rootScope.interval(
       "control-clock-tick",
@@ -11158,8 +12170,11 @@ export async function bootControlRuntime(
           now,
           ...(now < bootGraceUntil ? { skipHeartbeatExpiry: true } : {}),
         });
-        if (now >= bootGraceUntil && runsAwaitingBootReconnect.size > 0) {
-          resumeWaitingBootReconnectRuns(recordRef.getState());
+        if (now >= bootGraceUntil) {
+          if (reattachingJobs.size > 0) await expireUnconfirmedReattachingJobs();
+          if (runsAwaitingBootReconnect.size > 0) {
+            resumeWaitingBootReconnectRuns(recordRef.getState());
+          }
         }
       },
       {
@@ -11250,6 +12265,12 @@ export async function bootControlRuntime(
           infraRecoverInFlight.clear();
           bootPreexistingMachineIds.clear();
           bootOrphanJobsByMachine.clear();
+          bootReattachJobsByMachine.clear();
+          for (const entry of reattachingJobs.values()) {
+            if (entry.timer) clearTimeout(entry.timer);
+          }
+          reattachingJobs.clear();
+          pendingReattachResults.length = 0;
           bootOrphanCancelIds.clear();
           cancelledJobMirror.clear();
           const slotDones: Promise<void>[] = [];

@@ -99,8 +99,8 @@ function submitAndJudge(
   );
 }
 
-describe("Track 1 F1 (Core): review:true frontier gating — exclude review-only & review-failed, allow deterministic+review incremental progress on skipped", () => {
-  it("excludes review-only goals until review passes, excludes all review goals on failed/pending, and allows passing deterministic+review goals to advance frontier when review is skipped", () => {
+describe("Track 1 F1 (Core): review:true frontier gating — exclude empty-run review-only until review passes, preserve deterministic+review progress", () => {
+  it("excludes empty-run review-only goals until review passes while retaining passing deterministic+review goals across skipped/failed/pending review", () => {
     for (const reviewStatus of ["failed", "pending"] as const) {
       const vec = extractGoalProgressVector({
         outcome: "fail",
@@ -121,8 +121,8 @@ describe("Track 1 F1 (Core): review:true frontier gating — exclude review-only
       });
       assert.deepEqual(
         vec.metGoalIds,
-        ["det-a"],
-        `reviewStatus="${reviewStatus}" must exclude ALL reviewGoalIds from metGoalIds`,
+        ["det-a", "rev-cmd"],
+        `reviewStatus="${reviewStatus}" must exclude empty-run rev-only while preserving deterministic rev-cmd`,
       );
     }
 
@@ -218,7 +218,11 @@ describe("Track 1 F1 (Core): review:true frontier gating — exclude review-only
       now: 2_000,
     }).state;
     assert.deepEqual(s.runs["run-1"]?.frontierMetMask, ["det-a"]);
-    assert.deepEqual(s.runs["run-1"]?.lanes["lane-1"]?.frontierMetMask, ["det-a"]);
+    assert.equal(
+      s.runs["run-1"]?.lanes["lane-1"]?.frontierMetMask,
+      undefined,
+      "Decision 1A: unpinned lanes share the run frontier without shadow lane.frontierMetMask",
+    );
   });
 });
 

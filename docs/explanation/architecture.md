@@ -77,6 +77,7 @@ Thermite uses **PostgreSQL 18** (`postgres.js`, with `pgvector` available for se
 
 - External side effects (NATS job dispatch, live events) are published **only after** the corresponding PostgreSQL transaction commits.
 - Nothing is silently overwritten: candidate commits are preserved before measurement, and corrections append invalidation records with downstream propagation rather than mutating history.
+- **Goal verification pipeline, single honest frontier & restart re-attachment:** In `goal` mode, Control maintains one shared, audit-gated run frontier (plus per-lane WIP drafts) so un-audited, `held`, or `declined` attempts never claim `met` status or poison carry-forward, while passing deterministic+review work at `all_det_pass` accumulates review refinements without rolling back. When all public deterministic goals pass, verification runs **Incremental Judge → Scoped Reviewer → Uncached Clean-Room → Auditor**, skipping expensive Clean-Room sweeps when Reviewer flags a blocking in-scope defect. Across Control restarts, non-preview Judge, Clean-Room, and Baseline jobs persist an evaluation continuation descriptor inside the event log so Control re-attaches to still-running runner jobs (or unread JetStream results) instead of cancelling long GPU evaluations.
 
 ## Single Action Surface (`CORE_ACTIONS`)
 

@@ -2,7 +2,13 @@ import {
   type ControlState,
   canonicalDevicePool,
   deviceMatchesPool,
+  getAllocationForMachine,
+  isGpuDevicePool,
+  isMachineEligible,
   type MachineState,
+  machineMatchesDevicePool,
+  type RunState,
+  selectEligibleMachine,
 } from "./state.ts";
 import type { CpuTopology, DeviceInfo, RunMode, SubmissionGateMode } from "./types.ts";
 
@@ -958,6 +964,106 @@ export function resolvePoolPrecedence(
     }
   }
   return [...lanePools, ...workerPools, ...sharedPools];
+}
+
+export interface SelectedJudgeMachinePool {
+  readonly machine: MachineState;
+  readonly pool?: ResourcePoolEntry;
+  readonly deviceIds: readonly string[];
+}
+
+/**
+ * Pure Sans-I/O Judge pool & machine selector (REQ-170):
+ * Respects `resolvePoolPrecedence(pools, { role: "judge" })` (never picking worker-only
+ * machines or mixing worker+judge `deviceIds`), falling back to `selectEligibleMachine`
+ * when no resource pools are configured.
+ */
+export function selectJudgeMachineAndPool(
+  state: ControlState,
+  run: RunState | undefined,
+  devicePool?: string,
+): SelectedJudgeMachinePool | undefined {
+  const poolName =
+    devicePool ??
+    run?.devicePool ??
+    (run?.config.resources?.gpuCount && run.config.resources.gpuCount > 0 ? "gpu" : undefined);
+  const pools = run?.config.resources?.pools ?? [];
+  if (pools.length > 0) {
+    const orderedPools = resolvePoolPrecedence(pools, { role: "judge" });
+    const hasDedicatedJudge = orderedPools.some((p) => p.role === "judge");
+    const candidatePools = hasDedicatedJudge
+      ? orderedPools.filter((p) => p.role === "judge")
+      : orderedPools;
+    const candidates: Array<{
+      machine: MachineState;
+      pool: ResourcePoolEntry;
+      deviceIds: string[];
+    }> = [];
+    for (const pool of candidatePools) {
+      const machines = pool.machineId
+        ? (() => {
+            const m = state.machines[pool.machineId];
+            return m ? [m] : [];
+          })()
+        : Object.values(state.machines);
+      for (const m of machines) {
+        if (!isMachineEligible(m)) continue;
+        if (poolName && !machineMatchesDevicePool(m, poolName)) continue;
+        const rawPoolIds: string[] = [];
+        const seen = new Set<string>();
+        for (const d of pool.devices ?? []) {
+          if (d.deviceId && !seen.has(d.deviceId)) {
+            seen.add(d.deviceId);
+            rawPoolIds.push(d.deviceId);
+          }
+        }
+        for (const id of pool.deviceIds ?? []) {
+          if (id && !seen.has(id)) {
+            seen.add(id);
+            rawPoolIds.push(id);
+          }
+        }
+        let deviceIds: string[];
+        if (rawPoolIds.length > 0) {
+          const existing = new Set(m.devices.map((d) => d.id));
+          const matched = rawPoolIds.filter((id) => existing.has(id));
+          deviceIds = matched.length > 0 ? matched : rawPoolIds;
+        } else if (poolName && isGpuDevicePool(poolName)) {
+          deviceIds = m.devices.filter((d) => deviceMatchesPool(d, poolName)).map((d) => d.id);
+        } else {
+          deviceIds = m.devices.map((d) => d.id);
+        }
+        candidates.push({ machine: m, pool, deviceIds });
+      }
+    }
+    if (candidates.length === 0) return undefined;
+    candidates.sort(
+      (a, b) =>
+        a.machine.activeJobs.length - b.machine.activeJobs.length ||
+        a.machine.machineId.localeCompare(b.machine.machineId) ||
+        a.pool.poolId.localeCompare(b.pool.poolId),
+    );
+    const chosen = candidates[0]!;
+    return { machine: chosen.machine, pool: chosen.pool, deviceIds: chosen.deviceIds };
+  }
+  const m = selectEligibleMachine(state, run, devicePool);
+  if (!m) return undefined;
+  const slice =
+    getAllocationForMachine(run?.config.resources, m.machineId) ??
+    (!run?.config.resources?.machines?.length ? run?.config.resources : undefined);
+  const explicitIds = slice && "deviceIds" in slice ? slice.deviceIds : undefined;
+  let deviceIds: readonly string[];
+  if (explicitIds?.length) {
+    deviceIds = [...explicitIds];
+  } else if (poolName && isGpuDevicePool(poolName)) {
+    const matched = m.devices.filter((d) => deviceMatchesPool(d, poolName)).map((d) => d.id);
+    const limit =
+      slice?.gpuCount !== undefined && slice.gpuCount > 0 ? slice.gpuCount : matched.length;
+    deviceIds = matched.slice(0, limit);
+  } else {
+    deviceIds = m.devices.map((d) => d.id);
+  }
+  return { machine: m, deviceIds };
 }
 
 export function computePoolSlots(input: PoolSlotComputationInput): PoolSlotComputationResult {

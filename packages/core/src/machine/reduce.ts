@@ -70,16 +70,64 @@ function applyIdeaReleasedMap(
     infra || reason === "infra_paused" || reason === "control_restarted" || reason === "run_paused";
   const nextRetries = isInfra ? prev.releaseRetries : prev.releaseRetries + 1;
   const stalled = !isInfra && nextRetries >= I.MAX_IDEA_RELEASE_RETRIES;
-  const { claimedByLaneId: _cl, claimToken: _ct, claimedAt: _ca, leaseUntil: _lu, ...rest } = prev;
+  const {
+    claimedByLaneId: prevClaimedLane,
+    claimToken: _ct,
+    claimedAt: _ca,
+    leaseUntil: _lu,
+    ...rest
+  } = prev;
   const nextIdea: I.IdeaState = {
     ...rest,
     status: stalled ? "stalled" : "queued",
     releaseRetries: nextRetries,
     lastReleaseReason: reason,
+    ...(!isInfra && prevClaimedLane !== undefined ? { lastReleasedByLaneId: prevClaimedLane } : {}),
     updatedAt: now,
   };
   const updated = S.put(ideas, prev.ideaId, nextIdea);
   return stalled ? I.pruneTerminalIdeas(updated, prev.runId) : updated;
+}
+
+function autoSupersedeMetGoalIdeas(
+  ideas: Readonly<Record<string, I.IdeaState>>,
+  run: S.RunState,
+  verdict: T.Verdict | undefined,
+  now: number,
+): Readonly<Record<string, I.IdeaState>> {
+  if (run.mode !== "goal") return ideas;
+  const metMask = run.frontierMetMask ?? [];
+  if (metMask.length === 0) return ideas;
+  const metSet = new Set(metMask);
+  const reviewCleared = run.frontierStage === "pass";
+  const rawRevIds =
+    verdict?.details && typeof verdict.details === "object"
+      ? (verdict.details as { reviewGoalIds?: unknown }).reviewGoalIds
+      : undefined;
+  const unreviewedGoalSet = new Set<string>(
+    !reviewCleared && Array.isArray(rawRevIds)
+      ? rawRevIds.filter((x): x is string => typeof x === "string")
+      : [],
+  );
+  let next = ideas;
+  let changed = false;
+  for (const idea of Object.values(ideas)) {
+    if (idea.runId !== run.runId || idea.status !== "queued") continue;
+    if (idea.payload.mode !== "goal" || !idea.payload.targetGoalIds?.length) continue;
+    const allSatisfied = idea.payload.targetGoalIds.every(
+      (gid) => metSet.has(gid) && !unreviewedGoalSet.has(gid),
+    );
+    if (!allSatisfied) continue;
+    changed = true;
+    next = S.put(next, idea.ideaId, {
+      ...idea,
+      status: "superseded",
+      dismissedReason: "target_goals_met_on_frontier",
+      dismissedAt: now,
+      updatedAt: now,
+    });
+  }
+  return changed ? I.pruneTerminalIdeas(next, run.runId) : ideas;
 }
 
 function applyIdeaCompletedMap(
@@ -1213,8 +1261,7 @@ function reducePersisted(
           ...(pausedClock ? { researchProgressClock: pausedClock } : {}),
         };
         if (S.isTerminalRunStatus(e.status)) {
-          const { promotionSweepInFlightAttemptId: _dropSweep, ...termRest } = nextRun;
-          nextRun = { ...termRest, pendingAudits: {} };
+          nextRun = { ...nextRun, pendingAudits: {} };
         }
       }
       const nextIdeas = e.status === "closed" ? I.purgeRunIdeas(s.ideas, e.runId) : s.ideas;
@@ -1964,7 +2011,9 @@ function reducePersisted(
       const recentShelved = [...(prevLane.recentShelved ?? []), e.shelved].slice(
         -MAX_LANE_RECENT_SHELVED,
       );
-      const nextLane: S.LaneState = {
+      const prevNoSubmit = prevLane.noSubmitTurns ?? 0;
+      const nextNoSubmit = e.clearActiveGoal ? 0 : prevNoSubmit + 1;
+      let nextLane: S.LaneState = {
         ...laneRest,
         ...(!e.clearActiveGoal && prevGoalId !== undefined ? { activeGoalId: prevGoalId } : {}),
         ...(!e.clearActiveGoal && prevGoalCompeting !== undefined
@@ -1972,12 +2021,59 @@ function reducePersisted(
           : {}),
         ...(!e.clearActiveIdea && prevIdeaId !== undefined ? { activeIdeaId: prevIdeaId } : {}),
         workingPhase: "idle",
-        noSubmitTurns: 0,
+        noSubmitTurns: nextNoSubmit,
         identicalPreviewErrorStreak: 0,
         shelvedCount: (prevLane.shelvedCount ?? 0) + 1,
         recentShelved,
       };
-      return fin("lane", { p: { r: { ...run, lanes: S.put(run.lanes, e.laneId, nextLane) } } });
+      let nextRun: S.RunState = { ...run, lanes: S.put(run.lanes, e.laneId, nextLane) };
+      const extra: Effect[] = [];
+      const synNeeds: B.SyntheticNeed[] = [];
+      const synEvents: B.SyntheticEvent[] = [];
+      if (!replayingPersisted && nextNoSubmit > prevNoSubmit) {
+        const stag = B.evaluateLaneStagnationBreaker(nextLane, nextRun, {
+          noSubmitIncremented: true,
+          errStreakIncremented: false,
+        });
+        if (stag.stage === "teacher") {
+          nextRun = B.pushTeacherTrigger(
+            ctx,
+            nextRun,
+            { reason: stag.reason, targetId: e.laneId },
+            extra,
+            synEvents,
+          );
+        } else if (stag.stage === "block_lane") {
+          if (!S.hasOpenNeed(s, e.runId, "worker_blocked", stag.scope)) {
+            nextLane = {
+              ...nextLane,
+              status: "paused",
+              pauseReason: "worker_blocked",
+              workingPhase: "blocked",
+            };
+            nextRun = { ...nextRun, lanes: S.put(nextRun.lanes, e.laneId, nextLane) };
+            synNeeds.push(
+              B.createSyntheticNeed(
+                {
+                  runId: e.runId,
+                  kind: "worker_blocked",
+                  scope: stag.scope,
+                  summary: stag.summary,
+                  blocker: stag.blocker,
+                },
+                ctx.nextSeq(),
+                now,
+              ),
+            );
+          }
+        }
+      }
+      return fin("lane", {
+        p: { r: nextRun },
+        ...(extra.length ? { extra } : {}),
+        ...(synNeeds.length ? { syn: synNeeds } : {}),
+        ...(synEvents.length ? { synEvents } : {}),
+      });
     }
     case "machine.enrolled": {
       if (s.machines[e.machineId]) return noop(s);
@@ -2056,12 +2152,20 @@ function reducePersisted(
       const m = s.machines[e.machineId];
       const machineOk = replayingPersisted ? m !== undefined : S.isMachineEligible(m);
       if (!run || !m || !machineOk || s.jobs[e.jobId]) return noop(s);
-      if (
-        !replayingPersisted &&
-        e.resourceLease !== undefined &&
-        !R.canAdmitJobOnMachine(s, m, e.resourceLease).ok
-      ) {
-        return noop(s);
+      if (!replayingPersisted && e.resourceLease !== undefined) {
+        const admitState =
+          e.rejudgeOf !== undefined && !e.jobId.startsWith("rejudge:")
+            ? {
+                jobs: Object.fromEntries(
+                  Object.entries(s.jobs).filter(
+                    ([id, j]) => !(id.startsWith("rejudge:") && j.rejudgeOf === e.rejudgeOf),
+                  ),
+                ),
+              }
+            : s;
+        if (!R.canAdmitJobOnMachine(admitState, m, e.resourceLease).ok) {
+          return noop(s);
+        }
       }
       const a = e.attemptId ? s.attempts[e.attemptId] : undefined;
       const {
@@ -2079,6 +2183,7 @@ function reducePersisted(
         cacheMounts,
         cleanRoom,
         resourceLease,
+        evalContinuation,
       } = e;
       const s1 = { jobId, runId, attemptId, laneId: e.laneId ?? a?.laneId, deviceIds, kind };
       const spec = {
@@ -2091,6 +2196,7 @@ function reducePersisted(
         ...(cacheMounts !== undefined ? { cacheMounts } : {}),
         ...(cleanRoom !== undefined ? { cleanRoom } : {}),
         ...(resourceLease !== undefined ? { resourceLease } : {}),
+        ...(evalContinuation !== undefined ? { evalContinuation } : {}),
       };
       const activeJobs = m.activeJobs.includes(jobId) ? m.activeJobs : [...m.activeJobs, jobId];
       const rUpd =
@@ -2360,22 +2466,29 @@ function reducePersisted(
       const extra: Effect[] = [];
       const synNeeds: B.SyntheticNeed[] = [];
       const synEvents: B.SyntheticEvent[] = [];
+      const o = verdict.outcome;
+      const cand = o === "improve" || (run.mode === "goal" && o === "pass");
+      if (cand) {
+        r = B.pushAdvisor(r, { role: "auditor", reason: "candidate_audit", now, tid }, extra);
+      } else if (o === "regress") {
+        r = B.pushTeacherTrigger(
+          ctx,
+          r,
+          { reason: "attempt_regressed", targetId: tid },
+          extra,
+          synEvents,
+        );
+      }
+      const awaitingAudit = r.pendingAudits[tid] !== undefined;
       const goalJobStepResults =
         r.mode === "goal" && rejudgeOf === undefined
-          ? Object.values(s.jobs).find(
-              (j) =>
-                j.runId === r.runId &&
-                j.attemptId === tid &&
-                j.rejudgeOf === undefined &&
-                j.kind !== "worker_preview" &&
-                j.executionRole !== "worker_preview" &&
-                j.stepResults !== undefined,
-            )?.stepResults
+          ? GF.findGoalAttemptStepResults(s, r.runId, tid)
           : undefined;
       if (
         r.mode === "goal" &&
         !S.isTerminalRun(r) &&
         rejudgeOf === undefined &&
+        !awaitingAudit &&
         (judgeEpoch ?? 1) === (r.judgeEpoch ?? 1)
       ) {
         const goalOut = GF.evaluateGoalJudgedOnRun(r, a, verdict, goalJobStepResults);
@@ -2417,7 +2530,6 @@ function reducePersisted(
           }
         }
       }
-      const o = verdict.outcome;
       if (
         r.mode === "hill_climb" &&
         !S.isTerminalRun(r) &&
@@ -2426,18 +2538,6 @@ function reducePersisted(
         o !== "improve"
       ) {
         r = { ...r, consecutiveFailedAttempts: (r.consecutiveFailedAttempts ?? 0) + 1 };
-      }
-      const cand = o === "improve" || (run.mode === "goal" && o === "pass");
-      if (cand) {
-        r = B.pushAdvisor(r, { role: "auditor", reason: "candidate_audit", now, tid }, extra);
-      } else if (o === "regress") {
-        r = B.pushTeacherTrigger(
-          ctx,
-          r,
-          { reason: "attempt_regressed", targetId: tid },
-          extra,
-          synEvents,
-        );
       }
       if (rejudgeOf === undefined) {
         const judgedLane = r.lanes[a.laneId];
@@ -2449,8 +2549,11 @@ function reducePersisted(
         }
       }
       let nextIdeas = s.ideas;
+      if (r.mode === "goal" && !awaitingAudit && rejudgeOf === undefined) {
+        nextIdeas = autoSupersedeMetGoalIdeas(nextIdeas, r, verdict, now);
+      }
       if (rejudgeOf === undefined && target.ideaId && !replayingPersisted) {
-        const linked = s.ideas[target.ideaId];
+        const linked = nextIdeas[target.ideaId];
         if (linked && linked.runId === e.runId && !I.isTerminalIdeaStatus(linked.status)) {
           let shouldCompleteIdea = true;
           if (
@@ -2461,11 +2564,7 @@ function reducePersisted(
             linked.payload.targetGoalIds.length > 0
           ) {
             const progress = GF.extractGoalProgressVector(verdict, goalJobStepResults);
-            const metSet = new Set<string>([
-              ...progress.metGoalIds,
-              ...(r.frontierMetMask ?? []),
-              ...(r.lanes[a.laneId]?.frontierMetMask ?? []),
-            ]);
+            const metSet = new Set<string>([...progress.metGoalIds, ...(r.frontierMetMask ?? [])]);
             shouldCompleteIdea = linked.payload.targetGoalIds.every((gid) => metSet.has(gid));
           }
           if (shouldCompleteIdea) {
@@ -2482,7 +2581,7 @@ function reducePersisted(
                 outcome: verdict.outcome,
               },
             });
-            nextIdeas = applyIdeaCompletedMap(s.ideas, linked, now, tid, verdict.outcome);
+            nextIdeas = applyIdeaCompletedMap(nextIdeas, linked, now, tid, verdict.outcome);
             r = clearLaneActiveIdea(r, linked);
           }
         }
@@ -2531,17 +2630,10 @@ function reducePersisted(
       const effectiveEpoch = a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1;
       if (!replayingPersisted && effectiveEpoch !== curEpoch) return noop(s);
       const { [e.attemptId]: _drop, ...pendingAudits } = run.pendingAudits;
-      const {
-        promotionSweepInFlightAttemptId: prevSweep,
-        workerBaselines: _clearWorkerBaselines,
-        ...runRest
-      } = run;
+      const { workerBaselines: _clearWorkerBaselines, ...runRest } = run;
       const { runId, attemptId, commitRef, metricDelta } = e;
       let r: S.RunState = {
         ...runRest,
-        ...(prevSweep !== undefined && prevSweep !== attemptId && run.mode !== "goal"
-          ? { promotionSweepInFlightAttemptId: prevSweep }
-          : {}),
         championAttemptId: attemptId,
         ...(run.mode === "hill_climb" ? { consecutiveFailedAttempts: 0 } : {}),
         pendingAudits,
@@ -3034,26 +3126,30 @@ function reducePersisted(
       } else {
         const researchLaneScope =
           run.mode === "research" && e.targetId?.trim() ? e.targetId.trim() : undefined;
+        const targetLane =
+          (e.targetId ? s.attempts[e.targetId]?.laneId : undefined) ??
+          (e.targetId && run.lanes[e.targetId] && S.isConfiguredWorkerLaneId(run, e.targetId)
+            ? e.targetId
+            : undefined);
+        const defaultScopeLane =
+          researchLaneScope ?? (e.role === "reviewer" ? targetLane : undefined);
         const incoming = e.directives ?? [];
         const hasStructuredClear = e.directives !== undefined || e.finding?.kind === "clean";
         if (incoming.length > 0 || hasStructuredClear) {
           const scopes = new Set<string | undefined>();
-          if (researchLaneScope) {
-            scopes.add(researchLaneScope);
-            for (const d of incoming) scopes.add(d.laneId?.trim() || researchLaneScope);
+          if (defaultScopeLane) {
+            scopes.add(defaultScopeLane);
+            for (const d of incoming) scopes.add(d.laneId?.trim() || defaultScopeLane);
           } else if (incoming.length > 0) {
             for (const d of incoming) scopes.add(d.laneId?.trim() || undefined);
           } else {
-            const targetLane =
-              (e.targetId ? s.attempts[e.targetId]?.laneId : undefined) ??
-              (e.targetId && S.isConfiguredWorkerLaneId(run, e.targetId) ? e.targetId : undefined);
             if (targetLane) scopes.add(targetLane);
             scopes.add(undefined);
           }
           dirs = S.mergeDirectives(cur, incoming, e.role, now, {
             replaceRoles: [e.role],
             replaceLaneScopes: [...scopes],
-            ...(researchLaneScope ? { defaultLaneId: researchLaneScope } : {}),
+            ...(defaultScopeLane ? { defaultLaneId: defaultScopeLane } : {}),
           });
         }
       }
@@ -3078,11 +3174,38 @@ function reducePersisted(
               };
             })()
           : withDir;
+      const wasPendingAudit = Boolean(
+        e.role === "auditor" && e.targetId && clearedTeacher.pendingAudits[e.targetId],
+      );
       const aud = B.evaluateAuditFinding(ctx, clearedTeacher, e);
       const syn = replayingPersisted ? [] : aud.syntheticNeed ? [aud.syntheticNeed] : [];
-      const nextRun = replayingPersisted ? (aud.replayRun ?? aud.run) : aud.run;
+      let nextRun = replayingPersisted ? (aud.replayRun ?? aud.run) : aud.run;
+      let nextIdeas = s.ideas;
+      if (
+        e.role === "auditor" &&
+        e.targetId &&
+        wasPendingAudit &&
+        !aud.syntheticNeed &&
+        nextRun.mode === "goal" &&
+        !S.isTerminalRun(nextRun)
+      ) {
+        const att = s.attempts[e.targetId];
+        if (GF.isGoalFrontierEligibleAttempt(nextRun, att) && att.verdict) {
+          nextRun = GF.evaluateGoalJudgedOnRun(
+            nextRun,
+            att,
+            att.verdict,
+            GF.findGoalAttemptStepResults(s, nextRun.runId, att.attemptId),
+          ).run;
+          nextIdeas = autoSupersedeMetGoalIdeas(nextIdeas, nextRun, att.verdict, now);
+        }
+      }
       return fin("advisor", {
-        p: { r: nextRun, a: replayingPersisted ? undefined : aud.attempt },
+        p: {
+          r: nextRun,
+          a: replayingPersisted ? undefined : aud.attempt,
+          ...(nextIdeas !== s.ideas ? { ideas: nextIdeas } : {}),
+        },
         syn,
       });
     }
@@ -3097,11 +3220,24 @@ function reducePersisted(
     case "audit.timed_out": {
       if (!run) return noop(s);
       let r: S.RunState | undefined;
+      let nextIdeas = s.ideas;
       if (run.pendingAudits[e.attemptId]) {
         const { [e.attemptId]: _drop, ...pendingAudits } = run.pendingAudits;
         r = { ...run, pendingAudits };
       }
-      return fin("audit", { p: { r } });
+      if (e.action === "proceed" && r && r.mode === "goal" && !S.isTerminalRun(r)) {
+        const att = s.attempts[e.attemptId];
+        if (GF.isGoalFrontierEligibleAttempt(r, att) && att.verdict) {
+          r = GF.evaluateGoalJudgedOnRun(
+            r,
+            att,
+            att.verdict,
+            GF.findGoalAttemptStepResults(s, r.runId, att.attemptId),
+          ).run;
+          nextIdeas = autoSupersedeMetGoalIdeas(nextIdeas, r, att.verdict, now);
+        }
+      }
+      return fin("audit", { p: { r, ...(nextIdeas !== s.ideas ? { ideas: nextIdeas } : {}) } });
     }
     case "need.opened": {
       if (!run || s.needs[e.needId]) return noop(s);
@@ -3207,6 +3343,16 @@ function reducePersisted(
           };
         }
       }
+      if (hold && a && (r ?? run).mode === "goal") {
+        const curR = r ?? run;
+        const evictRun = GF.recomputeGoalFrontierAfterInvalidation(
+          { ...s, attempts: S.put(s.attempts, a.attemptId, a) },
+          curR,
+          a.attemptId,
+          { onlyIfReferenced: true },
+        );
+        if (evictRun !== curR) r = evictRun;
+      }
       return fin("need", { p: { n: { ...base, status: "open", openedAt: now }, a, r } });
     }
     case "need.resolved": {
@@ -3245,6 +3391,33 @@ function reducePersisted(
       ) {
         const curR = r ?? nr;
         r = { ...curR, consecutiveFailedAttempts: (curR.consecutiveFailedAttempts ?? 0) + 1 };
+      }
+      if (
+        nr &&
+        nr.mode === "goal" &&
+        (prev.kind === "audit_hold" || prev.kind === "audit_timeout" || prev.kind === "approval") &&
+        a
+      ) {
+        const curR = r ?? nr;
+        if (rel) {
+          if (!S.isTerminalRun(curR) && GF.isGoalFrontierEligibleAttempt(curR, a) && a.verdict) {
+            r = GF.evaluateGoalJudgedOnRun(
+              curR,
+              a,
+              a.verdict,
+              GF.findGoalAttemptStepResults(s, curR.runId, a.attemptId),
+            ).run;
+            nextIdeas = autoSupersedeMetGoalIdeas(nextIdeas, r, a.verdict, now);
+          }
+        } else {
+          const evictRun = GF.recomputeGoalFrontierAfterInvalidation(
+            { ...s, attempts: S.put(s.attempts, a.attemptId, a) },
+            curR,
+            a.attemptId,
+            { onlyIfReferenced: true },
+          );
+          if (evictRun !== curR) r = evictRun;
+        }
       }
       if (
         nr &&

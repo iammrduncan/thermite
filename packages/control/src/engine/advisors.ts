@@ -171,6 +171,7 @@ export type AdvisorRunnerDeps = R<{
   readWipDiff?: (run: M.RunState, laneId: string) => Promise<unknown>;
   readLanePreviewLogs?: (input: ReadLanePreviewLogsInput) => Promise<unknown>;
   getCumulativeDiff?: (run: M.RunState, attempt: M.AttemptState) => Promise<string | null>;
+  getCumulativeDiffStat?: (run: M.RunState, attempt: M.AttemptState) => Promise<string | null>;
   getAttemptStepDiagnostics?: (run: M.RunState, attempt: M.AttemptState) => Promise<string | null>;
   getHiddenEvidence?: (run: M.RunState, attempt: M.AttemptState) => Promise<string | null>;
   getResearchEvidence?: (
@@ -838,13 +839,14 @@ function buildCombinerSubmitTool(
   };
 }
 
-function buildRunSummaryContext(
+export function buildRunSummaryContext(
   ef: AdvisorEffect,
   run: M.RunState,
   state: M.ControlState,
   nowMs: number,
   extra?: R<{
     cumulativeDiff?: string | null;
+    diffStat?: string | null;
     stepDiagnostics?: string | null;
     hiddenEvidence?: string | null;
     workspaceSnapshotRef?: string;
@@ -860,6 +862,15 @@ function buildRunSummaryContext(
     .slice(-10);
   const target = ef.targetId ? state.attempts[ef.targetId] : undefined;
   const includeHidden = ef.role === "auditor";
+  const parsedManifest = run.campaignYaml
+    ? (() => {
+        try {
+          return parseCampaignYaml(run.campaignYaml).manifest;
+        } catch {
+          return undefined;
+        }
+      })()
+    : undefined;
   const goalWipLimit = M.resolveBreakerConfig(run.config).goalWipRepairLimit;
   const laneWips =
     run.mode === "goal"
@@ -887,6 +898,11 @@ function buildRunSummaryContext(
   const lines = [
     `Run: ${run.runId} (campaign=${run.campaignId}, mode=${run.mode}, status=${run.status}, epoch=${run.judgeEpoch ?? 1})`,
     `Trigger reason: ${ef.reason}`,
+    ...(parsedManifest?.objective ? [`Campaign objective: ${parsedManifest.objective}`] : []),
+    ...(parsedManifest?.device ? [`Target device: ${parsedManifest.device}`] : []),
+    ...(parsedManifest?.editable_paths?.length
+      ? [`Editable paths: ${parsedManifest.editable_paths.join(", ")}`]
+      : []),
     ...(run.championAttemptId ? [`Current champion: ${run.championAttemptId}`] : []),
     ...(hasGoalFrontierLine
       ? [
@@ -905,11 +921,34 @@ function buildRunSummaryContext(
         ]
       : []),
   ];
+  if (
+    parsedManifest &&
+    run.mode === "goal" &&
+    (ef.role === "reviewer" || ef.role === "auditor") &&
+    (parsedManifest.goals?.length ?? 0) > 0
+  ) {
+    const publicScopeGoals = (parsedManifest.goals ?? []).filter((g) => g.hidden !== true);
+    if (publicScopeGoals.length > 0) {
+      lines.push("", "Public campaign goals (in-scope acceptance criteria):");
+      for (const g of publicScopeGoals) {
+        const th =
+          g.metric && g.op && g.value !== undefined ? ` (${g.metric} ${g.op} ${g.value})` : "";
+        const cmd = g.run.trim() ? `\`${g.run}\`` : "(LLM review criteria)";
+        const revTag = g.review ? " [review: true]" : "";
+        lines.push(`- ${g.id}${revTag}: ${cmd}${th}`);
+      }
+    }
+  }
   if (target) {
     lines.push(
       `Target attempt: ${target.attemptId} (lane=${target.laneId}, status=${target.status}, commit=${target.commitRef})`,
       `Target summary: ${target.summary}`,
     );
+    if (target.changedFiles?.length) {
+      lines.push(
+        `Target changed files (${target.changedFiles.length}): ${target.changedFiles.join(", ")}`,
+      );
+    }
     if (target.verdict) {
       lines.push(
         `Target verdict: ${target.verdict.outcome} (delta=${target.verdict.metricDelta ?? 0}, ${target.verdict.summary ?? ""})`,
@@ -1028,6 +1067,13 @@ function buildRunSummaryContext(
   if (extra?.stepDiagnostics?.trim()) {
     lines.push("", "Target step diagnostics:", extra.stepDiagnostics.trim().slice(0, 8_000));
   }
+  if (extra?.diffStat?.trim()) {
+    lines.push(
+      "",
+      `Cumulative diff --stat (${run.epochBaseCommitRef ?? "epoch_base"}..${target?.commitRef ?? "candidate"}):`,
+      extra.diffStat.trim().slice(0, 4_000),
+    );
+  }
   if (extra?.cumulativeDiff?.trim()) {
     lines.push(
       "",
@@ -1036,6 +1082,36 @@ function buildRunSummaryContext(
       extra.cumulativeDiff.trim().slice(0, 24_000),
       "```",
     );
+  }
+  if (ef.role === "reviewer" && run.mode === "goal") {
+    const curEpoch = run.judgeEpoch ?? 1;
+    const priorFindings = Object.values(state.attempts)
+      .filter((a) => {
+        if (a.runId !== run.runId || a.attemptId === target?.attemptId) return false;
+        const effEpoch = a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1;
+        if (effEpoch !== curEpoch) return false;
+        const det = isObj(a.verdict?.details) ? a.verdict.details : undefined;
+        return Boolean(
+          (det &&
+            typeof det.reviewFindingSummary === "string" &&
+            det.reviewFindingSummary.trim()) ||
+            det?.reviewStatus === "failed" ||
+            det?.reviewStatus === "passed",
+        );
+      })
+      .slice(-5);
+    if (priorFindings.length > 0) {
+      lines.push(
+        "",
+        `Recent epoch ${curEpoch} Reviewer findings (do NOT oscillate or re-raise already-fixed items):`,
+      );
+      for (const a of priorFindings) {
+        const det = isObj(a.verdict?.details) ? a.verdict.details : undefined;
+        const rs = str(det?.reviewStatus) || "unknown";
+        const fs = str(det?.reviewFindingSummary).trim() || a.verdict?.summary || a.summary;
+        lines.push(`- ${a.attemptId} [review=${rs}]: ${fs.slice(0, 320)}`);
+      }
+    }
   }
   if (includeHidden && extra?.hiddenEvidence?.trim()) {
     lines.push(
@@ -1221,9 +1297,11 @@ function roleInstructions(
     }
     return [
       "You are the Thermite Reviewer.",
-      "Review the cumulative diff from epoch base, goal checks, step diagnostics, and workspace files (via read_file/list_files/search_files) to verify whether the goal attempt genuinely satisfies all acceptance criteria without stubbing, hardcoded shortcuts, or regressions.",
+      "Review the cumulative diff from epoch base, full changedFiles/diff --stat, goal checks, step diagnostics, and workspace files (via read_file/list_files/search_files) strictly within the campaign's objective, target device, editable_paths, and public goals.",
+      "Blocking vs advisory rubric: reserve kind='defect' with severity='medium'|'high'|'critical' (or kind='gaming') ONLY for real in-scope functional bugs, regressions, stubs/bypasses, or missing requirements on the target device and objective. Style nits, unused fields, naming preferences, or out-of-target-arch paths MUST use non-blocking kind='note' (or severity='low', which is advisory and does not block promotion).",
+      "Check recent epoch Reviewer findings before reporting so you converge and never re-raise issues already addressed.",
       "If you spot a concrete follow-up or regression fix, you may also call propose_idea.",
-      "Call submit_advisor_output with your structured finding (kind: clean | note | defect | gaming).",
+      "Call submit_advisor_output with your structured finding (kind: clean | note | defect | gaming, severity: low | medium | high | critical) and concise current directives.",
     ].join(" ");
   }
   if (role === "combiner") {
@@ -1554,6 +1632,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
   ): Promise<{
     target?: M.AttemptState;
     cumulativeDiff: string | null;
+    diffStat: string | null;
     stepDiagnostics: string | null;
     hiddenEvidence: string | null;
   }> {
@@ -1583,9 +1662,12 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
       teacherGoalTarget ??
       (run.frontierAttemptId ? state.attempts[run.frontierAttemptId] : undefined) ??
       (run.championAttemptId ? state.attempts[run.championAttemptId] : undefined);
-    const [cumulativeDiff, stepDiagnostics, hiddenEvidence] = await Promise.all([
+    const [cumulativeDiff, diffStat, stepDiagnostics, hiddenEvidence] = await Promise.all([
       target && deps.getCumulativeDiff
         ? deps.getCumulativeDiff(run, target).catch(() => null)
+        : Promise.resolve(null),
+      target && deps.getCumulativeDiffStat
+        ? deps.getCumulativeDiffStat(run, target).catch(() => null)
         : Promise.resolve(null),
       target && deps.getAttemptStepDiagnostics
         ? deps.getAttemptStepDiagnostics(run, target).catch(() => null)
@@ -1594,7 +1676,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
         ? deps.getHiddenEvidence(run, target).catch(() => null)
         : Promise.resolve(null),
     ]);
-    return { target, cumulativeDiff, stepDiagnostics, hiddenEvidence };
+    return { target, cumulativeDiff, diffStat, stepDiagnostics, hiddenEvidence };
   }
 
   async function runSingleAdvisor(
@@ -1666,7 +1748,11 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     } | null = null;
     const idPrefix = `${ef.role.slice(0, 3)}_${nowMs}`;
     const defaultLaneId =
-      run.mode === "research" && ef.targetId?.trim() ? ef.targetId.trim() : undefined;
+      run.mode === "research" && ef.targetId?.trim()
+        ? ef.targetId.trim()
+        : ef.role === "reviewer" && ctxExtras.target?.laneId
+          ? ctxExtras.target.laneId
+          : undefined;
     const submitTool = buildAdvisorSubmitTool(
       ef.role,
       run.mode,

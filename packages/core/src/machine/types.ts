@@ -629,6 +629,24 @@ export type UploadedAttemptArtifact = R<{
   bytes: number;
   mime: string;
 }>;
+export type JobEvalStage = "goal_judge" | "goal_clean_room" | "goal_baseline";
+export type JobEvalContinuation = R<{
+  stage: JobEvalStage;
+  attemptId?: string;
+  laneId?: string;
+  commitRef: string;
+  baseCommitRef?: string;
+  judgeDigest?: string;
+  campaignRevision?: number;
+  judgeEpoch?: number;
+  selectedGoalIds?: Strs;
+  carriedForwardGoalIds?: Strs;
+  carriedFromByGoal?: Readonly<Record<string, string>>;
+  skipBuildByWatch?: boolean;
+  skipCheckByWatch?: boolean;
+  reviewStatus?: "passed" | "failed" | "pending" | "skipped";
+  reviewFindingSummary?: string;
+}>;
 type Job1 = { jobId: string; runId: string; attemptId?: string; laneId?: string };
 type Job2 = { commitRef?: string; deviceIds: Strs; kind: JobKind; deadlineAt: number };
 type Job3 = {
@@ -643,6 +661,7 @@ type Job3 = {
   hiddenFiles?: readonly JobHiddenFileSpec[];
   cleanRoom?: boolean;
   resourceLease?: ResourceLease;
+  evalContinuation?: JobEvalContinuation;
 };
 export type JobSpec = R<Job1 & Job2 & Job3>;
 type MS1 = { providerId?: string; providerKind?: string; modelId?: string };

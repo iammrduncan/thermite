@@ -110,7 +110,6 @@ export type RunState = R<
       noProgressStreak?: number;
       bestFrontierAttemptId?: string;
       pinnedBaseAttemptId?: string;
-      promotionSweepInFlightAttemptId?: string;
       goalFootprints?: Readonly<Record<string, Strs>>;
       teacherRun?: T.TeacherRunLease;
       teacherLastStartedAt?: number;

@@ -1,6 +1,8 @@
 import { sanitizeJobExcerpt } from "./diagnostics.ts";
 import { buildEventPublishEffect, type Effect, liveEffect } from "./effects.ts";
 import type { DomainEvent, PersistedDomainEvent, StoredEvent } from "./events.ts";
+import * as GF from "./goal-frontier.ts";
+import * as RES from "./resources.ts";
 import * as S from "./state.ts";
 import type * as T from "./types.ts";
 import {
@@ -245,33 +247,36 @@ export function evaluateJobOutcomeBreakers(ctx: BreakerCtx, i: JobIn) {
 
 export function scheduleRejudgeJob(ctx: BreakerCtx, i: RejIn) {
   const { run, a, reason } = i;
-  const m = S.selectEligibleMachine(ctx.state, run);
-  if (!m) {
+  const picked = RES.selectJudgeMachineAndPool(ctx.state, run);
+  if (!picked) {
     const q = run.pendingRejudges;
     return { run: { ...run, pendingRejudges: q.includes(a.attemptId) ? q : [...q, a.attemptId] } };
   }
+  const { machine: m, pool: matchedPool, deviceIds } = picked;
   const jobSeq = ctx.nextSeq();
   const jobId = `rejudge:${a.attemptId}:${jobSeq}`;
-  const slice =
-    S.getAllocationForMachine(run.config.resources, m.machineId) ??
-    (!run.config.resources?.machines?.length ? run.config.resources : undefined);
-  const explicitIds = slice && "deviceIds" in slice ? slice.deviceIds : undefined;
-  const pool = run.devicePool;
-  let deviceIds: readonly string[];
-  if (explicitIds?.length) {
-    deviceIds = [...explicitIds];
-  } else if (pool && S.isGpuDevicePool(pool)) {
-    const matched = m.devices.filter((d) => S.deviceMatchesPool(d, pool)).map((d) => d.id);
-    const limit =
-      slice?.gpuCount !== undefined && slice.gpuCount > 0 ? slice.gpuCount : matched.length;
-    deviceIds = matched.slice(0, limit);
-  } else {
-    deviceIds = m.devices.map((d) => d.id);
-  }
   const deadlineAt = ctx.now + S.resolveBreakerConfig(run.config).defaultJobTimeoutMs;
   const { attemptId, laneId, commitRef } = a;
+  const gpuDeviceIds = deviceIds.filter((id) => {
+    const dev = m.devices.find((d) => d.id === id);
+    return dev ? dev.kind !== "cpu" : false;
+  });
+  const resourceLease: RES.ResourceLease | undefined =
+    matchedPool && gpuDeviceIds.length > 0
+      ? {
+          poolId: matchedPool.poolId,
+          deviceIds: [...deviceIds],
+          gpuMilliShare: RES.WHOLE_GPU_MILLI_SHARE * gpuDeviceIds.length,
+          exclusive: true,
+        }
+      : undefined;
   const s1 = { jobId, runId: run.runId, attemptId, laneId, deviceIds, kind: "measure" as const };
-  const spec = { ...s1, deadlineAt, rejudgeOf: attemptId };
+  const spec = {
+    ...s1,
+    deadlineAt,
+    rejudgeOf: attemptId,
+    ...(resourceLease !== undefined ? { resourceLease } : {}),
+  };
   const pendingRejudges = run.pendingRejudges.filter((id) => id !== attemptId);
   const activeJobs = m.activeJobs.includes(jobId) ? m.activeJobs : [...m.activeJobs, jobId];
   const job: S.JobState = { ...spec, machineId: m.machineId, status: "running" };
@@ -633,7 +638,17 @@ export function evaluateAuditFinding(ctx: BreakerCtx, r0: S.RunState, ev: AdvEv)
         }),
       }
     : run;
-  return { run: pausedRun, replayRun: run, attempt, syntheticNeed: syn };
+  // Evict held attempt from live Goal frontier if referenced (replay evicts in case "need.opened").
+  const liveRun =
+    pausedRun.mode === "goal"
+      ? GF.recomputeGoalFrontierAfterInvalidation(
+          { ...ctx.state, attempts: S.put(ctx.state.attempts, tid, attempt) },
+          pausedRun,
+          tid,
+          { onlyIfReferenced: true },
+        )
+      : pausedRun;
+  return { run: liveRun, replayRun: run, attempt, syntheticNeed: syn };
 }
 
 export type LaneStagnationTrigger = "no_submit_turns" | "identical_preview_error";
@@ -784,10 +799,11 @@ export function evaluateAuditTimeouts(state: S.ControlState, now: number) {
     const { runId } = run;
     const action = S.resolveBreakerConfig(run.config).onAuditTimeout;
     const rem = { ...run.pendingAudits };
-    let nextLanes = run.lanes;
+    let curRun: S.RunState = { ...run, pendingAudits: rem };
     for (const audit of expired) {
       const attemptId = audit.targetId;
       delete rem[attemptId];
+      curRun = { ...curRun, pendingAudits: { ...rem } };
       if (action === "proceed") {
         seq += 1;
         const ev: PersistedDomainEvent = {
@@ -800,7 +816,18 @@ export function evaluateAuditTimeouts(state: S.ControlState, now: number) {
         const st: StoredEvent = { seq, at: now, event: ev };
         stored.push(st);
         pubs.push(buildEventPublishEffect(st, runId));
-        live.push(runLive(run, "audit", { type: "audit.timeout", attemptId, action }));
+        if (curRun.mode === "goal") {
+          const a = attempts[attemptId];
+          if (GF.isGoalFrontierEligibleAttempt(curRun, a) && a.verdict) {
+            curRun = GF.evaluateGoalJudgedOnRun(
+              curRun,
+              a,
+              a.verdict,
+              GF.findGoalAttemptStepResults(state, runId, attemptId),
+            ).run;
+          }
+        }
+        live.push(runLive(curRun, "audit", { type: "audit.timeout", attemptId, action }));
         continue;
       }
       const a = attempts[attemptId];
@@ -827,19 +854,31 @@ export function evaluateAuditTimeouts(state: S.ControlState, now: number) {
       stored.push(st);
       pubs.push(buildEventPublishEffect(st, runId));
       if (a && a.runId === runId) {
-        attempts = S.put(attempts, attemptId, { ...a, status: "held", pendingNeedId: needId });
+        const heldAttempt: S.AttemptState = { ...a, status: "held", pendingNeedId: needId };
+        attempts = S.put(attempts, attemptId, heldAttempt);
         if (laneId) {
-          const curLane = nextLanes[laneId] ?? S.ensureLane(run, laneId);
-          nextLanes = S.put(nextLanes, laneId, {
-            ...curLane,
-            status: "paused",
-            pauseReason: "audit_timeout",
-          });
+          const curLane = curRun.lanes[laneId] ?? S.ensureLane(curRun, laneId);
+          curRun = {
+            ...curRun,
+            lanes: S.put(curRun.lanes, laneId, {
+              ...curLane,
+              status: "paused",
+              pauseReason: "audit_timeout",
+            }),
+          };
+        }
+        if (curRun.mode === "goal") {
+          curRun = GF.recomputeGoalFrontierAfterInvalidation(
+            { ...state, attempts },
+            curRun,
+            attemptId,
+            { onlyIfReferenced: true },
+          );
         }
       }
-      live.push(runLive(run, "need", { type: "audit.timeout", attemptId, action, needId }));
+      live.push(runLive(curRun, "need", { type: "audit.timeout", attemptId, action, needId }));
     }
-    runs = S.put(runs, runId, { ...run, pendingAudits: rem, lanes: nextLanes });
+    runs = S.put(runs, runId, curRun);
   }
   if (!changed) return { state, effects: [] as readonly Effect[] };
   const next: S.ControlState = { ...state, seq, runs, attempts, needs };

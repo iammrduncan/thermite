@@ -153,7 +153,7 @@ Each item in `goals[]`:
 | `id` | `string` (required) | Unique goal identifier. |
 | `run` | `string` (required) | Verification command. |
 | `metric`, `op`, `value` | `string`, comparator, `number` | Optional numeric threshold (must supply all three or none). |
-| `review` | `boolean` | Require review panel pass for this goal. |
+| `review` | `boolean` | Require scoped review panel pass for this goal. Deterministic+review goals may appear anywhere in `depends_on`; once all public deterministic checks pass, Reviewer runs before uncached Clean-Room (blocking only on `gaming` or `medium`/`high`/`critical` in-scope `defect`; `low`-severity `defect` and `note` stay advisory). |
 | `watch_paths` | `string[]` (max `64`) | Paths that invalidate this goal when edited. |
 | `depends_on` | `string[]` (max `64`) | Prerequisite goal IDs (DAG-validated; rejects cycles, self-deps, unknown IDs, and public goals depending on `hidden: true` goals). |
 | `kind` | `"deterministic" \| "llm" \| "hybrid"` | Goal evaluation kind. |
@@ -233,7 +233,7 @@ Supported only in code execution modes (`hill_climb` and `goal`; rejected in `re
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `timeout_ms` | `number > 0` | Per-job execution timeout. |
+| `timeout_ms` | `number > 0` | Per-job execution timeout (starts once a Judge/Clean-Room job acquires its compute slot and dispatches; healthy queued jobs do not abort while waiting behind active work). |
 | `memory_mb` | `number > 0` | Per-job memory limit. |
 | `max_turns` | `integer > 0` | Explicit worker turn budget. |
 | `max_attempts` | `integer > 0` | Explicit attempt budget. |

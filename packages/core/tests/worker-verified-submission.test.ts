@@ -425,7 +425,8 @@ describe("Worker-Verified Submission Core (M1-M3)", () => {
     assert.equal(lane?.wipCommitRef, undefined);
     assert.equal(lane?.wipTreeHash, undefined);
     assert.equal(lane?.lastPreview, undefined);
-    assert.equal(lane?.noSubmitTurns, 0);
+    // Worker-initiated discard_wip preserves/increments noSubmitTurns so stagnation detection stays active (REQ-169)
+    assert.equal(lane?.noSubmitTurns, 5);
     assert.equal(lane?.identicalPreviewErrorStreak, 0);
 
     // WIP followed by attempt.submitted clears wip* and sets awaiting_verdict (default policy)

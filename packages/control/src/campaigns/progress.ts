@@ -233,7 +233,14 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
   >();
   for (let i = epochAttempts.length - 1; i >= 0; i -= 1) {
     const att = epochAttempts[i];
-    if (!att?.verdict || att.status === "aborted" || att.status === "invalidated") continue;
+    if (
+      !att?.verdict ||
+      att.status === "aborted" ||
+      att.status === "invalidated" ||
+      att.status === "declined"
+    ) {
+      continue;
+    }
     const attDet = asObj(att.verdict.details);
     if (attDet.blockedByBuild === true || attDet.buildPassed === false) continue;
     for (const c of extractAttemptGoalChecks(att) ?? []) {
@@ -245,14 +252,21 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
   }
   const latest = [...epochAttempts]
     .reverse()
-    .find((a) => a.verdict && a.status !== "aborted" && a.status !== "invalidated");
+    .find(
+      (a) =>
+        a.verdict &&
+        a.status !== "aborted" &&
+        a.status !== "invalidated" &&
+        a.status !== "declined",
+    );
   const frontierAtt = run.frontierAttemptId
     ? epochAttempts.find(
         (a) =>
           a.attemptId === run.frontierAttemptId &&
           a.verdict &&
           a.status !== "aborted" &&
-          a.status !== "invalidated",
+          a.status !== "invalidated" &&
+          a.status !== "declined",
       )
     : undefined;
   const epochBaseline =
@@ -321,6 +335,27 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
     : undefined;
   const detFailed =
     latestEx?.verifiersPassed === 0 || latestEx?.thresholdsPassed === 0 || latestBlockedByBuild;
+  const resolveAttemptRevSt = (
+    att: M.AttemptState | undefined,
+    blockedByBuild: boolean,
+  ): RevSt | undefined => {
+    if (!att) return undefined;
+    const det = asObj(att.verdict?.details);
+    const ex = att.verdict?.metrics?.extra;
+    const detFail = ex?.verifiersPassed === 0 || ex?.thresholdsPassed === 0 || blockedByBuild;
+    if (REV_STATES.has(det.reviewStatus as RevSt)) return det.reviewStatus as RevSt;
+    if (typeof det.reviewPassed === "boolean") {
+      return det.reviewPassed ? "passed" : detFail ? "skipped" : "failed";
+    }
+    if (ex?.reviewPassed === 1) return "passed";
+    if (ex?.reviewPassed === 0) return detFail ? "skipped" : "failed";
+    return "pending";
+  };
+  const frontierDet = asObj(frontierAtt?.verdict?.details);
+  const frontierBlockedByBuild = Boolean(
+    frontierAtt && (frontierDet.blockedByBuild === true || frontierDet.buildPassed === false),
+  );
+  const frontierRevStRaw = resolveAttemptRevSt(frontierAtt, frontierBlockedByBuild);
   const detRs: RevSt | undefined = REV_STATES.has(latestDet.reviewStatus as RevSt)
     ? (latestDet.reviewStatus as RevSt)
     : typeof latestDet.reviewPassed === "boolean"
@@ -400,12 +435,15 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
             : "failed"
           : "pending";
     const revSt: RevSt | undefined = revReq && latest ? (detRs ?? exRs) : undefined;
+    const frontierRevSt: RevSt | undefined = revReq && frontierAtt ? frontierRevStRaw : undefined;
     const hasDetCmd = Boolean((g.run ?? "").trim());
     const cleanChk = (c?: Api.GoalCheckSummary) => (c && !c.notTargeted ? c : undefined);
     const isFrontierMet =
       frontierMetSet.has(g.id) &&
       (!revReq ||
-        (revSt !== "failed" && revSt !== "pending" && (revSt !== "skipped" || hasDetCmd)));
+        (frontierRevSt !== "failed" &&
+          frontierRevSt !== "pending" &&
+          (frontierRevSt !== "skipped" || hasDetCmd)));
     const frontierMetUsable =
       isFrontierMet &&
       !frontierPending &&

@@ -5680,7 +5680,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           : (updated.pinnedBaseAttemptId ?? null);
       const frontierAttemptId =
         laneId !== undefined
-          ? (laneState?.frontierAttemptId ?? null)
+          ? (laneState?.pinnedBaseAttemptId ?? updated.frontierAttemptId ?? null)
           : (updated.frontierAttemptId ?? null);
       return {
         runId,

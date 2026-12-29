@@ -103,6 +103,7 @@ type IdeaLease = {
   leaseUntil?: number;
   releaseRetries: number;
   lastReleaseReason?: string;
+  lastReleasedByLaneId?: string;
 };
 type IdeaOutcome = {
   completedAttemptId?: string;
@@ -276,8 +277,17 @@ export function selectNextIdea(
     const exactLane = idea.laneId === laneId ? 1 : 0;
     const baseRank = IDEA_PRIORITY_RANK[idea.priority];
     const effectiveRank = overlaps ? baseRank - 1 : baseRank;
+    const sameLaneRetry = idea.releaseRetries > 0 && idea.lastReleasedByLaneId === laneId ? 1 : 0;
     const score = typeof idea.score === "number" && Number.isFinite(idea.score) ? idea.score : 0;
-    return { idea, exactLane, effectiveRank, overlapPenalty: overlaps ? 1 : 0, score };
+    return {
+      idea,
+      exactLane,
+      effectiveRank,
+      overlapPenalty: overlaps ? 1 : 0,
+      sameLaneRetry,
+      releaseRetries: idea.releaseRetries,
+      score,
+    };
   });
 
   scored.sort(
@@ -285,6 +295,8 @@ export function selectNextIdea(
       b.exactLane - a.exactLane ||
       b.effectiveRank - a.effectiveRank ||
       a.overlapPenalty - b.overlapPenalty ||
+      a.sameLaneRetry - b.sameLaneRetry ||
+      a.releaseRetries - b.releaseRetries ||
       b.score - a.score ||
       b.idea.endorsements - a.idea.endorsements ||
       a.idea.enqueuedAt - b.idea.enqueuedAt ||

@@ -93,6 +93,7 @@ Design invariants and the 12 Red Lines come first. When a general guideline meet
 ## Code Design & Engineering Discipline
 
 - **Fight complexity first:** prefer small, plain TypeScript modules over frameworks, class hierarchies, or speculative layers. Build the simplest thing that satisfies the verified contract and delete dead code before adding new code.
+- **Tight truth, loose flow:** enforce the non-negotiable truth and isolation invariants strictly (honest Judge and audit scoreboards, zero impossible state-machine traps with exact replay parity, hardware pool isolation), and everywhere else prefer **loosening or subtracting** brittle guards, shadow state, and narrow happy-path walls over stacking new locks, `NOT_READY` rejections, or configuration knobs. Thermite should work naturally for any operator or agent without forcing them to walk on eggshells.
 - **Keep knowledge in one home:** schemas, action definitions, capability names, error codes, and route paths live once in `@thermite/core` and flow outward. Repeat a few lines of local code rather than inventing a premature callback abstraction.
 - **Pull complexity into deep modules:** hide details likely to change behind narrow, caller-friendly interfaces; avoid pass-through wrappers.
 - **Organic cohesion without line-count ratchets:** keep files cohesive and split organically by responsibility when a module becomes hard to navigate. Never introduce `--lower` JSON baseline ratchets or forced line-count split traps (Red Line #8).

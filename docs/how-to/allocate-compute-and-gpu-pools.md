@@ -100,6 +100,7 @@ limits:
 
 - **Pin one lane to one physical device or board:** Use `role: { lane_id: lane-1 }` with `machine_id: m_arm_hil_bench` and `device_ids: ["cpu-0"]` (or a specific GPU ID) so only that lane dispatches to that testbench.
 - **Simple single-machine pin:** When you do not need separate role pools, set `resources: { machine_id: m_arm_hil_bench, cpu_cores: 4, memory_mb: 8192 }` or `resources.machines: [{ machine_id: m_gpu_1, device_ids: ["cuda-0"] }]`.
+- **Dynamic multi-pool Judge & Clean-Room dispatch:** When you attach multiple `role: judge` pools (across two GPU nodes or across multiple GPUs on one node) with `judge_concurrency >= 2`, worker lanes stay decoupled from Judge GPUs while editing and Control binds whichever eligible Judge pool is idle at evaluation time (preferring a warm build-cache machine only when immediately free for incremental Goal judging, taking any idle pool for uncached Clean-Room sweeps, and holding one Judge machine constant across every paired A/B + B/A block in a Hill-Climb evaluation). Rejudge jobs follow `role: judge` pool precedence without spilling onto worker-only GPUs, unpinned multi-node runs prepare runtimes across all eligible machines, and queued Judge jobs wait patiently behind healthy active Judge work — `limits.timeout_ms` starts only once a job acquires its slot and dispatches.
 
 ## 3. Pin physical CPU cores (`--cpuset-cpus`) and split hybrid P/E hosts
 

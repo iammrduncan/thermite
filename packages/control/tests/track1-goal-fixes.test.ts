@@ -433,7 +433,9 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
       );
 
       // Attempt 2: all deterministic goals pass, but reviewer REJECTS -> reviewStatus="failed" ->
-      // NEITHER rev-cmd NOR rev-only may appear in passedGoalIds, and attempt MUST NOT promote!
+      // REQ-168: passing deterministic+review goal (rev-cmd) stays in passedGoalIds at all_det_pass
+      // so review refinements do not trigger goal_regressed/K=3 rollback, while empty-run rev-only
+      // stays excluded and attempt MUST NOT promote!
       passDet = true;
       passReview = false;
       const rFailRev = await engine.runGoalAttempt({
@@ -460,21 +462,22 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
         unknown
       >;
       assert.equal(detRevFail.reviewStatus, "failed");
+      assert.equal(detRevFail.goalStage, "all_det_pass");
       assert.deepEqual(
         detRevFail.passedGoalIds,
-        ["det-fail", "det-ok"],
-        "reviewStatus='failed' must exclude ALL review goals from passedGoalIds",
+        ["det-fail", "det-ok", "rev-cmd"],
+        "REQ-168: reviewStatus='failed' retains passing deterministic+review goal (rev-cmd) at all_det_pass while excluding empty-run rev-only",
       );
 
-      // Attempt 3: all deterministic goals pass + reviewer passes -> all 4 goals included and attempt promotes!
+      // Attempt 3: builds on the all_det_pass frontier (att-f1-revfail), passes review -> promotes!
       passReview = true;
       const r2 = await engine.runGoalAttempt({
         runId,
         attemptId: "att-f1-2",
         laneId: "lane-1",
         repoId,
-        parentId: "att-f1-1",
-        baseRef: r1.commitRef,
+        parentId: "att-f1-revfail",
+        baseRef: rFailRev.commitRef,
         editablePaths: ["src/**"],
         machineId: "m-t1",
         deviceIds: ["cpu-0"],

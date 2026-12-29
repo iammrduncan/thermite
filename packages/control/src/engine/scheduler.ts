@@ -83,6 +83,26 @@ export function hasExplicitStallPauseLimit(config?: M.RunConfig): boolean {
       Math.trunc(config.identicalBuildLimit) >= 1)
   );
 }
+
+/**
+ * Decision 2A (REQ-171): Reviewer blocks promotion ONLY on `gaming` or `medium`/`high`/`critical`
+ * in-scope `defect` (or unrated `defect`). `clean`, `note`, and `low`-severity `defect` stay advisory.
+ */
+export class ControlShutdownDetachError extends Error {
+  readonly jobId: string;
+  constructor(jobId: string) {
+    super(`Detached durable job "${jobId}" during graceful Control shutdown.`);
+    this.name = "ControlShutdownDetachError";
+    this.jobId = jobId;
+  }
+}
+
+export function isReviewerFindingApproved(finding: M.AuditFinding | undefined): boolean {
+  if (!finding) return false;
+  if (finding.kind === "clean" || finding.kind === "note") return true;
+  if (finding.kind === "defect" && finding.severity === "low") return true;
+  return false;
+}
 type Role = "baseline" | "candidate" | "held_out" | "goal_check" | "rejudge" | "worker_preview";
 type JC1 = { snapshotDir?: string; worktreeDir?: string; commitRef?: string; role?: Role };
 type JC2 = { blockOrder?: BlockOrder; blockIndex?: number; goalId?: string; command?: string };
@@ -102,6 +122,10 @@ type JC3 = {
   captureOutput?: boolean;
   skipBuild?: boolean;
   skipCheck?: boolean;
+  /** Pin execution to the passed `machineId` (e.g. Hill-Climb paired AB/BA series or rejudge). */
+  pinMachine?: boolean;
+  /** Placeholder jobId (e.g. `rejudge:*`) to ignore in admission/concurrency counts. */
+  excludeJobId?: string;
 };
 export type JobRunContext = R<JC1 & JC2 & JC3>;
 type JR1 = { outcome: M.JobOutcome; errorHash?: string; error?: string; metrics?: M.MetricSamples };
@@ -499,6 +523,23 @@ type D4 = {
   previewReconnectGraceMs?: number;
 };
 type TurnSigFn = (runId: string, laneId?: string) => AbortSignal | undefined;
+export type JudgeCandidate = R<{
+  machineId: string;
+  deviceIds: readonly string[];
+  resourceLease?: M.ResourceLease;
+  poolId?: string;
+  warmCache?: boolean;
+}>;
+export type ResolveJudgeCandidates = (
+  req: R<{
+    runId: string;
+    laneId: string;
+    executionRole: "judge" | "clean_room";
+    cleanRoom?: boolean;
+    preferredMachineId?: string;
+    excludeJobId?: string;
+  }>,
+) => readonly JudgeCandidate[];
 type D5 = {
   getTurnSignal?: TurnSigFn;
   onTurnDone?: (runId: string, laneId?: string, signal?: AbortSignal) => void;
@@ -506,6 +547,7 @@ type D5 = {
   effectsManagedByRecord?: boolean;
   awaitPendingAudit?: (runId: string, attemptId: string) => Promise<void>;
   awaitPendingAdvisor?: (runId: string, role: M.AdvisorRole, targetId: string) => Promise<void>;
+  resolveJudgeCandidates?: ResolveJudgeCandidates;
 };
 export type ReadAttemptDiffInput = R<{
   runId: string;
@@ -739,7 +781,8 @@ export type ResearchSynthesisRequest = R<
   } & EpochProv
 >;
 type M1 = { runId: string; attemptId: string; laneId: string; machineId: string; deviceIds: Strs };
-type MeasureOpts = M1 & MSpec & { baselineRef: string; candidateRef: string; rejudgeOf?: string };
+type MeasureOpts = M1 &
+  MSpec & { baselineRef: string; candidateRef: string; rejudgeOf?: string; excludeJobId?: string };
 type TR1 = MR1 & {
   sid: string;
   instr: string;
@@ -1371,10 +1414,13 @@ function filterPassedGoalIdsForReview(
     return M.canonicalizeGoalMask([...passedIds, ...reviewOnlyPassed]);
   }
   const reviewSet = new Set(reviewGoalIds);
-  if (reviewStatus === "skipped") {
-    // When review is skipped because other deterministic goals remain unmet, keep deterministic+review
-    // goals (non-empty `run`) whose automated check passed so they advance the frontier and unlock
-    // downstream `depends_on` goals. Empty-run review-only goals stay excluded until review passes.
+  if (
+    detPreOk &&
+    (reviewStatus === "skipped" || reviewStatus === "failed" || reviewStatus === "pending")
+  ) {
+    // Keep deterministic+review goals (non-empty `run`) whose automated check passed so they
+    // advance the frontier, unlock downstream `depends_on`, and stay non-regressing at `all_det_pass`
+    // across review iterations. Empty-run review-only goals stay excluded until review passes.
     const detCmdGoalIds = new Set(goals.filter((g) => g.run.trim().length > 0).map((g) => g.id));
     return M.canonicalizeGoalMask(
       passedIds.filter((id) => !reviewSet.has(id) || detCmdGoalIds.has(id)),
@@ -3087,6 +3133,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       ? [...effectiveLease.deviceIds]
       : spec.deviceIds;
     const isPreviewJob = spec.kind === "worker_preview" || spec.executionRole === "worker_preview";
+    const isCleanRoomJob =
+      spec.cleanRoom === true ||
+      ctx.cleanRoom === true ||
+      spec.executionRole === "clean_room" ||
+      ctx.executionRole === "clean_room";
     const judgeConcurrencyLimit = !isPreviewJob
       ? run?.config.parallelism?.judgeConcurrency
       : undefined;
@@ -3096,17 +3147,28 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         : { ...spec, deviceIds: resolvedDeviceIds };
     const { hiddenFiles: _dropSpecHiddenFiles, ...dispatchableSpec } = specWithLease;
 
-    const slotWaitDeadline = now() + Math.max(timeoutMs, 60_000);
-    const previewReconnectGraceMs = Math.max(0, deps.previewReconnectGraceMs ?? 30_000);
-    const previewReconnectDeadline = Math.min(slotWaitDeadline, now() + previewReconnectGraceMs);
-    const isTransientPreviewIneligible = (m: M.MachineState | undefined): boolean =>
-      isPreviewJob &&
+    const previewSlotWaitDeadline = now() + Math.max(timeoutMs, 60_000);
+    const reconnectGraceMs = Math.max(0, deps.previewReconnectGraceMs ?? 30_000);
+    const reconnectGraceDeadline = now() + reconnectGraceMs;
+    const previewReconnectDeadline = Math.min(previewSlotWaitDeadline, reconnectGraceDeadline);
+    const isTransientReconnectable = (m: M.MachineState | undefined): boolean =>
       m !== undefined &&
       (m.status === "offline" || m.status === "draining") &&
       !m.degraded &&
       m.wallPassed;
+    const filterRejudgeJobsFromState = (s: M.ControlState): M.ControlState => {
+      if (!ctx.excludeJobId && !spec.rejudgeOf) return s;
+      const filteredJobs: Record<string, M.JobState> = {};
+      for (const [id, j] of Object.entries(s.jobs)) {
+        if (id === ctx.excludeJobId || id.startsWith("rejudge:")) continue;
+        filteredJobs[id] = j;
+      }
+      return { ...s, jobs: filteredJobs };
+    };
     let deadlineAt = now() + timeoutMs;
     let dispatchedJobId: string | undefined;
+    let dispatchedMachineId: string = machineId;
+    let dispatchedDeviceIds: readonly string[] = resolvedDeviceIds;
     let dispatchedLease: M.ResourceLease | undefined = effectiveLease;
 
     for (;;) {
@@ -3126,21 +3188,34 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         }
         return { outcome: "cancelled" as const, passed: false, error: reason };
       }
-      const targetMachine = curState.machines[machineId];
-      if (!targetMachine) {
-        const reason = `Machine "${machineId}" is not enrolled`;
-        if (!spec.rejudgeOf && !isPreviewJob) {
-          await abortIfSubmitted(spec.runId, spec.attemptId, spec.laneId, "crash_infra", reason);
-        }
-        return { outcome: "crash_infra" as const, passed: false, error: reason };
-      }
-      const externalLeases = deps.pluginHost.getExternalMachineLeases?.(machineId) ?? [];
-      const activeMachineJobs = Object.values(curState.jobs).filter(
-        (j) => j.machineId === machineId && j.status !== "finished",
-      ).length;
-      const hasActiveMachineJobs =
-        activeMachineJobs > 0 || targetMachine.activeJobs.length > 0 || externalLeases.length > 0;
-      let busyReason: string | undefined;
+      const admissionState = filterRejudgeJobsFromState(curState);
+
+      // Dynamic multi-pool Judge/Clean-Room candidate resolution (REQ-170):
+      // Build machine-specific (machineId, deviceIds, resourceLease) candidates at dispatch time.
+      const dynamicCandidates =
+        !isPreviewJob && !ctx.pinMachine && deps.resolveJudgeCandidates
+          ? deps.resolveJudgeCandidates({
+              runId: spec.runId,
+              laneId: spec.laneId ?? "",
+              executionRole: isCleanRoomJob ? "clean_room" : "judge",
+              cleanRoom: isCleanRoomJob,
+              preferredMachineId: machineId,
+              ...(ctx.excludeJobId ? { excludeJobId: ctx.excludeJobId } : {}),
+            })
+          : [];
+      const candidates: readonly JudgeCandidate[] =
+        dynamicCandidates.length > 0
+          ? dynamicCandidates
+          : [
+              {
+                machineId,
+                deviceIds: resolvedDeviceIds,
+                ...(effectiveLease !== undefined ? { resourceLease: effectiveLease } : {}),
+              },
+            ];
+
+      // Check run-level judgeConcurrencyLimit ONCE (excluding rejudge:* placeholder jobs!).
+      let judgeConcurrencyBusy = false;
       if (
         judgeConcurrencyLimit !== undefined &&
         judgeConcurrencyLimit > 0 &&
@@ -3153,257 +3228,340 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             j.status !== "finished" &&
             j.kind !== "worker_preview" &&
             j.executionRole !== "worker_preview" &&
-            j.laneId !== "prepare-runtime",
+            j.laneId !== "prepare-runtime" &&
+            !j.jobId.startsWith("rejudge:") &&
+            j.jobId !== ctx.excludeJobId,
         ).length;
         if (activeRunJudges >= judgeConcurrencyLimit) {
-          busyReason = "judge_concurrency_busy";
+          judgeConcurrencyBusy = true;
         }
       }
-      let attemptLease: M.ResourceLease | undefined = effectiveLease;
-      if (!busyReason && effectiveLease?.cpusetCpus === undefined) {
-        const { pools: runPools, pool: matchedCpuPool } = resolveJobCpuPool(
-          curRun,
-          machineId,
-          isPreviewJob,
-          spec.laneId,
-          effectiveLease?.poolId,
-        );
-        const hasExplicitCpuSet = matchedCpuPool?.cpuSet !== undefined;
-        const hasCoreClass =
-          matchedCpuPool?.cpuCoreClass === "p_core" || matchedCpuPool?.cpuCoreClass === "e_core";
-        const explicitPinRequested = hasExplicitCpuSet || hasCoreClass;
-        const machineTopo = M.getMachineCpuTopology(targetMachine);
-        const wantsPoolCpuPin =
-          matchedCpuPool !== undefined &&
-          (explicitPinRequested ||
-            (matchedCpuPool.cpuSmtPolicy === "one_thread_per_core" &&
-              machineTopo?.cpusetEnforceable === true));
-        if (wantsPoolCpuPin && matchedCpuPool) {
-          const cpuVal = M.validateMachineCpuPools(runPools, targetMachine, {
-            mode: curRun.mode,
-          });
-          if (cpuVal.errors.length > 0) {
-            const reason = `CPU core pinning rejected on "${machineId}": ${cpuVal.errors.join(" ")}`;
-            if (!spec.rejudgeOf && !isPreviewJob) {
-              await abortIfSubmitted(
-                spec.runId,
-                spec.attemptId,
-                spec.laneId,
-                "crash_infra",
-                reason,
-              );
-            }
-            return { outcome: "crash_infra" as const, passed: false, error: reason };
-          }
-          const neededCpuCores = resolveNeededCpuCoresForPool(
-            matchedCpuPool,
-            runPools,
-            curRun,
-            targetMachine,
-            isPreviewJob,
-            effectiveLease,
+
+      let anyTransientBusy = false;
+      let lastBusyReason: string | undefined = judgeConcurrencyBusy
+        ? "judge_concurrency_busy"
+        : undefined;
+      let anyHealthyOrReconnecting = false;
+      let firstPermanentError: string | undefined;
+
+      if (judgeConcurrencyBusy) {
+        anyTransientBusy = true;
+        anyHealthyOrReconnecting = candidates.some((c) => {
+          const m = curState.machines[c.machineId];
+          return (
+            M.isMachineEligible(m) ||
+            (isTransientReconnectable(m) && now() < reconnectGraceDeadline)
           );
-          const alloc = M.allocateCpuSetForJob({
-            pool: matchedCpuPool,
-            machine: targetMachine,
-            cpuCores: neededCpuCores,
-            state: curState,
-            externalLeases,
-          });
-          if (!alloc.ok) {
-            if (isTransientAdmissionReason(alloc.reason, hasActiveMachineJobs, alloc.transient)) {
-              busyReason = alloc.reason;
-            } else {
-              const reason = `CPU core pinning rejected on "${machineId}": ${alloc.reason}`;
-              if (!spec.rejudgeOf && !isPreviewJob) {
-                await abortIfSubmitted(
-                  spec.runId,
-                  spec.attemptId,
-                  spec.laneId,
-                  "crash_infra",
-                  reason,
-                );
-              }
-              return { outcome: "crash_infra" as const, passed: false, error: reason };
-            }
-          } else {
-            const baseLease = effectiveLease ?? {
-              gpuMilliShare: 0,
-              ...(resolvedDeviceIds.length > 0 ? { deviceIds: [...resolvedDeviceIds] } : {}),
-            };
-            attemptLease = {
-              ...baseLease,
-              ...(matchedCpuPool.poolId && !effectiveLease?.poolId
-                ? { poolId: matchedCpuPool.poolId }
-                : {}),
-              ...(effectiveLease?.cpuCores === undefined ? { cpuCores: alloc.cpus.length } : {}),
-              ...(baseLease.gpuMilliShare === 0 ? { exclusive: false } : {}),
-              cpusetCpus: alloc.cpusetCpus,
-              cpuSmtExclusive: alloc.cpuSmtExclusive,
-            };
-          }
-        }
-      }
-      if (!busyReason) {
-        const gpuDevIds = resolvedDeviceIds.filter((id) => {
-          const dev = targetMachine.devices.find((d) => d.id === id);
-          return dev ? dev.kind !== "cpu" : true;
         });
-        const admissionLease: M.ResourceLease | undefined =
-          attemptLease ??
-          (externalLeases.length > 0 && gpuDevIds.length > 0
-            ? {
-                gpuMilliShare: M.WHOLE_GPU_MILLI_SHARE * gpuDevIds.length,
-                deviceIds: gpuDevIds,
-                exclusive: true,
+      } else {
+        for (const cand of candidates) {
+          const candMachineId = cand.machineId;
+          const candBaseLease = cand.resourceLease;
+          const candDeviceIds = candBaseLease?.deviceIds?.length
+            ? [...candBaseLease.deviceIds]
+            : [...cand.deviceIds];
+          const targetMachine = curState.machines[candMachineId];
+          if (!targetMachine) {
+            if (!firstPermanentError) {
+              firstPermanentError = `Machine "${candMachineId}" is not enrolled`;
+            }
+            continue;
+          }
+          const isHealthy =
+            targetMachine.status === "online" &&
+            targetMachine.wallPassed &&
+            !targetMachine.degraded;
+          const isReconnecting =
+            !isHealthy &&
+            isTransientReconnectable(targetMachine) &&
+            now() < (isPreviewJob ? previewReconnectDeadline : reconnectGraceDeadline);
+          if (isHealthy || isReconnecting) anyHealthyOrReconnecting = true;
+          const externalLeases = deps.pluginHost.getExternalMachineLeases?.(candMachineId) ?? [];
+          const activeMachineJobs = Object.values(admissionState.jobs).filter(
+            (j) => j.machineId === candMachineId && j.status !== "finished",
+          ).length;
+          const hasActiveMachineJobs =
+            activeMachineJobs > 0 ||
+            targetMachine.activeJobs.some(
+              (id) => id !== ctx.excludeJobId && !id.startsWith("rejudge:"),
+            ) ||
+            externalLeases.length > 0;
+
+          let candBusyReason: string | undefined;
+          let candAttemptLease: M.ResourceLease | undefined = candBaseLease;
+          if (candBaseLease?.cpusetCpus === undefined) {
+            const { pools: runPools, pool: matchedCpuPool } = resolveJobCpuPool(
+              curRun,
+              candMachineId,
+              isPreviewJob,
+              spec.laneId,
+              candBaseLease?.poolId ?? cand.poolId,
+            );
+            const hasExplicitCpuSet = matchedCpuPool?.cpuSet !== undefined;
+            const hasCoreClass =
+              matchedCpuPool?.cpuCoreClass === "p_core" ||
+              matchedCpuPool?.cpuCoreClass === "e_core";
+            const explicitPinRequested = hasExplicitCpuSet || hasCoreClass;
+            const machineTopo = M.getMachineCpuTopology(targetMachine);
+            const wantsPoolCpuPin =
+              matchedCpuPool !== undefined &&
+              (explicitPinRequested ||
+                (matchedCpuPool.cpuSmtPolicy === "one_thread_per_core" &&
+                  machineTopo?.cpusetEnforceable === true));
+            if (wantsPoolCpuPin && matchedCpuPool) {
+              const cpuVal = M.validateMachineCpuPools(runPools, targetMachine, {
+                mode: curRun.mode,
+              });
+              if (cpuVal.errors.length > 0) {
+                if (!firstPermanentError) {
+                  firstPermanentError = `CPU core pinning rejected on "${candMachineId}": ${cpuVal.errors.join(" ")}`;
+                }
+                continue;
               }
-            : undefined);
-        if (admissionLease !== undefined) {
-          const admission = M.canAdmitJobOnMachine(
-            curState,
-            targetMachine,
-            admissionLease,
-            externalLeases,
-          );
-          if (!admission.ok) {
-            if (
-              admission.reason === "machine_ineligible" &&
-              isTransientPreviewIneligible(targetMachine) &&
-              now() < previewReconnectDeadline
-            ) {
-              busyReason = "machine_ineligible";
-            } else if (
-              isTransientAdmissionReason(
-                admission.reason,
-                hasActiveMachineJobs,
-                admission.transient,
-              )
-            ) {
-              busyReason = admission.reason;
-            } else {
-              const reason = `Fractional admission rejected on "${machineId}": ${admission.reason ?? "capacity_exceeded"}`;
-              if (!spec.rejudgeOf && !isPreviewJob) {
-                await abortIfSubmitted(
-                  spec.runId,
-                  spec.attemptId,
-                  spec.laneId,
-                  "crash_infra",
-                  reason,
-                );
+              const neededCpuCores = resolveNeededCpuCoresForPool(
+                matchedCpuPool,
+                runPools,
+                curRun,
+                targetMachine,
+                isPreviewJob,
+                candBaseLease,
+              );
+              const alloc = M.allocateCpuSetForJob({
+                pool: matchedCpuPool,
+                machine: targetMachine,
+                cpuCores: neededCpuCores,
+                state: admissionState,
+                externalLeases,
+              });
+              if (!alloc.ok) {
+                if (
+                  isTransientAdmissionReason(alloc.reason, hasActiveMachineJobs, alloc.transient)
+                ) {
+                  candBusyReason = alloc.reason;
+                } else {
+                  if (!firstPermanentError) {
+                    firstPermanentError = `CPU core pinning rejected on "${candMachineId}": ${alloc.reason}`;
+                  }
+                  continue;
+                }
+              } else {
+                const baseLease = candBaseLease ?? {
+                  gpuMilliShare: 0,
+                  ...(candDeviceIds.length > 0 ? { deviceIds: [...candDeviceIds] } : {}),
+                };
+                candAttemptLease = {
+                  ...baseLease,
+                  ...(matchedCpuPool.poolId && !candBaseLease?.poolId
+                    ? { poolId: matchedCpuPool.poolId }
+                    : {}),
+                  ...(candBaseLease?.cpuCores === undefined ? { cpuCores: alloc.cpus.length } : {}),
+                  ...(baseLease.gpuMilliShare === 0 ? { exclusive: false } : {}),
+                  cpusetCpus: alloc.cpusetCpus,
+                  cpuSmtExclusive: alloc.cpuSmtExclusive,
+                };
               }
-              return { outcome: "crash_infra" as const, passed: false, error: reason };
             }
           }
-        } else if (
-          isTransientPreviewIneligible(targetMachine) &&
-          now() < previewReconnectDeadline
-        ) {
-          busyReason = "machine_ineligible";
+          if (!candBusyReason) {
+            const gpuDevIds = candDeviceIds.filter((id) => {
+              const dev = targetMachine.devices.find((d) => d.id === id);
+              return dev ? dev.kind !== "cpu" : true;
+            });
+            const admissionLease: M.ResourceLease | undefined =
+              candAttemptLease ??
+              (externalLeases.length > 0 && gpuDevIds.length > 0
+                ? {
+                    gpuMilliShare: M.WHOLE_GPU_MILLI_SHARE * gpuDevIds.length,
+                    deviceIds: gpuDevIds,
+                    exclusive: true,
+                  }
+                : undefined);
+            if (admissionLease !== undefined) {
+              const admission = M.canAdmitJobOnMachine(
+                admissionState,
+                targetMachine,
+                admissionLease,
+                externalLeases,
+              );
+              if (!admission.ok) {
+                if (admission.reason === "machine_ineligible" && isReconnecting) {
+                  candBusyReason = "machine_ineligible";
+                } else if (
+                  isTransientAdmissionReason(
+                    admission.reason,
+                    hasActiveMachineJobs,
+                    admission.transient,
+                  )
+                ) {
+                  candBusyReason = admission.reason;
+                } else {
+                  if (!firstPermanentError) {
+                    firstPermanentError = `Fractional admission rejected on "${candMachineId}": ${admission.reason ?? "capacity_exceeded"}`;
+                  }
+                  continue;
+                }
+              }
+            } else if (!isHealthy) {
+              if (isReconnecting) {
+                candBusyReason = "machine_ineligible";
+              } else {
+                if (!firstPermanentError) {
+                  firstPermanentError = targetMachine.degraded
+                    ? `Machine "${candMachineId}" is degraded`
+                    : !targetMachine.wallPassed
+                      ? `Machine "${candMachineId}" wall self-test has not passed`
+                      : `Machine "${candMachineId}" is ${targetMachine.status}`;
+                }
+                continue;
+              }
+            }
+          }
+          if (candBusyReason) {
+            anyTransientBusy = true;
+            lastBusyReason = candBusyReason;
+            continue;
+          }
+
+          // Candidate is admissible right now: start deadlineAt at dispatch time (REQ-170)!
+          const attemptDispatchableSpec =
+            candAttemptLease !== undefined
+              ? { ...dispatchableSpec, deviceIds: candDeviceIds, resourceLease: candAttemptLease }
+              : { ...dispatchableSpec, deviceIds: candDeviceIds };
+          deadlineAt = now() + timeoutMs;
+          const dispRes = await dispatch({
+            type: "job.dispatched",
+            jobId,
+            machineId: candMachineId,
+            ...attemptDispatchableSpec,
+            deadlineAt,
+          });
+          const dispEf = dispRes.effects.find((ef): ef is DispEf => ef.kind === "dispatch_job");
+          dispatchedJobId = dispEf?.job.jobId;
+          if (dispatchedJobId && dispRes.state.jobs[dispatchedJobId]) {
+            dispatchedMachineId = candMachineId;
+            dispatchedDeviceIds = candDeviceIds;
+            dispatchedLease =
+              dispRes.state.jobs[dispatchedJobId]?.resourceLease ?? candAttemptLease;
+            break;
+          }
+          const m = dispRes.state.machines[candMachineId];
+          const postRun = dispRes.state.runs[spec.runId];
+          const retryAdmissionState = filterRejudgeJobsFromState(dispRes.state);
+          const retryExternalLeases =
+            deps.pluginHost.getExternalMachineLeases?.(candMachineId) ?? [];
+          const retryGpuDevIds = m
+            ? candDeviceIds.filter((id) => {
+                const dev = m.devices.find((d) => d.id === id);
+                return dev ? dev.kind !== "cpu" : true;
+              })
+            : [];
+          const retryAdmissionLease: M.ResourceLease | undefined =
+            candAttemptLease ??
+            (retryExternalLeases.length > 0 && retryGpuDevIds.length > 0
+              ? {
+                  gpuMilliShare: M.WHOLE_GPU_MILLI_SHARE * retryGpuDevIds.length,
+                  deviceIds: retryGpuDevIds,
+                  exclusive: true,
+                }
+              : undefined);
+          const retryAdmission =
+            retryAdmissionLease !== undefined &&
+            postRun?.status === "running" &&
+            m &&
+            M.isMachineEligible(m)
+              ? M.canAdmitJobOnMachine(
+                  retryAdmissionState,
+                  m,
+                  retryAdmissionLease,
+                  retryExternalLeases,
+                )
+              : null;
+          const retryActive =
+            m !== undefined &&
+            (m.activeJobs.some((id) => id !== ctx.excludeJobId && !id.startsWith("rejudge:")) ||
+              retryExternalLeases.length > 0 ||
+              Object.values(retryAdmissionState.jobs).some(
+                (j) => j.machineId === candMachineId && j.status !== "finished",
+              ));
+          const retryReconnecting =
+            isTransientReconnectable(m) &&
+            now() < (isPreviewJob ? previewReconnectDeadline : reconnectGraceDeadline);
+          if (
+            retryReconnecting ||
+            (retryAdmission &&
+              !retryAdmission.ok &&
+              isTransientAdmissionReason(
+                retryAdmission.reason,
+                retryActive,
+                retryAdmission.transient,
+              ))
+          ) {
+            anyTransientBusy = true;
+            lastBusyReason = retryAdmission?.reason ?? "machine_ineligible";
+            if (M.isMachineEligible(m) || retryReconnecting) anyHealthyOrReconnecting = true;
+            continue;
+          }
+          if (!firstPermanentError) {
+            firstPermanentError = !postRun
+              ? `Run "${spec.runId}" is not available for job dispatch`
+              : !m
+                ? `Machine "${candMachineId}" is not enrolled`
+                : m.degraded
+                  ? `Machine "${candMachineId}" is degraded`
+                  : !m.wallPassed
+                    ? `Machine "${candMachineId}" wall self-test has not passed`
+                    : m.status !== "online"
+                      ? `Machine "${candMachineId}" is ${m.status}`
+                      : `Job "${jobId}" dispatch rejected`;
+          }
         }
       }
-      if (busyReason) {
-        if (now() >= slotWaitDeadline) {
-          const reason = `Timed out waiting for compute slot on "${machineId}": ${busyReason}`;
-          if (!spec.rejudgeOf && !isPreviewJob) {
-            await abortIfSubmitted(spec.runId, spec.attemptId, spec.laneId, "timeout", reason);
-          }
+      if (dispatchedJobId) break;
+
+      if (anyTransientBusy) {
+        if (isPreviewJob && now() >= previewSlotWaitDeadline) {
+          const reason = `Timed out waiting for compute slot on "${machineId}": ${lastBusyReason ?? "busy"}`;
           return { outcome: "timeout" as const, passed: false, error: reason };
+        }
+        if (!isPreviewJob && !anyHealthyOrReconnecting && now() >= reconnectGraceDeadline) {
+          const reason =
+            firstPermanentError ??
+            `No eligible Judge machine available while waiting for slot (${lastBusyReason ?? "busy"})`;
+          if (!spec.rejudgeOf) {
+            await abortIfSubmitted(spec.runId, spec.attemptId, spec.laneId, "crash_infra", reason);
+          }
+          return { outcome: "crash_infra" as const, passed: false, error: reason };
         }
         await sleepWithSignal(75, ctx.runSignal);
         continue;
       }
 
-      const attemptDispatchableSpec =
-        attemptLease !== undefined
-          ? { ...dispatchableSpec, resourceLease: attemptLease }
-          : dispatchableSpec;
-      deadlineAt = now() + timeoutMs;
-      const dispRes = await dispatch({
-        type: "job.dispatched",
-        jobId,
-        machineId,
-        ...attemptDispatchableSpec,
-        deadlineAt,
-      });
-      const dispEf = dispRes.effects.find((ef): ef is DispEf => ef.kind === "dispatch_job");
-      dispatchedJobId = dispEf?.job.jobId;
-      if (dispatchedJobId && dispRes.state.jobs[dispatchedJobId]) {
-        dispatchedLease = attemptLease;
-        break;
-      }
-      const m = dispRes.state.machines[machineId];
-      const postRun = dispRes.state.runs[spec.runId];
-      const retryExternalLeases = deps.pluginHost.getExternalMachineLeases?.(machineId) ?? [];
-      const retryGpuDevIds = m
-        ? resolvedDeviceIds.filter((id) => {
-            const dev = m.devices.find((d) => d.id === id);
-            return dev ? dev.kind !== "cpu" : true;
-          })
-        : [];
-      const retryAdmissionLease: M.ResourceLease | undefined =
-        attemptLease ??
-        (retryExternalLeases.length > 0 && retryGpuDevIds.length > 0
-          ? {
-              gpuMilliShare: M.WHOLE_GPU_MILLI_SHARE * retryGpuDevIds.length,
-              deviceIds: retryGpuDevIds,
-              exclusive: true,
-            }
-          : undefined);
-      const retryAdmission =
-        retryAdmissionLease !== undefined &&
-        postRun?.status === "running" &&
-        m &&
-        M.isMachineEligible(m)
-          ? M.canAdmitJobOnMachine(dispRes.state, m, retryAdmissionLease, retryExternalLeases)
-          : null;
-      const retryActive =
-        m !== undefined &&
-        (m.activeJobs.length > 0 ||
-          retryExternalLeases.length > 0 ||
-          Object.values(dispRes.state.jobs).some(
-            (j) => j.machineId === machineId && j.status !== "finished",
-          ));
-      if (
-        (isTransientPreviewIneligible(m) && now() < previewReconnectDeadline) ||
-        (retryAdmission &&
-          !retryAdmission.ok &&
-          isTransientAdmissionReason(
-            retryAdmission.reason,
-            retryActive,
-            retryAdmission.transient,
-          ) &&
-          now() < slotWaitDeadline)
-      ) {
-        await sleepWithSignal(75, ctx.runSignal);
-        continue;
-      }
-      const reason = !postRun
-        ? `Run "${spec.runId}" is not available for job dispatch`
-        : !m
-          ? `Machine "${machineId}" is not enrolled`
-          : m.degraded
-            ? `Machine "${machineId}" is degraded`
-            : !m.wallPassed
-              ? `Machine "${machineId}" wall self-test has not passed`
-              : m.status !== "online"
-                ? `Machine "${machineId}" is ${m.status}`
-                : `Job "${jobId}" dispatch rejected`;
+      const reason = firstPermanentError ?? `Job "${jobId}" dispatch rejected`;
       if (!spec.rejudgeOf && !isPreviewJob) {
         await abortIfSubmitted(spec.runId, spec.attemptId, spec.laneId, "crash_infra", reason);
       }
       return { outcome: "crash_infra" as const, passed: false, error: reason };
     }
-    const base = { type: "job.finished" as const, jobId, machineId, runId: spec.runId };
+    const base = {
+      type: "job.finished" as const,
+      jobId,
+      machineId: dispatchedMachineId,
+      runId: spec.runId,
+    };
     const finalDispatchSpec =
       dispatchedLease !== undefined
-        ? { ...dispatchableSpec, resourceLease: dispatchedLease }
-        : dispatchableSpec;
+        ? { ...dispatchableSpec, deviceIds: dispatchedDeviceIds, resourceLease: dispatchedLease }
+        : { ...dispatchableSpec, deviceIds: dispatchedDeviceIds };
     const finalCtx =
       dispatchedLease !== undefined ? { ...ctx, resourceLease: dispatchedLease } : ctx;
     let res: JobRunResult;
     try {
       res = await deps.runJob({ ...finalDispatchSpec, jobId, deadlineAt }, finalCtx);
     } catch (err) {
+      if (err instanceof ControlShutdownDetachError) {
+        // Leave durable job running on the runner & in Postgres for Control restart re-attachment.
+        throw err;
+      }
       if (st().jobs[jobId]?.status !== "finished") {
         const errText = M.sanitizeJobError(err instanceof Error ? err.message : String(err));
         await dispatch({
@@ -3595,15 +3753,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       baseAttId?: string,
     ) => {
       const r = stateSnap.runs[runId];
-      const curEpoch = r?.judgeEpoch ?? 1;
+      if (!r) return undefined;
       const ok = (a: M.AttemptState | undefined): a is M.AttemptState =>
-        Boolean(
-          a &&
-            a.runId === runId &&
-            a.status !== "invalidated" &&
-            a.status !== "aborted" &&
-            (a.judgeEpoch ?? 1) === curEpoch,
-        );
+        M.isUsableAttemptBase(r, a, { requireSameEpoch: true });
       if (baseAttId) {
         const direct = stateSnap.attempts[baseAttId];
         if (ok(direct)) return direct;
@@ -5034,8 +5186,10 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                 })();
                 if (
                   !req.forceBase &&
+                  liveRun &&
                   bestId &&
-                  bestAtt?.commitRef &&
+                  M.isUsableAttemptBase(liveRun, bestAtt) &&
+                  bestAtt.commitRef &&
                   bestId !== wipBaseAttemptId &&
                   bestAtt.commitRef !== wipBaseCommitRef &&
                   !isBestAncestorOfWipBase
@@ -5054,7 +5208,25 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                     const bestVec = M.extractGoalProgressVector(bestAtt.verdict, bestSteps);
                     for (const gid of bestVec.metGoalIds) bestMetSet.add(gid);
                   }
-                  if (bestMetSet.has(goalId)) {
+                  const targetGoalIsUnreviewed = Boolean(
+                    liveRun.frontierStage !== "pass" &&
+                      (req.reviewPanel || targetGoalSpec?.review === true),
+                  );
+                  const allPublicDetMetInPolishMode = Boolean(
+                    liveRun.frontierStage !== "pass" &&
+                      (req.goals ?? []).some((g) => g.hidden !== true) &&
+                      (req.goals ?? [])
+                        .filter(
+                          (g) =>
+                            g.hidden !== true && !(g.review === true && g.run.trim().length === 0),
+                        )
+                        .every((g) => bestMetSet.has(g.id)),
+                  );
+                  if (
+                    bestMetSet.has(goalId) &&
+                    !targetGoalIsUnreviewed &&
+                    !allPublicDetMetInPolishMode
+                  ) {
                     // Case A: target goal already met on frontier -> auto-shelve, reset, reassign
                     const seq = (liveRun.lanes[laneId]?.shelvedCount ?? 0) + 1;
                     const shelveRef = runShelvedWipRefName(runId, laneId, seq);
@@ -5097,6 +5269,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                       laneId,
                       activeLaneGoals: buildActiveLaneGoalsMap(afterShelveRun, laneId),
                       blockedGoalIds: afterShelveRun?.blockedGoalIds,
+                      reviewCleared: afterShelveRun?.frontierStage === "pass",
                     });
                     await dispatch({
                       type: "lane.goal_assigned",
@@ -5345,16 +5518,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                   resetTargetCommit = liveRun.epochBaseCommitRef;
                   resetTargetAttemptId = liveRun.epochBaseAttemptId;
                 }
-              } else {
-                const frontId =
-                  liveRun?.bestFrontierAttemptId ??
-                  liveLane?.frontierAttemptId ??
-                  liveRun?.frontierAttemptId;
-                const frontCommit = frontId ? liveState.attempts[frontId]?.commitRef : undefined;
-                if (frontCommit) {
-                  resetTargetCommit = frontCommit;
-                  resetTargetAttemptId = frontId;
-                }
+              } else if (liveRun) {
+                const resolvedCommit = M.resolveGoalBaseCommitRef(liveState, liveRun, laneId);
+                const resolvedId = M.resolveGoalBaseAttemptId(liveRun, laneId);
+                resetTargetCommit = resolvedCommit;
+                resetTargetAttemptId = resolvedId;
               }
               const resetRes = await resetWorktreeToCommit(wt.worktreeDir, resetTargetCommit);
               await deps.worktrees.clearWipDraftRef?.(repoId, runId, laneId);
@@ -5401,7 +5569,26 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                             : ""
                         }]`
                       : "";
-                  if (run.mode === "hill_climb") {
+                  const isGoalIdeaAlreadySatisfied = (() => {
+                    if (run.mode !== "goal" || liveIdea.payload.mode !== "goal") return false;
+                    const tIds = liveIdea.payload.targetGoalIds;
+                    if (!tIds?.length) return false;
+                    const metSet = new Set(liveRun?.frontierMetMask ?? []);
+                    const revCleared = liveRun?.frontierStage === "pass";
+                    const revGoalSet = new Set(
+                      req.reviewPanel
+                        ? (req.goals ?? []).map((g) => g.id)
+                        : (req.goals ?? []).filter((g) => g.review).map((g) => g.id),
+                    );
+                    return tIds.every(
+                      (gid) => metSet.has(gid) && (revCleared || !revGoalSet.has(gid)),
+                    );
+                  })();
+                  const shouldDismiss =
+                    run.mode === "hill_climb" ||
+                    liveIdea.provenance.producerKind === "worker" ||
+                    isGoalIdeaAlreadySatisfied;
+                  if (shouldDismiss) {
                     await dispatch({
                       type: "idea.dismissed",
                       runId,
@@ -5573,6 +5760,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                     laneId,
                     activeLaneGoals: buildActiveLaneGoalsMap(liveRun, laneId),
                     blockedGoalIds: blockedWithCurrent,
+                    reviewCleared: liveRun?.frontierStage === "pass",
                   });
                   alternateGoalIds = altSel?.readyGoalIds ?? [];
                 }
@@ -5875,6 +6063,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           shelvedRef: turnAction.shelvedRef,
           resetToCommitRef: turnAction.resetToCommitRef,
           changedFiles: [] as string[],
+          ...(turn.sessionRotateNeeded ? { sessionRotateNeeded: true } : {}),
+          ...(turn.sessionRotateReason ? { sessionRotateReason: turn.sessionRotateReason } : {}),
         };
       }
 
@@ -5896,6 +6086,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           needId: turnAction.needId,
           deduplicated: turnAction.deduplicated,
           changedFiles: [] as string[],
+          ...(turn.sessionRotateNeeded ? { sessionRotateNeeded: true } : {}),
+          ...(turn.sessionRotateReason ? { sessionRotateReason: turn.sessionRotateReason } : {}),
         };
       }
 
@@ -6087,10 +6279,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       att?.pendingNeedId !== undefined ||
       curRun?.pendingAudits[attemptId] !== undefined;
     const blockedByGoalPromotion =
-      curRun?.mode === "goal" &&
-      (curRun.championAttemptId !== undefined ||
-        (curRun.promotionSweepInFlightAttemptId !== undefined &&
-          curRun.promotionSweepInFlightAttemptId !== attemptId));
+      curRun?.mode === "goal" && curRun.championAttemptId !== undefined;
     const wantPromote =
       !rejudgeOf && Boolean(on && verdict.outcome === on && !held && !blockedByGoalPromotion);
     if (wantPromote) {
@@ -6143,11 +6332,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       : undefined;
     if (
       champAtt &&
-      champAtt.runId === runId &&
+      M.isUsableAttemptBase(curRun, champAtt, { requireSameEpoch: true }) &&
       champAtt.commitRef === baselineRef &&
-      (champAtt.judgeEpoch ?? 1) === curEpoch &&
-      champAtt.status !== "invalidated" &&
-      champAtt.status !== "aborted" &&
       typeof champAtt.verdict?.metrics?.primary === "number" &&
       Number.isFinite(champAtt.verdict.metrics.primary)
     ) {
@@ -6169,11 +6355,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     }
     const matchingAtt = Object.values(curState.attempts).find(
       (a) =>
-        a.runId === runId &&
+        M.isUsableAttemptBase(curRun, a, { requireSameEpoch: true }) &&
         a.commitRef === baselineRef &&
-        (a.judgeEpoch ?? 1) === curEpoch &&
-        a.status !== "invalidated" &&
-        a.status !== "aborted" &&
         typeof a.verdict?.metrics?.primary === "number" &&
         Number.isFinite(a.verdict.metrics.primary),
     );
@@ -6187,7 +6370,36 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
   }
 
   async function measureInterleaved(opts: MeasureOpts) {
-    const { runId, attemptId, laneId, machineId, deviceIds, snapshotDir, rejudgeOf } = opts;
+    const { runId, attemptId, laneId, snapshotDir, rejudgeOf, excludeJobId } = opts;
+    // W3 (REQ-170): Acquire ONE Judge candidate at measurement start and hold it constant across
+    // every paired AB/BA leg & held-out check so Hill-Climb comparisons stay apples-to-apples.
+    let machineId = opts.machineId;
+    let deviceIds = opts.deviceIds;
+    let pinnedLease = opts.resourceLease;
+    if (!rejudgeOf && deps.resolveJudgeCandidates) {
+      const cands = deps.resolveJudgeCandidates({
+        runId,
+        laneId,
+        executionRole: "judge",
+        cleanRoom: false,
+        preferredMachineId: opts.machineId,
+        ...(excludeJobId ? { excludeJobId } : {}),
+      });
+      if (cands.length > 0) {
+        const curState = st();
+        const immediate = cands.find((c) => {
+          const m = curState.machines[c.machineId];
+          if (!M.isMachineEligible(m)) return false;
+          if (!c.resourceLease) return m.activeJobs.length === 0;
+          const ext = deps.pluginHost.getExternalMachineLeases?.(c.machineId) ?? [];
+          return M.canAdmitJobOnMachine(curState, m, c.resourceLease, ext).ok;
+        });
+        const chosen = immediate ?? cands[0]!;
+        machineId = chosen.machineId;
+        deviceIds = chosen.deviceIds;
+        pinnedLease = chosen.resourceLease ?? opts.resourceLease;
+      }
+    }
     const scoreScale: ScoreScale = opts.scale ?? "ratio";
     const legacyFixed =
       opts.maxBlocks === undefined && opts.blocks !== undefined && opts.blocks < 4;
@@ -6209,7 +6421,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       kind: "measure" as const,
       executionRole: "judge" as const,
       rejudgeOf,
-      ...(opts.resourceLease ? { resourceLease: opts.resourceLease } : {}),
+      ...(pinnedLease ? { resourceLease: pinnedLease } : {}),
     };
 
     const runHeldOutCases = async (): Promise<number> => {
@@ -6224,6 +6436,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           includeHidden: true,
           caseName,
           rejudgeOf,
+          pinMachine: true,
+          ...(excludeJobId ? { excludeJobId } : {}),
+          ...(pinnedLease ? { resourceLease: pinnedLease } : {}),
           ...(opts.runtime ? { runtime: opts.runtime } : {}),
           ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
           ...("runSignal" in opts && opts.runSignal
@@ -6270,7 +6485,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         basePrimary = cachedBase.primary;
         baseExtras = cachedBase.extras;
       } else {
-        assertDevicesDrained(st(), machineId, deviceIds, opts.resourceLease, runId, {
+        assertDevicesDrained(st(), machineId, deviceIds, pinnedLease, runId, {
+          ...(excludeJobId ? { excludeJobId } : {}),
           externalLeases: deps.pluginHost.getExternalMachineLeases?.(machineId),
         });
         const bCtx = {
@@ -6282,7 +6498,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           executionRole: "judge" as const,
           includeHidden: true,
           rejudgeOf,
-          ...(opts.resourceLease ? { resourceLease: opts.resourceLease } : {}),
+          pinMachine: true,
+          ...(excludeJobId ? { excludeJobId } : {}),
+          ...(pinnedLease ? { resourceLease: pinnedLease } : {}),
           ...(opts.runtime ? { runtime: opts.runtime } : {}),
           ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
           ...("runSignal" in opts && opts.runSignal
@@ -6302,7 +6520,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         baseExtras = avgBuckets(baseExtraBuckets);
       }
 
-      assertDevicesDrained(st(), machineId, deviceIds, opts.resourceLease, runId, {
+      assertDevicesDrained(st(), machineId, deviceIds, pinnedLease, runId, {
+        ...(excludeJobId ? { excludeJobId } : {}),
         externalLeases: deps.pluginHost.getExternalMachineLeases?.(machineId),
       });
       schedule.push("AB");
@@ -6315,7 +6534,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         executionRole: "judge" as const,
         includeHidden: true,
         rejudgeOf,
-        ...(opts.resourceLease ? { resourceLease: opts.resourceLease } : {}),
+        pinMachine: true,
+        ...(excludeJobId ? { excludeJobId } : {}),
+        ...(pinnedLease ? { resourceLease: pinnedLease } : {}),
         ...(opts.runtime ? { runtime: opts.runtime } : {}),
         ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
         ...("runSignal" in opts && opts.runSignal
@@ -6381,7 +6602,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const legs: readonly ("baseline" | "candidate")[] =
         blockOrder === "AB" ? ["baseline", "candidate"] : ["candidate", "baseline"];
       for (const role of legs) {
-        assertDevicesDrained(st(), machineId, deviceIds, opts.resourceLease, runId, {
+        assertDevicesDrained(st(), machineId, deviceIds, pinnedLease, runId, {
+          ...(excludeJobId ? { excludeJobId } : {}),
           externalLeases: deps.pluginHost.getExternalMachineLeases?.(machineId),
         });
         const commitRef = role === "baseline" ? opts.baselineRef : opts.candidateRef;
@@ -6394,7 +6616,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           executionRole: "judge" as const,
           includeHidden: true,
           rejudgeOf,
-          ...(opts.resourceLease ? { resourceLease: opts.resourceLease } : {}),
+          pinMachine: true,
+          ...(excludeJobId ? { excludeJobId } : {}),
+          ...(pinnedLease ? { resourceLease: pinnedLease } : {}),
           ...(opts.runtime ? { runtime: opts.runtime } : {}),
           ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
           ...("runSignal" in opts && opts.runSignal
@@ -6531,9 +6755,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
   });
   async function runHillClimbAttempt(req: HillClimbAttemptRequest) {
     const [judge, deviceIds] = [requireJudge(req.judgeId), req.deviceIds ?? []];
-    assertDevicesDrained(st(), req.machineId, deviceIds, req.resourceLease, req.runId, {
-      externalLeases: deps.pluginHost.getExternalMachineLeases?.(req.machineId),
-    });
+    // W3 (REQ-170): When dynamic Judge allocation or a separate worker preview machine is active,
+    // defer Judge drain checks until measurement start in measureInterleaved so worker LLM turns
+    // never block waiting for a Judge GPU to drain.
+    if (!deps.resolveJudgeCandidates && !req.workerPreviewMachineId) {
+      assertDevicesDrained(st(), req.machineId, deviceIds, req.resourceLease, req.runId, {
+        externalLeases: deps.pluginHost.getExternalMachineLeases?.(req.machineId),
+      });
+    }
     const trial = await runWorkerTrial(req);
     if (trial.kind === "aborted_by_switch") {
       const sb = switchedBase(req.attemptId, trial.harnessEvents);
@@ -6566,8 +6795,24 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               zeroActionTurn: trial.zeroActionTurn,
             }
           : {}),
-        ...(trial.kind === "discarded" ? { shelvedRef: trial.shelvedRef } : {}),
-        ...(trial.kind === "escalated" ? { needId: trial.needId } : {}),
+        ...(trial.kind === "discarded"
+          ? {
+              shelvedRef: trial.shelvedRef,
+              ...(trial.sessionRotateNeeded ? { sessionRotateNeeded: true } : {}),
+              ...(trial.sessionRotateReason
+                ? { sessionRotateReason: trial.sessionRotateReason }
+                : {}),
+            }
+          : {}),
+        ...(trial.kind === "escalated"
+          ? {
+              needId: trial.needId,
+              ...(trial.sessionRotateNeeded ? { sessionRotateNeeded: true } : {}),
+              ...(trial.sessionRotateReason
+                ? { sessionRotateReason: trial.sessionRotateReason }
+                : {}),
+            }
+          : {}),
       };
     }
     const { wt, turn, commit, baseCommitRef } = trial;
@@ -6899,14 +7144,20 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const prev = st().attempts[attemptId];
     if (!prev || prev.runId !== runId)
       throw new ThermiteError("NOT_FOUND", `Attempt "${attemptId}" not found`);
-    const targetM = M.selectEligibleMachine(st(), st().runs[runId]);
-    if (!targetM) throw conflict("No eligible machine to run rejudge job");
-    const targetDeviceIds = targetM.devices.map((d) => d.id);
+    const picked = M.selectJudgeMachineAndPool(st(), st().runs[runId]);
+    if (!picked) throw conflict("No eligible machine to run rejudge job");
+    const targetM = picked.machine;
+    const targetDeviceIds = picked.deviceIds.length
+      ? [...picked.deviceIds]
+      : targetM.devices.map((d) => d.id);
     const preLease = resolveRejudgeLease(
       runId,
       targetM.machineId,
       targetDeviceIds,
-      req.resourceLease,
+      req.resourceLease ??
+        (picked.pool
+          ? { poolId: picked.pool.poolId, deviceIds: targetDeviceIds, gpuMilliShare: 0 }
+          : undefined),
     );
     assertDevicesDrained(
       st(),
@@ -6945,6 +7196,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         laneId: prev.laneId,
         machineId,
         deviceIds: rejudgeDeviceIds,
+        excludeJobId: job.jobId,
         ...(rejudgeLease ? { resourceLease: rejudgeLease } : {}),
       };
       const m2 = { baselineRef, candidateRef: prev.commitRef, rejudgeOf: attemptId };
@@ -7041,6 +7293,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             commitRef: prev.commitRef,
             role: "goal_check",
             rejudgeOf: attemptId,
+            pinMachine: true,
+            excludeJobId: job.jobId,
             ...(rejudgeLease ? { resourceLease: rejudgeLease } : {}),
             ...(steps.length ? { steps } : {}),
             ...(req.runtime ? { runtime: req.runtime } : {}),
@@ -7104,7 +7358,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             ).catch(() => undefined);
           }
         }
-        const ok = out?.finding?.kind === "clean" || out?.finding?.kind === "note";
+        const ok = isReviewerFindingApproved(out?.finding);
         reviewStatus = out ? (ok ? "passed" : "failed") : "pending";
         Object.assign(cm, { reviewRequired: 1, reviewPassed: +ok });
       } else if (evalRes.reviewRequired) {
@@ -7255,8 +7509,24 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               zeroActionTurn: trial.zeroActionTurn,
             }
           : {}),
-        ...(trial.kind === "discarded" ? { shelvedRef: trial.shelvedRef } : {}),
-        ...(trial.kind === "escalated" ? { needId: trial.needId } : {}),
+        ...(trial.kind === "discarded"
+          ? {
+              shelvedRef: trial.shelvedRef,
+              ...(trial.sessionRotateNeeded ? { sessionRotateNeeded: true } : {}),
+              ...(trial.sessionRotateReason
+                ? { sessionRotateReason: trial.sessionRotateReason }
+                : {}),
+            }
+          : {}),
+        ...(trial.kind === "escalated"
+          ? {
+              needId: trial.needId,
+              ...(trial.sessionRotateNeeded ? { sessionRotateNeeded: true } : {}),
+              ...(trial.sessionRotateReason
+                ? { sessionRotateReason: trial.sessionRotateReason }
+                : {}),
+            }
+          : {}),
       };
     }
     const {
@@ -7319,20 +7589,13 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           const checkCmd = req.check?.trim() || "";
           const curEpoch = preRun.judgeEpoch ?? 1;
           const isValidEpochAtt = (att: M.AttemptState | undefined): att is M.AttemptState =>
-            Boolean(
-              att &&
-                att.runId === runId &&
-                att.status !== "invalidated" &&
-                att.status !== "aborted" &&
-                (att.judgeEpoch ?? 1) === curEpoch,
-            );
+            M.isUsableAttemptBase(preRun, att, { requireSameEpoch: true });
           const findBaseAttempt = (): M.AttemptState | undefined => {
             if (effectiveParentId) {
               const p = preState.attempts[effectiveParentId];
               if (isValidEpochAtt(p)) return p;
             }
             const preferredIds = [
-              preRun.lanes[laneId]?.frontierAttemptId,
               preRun.frontierAttemptId,
               preRun.bestFrontierAttemptId,
               preRun.epochBaseAttemptId,
@@ -7533,12 +7796,36 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             ...(singleGoalCompat ? { goalId: singleGoalCompat.id } : {}),
             ...(goalsToRun.length ? { goalIds: goalsToRun.map((g) => g.id) } : {}),
           };
+          const carriedFromByGoal: Record<string, string> = {};
+          for (const cf of selection.carriedForward) {
+            if (cf.carriedFromAttemptId) carriedFromByGoal[cf.goalId] = cf.carriedFromAttemptId;
+          }
+          const judgeEvalContinuation: M.JobEvalContinuation = {
+            stage: "goal_judge",
+            attemptId,
+            laneId,
+            commitRef: commit.commitRef,
+            ...(effectiveBaseCommit ? { baseCommitRef: effectiveBaseCommit } : {}),
+            ...(req.judgeDigest ? { judgeDigest: req.judgeDigest } : {}),
+            ...(req.campaignRevision !== undefined
+              ? { campaignRevision: req.campaignRevision }
+              : {}),
+            ...(req.judgeEpoch !== undefined ? { judgeEpoch: req.judgeEpoch } : {}),
+            selectedGoalIds: goalsToRun.map((g) => g.id),
+            ...(selection.carriedForward.length
+              ? { carriedForwardGoalIds: selection.carriedForward.map((c) => c.goalId) }
+              : {}),
+            ...(Object.keys(carriedFromByGoal).length > 0 ? { carriedFromByGoal } : {}),
+            ...(skipBuildByWatch ? { skipBuildByWatch: true } : {}),
+            ...(skipCheckByWatch ? { skipCheckByWatch: true } : {}),
+          };
           const j = {
             ...j1,
             kind: "experiment" as const,
             commitRef: commit.commitRef,
             executionRole: "judge" as const,
             cleanRoom: false,
+            evalContinuation: judgeEvalContinuation,
             ...(req.resourceLease ? { resourceLease: req.resourceLease } : {}),
           };
           const c1 = { snapshotDir, worktreeDir: wt.worktreeDir, commitRef: commit.commitRef };
@@ -7650,11 +7937,183 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               evalRes.checkPassed !== false &&
               (publicGoals.length > 0 || hiddenGoals.length > 0) &&
               publicGoals.every((g) => isReviewOnlyGoal(g) || passedSet.has(g.id));
+            const reviewRequired = allReviewGoalIds.length > 0;
+            let reviewStatus: "passed" | "failed" | "pending" | "skipped" | undefined;
+            let reviewFindingSummary: string | undefined;
 
-            // Mandatory Uncached Clean-Room Promotion Gate (REQ-093 + REQ-095):
-            // Before Goal promotion / goal_achieved, serialize and run ONE uncached clean-room
-            // confirmation job covering ALL public goals + ALL hidden goals/repos/mounts.
-            if (allPublicMet) {
+            // W4 (REQ-171): Run fast scoped Reviewer (~45s) BEFORE expensive uncached Clean-Room (~72m).
+            // Reviewer is structurally barred from hidden results (advisors.ts), so blocking Reviewer
+            // findings reject cleanly with 0 Clean-Room GPU burn.
+            let reviewerBlockedBeforeCleanRoom = false;
+            if (allPublicMet && reviewRequired) {
+              const revRun = st().runs[runId];
+              if (revRun?.status !== "running" || revRun.advisorsPaused) {
+                abortedOutcome = revRun?.status !== "running" ? "cancelled" : "crash_infra";
+                abortReason =
+                  revRun?.status !== "running"
+                    ? `Run status is ${revRun?.status ?? "missing"} before reviewer`
+                    : "Run advisors paused before reviewer";
+              } else {
+                const dl = now() + M.resolveBreakerConfig(revRun.config).auditTimeoutMs;
+                const ef = { kind: "trigger_advisor" as const, runId, role: "reviewer" as const };
+                const e2 = { targetId: attemptId, reason: "goal_review_panel", deadlineAt: dl };
+                const out = deps.onAdvisor ? await deps.onAdvisor({ ...ef, ...e2 }, st()) : null;
+                if (out) {
+                  const a = {
+                    type: "advisor.completed" as const,
+                    runId,
+                    role: "reviewer" as const,
+                  };
+                  await dispatch({ ...a, targetId: attemptId, ...out });
+                  if (deps.onRecordAdvisor) {
+                    await Promise.resolve(
+                      deps.onRecordAdvisor({
+                        runId,
+                        role: "reviewer",
+                        targetId: attemptId,
+                        reason: "goal_review_panel",
+                        finding: out.finding,
+                        directives: out.directives,
+                      }),
+                    ).catch(() => undefined);
+                  }
+                }
+                reviewFindingSummary = out?.finding?.summary?.trim() || undefined;
+                const revOk = isReviewerFindingApproved(out?.finding);
+                reviewStatus = out ? (revOk ? "passed" : "failed") : "pending";
+                if (!revOk) {
+                  reviewerBlockedBeforeCleanRoom = true;
+                  finalStage = "all_det_pass";
+                }
+              }
+            } else if (reviewRequired) {
+              reviewStatus = "skipped";
+            }
+
+            const finalizeVerdict = async () => {
+              const tail = doneTail(
+                turn.events,
+                commit.changedFiles,
+                turn.sessionRotateNeeded,
+                turn.sessionRotateReason,
+              );
+              const goalChecks = finalGoalChecks.length
+                ? finalGoalChecks
+                : (evalRes?.goalChecks ?? []);
+              if (abortedOutcome !== null) {
+                const abortEvOutcome: Exclude<M.JobOutcome, "ok" | "invalid"> =
+                  abortedOutcome === "crash_infra" ||
+                  abortedOutcome === "timeout" ||
+                  abortedOutcome === "cancelled"
+                    ? abortedOutcome
+                    : "cancelled";
+                await abortIfSubmitted(runId, attemptId, laneId, abortEvOutcome, abortReason);
+                return {
+                  attemptId,
+                  commitRef: commit.commitRef,
+                  verdict: undefined as M.Verdict | undefined,
+                  promoted: false,
+                  held: false,
+                  jobOutcome: abortedOutcome,
+                  goalChecks,
+                  ...tail,
+                };
+              }
+              if (!evalRes) {
+                await abortIfSubmitted(
+                  runId,
+                  attemptId,
+                  laneId,
+                  "crash_infra",
+                  "Goal evaluation missing",
+                );
+                return {
+                  attemptId,
+                  commitRef: commit.commitRef,
+                  verdict: undefined as M.Verdict | undefined,
+                  promoted: false,
+                  held: false,
+                  jobOutcome: "crash_infra" as const,
+                  goalChecks,
+                  ...tail,
+                };
+              }
+              const checked = evalRes;
+              const allGoalsSatisfied =
+                checked.vOk === 1 &&
+                checked.tOk === 1 &&
+                !reviewerBlockedBeforeCleanRoom &&
+                cleanRoomDiverged !== true &&
+                hiddenPassed !== false &&
+                (publicGoals.length === 0 && hiddenGoals.length === 0
+                  ? true
+                  : cleanRoomVerified === true);
+              const cm: Record<string, number> = {
+                ...(checked.collectedMetrics ?? {}),
+                verifiersPassed: allGoalsSatisfied ? 1 : 0,
+                thresholdsPassed: checked.tOk,
+              };
+              if (reviewRequired) {
+                Object.assign(cm, {
+                  reviewRequired: 1,
+                  reviewPassed: reviewStatus === "passed" ? 1 : 0,
+                });
+              }
+              if (checked.primary !== undefined) cm.primary = checked.primary;
+              // Gate empty-run review-only goals strictly on Clean-Room & hidden success as well!
+              const detPreOk =
+                !checked.blockedByBuild &&
+                checked.checkPassed !== false &&
+                cleanRoomDiverged !== true &&
+                hiddenPassed !== false &&
+                cleanRoomVerified !== false;
+              const effectivePassedGoalIds = filterPassedGoalIdsForReview(
+                finalPassedGoalIds.length ? finalPassedGoalIds : checked.passedGoalIds,
+                publicGoals,
+                allReviewGoalIds,
+                reviewStatus,
+                req.reviewPanel,
+                detPreOk,
+              );
+              const jCtx: JCtx & JudgeEvalExtras = {
+                runId,
+                attemptId,
+                mode: "goal",
+                candidateMetrics: cm,
+                ...(req.guards?.length ? { guards: req.guards } : {}),
+                goalChecks,
+                reviewRequired,
+                ...(reviewStatus ? { reviewStatus } : {}),
+                ...(reviewFindingSummary ? { reviewFindingSummary } : {}),
+                reviewGoalIds: allReviewGoalIds,
+                ...(checked.buildPassed !== undefined ? { buildPassed: checked.buildPassed } : {}),
+                ...(checked.checkPassed !== undefined ? { checkPassed: checked.checkPassed } : {}),
+                blockedByBuild: checked.blockedByBuild,
+                goalStage: finalStage ?? checked.stage,
+                passedGoalIds: effectivePassedGoalIds,
+                ...(carriedForwardGoalIds.length ? { carriedForwardGoalIds } : {}),
+                ...(cleanRoomVerified !== undefined ? { cleanRoomVerified } : {}),
+                ...(cleanRoomDiverged !== undefined ? { cleanRoomDiverged } : {}),
+                ...(hiddenPassed !== undefined ? { hiddenPassed } : {}),
+                ...(hiddenGoalIds.length ? { hiddenGoalIds } : {}),
+                ...(hiddenFeedbackSummary !== undefined ? { hiddenFeedbackSummary } : {}),
+                thresholdProximity: checked.thresholdProximity,
+              };
+              const res = await judgeAndPromote(judge, jCtx, commit.commitRef, "pass", {
+                campaignRevision: req.campaignRevision,
+                judgeEpoch: req.judgeEpoch,
+                judgeDigest: req.judgeDigest,
+                ...(runtimeImageDigest !== undefined ? { runtimeImageDigest } : {}),
+                ...(runtimeCacheHit !== undefined ? { runtimeCacheHit } : {}),
+              });
+              return { attemptId, commitRef: commit.commitRef, ...res, goalChecks, ...tail };
+            };
+
+            // Mandatory Uncached Clean-Room Promotion Gate (REQ-093 + REQ-095 + REQ-171):
+            // Only runs after Reviewer approves (if required). Extended lock covers BOTH Clean-Room
+            // and judgeAndPromote (including awaitPendingAudit) so sweeps never race.
+            if (allPublicMet && !reviewerBlockedBeforeCleanRoom && abortedOutcome === null) {
+              let lockedOutcome: Awaited<ReturnType<typeof finalizeVerdict>> | undefined;
               await withPromotionSweepLock(runId, async () => {
                 const sweepRun = st().runs[runId];
                 if (
@@ -7662,6 +8121,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                   sweepRun.advisorsPaused ||
                   sweepRun.championAttemptId !== undefined
                 ) {
+                  lockedOutcome = await finalizeVerdict();
                   return;
                 }
                 const allSteps = buildGoalStepSpecs({
@@ -7690,6 +8150,20 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                         : {}),
                     }
                   : undefined;
+                const cleanRoomContinuation: M.JobEvalContinuation = {
+                  stage: "goal_clean_room",
+                  attemptId,
+                  laneId,
+                  commitRef: commit.commitRef,
+                  ...(effectiveBaseCommit ? { baseCommitRef: effectiveBaseCommit } : {}),
+                  ...(req.judgeDigest ? { judgeDigest: req.judgeDigest } : {}),
+                  ...(req.campaignRevision !== undefined
+                    ? { campaignRevision: req.campaignRevision }
+                    : {}),
+                  ...(req.judgeEpoch !== undefined ? { judgeEpoch: req.judgeEpoch } : {}),
+                  ...(reviewStatus ? { reviewStatus } : {}),
+                  ...(reviewFindingSummary ? { reviewFindingSummary } : {}),
+                };
                 const crJob: JobIn = {
                   runId,
                   attemptId,
@@ -7702,6 +8176,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                   executionRole: "clean_room",
                   cleanRoom: true,
                   cacheMounts: [],
+                  evalContinuation: cleanRoomContinuation,
                   ...(cleanRoomLease ? { resourceLease: cleanRoomLease } : {}),
                 };
                 const crCtx: JobRunContext = {
@@ -7751,6 +8226,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                       : (crEval.stepAbortedOutcome ?? crRes.outcome);
                   abortReason =
                     crRes.error ?? `Clean-room confirmation job ended with ${abortedOutcome}`;
+                  lockedOutcome = await finalizeVerdict();
                   return;
                 }
 
@@ -7850,14 +8326,19 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                     }).catch(() => undefined);
                   }
                 }
+                lockedOutcome = await finalizeVerdict();
               });
+              if (lockedOutcome) return lockedOutcome;
             } else {
-              finalStage = evalRes.blockedByBuild
-                ? "build_fail"
-                : evalRes.checkPassed === false
-                  ? "build_ok_check_fail"
-                  : "check_ok_partial_goals";
+              if (!reviewerBlockedBeforeCleanRoom) {
+                finalStage = evalRes.blockedByBuild
+                  ? "build_fail"
+                  : evalRes.checkPassed === false
+                    ? "build_ok_check_fail"
+                    : "check_ok_partial_goals";
+              }
             }
+            return await finalizeVerdict();
           }
         }
         const tail = doneTail(
@@ -7905,23 +8386,17 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             ...tail,
           };
         }
+        // Fallback path for 0-goal campaigns (publicGoals.length === 0 && hiddenGoals.length === 0)
         const checked = evalRes;
-        const allGoalsSatisfied =
-          checked.vOk === 1 &&
-          checked.tOk === 1 &&
-          cleanRoomDiverged !== true &&
-          hiddenPassed !== false &&
-          (publicGoals.length === 0 && hiddenGoals.length === 0
-            ? true
-            : cleanRoomVerified === true);
-        const cm: Record<string, number> = {
-          ...(checked.collectedMetrics ?? {}),
-          verifiersPassed: allGoalsSatisfied ? 1 : 0,
-          thresholdsPassed: checked.tOk,
-        };
         const reviewRequired = allReviewGoalIds.length > 0;
         let reviewStatus: "passed" | "failed" | "pending" | "skipped" | undefined;
-        if (reviewRequired && allGoalsSatisfied) {
+        let reviewFindingSummary: string | undefined;
+        const cm: Record<string, number> = {
+          ...(checked.collectedMetrics ?? {}),
+          verifiersPassed: checked.vOk,
+          thresholdsPassed: checked.tOk,
+        };
+        if (reviewRequired && checked.vOk === 1 && checked.tOk === 1) {
           const revRun = st().runs[runId];
           if (revRun?.status !== "running" || revRun.advisorsPaused) {
             const revAbortOutcome = revRun?.status !== "running" ? "cancelled" : "crash_infra";
@@ -7965,11 +8440,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               ).catch(() => undefined);
             }
           }
-          const ok = out?.finding?.kind === "clean" || out?.finding?.kind === "note";
+          reviewFindingSummary = out?.finding?.summary?.trim() || undefined;
+          const ok = isReviewerFindingApproved(out?.finding);
           reviewStatus = out ? (ok ? "passed" : "failed") : "pending";
           Object.assign(cm, { reviewRequired: 1, reviewPassed: +ok });
         } else if (reviewRequired) {
-          // Deterministic verifiers, thresholds, or clean-room confirmation failed; skip LLM review panel.
           reviewStatus = "skipped";
           Object.assign(cm, { reviewRequired: 1, reviewPassed: 0 });
         }
@@ -7991,6 +8466,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           goalChecks,
           reviewRequired,
           ...(reviewStatus ? { reviewStatus } : {}),
+          ...(reviewFindingSummary ? { reviewFindingSummary } : {}),
           reviewGoalIds: allReviewGoalIds,
           ...(checked.buildPassed !== undefined ? { buildPassed: checked.buildPassed } : {}),
           ...(checked.checkPassed !== undefined ? { checkPassed: checked.checkPassed } : {}),
@@ -8014,6 +8490,10 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         });
         return { attemptId, commitRef: commit.commitRef, ...res, goalChecks, ...tail };
       } catch (err) {
+        if (err instanceof ControlShutdownDetachError) {
+          // Graceful Control shutdown: keep attempt "submitted" for Control restart re-attachment.
+          throw err;
+        }
         await abortIfSubmitted(
           runId,
           attemptId,
@@ -8795,12 +9275,501 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const out1 = { archived, blocked, verifiedCitations: verified, rejectedCitations: rejected };
     return { ...out1, attemptId: aid, report, verdict, harnessEvents: turn.events };
   }
+  /**
+   * W5 (REQ-172): Resume post-job Goal evaluation after Control restarts while a runner was
+   * executing a `goal_judge` or `goal_clean_room` job. Reuses the exact same Reviewer-first,
+   * Clean-Room, and `judgeAndPromote` invariants without duplicating judging rules.
+   */
+  async function completeReattachedGoalJob(req: {
+    readonly runId: string;
+    readonly attemptId: string;
+    readonly laneId: string;
+    readonly machineId: string;
+    readonly deviceIds?: Strs;
+    readonly snapshotDir?: string;
+    readonly goals: readonly GoalCheckSpec[];
+    readonly guards?: readonly M.GuardMetric[];
+    readonly reviewPanel?: boolean;
+    readonly build?: string;
+    readonly check?: string;
+    readonly hiddenFeedback?: "binary" | "category";
+    readonly runtime?: M.CampaignRuntimeSpec;
+    readonly timeoutMs?: number;
+    readonly runSignal?: AbortSignal;
+    readonly resourceLease?: M.ResourceLease;
+    readonly judgeId?: string;
+    readonly continuation: M.JobEvalContinuation;
+    readonly jobResult: JobRunResult;
+  }) {
+    const judge = requireJudge(req.judgeId);
+    const { runId, attemptId, laneId, machineId, continuation, jobResult } = req;
+    const liveRun = st().runs[runId];
+    const liveAtt = st().attempts[attemptId];
+    if (!liveRun || !liveAtt || liveAtt.status !== "submitted") {
+      return {
+        attemptId,
+        promoted: false,
+        held: false,
+        verdict: undefined as M.Verdict | undefined,
+      };
+    }
+    const buildCmd = req.build?.trim() || "";
+    const checkCmd = req.check?.trim() || "";
+    const publicGoals = req.goals.filter((g) => g.hidden !== true);
+    const hiddenGoals = req.goals.filter((g) => g.hidden === true);
+    const hiddenGoalIds = hiddenGoals.map((g) => g.id);
+    const isReviewOnlyGoal = (g: GoalCheckSpec) =>
+      !g.run.trim() && (Boolean(g.review) || Boolean(req.reviewPanel));
+    const allReviewGoalIds = req.goals
+      .filter((g) => g.hidden !== true && (Boolean(g.review) || Boolean(req.reviewPanel)))
+      .map((g) => g.id);
+    const reviewRequired = allReviewGoalIds.length > 0;
+    const commitRef = continuation.commitRef || liveAtt.commitRef;
+    let runtimeImageDigest = jobResult.runtimeImageDigest;
+    let runtimeCacheHit = jobResult.runtimeCacheHit;
+    let reviewStatus = continuation.reviewStatus;
+    let reviewFindingSummary = continuation.reviewFindingSummary;
+    let carriedForwardGoalIds: string[] = [];
+    let finalGoalChecks: GoalCheckOutcome[] = [];
+    let finalPassedGoalIds: readonly string[] = [];
+    let cleanRoomVerified: boolean | undefined;
+    let cleanRoomDiverged: boolean | undefined;
+    let hiddenPassed: boolean | undefined;
+    let hiddenFeedbackSummary: string | undefined;
+    let finalStage: M.GoalFrontierStage | undefined;
+    let evalRes: ReturnType<typeof evaluateGoalSteps> | null = null;
+    let abortedOutcome: M.JobOutcome | null = null;
+    let abortReason = "";
+    let reviewerBlockedBeforeCleanRoom = false;
+
+    const finalize = async () => {
+      if (abortedOutcome !== null || !evalRes) {
+        const out: Exclude<M.JobOutcome, "ok" | "invalid"> =
+          abortedOutcome === "crash_infra" ||
+          abortedOutcome === "timeout" ||
+          abortedOutcome === "cancelled"
+            ? abortedOutcome
+            : "crash_infra";
+        await abortIfSubmitted(
+          runId,
+          attemptId,
+          laneId,
+          out,
+          abortReason || `Re-attached goal job ended with ${out}`,
+        );
+        return {
+          attemptId,
+          promoted: false,
+          held: false,
+          verdict: undefined as M.Verdict | undefined,
+        };
+      }
+      const checked = evalRes;
+      const allGoalsSatisfied =
+        checked.vOk === 1 &&
+        checked.tOk === 1 &&
+        !reviewerBlockedBeforeCleanRoom &&
+        cleanRoomDiverged !== true &&
+        hiddenPassed !== false &&
+        (publicGoals.length === 0 && hiddenGoals.length === 0 ? true : cleanRoomVerified === true);
+      const cm: Record<string, number> = {
+        ...(checked.collectedMetrics ?? {}),
+        verifiersPassed: allGoalsSatisfied ? 1 : 0,
+        thresholdsPassed: checked.tOk,
+      };
+      if (reviewRequired) {
+        Object.assign(cm, {
+          reviewRequired: 1,
+          reviewPassed: reviewStatus === "passed" ? 1 : 0,
+        });
+      }
+      if (checked.primary !== undefined) cm.primary = checked.primary;
+      const detPreOk =
+        !checked.blockedByBuild &&
+        checked.checkPassed !== false &&
+        cleanRoomDiverged !== true &&
+        hiddenPassed !== false &&
+        cleanRoomVerified !== false;
+      const effectivePassedGoalIds = filterPassedGoalIdsForReview(
+        finalPassedGoalIds.length ? finalPassedGoalIds : checked.passedGoalIds,
+        publicGoals,
+        allReviewGoalIds,
+        reviewStatus,
+        req.reviewPanel,
+        detPreOk,
+      );
+      const jCtx: JCtx & JudgeEvalExtras = {
+        runId,
+        attemptId,
+        mode: "goal",
+        candidateMetrics: cm,
+        ...(req.guards?.length ? { guards: req.guards } : {}),
+        goalChecks: finalGoalChecks.length ? finalGoalChecks : checked.goalChecks,
+        reviewRequired,
+        ...(reviewStatus ? { reviewStatus } : {}),
+        ...(reviewFindingSummary ? { reviewFindingSummary } : {}),
+        reviewGoalIds: allReviewGoalIds,
+        ...(checked.buildPassed !== undefined ? { buildPassed: checked.buildPassed } : {}),
+        ...(checked.checkPassed !== undefined ? { checkPassed: checked.checkPassed } : {}),
+        blockedByBuild: checked.blockedByBuild,
+        goalStage: finalStage ?? checked.stage,
+        passedGoalIds: effectivePassedGoalIds,
+        ...(carriedForwardGoalIds.length ? { carriedForwardGoalIds } : {}),
+        ...(cleanRoomVerified !== undefined ? { cleanRoomVerified } : {}),
+        ...(cleanRoomDiverged !== undefined ? { cleanRoomDiverged } : {}),
+        ...(hiddenPassed !== undefined ? { hiddenPassed } : {}),
+        ...(hiddenGoalIds.length ? { hiddenGoalIds } : {}),
+        ...(hiddenFeedbackSummary !== undefined ? { hiddenFeedbackSummary } : {}),
+        thresholdProximity: checked.thresholdProximity,
+      };
+      const res = await judgeAndPromote(judge, jCtx, commitRef, "pass", {
+        campaignRevision: continuation.campaignRevision ?? liveAtt.campaignRevision,
+        judgeEpoch: continuation.judgeEpoch ?? liveAtt.judgeEpoch,
+        judgeDigest: continuation.judgeDigest,
+        ...(runtimeImageDigest !== undefined ? { runtimeImageDigest } : {}),
+        ...(runtimeCacheHit !== undefined ? { runtimeCacheHit } : {}),
+      });
+      return { attemptId, ...res };
+    };
+
+    const applyCleanRoomResult = async (crRes: JobRunResult) => {
+      if (crRes.runtimeImageDigest !== undefined) {
+        runtimeImageDigest = crRes.runtimeImageDigest;
+        runtimeCacheHit = crRes.runtimeCacheHit;
+      }
+      const crEval = evaluateGoalSteps(
+        { goals: req.goals, build: buildCmd, check: checkCmd, reviewPanel: req.reviewPanel },
+        crRes,
+      );
+      const postCrRun = st().runs[runId];
+      if (
+        crRes.outcome === "crash_infra" ||
+        crRes.outcome === "cancelled" ||
+        crRes.outcome === "timeout" ||
+        crEval.stepAbortedOutcome !== undefined ||
+        !postCrRun ||
+        postCrRun.status !== "running" ||
+        postCrRun.advisorsPaused
+      ) {
+        abortedOutcome =
+          crRes.outcome === "crash_infra" ||
+          crRes.outcome === "cancelled" ||
+          crRes.outcome === "timeout"
+            ? crRes.outcome
+            : (crEval.stepAbortedOutcome ?? crRes.outcome);
+        abortReason = crRes.error ?? `Clean-room confirmation job ended with ${abortedOutcome}`;
+        return;
+      }
+      carriedForwardGoalIds = [];
+      finalGoalChecks = [...crEval.goalChecks];
+      const crPassedSet = new Set(crEval.passedGoalIds);
+      const failedPublic = publicGoals.filter(
+        (g) => !isReviewOnlyGoal(g) && !crPassedSet.has(g.id),
+      );
+      const failedHidden = hiddenGoals.filter(
+        (g) => !isReviewOnlyGoal(g) && !crPassedSet.has(g.id),
+      );
+      const publicCleanOk =
+        !crEval.blockedByBuild && crEval.checkPassed !== false && failedPublic.length === 0;
+      const hiddenCleanOk = failedHidden.length === 0;
+      hiddenPassed = hiddenGoals.length > 0 ? hiddenCleanOk : true;
+      finalPassedGoalIds = M.canonicalizeGoalMask(
+        publicGoals.filter((g) => crPassedSet.has(g.id)).map((g) => g.id),
+      );
+      if (publicCleanOk && hiddenCleanOk) {
+        cleanRoomVerified = true;
+        cleanRoomDiverged = false;
+        evalRes = crEval;
+        finalStage = crEval.stage;
+      } else {
+        cleanRoomVerified = false;
+        cleanRoomDiverged = !publicCleanOk;
+        evalRes = {
+          ...crEval,
+          vOk: 0,
+          stage: crEval.blockedByBuild
+            ? "build_fail"
+            : crEval.checkPassed === false
+              ? "build_ok_check_fail"
+              : "check_ok_partial_goals",
+        };
+        finalStage = evalRes.stage;
+        if (!hiddenCleanOk && publicCleanOk) {
+          const fbMode = req.hiddenFeedback ?? "category";
+          const anyThresholdFail = failedHidden.some((g) => {
+            const chk = crEval.goalChecks.find((c) => c.goalId === g.id);
+            return chk?.jobOutcome === "ok" && !chk.passed;
+          });
+          const category = anyThresholdFail ? "threshold_missed" : "hidden_check_failed";
+          hiddenFeedbackSummary =
+            fbMode === "binary"
+              ? "Hidden verification failed."
+              : `Hidden verification failed (category: ${category}).`;
+          await dispatch({
+            type: "idea.enqueued",
+            runId,
+            title: `Investigate clean-room hidden verification failure (${attemptId})`,
+            body: `${hiddenFeedbackSummary} Ensure implementation generalizes beyond public checks without hardcoding or stubbing.`,
+            priority: "urgent",
+            payload: {
+              mode: "goal",
+              baseAttemptId: attemptId,
+              forceBase: true,
+              strategyTag: "clean_room_hidden_failure",
+            },
+            provenance: {
+              producerKind: "system",
+              producerId: "clean-room-gate",
+              sourceAttemptId: attemptId,
+            },
+          }).catch(() => undefined);
+        } else {
+          const failedIds = failedPublic.map((g) => g.id);
+          const reasonDesc = crEval.blockedByBuild
+            ? "clean-room uncached build failed (possible stale build-cache contamination)"
+            : crEval.checkPassed === false
+              ? "clean-room uncached check gate failed"
+              : `clean-room uncached regression on: ${failedIds.join(", ")}`;
+          await dispatch({
+            type: "idea.enqueued",
+            runId,
+            title: `Fix clean-room uncached divergence (${failedIds.join(", ") || "build"})`,
+            body: `Attempt ${attemptId} passed under warm cache / carried-forward validation, but ${reasonDesc}. Fix the root cause so a clean uncached build passes all goals.`,
+            priority: "urgent",
+            payload: {
+              mode: "goal",
+              ...(failedIds.length ? { targetGoalIds: failedIds } : {}),
+              baseAttemptId: attemptId,
+              forceBase: true,
+              strategyTag: "clean_room_divergence",
+            },
+            provenance: {
+              producerKind: "system",
+              producerId: "clean-room-gate",
+              sourceAttemptId: attemptId,
+            },
+          }).catch(() => undefined);
+        }
+      }
+    };
+
+    if (continuation.stage === "goal_clean_room") {
+      let locked: Awaited<ReturnType<typeof finalize>> | undefined;
+      await withPromotionSweepLock(runId, async () => {
+        await applyCleanRoomResult(jobResult);
+        locked = await finalize();
+      });
+      return locked ?? (await finalize());
+    }
+
+    // stage === "goal_judge": evaluate incremental Judge result -> Reviewer -> Clean-Room -> judgeAndPromote
+    const selSet = continuation.selectedGoalIds?.length
+      ? new Set(continuation.selectedGoalIds)
+      : null;
+    const goalsToRun = selSet ? publicGoals.filter((g) => selSet.has(g.id)) : publicGoals;
+    const effBuild = continuation.skipBuildByWatch ? "" : buildCmd;
+    const effCheck = continuation.skipCheckByWatch ? "" : checkCmd;
+    const rawEval = evaluateGoalSteps(
+      { goals: goalsToRun, build: effBuild, check: effCheck, reviewPanel: req.reviewPanel },
+      jobResult,
+    );
+    evalRes = {
+      ...rawEval,
+      ...(continuation.skipBuildByWatch && rawEval.buildPassed === undefined
+        ? { buildPassed: true }
+        : {}),
+      ...(continuation.skipCheckByWatch && rawEval.checkPassed === undefined
+        ? { checkPassed: true }
+        : {}),
+    };
+    const postRun = st().runs[runId];
+    if (
+      jobResult.outcome === "crash_infra" ||
+      jobResult.outcome === "cancelled" ||
+      jobResult.outcome === "timeout" ||
+      evalRes.stepAbortedOutcome !== undefined ||
+      !postRun ||
+      postRun.status !== "running" ||
+      postRun.advisorsPaused
+    ) {
+      abortedOutcome =
+        jobResult.outcome === "crash_infra" ||
+        jobResult.outcome === "cancelled" ||
+        jobResult.outcome === "timeout"
+          ? jobResult.outcome
+          : (evalRes.stepAbortedOutcome ?? jobResult.outcome);
+      abortReason = jobResult.error ?? `Re-attached goal job ended with ${abortedOutcome}`;
+      return await finalize();
+    }
+
+    const canCarry = !evalRes.blockedByBuild && evalRes.checkPassed !== false;
+    carriedForwardGoalIds = canCarry ? [...(continuation.carriedForwardGoalIds ?? [])] : [];
+    const carriedSet = new Set(carriedForwardGoalIds);
+    const checkById = new Map(evalRes.goalChecks.map((c) => [c.goalId, c]));
+    finalGoalChecks = publicGoals.map((g) => {
+      const ran = checkById.get(g.id);
+      if (ran) return ran;
+      if (carriedSet.has(g.id)) {
+        const cfAtt = continuation.carriedFromByGoal?.[g.id];
+        return {
+          goalId: g.id,
+          command: g.run.slice(0, 200),
+          jobOutcome: "ok" as const,
+          passed: true,
+          ...(g.metric ? { metric: g.metric } : {}),
+          ...(g.op ? { op: g.op } : {}),
+          ...(g.value !== undefined ? { target: g.value } : {}),
+          detail: "Carried forward (unaffected by diff)",
+          carriedForward: true,
+          ...(cfAtt ? { carriedFromAttemptId: cfAtt } : {}),
+        };
+      }
+      return {
+        goalId: g.id,
+        command: g.run.slice(0, 200),
+        jobOutcome: "skipped" as const,
+        passed: false,
+        notTargeted: true,
+        ...(g.metric ? { metric: g.metric } : {}),
+        ...(g.op ? { op: g.op } : {}),
+        ...(g.value !== undefined ? { target: g.value } : {}),
+        detail: "Not targeted in this attempt",
+      };
+    });
+    finalPassedGoalIds = M.canonicalizeGoalMask([
+      ...evalRes.passedGoalIds,
+      ...carriedForwardGoalIds,
+    ]);
+    const passedSet = new Set(finalPassedGoalIds);
+    const allPublicMet =
+      !evalRes.blockedByBuild &&
+      evalRes.checkPassed !== false &&
+      (publicGoals.length > 0 || hiddenGoals.length > 0) &&
+      publicGoals.every((g) => isReviewOnlyGoal(g) || passedSet.has(g.id));
+
+    if (allPublicMet && reviewRequired) {
+      const revRun = st().runs[runId];
+      if (revRun?.status !== "running" || revRun.advisorsPaused) {
+        abortedOutcome = revRun?.status !== "running" ? "cancelled" : "crash_infra";
+        abortReason = "Run stopped or advisors paused before reviewer";
+        return await finalize();
+      }
+      const dl = now() + M.resolveBreakerConfig(revRun.config).auditTimeoutMs;
+      const ef = { kind: "trigger_advisor" as const, runId, role: "reviewer" as const };
+      const e2 = { targetId: attemptId, reason: "goal_review_panel", deadlineAt: dl };
+      const out = deps.onAdvisor ? await deps.onAdvisor({ ...ef, ...e2 }, st()) : null;
+      if (out) {
+        await dispatch({
+          type: "advisor.completed",
+          runId,
+          role: "reviewer",
+          targetId: attemptId,
+          ...out,
+        });
+        if (deps.onRecordAdvisor) {
+          await Promise.resolve(
+            deps.onRecordAdvisor({
+              runId,
+              role: "reviewer",
+              targetId: attemptId,
+              reason: "goal_review_panel",
+              finding: out.finding,
+              directives: out.directives,
+            }),
+          ).catch(() => undefined);
+        }
+      }
+      reviewFindingSummary = out?.finding?.summary?.trim() || undefined;
+      const revOk = isReviewerFindingApproved(out?.finding);
+      reviewStatus = out ? (revOk ? "passed" : "failed") : "pending";
+      if (!revOk) {
+        reviewerBlockedBeforeCleanRoom = true;
+        finalStage = "all_det_pass";
+      }
+    } else if (reviewRequired) {
+      reviewStatus = "skipped";
+    }
+
+    if (allPublicMet && !reviewerBlockedBeforeCleanRoom) {
+      let locked: Awaited<ReturnType<typeof finalize>> | undefined;
+      await withPromotionSweepLock(runId, async () => {
+        const sweepRun = st().runs[runId];
+        if (
+          sweepRun?.status !== "running" ||
+          sweepRun.advisorsPaused ||
+          sweepRun.championAttemptId !== undefined
+        ) {
+          locked = await finalize();
+          return;
+        }
+        const allSteps = buildGoalStepSpecs({ build: buildCmd, check: checkCmd, goals: req.goals });
+        const crSingle =
+          req.goals.length === 1 && !buildCmd && !checkCmd ? req.goals[0] : undefined;
+        const crContinuation: M.JobEvalContinuation = {
+          stage: "goal_clean_room",
+          attemptId,
+          laneId,
+          commitRef,
+          ...(continuation.baseCommitRef ? { baseCommitRef: continuation.baseCommitRef } : {}),
+          ...(continuation.judgeDigest ? { judgeDigest: continuation.judgeDigest } : {}),
+          ...(continuation.campaignRevision !== undefined
+            ? { campaignRevision: continuation.campaignRevision }
+            : {}),
+          ...(continuation.judgeEpoch !== undefined ? { judgeEpoch: continuation.judgeEpoch } : {}),
+          ...(reviewStatus ? { reviewStatus } : {}),
+          ...(reviewFindingSummary ? { reviewFindingSummary } : {}),
+        };
+        const crJob: JobIn = {
+          runId,
+          attemptId,
+          laneId,
+          deviceIds: req.deviceIds ?? [],
+          ...(crSingle ? { goalId: crSingle.id } : {}),
+          ...(publicGoals.length ? { goalIds: publicGoals.map((g) => g.id) } : {}),
+          kind: "experiment",
+          commitRef,
+          executionRole: "clean_room",
+          cleanRoom: true,
+          cacheMounts: [],
+          evalContinuation: crContinuation,
+          ...(req.resourceLease ? { resourceLease: req.resourceLease } : {}),
+        };
+        const crCtx: JobRunContext = {
+          snapshotDir: req.snapshotDir,
+          commitRef,
+          role: "goal_check",
+          executionRole: "clean_room",
+          cleanRoom: true,
+          includeHidden: true,
+          steps: allSteps,
+          ...(req.resourceLease ? { resourceLease: req.resourceLease } : {}),
+          ...(req.runtime ? { runtime: req.runtime } : {}),
+          ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+          ...(req.runSignal ? { runSignal: req.runSignal } : {}),
+          ...(crSingle ? { goalId: crSingle.id, command: crSingle.run } : {}),
+        };
+        const crRes = await execJob(crJob, machineId, crCtx);
+        await applyCleanRoomResult(crRes);
+        locked = await finalize();
+      });
+      if (locked) return locked;
+    } else if (!reviewerBlockedBeforeCleanRoom) {
+      finalStage = evalRes.blockedByBuild
+        ? "build_fail"
+        : evalRes.checkPassed === false
+          ? "build_ok_check_fail"
+          : "check_ok_partial_goals";
+    }
+    return await finalize();
+  }
+
   return {
     dispatch,
     runHillClimbAttempt,
     rejudgeAttempt,
     executeRejudgeJob,
     runGoalAttempt,
+    completeReattachedGoalJob,
     runResearchLane,
     runResearchSynthesis,
     runResearchSession,

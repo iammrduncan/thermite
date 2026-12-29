@@ -375,6 +375,7 @@ export function selectGoalsForAttempt(
 
 export type GoalLaneSelectionGoal = R<{
   id: string;
+  run?: string;
   dependsOn?: Strs;
   hidden?: boolean;
   review?: boolean;
@@ -387,6 +388,11 @@ export type SelectNextGoalForLaneInput = R<{
   activeLaneGoals: Readonly<Record<string, string>>;
   blockedGoalIds?: Strs;
   preferredGoalIds?: Strs;
+  /**
+   * When `false` (e.g. `frontierStage !== "pass"`), `review: true` goals remain selectable for
+   * review refinement once all deterministic public goals are met even if already in `metGoalIds`.
+   */
+  reviewCleared?: boolean;
 }>;
 
 export type SelectNextGoalForLaneResult = R<{
@@ -396,9 +402,12 @@ export type SelectNextGoalForLaneResult = R<{
 }>;
 
 /**
- * Pure Sans-I/O single-goal lane selector (REQ-113):
- * - Excludes met, `hidden: true`, and `blockedGoalIds` goals.
- * - Defers `review: true` goals until all deterministic public goals are met.
+ * Pure Sans-I/O single-goal lane selector (REQ-113, REQ-169):
+ * - Excludes met, `hidden: true`, and `blockedGoalIds` goals (except unreviewed `review: true`
+ *   goals when all deterministic public goals are met and `reviewCleared === false`).
+ * - Defers empty-run review-only goals (`review: true` without a deterministic `run` command)
+ *   until all deterministic public goals are met; deterministic+review goals schedule normally
+ *   so arbitrary `dependsOn` DAGs never deadlock.
  * - Enforces prerequisite ordering (`dependsOn ⊆ metGoalIds`).
  * - Prefers unclaimed `preferredGoalIds`, then first unclaimed eligible goal (`competing: false`),
  *   falling back to `competing: true` only when every eligible goal is already claimed by other lanes.
@@ -409,15 +418,19 @@ export function selectNextGoalForLane(
   const metSet = new Set(input.metGoalIds);
   const blockedSet = new Set(input.blockedGoalIds ?? []);
   const publicGoals = input.goals.filter((g) => g.hidden !== true);
+  const isEmptyReviewOnly = (g: GoalLaneSelectionGoal): boolean =>
+    g.review === true && (g.run === undefined || g.run.trim().length === 0);
   const allDetPublicMet = publicGoals
-    .filter((g) => g.review !== true)
+    .filter((g) => !isEmptyReviewOnly(g))
     .every((g) => metSet.has(g.id));
+  const needsReviewRefinement = allDetPublicMet && input.reviewCleared === false;
 
   const readyGoalIds: string[] = [];
   for (const g of publicGoals) {
-    if (metSet.has(g.id)) continue;
     if (blockedSet.has(g.id)) continue;
-    if (g.review === true && !allDetPublicMet) continue;
+    const alreadyMet = metSet.has(g.id);
+    if (alreadyMet && !(needsReviewRefinement && g.review === true)) continue;
+    if (isEmptyReviewOnly(g) && !allDetPublicMet) continue;
     const depsOk = (g.dependsOn ?? []).every((depId) => metSet.has(depId));
     if (!depsOk) continue;
     readyGoalIds.push(g.id);
