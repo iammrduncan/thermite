@@ -1,3 +1,4 @@
+import { useIsMobile } from "@iammrduncan/magnesium/hooks/use-mobile";
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
 import type { ThermiteClient } from "@thermite/core/client";
@@ -17,7 +18,9 @@ import {
   XIcon,
 } from "lucide-react";
 import {
+  memo,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
   useCallback,
   useEffect,
   useId,
@@ -27,6 +30,7 @@ import {
 } from "react";
 import type { ExplorerRouteQuery } from "../App.tsx";
 import * as Api from "./api.ts";
+import { isAbortError } from "./query-cache.ts";
 
 export interface ExplorerViewProps {
   client: ThermiteClient;
@@ -148,6 +152,34 @@ const LEVEL_QUICK_FILTERS: readonly ("all" | Api.LogLevel)[] = [
 const HISTOGRAM_STORAGE_KEY = "thermite:explorer-histogram";
 const MAX_LIVE_ENTRIES = 2000;
 const PAGE_LIMIT = 100;
+const MAX_EXPLORER_CACHE_ENTRIES = 50;
+const LIVE_TAIL_FLUSH_MS = 100;
+
+function putLruRecord<T>(
+  prev: Record<string, T>,
+  key: string,
+  value: T,
+  requestedSet: Set<string>,
+  maxEntries = MAX_EXPLORER_CACHE_ENTRIES,
+): Record<string, T> {
+  const next: Record<string, T> = {};
+  for (const [k, v] of Object.entries(prev)) {
+    if (k !== key) next[k] = v;
+  }
+  next[key] = value;
+  const keys = Object.keys(next);
+  if (keys.length > maxEntries) {
+    const excess = keys.length - maxEntries;
+    for (let i = 0; i < excess; i += 1) {
+      const oldest = keys[i];
+      if (oldest !== undefined) {
+        delete next[oldest];
+        requestedSet.delete(oldest);
+      }
+    }
+  }
+  return next;
+}
 
 function readHistogramOpen(): boolean {
   if (typeof window === "undefined") return true;
@@ -1673,15 +1705,7 @@ function buildEntryFields(entry: Api.LogEntry): readonly { key: string; value: s
   return fields;
 }
 
-export function ExplorerStreamTable({
-  entries,
-  selectedId,
-  density,
-  runsById,
-  machinesById,
-  onSelect,
-  onKeyDownRow,
-}: {
+export interface ExplorerStreamTableProps {
   entries: readonly Api.LogEntry[];
   selectedId: string | null;
   density: Density;
@@ -1689,11 +1713,63 @@ export function ExplorerStreamTable({
   machinesById: ReadonlyMap<string, Api.MachineSummary>;
   onSelect: (entry: Api.LogEntry) => void;
   onKeyDownRow?: (e: ReactKeyboardEvent<HTMLElement>, idx: number) => void;
-}) {
+  scrollable?: boolean;
+  footer?: ReactNode;
+}
+
+const ExplorerStreamTableInner = memo(function ExplorerStreamTableInner({
+  entries,
+  selectedId,
+  density,
+  runsById,
+  machinesById,
+  onSelect,
+  onKeyDownRow,
+  scrollable = false,
+  footer,
+}: ExplorerStreamTableProps) {
+  const isMobileViewport = useIsMobile();
+  const [isWide, setIsWide] = useState<boolean>(() =>
+    typeof window === "undefined" ? true : !isMobileViewport,
+  );
+  const measureElRef = useRef<HTMLDivElement | null>(null);
+  const shouldVirtualize = scrollable && entries.length > 60;
+  const itemHeight = isWide ? (density === "detailed" ? 48 : 30) : 72;
+  const virt = M.useVirtualList(measureElRef, {
+    count: entries.length,
+    estimateSize: itemHeight,
+    overscan: 12,
+    enabled: shouldVirtualize,
+  });
+
+  useEffect(() => {
+    const el = measureElRef.current;
+    if (!el) return;
+    const syncWidth = (w: number) => {
+      if (w > 0) setIsWide(w >= 580);
+    };
+    syncWidth(el.clientWidth);
+    if (typeof ResizeObserver !== "function") return;
+    const ro = new ResizeObserver((obsEntries) => {
+      const w = obsEntries[0]?.contentRect.width ?? el.clientWidth;
+      syncWidth(w);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const visibleEntries = shouldVirtualize
+    ? entries.slice(virt.startIndex, virt.endIndex + 1)
+    : entries;
+  const indexOffset = shouldVirtualize ? virt.startIndex : 0;
+
   return (
-    <>
-      {/* Wide pane flat hairline table (>= 580px container) */}
-      <div className="hidden @[580px]:block">
+    <div
+      ref={measureElRef}
+      onScroll={shouldVirtualize ? virt.onScroll : undefined}
+      className={scrollable ? "min-h-0 flex-1 overflow-y-auto" : undefined}
+    >
+      {isWide ? (
         <table
           data-testid="explorer-stream-table"
           aria-label="Unified log, trace, and event stream"
@@ -1722,7 +1798,13 @@ export function ExplorerStreamTable({
             </tr>
           </thead>
           <tbody className="divide-y">
-            {entries.map((entry, idx) => {
+            {shouldVirtualize && virt.offsetTop > 0 && (
+              <tr>
+                <td colSpan={4} style={{ height: `${virt.offsetTop}px`, padding: 0, border: 0 }} />
+              </tr>
+            )}
+            {visibleEntries.map((entry, localIdx) => {
+              const idx = indexOffset + localIdx;
               const isSelected = selectedId === entry.id;
               const tone = entryTone(entry);
               const isErr = tone === "wrong";
@@ -1823,61 +1905,81 @@ export function ExplorerStreamTable({
                 </tr>
               );
             })}
+            {shouldVirtualize && virt.offsetBottom > 0 && (
+              <tr>
+                <td
+                  colSpan={4}
+                  style={{ height: `${virt.offsetBottom}px`, padding: 0, border: 0 }}
+                />
+              </tr>
+            )}
           </tbody>
         </table>
-      </div>
-
-      {/* Compact stacked rows (< 580px container, 0px horizontal overflow) */}
-      <div className="divide-y @[580px]:hidden">
-        {entries.map((entry, idx) => {
-          const isSelected = selectedId === entry.id;
-          const tone = entryTone(entry);
-          const isErr = tone === "wrong";
-          const isWarn = tone === "needs";
-          const srcText = formatSourceStream(entry);
-          const displayMsg = formatExplorerEntryMessage(entry);
-          return (
-            <button
-              key={entry.id}
-              type="button"
-              aria-current={isSelected ? "true" : undefined}
-              onClick={() => onSelect(entry)}
-              onKeyDown={(e) => onKeyDownRow?.(e, idx)}
-              className={`flex w-full min-w-0 flex-col gap-1 px-3 py-2.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset ${
-                isSelected
-                  ? "bg-muted/60 shadow-[inset_2px_0_0_var(--brand-accent)]"
-                  : "hover:bg-muted/40"
-              }`}
-            >
-              <div className="flex w-full items-center justify-between gap-2 font-mono text-[11px]">
-                <span
-                  className={`inline-flex min-w-0 items-center gap-1.5 font-semibold ${
-                    tone === "none" ? "text-soft" : M.toneText[tone]
-                  }`}
-                >
-                  <M.Dot tone={tone} className="size-1.5" />
-                  <span className="truncate">{srcText}</span>
-                </span>
-                <span className="shrink-0 text-quiet tabular-nums">{fmtHMS(entry.atMs)}</span>
-              </div>
-              <div className="truncate font-mono text-[10.5px] text-quiet">
-                {entry.modelId ||
-                  (entry.attemptId ? shortId(entry.attemptId) : entry.runId || "system")}
-                {entry.stepId ? ` · ${entry.stepId}` : ""}
-              </div>
-              <div
-                className={`line-clamp-2 break-words font-mono text-xs ${
-                  isErr ? "text-wrong" : isWarn ? "text-needs" : "text-foreground"
+      ) : (
+        <div data-testid="explorer-stream-table" className="divide-y">
+          {shouldVirtualize && virt.offsetTop > 0 && (
+            <div aria-hidden="true" style={{ height: `${virt.offsetTop}px` }} />
+          )}
+          {visibleEntries.map((entry, localIdx) => {
+            const idx = indexOffset + localIdx;
+            const isSelected = selectedId === entry.id;
+            const tone = entryTone(entry);
+            const isErr = tone === "wrong";
+            const isWarn = tone === "needs";
+            const srcText = formatSourceStream(entry);
+            const displayMsg = formatExplorerEntryMessage(entry);
+            return (
+              <button
+                key={entry.id}
+                type="button"
+                data-testid={`log-row-${entry.id}`}
+                aria-current={isSelected ? "true" : undefined}
+                onClick={() => onSelect(entry)}
+                onKeyDown={(e) => onKeyDownRow?.(e, idx)}
+                className={`flex w-full min-w-0 flex-col gap-1 px-3 py-2.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset ${
+                  isSelected
+                    ? "bg-muted/60 shadow-[inset_2px_0_0_var(--brand-accent)]"
+                    : "hover:bg-muted/40"
                 }`}
               >
-                {displayMsg}
-              </div>
-            </button>
-          );
-        })}
-      </div>
-    </>
+                <div className="flex w-full items-center justify-between gap-2 font-mono text-[11px]">
+                  <span
+                    className={`inline-flex min-w-0 items-center gap-1.5 font-semibold ${
+                      tone === "none" ? "text-soft" : M.toneText[tone]
+                    }`}
+                  >
+                    <M.Dot tone={tone} className="size-1.5" />
+                    <span className="truncate">{srcText}</span>
+                  </span>
+                  <span className="shrink-0 text-quiet tabular-nums">{fmtHMS(entry.atMs)}</span>
+                </div>
+                <div className="truncate font-mono text-[10.5px] text-quiet">
+                  {entry.modelId ||
+                    (entry.attemptId ? shortId(entry.attemptId) : entry.runId || "system")}
+                  {entry.stepId ? ` · ${entry.stepId}` : ""}
+                </div>
+                <div
+                  className={`line-clamp-2 break-words font-mono text-xs ${
+                    isErr ? "text-wrong" : isWarn ? "text-needs" : "text-foreground"
+                  }`}
+                >
+                  {displayMsg}
+                </div>
+              </button>
+            );
+          })}
+          {shouldVirtualize && virt.offsetBottom > 0 && (
+            <div aria-hidden="true" style={{ height: `${virt.offsetBottom}px` }} />
+          )}
+        </div>
+      )}
+      {footer}
+    </div>
   );
+});
+
+export function ExplorerStreamTable(props: ExplorerStreamTableProps) {
+  return <ExplorerStreamTableInner {...props} />;
 }
 
 export interface ExplorerSavedViewItem {
@@ -2544,6 +2646,8 @@ export function ExplorerView({
   const [contextCache, setContextCache] = useState<Record<string, LogContextCacheEntry>>({});
 
   const reqSeqRef = useRef(0);
+  const queryAbortRef = useRef<AbortController | null>(null);
+  const entryIdsRef = useRef<Set<string>>(new Set());
   const hasLoadedOnceRef = useRef(false);
   const prevUrlSigRef = useRef(JSON.stringify({ initialRunId, initialQuery }));
   const llmRequestedRef = useRef<Set<string>>(new Set());
@@ -2554,6 +2658,7 @@ export function ExplorerView({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      queryAbortRef.current?.abort();
     };
   }, []);
 
@@ -2665,12 +2770,17 @@ export function ExplorerView({
     [onNavigate],
   );
 
-  // Load run & machine display-name lookup tables once (non-blocking).
+  // Load run & machine display-name lookup tables once (non-blocking, SWR cached).
   useEffect(() => {
     let active = true;
+    const ctrl = new AbortController();
     void Promise.all([
-      client.call("runs.list", {}).catch(() => ({ runs: [] as Api.RunSummary[] })),
-      client.call("machines.list", {}).catch(() => ({ machines: [] as Api.MachineSummary[] })),
+      Api.listRuns(client, { includeCost: false }, { signal: ctrl.signal }).catch(() => ({
+        runs: [] as Api.RunSummary[],
+      })),
+      Api.listMachines(client, {}, { signal: ctrl.signal }).catch(() => ({
+        machines: [] as Api.MachineSummary[],
+      })),
     ]).then(([runsRes, machRes]) => {
       if (!active) return;
       setRuns(runsRes.runs);
@@ -2678,6 +2788,7 @@ export function ExplorerView({
     });
     return () => {
       active = false;
+      ctrl.abort();
     };
   }, [client]);
 
@@ -2743,6 +2854,9 @@ export function ExplorerView({
 
   const fetchLogsAndFacets = useCallback(
     async (opts?: { quiet?: boolean; refreshFacets?: boolean }) => {
+      queryAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      queryAbortRef.current = ctrl;
       const seq = ++reqSeqRef.current;
       if (opts?.quiet || hasLoadedOnceRef.current) setRefreshing(true);
       else setLoading(true);
@@ -2763,19 +2877,23 @@ export function ExplorerView({
               buckets: 24,
             },
             client,
+            { signal: ctrl.signal },
           ),
           needFacets
-            ? Api.getLogFacets({ ...baseFilter, buckets: 24, topN: 12 }, client).catch(() => null)
+            ? Api.getLogFacets({ ...baseFilter, buckets: 24, topN: 12 }, client, {
+                signal: ctrl.signal,
+              }).catch(() => null)
             : Promise.resolve(null),
           needAllSourceFacets
-            ? Api.getLogFacets({ ...sourceCountsFilter, buckets: 1, topN: 12 }, client).catch(
-                () => null,
-              )
+            ? Api.getLogFacets({ ...sourceCountsFilter, buckets: 1, topN: 12 }, client, {
+                signal: ctrl.signal,
+              }).catch(() => null)
             : Promise.resolve(null),
         ]);
-        if (!mountedRef.current || seq !== reqSeqRef.current) return;
+        if (ctrl.signal.aborted || !mountedRef.current || seq !== reqSeqRef.current) return;
 
         hasLoadedOnceRef.current = true;
+        entryIdsRef.current = new Set(queryRes.entries.map((e) => e.id));
         setEntries(queryRes.entries);
         setNextCursor(queryRes.nextCursor);
         setTotalMatched(queryRes.totalMatched);
@@ -2798,7 +2916,14 @@ export function ExplorerView({
         }
         setLiveAdded(0);
       } catch (e) {
-        if (!mountedRef.current || seq !== reqSeqRef.current) return;
+        if (
+          ctrl.signal.aborted ||
+          isAbortError(e) ||
+          !mountedRef.current ||
+          seq !== reqSeqRef.current
+        ) {
+          return;
+        }
         setError(Api.errMsg(e));
       } finally {
         if (mountedRef.current && seq === reqSeqRef.current) {
@@ -2831,8 +2956,9 @@ export function ExplorerView({
       );
       if (!mountedRef.current) return;
       setEntries((prev) => {
-        const seen = new Set(prev.map((e) => e.id));
+        const seen = entryIdsRef.current;
         const extra = res.entries.filter((e) => !seen.has(e.id));
+        for (const item of extra) seen.add(item.id);
         return [...prev, ...extra];
       });
       setNextCursor(res.nextCursor);
@@ -2864,26 +2990,61 @@ export function ExplorerView({
       ...(queryFilter.q ? { q: queryFilter.q } : {}),
     };
 
-    return Api.subscribeLogsLive(
+    const pendingBatch: Api.LogEntry[] = [];
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let flushRaf: number | null = null;
+
+    const flushBatch = () => {
+      flushTimer = null;
+      flushRaf = null;
+      if (!mountedRef.current || pendingBatch.length === 0) return;
+      const batch = pendingBatch.splice(0);
+      const count = batch.length;
+      setEntries((prev) => {
+        const next = sortOrder === "asc" ? [...prev, ...batch] : [...batch.reverse(), ...prev];
+        if (next.length <= MAX_LIVE_ENTRIES) return next;
+        const trimmed = next.slice(0, MAX_LIVE_ENTRIES);
+        entryIdsRef.current = new Set(trimmed.map((e) => e.id));
+        return trimmed;
+      });
+      setLiveAdded((n) => n + count);
+    };
+
+    const scheduleBatchFlush = () => {
+      if (flushTimer !== null || flushRaf !== null) return;
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        if (typeof requestAnimationFrame === "function" && !document.hidden) {
+          flushRaf = requestAnimationFrame(flushBatch);
+        } else {
+          flushBatch();
+        }
+      }, LIVE_TAIL_FLUSH_MS);
+    };
+
+    const unsubscribe = Api.subscribeLogsLive(
       liveParams,
       (incoming) => {
         if (!mountedRef.current) return;
         if (!matchesLogsFilter(incoming, queryFilter)) return;
-        let inserted = false;
-        setEntries((prev) => {
-          if (prev.some((e) => e.id === incoming.id)) return prev;
-          inserted = true;
-          const next = sortOrder === "asc" ? [...prev, incoming] : [incoming, ...prev];
-          return next.slice(0, MAX_LIVE_ENTRIES);
-        });
-        if (inserted) {
-          setLiveAdded((n) => n + 1);
-        }
+        if (entryIdsRef.current.has(incoming.id)) return;
+        entryIdsRef.current.add(incoming.id);
+        pendingBatch.push(incoming);
+        scheduleBatchFlush();
       },
       (status) => {
         if (mountedRef.current) setLiveStatus(status);
       },
     );
+
+    return () => {
+      if (flushTimer !== null) clearTimeout(flushTimer);
+      if (flushRaf !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(flushRaf);
+      }
+      pendingBatch.length = 0;
+      unsubscribe();
+    };
   }, [liveTail, queryFilter, sortOrder]);
 
   const selectedEntry = useMemo(() => {
@@ -2907,19 +3068,27 @@ export function ExplorerView({
     (requestId: string, force = false) => {
       if (!force && llmRequestedRef.current.has(requestId)) return;
       llmRequestedRef.current.add(requestId);
-      setLlmCache((prev) => ({ ...prev, [requestId]: { loading: true } }));
+      setLlmCache((prev) =>
+        putLruRecord(prev, requestId, { loading: true }, llmRequestedRef.current),
+      );
       void Api.getLlmRequest(requestId, client).then(
         (data) => {
           if (!mountedRef.current) return;
-          setLlmCache((prev) => ({ ...prev, [requestId]: { loading: false, data } }));
+          setLlmCache((prev) =>
+            putLruRecord(prev, requestId, { loading: false, data }, llmRequestedRef.current),
+          );
         },
         (e) => {
           if (!mountedRef.current) return;
           llmRequestedRef.current.delete(requestId);
-          setLlmCache((prev) => ({
-            ...prev,
-            [requestId]: { loading: false, error: Api.errMsg(e) },
-          }));
+          setLlmCache((prev) =>
+            putLruRecord(
+              prev,
+              requestId,
+              { loading: false, error: Api.errMsg(e) },
+              llmRequestedRef.current,
+            ),
+          );
         },
       );
     },
@@ -2930,19 +3099,27 @@ export function ExplorerView({
     (entryId: string, force = false) => {
       if (!force && ctxRequestedRef.current.has(entryId)) return;
       ctxRequestedRef.current.add(entryId);
-      setContextCache((prev) => ({ ...prev, [entryId]: { loading: true } }));
+      setContextCache((prev) =>
+        putLruRecord(prev, entryId, { loading: true }, ctxRequestedRef.current),
+      );
       void Api.getLogContext({ entryId, before: 20, after: 20 }, client).then(
         (data) => {
           if (!mountedRef.current) return;
-          setContextCache((prev) => ({ ...prev, [entryId]: { loading: false, data } }));
+          setContextCache((prev) =>
+            putLruRecord(prev, entryId, { loading: false, data }, ctxRequestedRef.current),
+          );
         },
         (e) => {
           if (!mountedRef.current) return;
           ctxRequestedRef.current.delete(entryId);
-          setContextCache((prev) => ({
-            ...prev,
-            [entryId]: { loading: false, error: Api.errMsg(e) },
-          }));
+          setContextCache((prev) =>
+            putLruRecord(
+              prev,
+              entryId,
+              { loading: false, error: Api.errMsg(e) },
+              ctxRequestedRef.current,
+            ),
+          );
         },
       );
     },
@@ -3984,13 +4161,13 @@ export function ExplorerView({
               </div>
             </div>
 
-            <div className="min-h-0 flex-1 overflow-y-auto">
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
               {loading && entries.length === 0 ? (
-                <div className="p-6">
+                <div className="overflow-y-auto p-6">
                   <M.Loading what="Loading persisted logs, LLM requests, and events" />
                 </div>
               ) : error && entries.length === 0 ? (
-                <div className="p-4">
+                <div className="overflow-y-auto p-4">
                   <M.Callout
                     tone="wrong"
                     title="Unable to load logs"
@@ -4008,7 +4185,7 @@ export function ExplorerView({
                   </M.Callout>
                 </div>
               ) : entries.length === 0 ? (
-                <div className="p-6">
+                <div className="overflow-y-auto p-6">
                   <M.Empty
                     action={
                       activeFilterCount > 0 ? (
@@ -4024,29 +4201,30 @@ export function ExplorerView({
                   </M.Empty>
                 </div>
               ) : (
-                <>
-                  <ExplorerStreamTable
-                    entries={entries}
-                    selectedId={selectedEntry?.id ?? null}
-                    density={density}
-                    runsById={runsById}
-                    machinesById={machinesById}
-                    onSelect={handleSelectRow}
-                    onKeyDownRow={handleStreamKeyDown}
-                  />
-                  {nextCursor && (
-                    <div className="flex justify-center border-t bg-surface-header/40 px-4 py-3">
-                      <P.Button
-                        variant="outline"
-                        size="sm"
-                        disabled={loadingMore}
-                        onClick={() => void handleLoadMore()}
-                      >
-                        {loadingMore ? "Loading older…" : "Load older entries"}
-                      </P.Button>
-                    </div>
-                  )}
-                </>
+                <ExplorerStreamTable
+                  entries={entries}
+                  selectedId={selectedEntry?.id ?? null}
+                  density={density}
+                  runsById={runsById}
+                  machinesById={machinesById}
+                  onSelect={handleSelectRow}
+                  onKeyDownRow={handleStreamKeyDown}
+                  scrollable
+                  footer={
+                    nextCursor ? (
+                      <div className="flex justify-center border-t bg-surface-header/40 px-4 py-3">
+                        <P.Button
+                          variant="outline"
+                          size="sm"
+                          disabled={loadingMore}
+                          onClick={() => void handleLoadMore()}
+                        >
+                          {loadingMore ? "Loading older…" : "Load older entries"}
+                        </P.Button>
+                      </div>
+                    ) : undefined
+                  }
+                />
               )}
             </div>
           </section>
@@ -4072,17 +4250,19 @@ export function ExplorerView({
         </P.SheetContent>
       </P.Sheet>
 
-      {/* Export Dialog */}
-      <ExportLogsDialog
-        open={exportOpen}
-        onOpenChange={setExportOpen}
-        entries={entries}
-        queryFilter={queryFilter}
-        sortOrder={sortOrder}
-        totalMatched={totalMatched}
-        selectedRunId={initialRunId}
-        bulkExportEnabled={bulkExportEnabled}
-      />
+      {/* Export Dialog (mounted only while open) */}
+      {exportOpen && (
+        <ExportLogsDialog
+          open={exportOpen}
+          onOpenChange={setExportOpen}
+          entries={entries}
+          queryFilter={queryFilter}
+          sortOrder={sortOrder}
+          totalMatched={totalMatched}
+          selectedRunId={initialRunId}
+          bulkExportEnabled={bulkExportEnabled}
+        />
+      )}
 
       {/* Save View Dialog */}
       <M.ResponsiveDialog

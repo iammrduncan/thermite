@@ -320,34 +320,41 @@ export function MachineDetailView({
     [],
   );
 
-  const view = useAsync(async () => {
-    const [listRes, detailRes, runsRes, updatesRes] = await Promise.all([
-      client.call("machines.list", {}).catch(() => ({ machines: [] as Api.MachineSummary[] })),
-      client.call("machines.get", { machineId }).catch(() => null),
-      client.call("runs.list", {}).catch(() => ({ runs: [] as Api.RunSummary[] })),
-      Api.getSystemUpdates(client).catch(() => null),
+  const view = useAsync(async (signal) => {
+    const [listRes, detailRes, runsRes] = await Promise.all([
+      Api.listMachines(client, {}, { signal }).catch(() => ({
+        machines: [] as Api.MachineSummary[],
+      })),
+      client.call("machines.get", { machineId }, { signal }).catch(() => null),
+      Api.listRuns(client, { archived: false, includeCost: false }, { signal }).catch(() => ({
+        runs: [] as Api.RunSummary[],
+      })),
     ]);
     const fromList = listRes.machines.find((m) => m.machineId === machineId) ?? null;
     const machine = (detailRes as Api.MachineSummary | null) ?? fromList;
-    const runnerMatch = updatesRes?.runners.find((r) => r.machineId === machineId) ?? null;
     return {
       machine,
       machines: listRes.machines,
       runs: runsRes.runs,
-      runnerUpdate:
-        runnerMatch && updatesRes
-          ? {
-              ...runnerMatch,
-              controlVersion: updatesRes.control.current,
-              upgradeCommand: updatesRes.upgradeCommand,
-            }
-          : null,
     };
   }, machineId);
+  const updatesView = useAsync(
+    (signal) => Api.getSystemUpdates(client, {}, { signal }).catch(() => null),
+    "machine-detail-system-updates",
+  );
 
   const machine = view.data?.machine ?? null;
   const machines = view.data?.machines ?? [];
-  const runnerUpdate = view.data?.runnerUpdate ?? null;
+  const runnerUpdate = useMemo(() => {
+    const updatesRes = updatesView.data;
+    const runnerMatch = updatesRes?.runners.find((r) => r.machineId === machineId) ?? null;
+    if (!runnerMatch || !updatesRes) return null;
+    return {
+      ...runnerMatch,
+      controlVersion: updatesRes.control.current,
+      upgradeCommand: updatesRes.upgradeCommand,
+    };
+  }, [updatesView.data, machineId]);
   const runnerVersion = runnerUpdate?.runnerVersion ?? machine?.runnerVersion ?? null;
   const runnerStatus = runnerUpdate?.status ?? null;
   const openRuns = useMemo(() => (view.data?.runs ?? []).filter(Api.isOpenRun), [view.data?.runs]);

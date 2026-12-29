@@ -97,7 +97,7 @@ test("migration 014_explorer_views_metrics is idempotent on PGlite and preserves
     await migrateControlDb(sql);
     await migrateControlDb(sql);
 
-    assert.equal(CONTROL_TABLES.length, 31);
+    assert.equal(CONTROL_TABLES.length, 32);
     assert.ok(CONTROL_TABLES.includes("thermite_explorer_views"));
     assert.ok(CONTROL_TABLES.includes("thermite_metric_samples"));
 

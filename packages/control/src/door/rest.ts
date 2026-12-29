@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { brotliCompressSync, gzipSync, constants as zlibConstants } from "node:zlib";
 import { type ProviderAuthStatus, THERMITE_VERSION } from "@thermite/core";
 import * as Api from "@thermite/core/api";
 import { assertSubjectToken } from "@thermite/core/bus";
@@ -53,6 +55,10 @@ import * as Ptl from "./portal.ts";
 const MAX_BODY = 2 * 1024 * 1024;
 const MAX_JUPYTER_BODY = 10 * 1024 * 1024;
 const MAX_THERMY_UPLOAD_BODY = 8 * 1024 * 1024;
+const MIN_COMPRESS_BYTES = 1024;
+export const SSE_BACKPRESSURE_DROP_BYTES = 256 * 1024;
+export const SSE_BACKPRESSURE_CLOSE_BYTES = 1024 * 1024;
+const PRECOMPRESSED_PATH_EXT_RE = /\.(?:woff2|webp|png|jpe?g|gif|gz|br|zip)$/i;
 const MCP_ERR: Record<string, number> = {
   VALIDATION_ERROR: -32700,
   FORBIDDEN: -32003,
@@ -559,12 +565,264 @@ async function defaultTestProvider(
       };
 }
 
+export type PreparedLiveFrame = Readonly<{
+  frame: S;
+  seq: number | null;
+  noisy: boolean;
+}>;
+
+export type RunLiveHubClient = Readonly<{
+  sendFrame: (prepared: PreparedLiveFrame) => void;
+}>;
+
+export type RunLiveHub = Readonly<{
+  attach(runId: S, client: RunLiveHubClient): Promise<() => void>;
+  subscriberCount(runId: S): number;
+  activeRunCount(): number;
+  close(): void;
+}>;
+
+function isNoisyLivePayload(subject: S, data: unknown): boolean {
+  if (subject.endsWith(".live.job")) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return true;
+    const evType = typeof (data as Obj).type === "string" ? String((data as Obj).type) : "";
+    return !evType.includes(".");
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+  const t = (data as Obj).type;
+  return t === "text_delta" || t === "reasoning_delta";
+}
+
+function prepareLiveFrame(m: LiveMessage): PreparedLiveFrame {
+  let seq: number | null = null;
+  if (m.data && typeof m.data === "object" && !Array.isArray(m.data)) {
+    const rawSeq = (m.data as Obj).liveSeq;
+    if (typeof rawSeq === "number" && Number.isFinite(rawSeq)) {
+      seq = rawSeq;
+    }
+  }
+  const payload = JSON.stringify({ subject: m.subject, data: m.data, at: m.at });
+  const frame =
+    seq !== null
+      ? `id: ${seq}\nevent: live\ndata: ${payload}\n\n`
+      : `event: live\ndata: ${payload}\n\n`;
+  return { frame, seq, noisy: isNoisyLivePayload(m.subject, m.data) };
+}
+
+/**
+ * Ref-counted per-run SSE broadcast hub sharing one `ControlBus.subscribeLive` subscription
+ * and one `JSON.stringify` serialization across all SSE readers attached to a run.
+ */
+export function createRunLiveHub(bus?: ControlBus): RunLiveHub {
+  type Room = {
+    clients: Set<RunLiveHubClient>;
+    sub: SubscriptionHandle | null;
+    subPromise: Promise<void> | null;
+  };
+  const rooms = new Map<S, Room>();
+
+  return {
+    async attach(runId, client) {
+      let room = rooms.get(runId);
+      if (!room) {
+        room = { clients: new Set(), sub: null, subPromise: null };
+        rooms.set(runId, room);
+      }
+      room.clients.add(client);
+
+      let detached = false;
+      const detach = () => {
+        if (detached) return;
+        detached = true;
+        room.clients.delete(client);
+        if (room.clients.size === 0 && rooms.get(runId) === room) {
+          rooms.delete(runId);
+          room.sub?.unsubscribe();
+          room.sub = null;
+        }
+      };
+
+      if (bus && !room.sub && !room.subPromise) {
+        const targetRoom = room;
+        targetRoom.subPromise = bus
+          .subscribeLive(`t.run.${runId}.live.*`, (m) => {
+            if (targetRoom.clients.size === 0) return;
+            const prepared = prepareLiveFrame(m);
+            for (const c of [...targetRoom.clients]) {
+              c.sendFrame(prepared);
+            }
+          })
+          .then((sub) => {
+            if (targetRoom.clients.size === 0 || rooms.get(runId) !== targetRoom) {
+              sub.unsubscribe();
+              return;
+            }
+            targetRoom.sub = sub;
+          })
+          .catch((err) => {
+            if (rooms.get(runId) === targetRoom) {
+              rooms.delete(runId);
+            }
+            throw err;
+          });
+      }
+
+      if (room.subPromise) {
+        try {
+          await room.subPromise;
+        } catch (err) {
+          detach();
+          throw err;
+        }
+      }
+      return detach;
+    },
+
+    subscriberCount(runId) {
+      return rooms.get(runId)?.clients.size ?? 0;
+    },
+
+    activeRunCount() {
+      return rooms.size;
+    },
+
+    close() {
+      for (const room of rooms.values()) {
+        room.clients.clear();
+        room.sub?.unsubscribe();
+        room.sub = null;
+      }
+      rooms.clear();
+    },
+  };
+}
+
+type SseWriter = Readonly<{
+  write: (
+    chunk: S,
+    opts?: Readonly<{
+      droppable?: boolean;
+      suppressResync?: boolean;
+      resyncPayload?: () => Obj;
+    }>,
+  ) => boolean;
+  dispose: () => void;
+}>;
+
+function createSseWriter(
+  res: ServerResponse,
+  onOverflowClose: () => void,
+  limits?: Readonly<{ dropBytes?: number; closeBytes?: number }>,
+): SseWriter {
+  const dropBytes = limits?.dropBytes ?? SSE_BACKPRESSURE_DROP_BYTES;
+  const closeBytes = limits?.closeBytes ?? SSE_BACKPRESSURE_CLOSE_BYTES;
+  let closed = false;
+  let waitingDrain = false;
+  let needsResync = false;
+  let droppedCount = 0;
+  let pendingResyncPayload: (() => Obj) | undefined;
+  let drainListener: (() => void) | null = null;
+
+  const detachDrain = () => {
+    if (drainListener) {
+      res.off("drain", drainListener);
+      drainListener = null;
+    }
+    waitingDrain = false;
+  };
+
+  const armDrain = () => {
+    if (waitingDrain || closed || res.writableEnded || res.destroyed) return;
+    waitingDrain = true;
+    drainListener = () => {
+      drainListener = null;
+      waitingDrain = false;
+      if (closed || res.writableEnded || res.destroyed) return;
+      if (!needsResync) return;
+      const dropped = droppedCount;
+      const payloadFn = pendingResyncPayload;
+      needsResync = false;
+      droppedCount = 0;
+      pendingResyncPayload = undefined;
+      const frame = `event: resync\ndata: ${JSON.stringify({
+        reason: "backpressure",
+        dropped,
+        ...(payloadFn ? payloadFn() : {}),
+      })}\n\n`;
+      if (!res.write(frame)) {
+        armDrain();
+      }
+    };
+    res.once("drain", drainListener);
+  };
+
+  return {
+    write(chunk, writeOpts) {
+      if (closed || res.writableEnded || res.destroyed) return false;
+      const buffered = res.writableLength;
+      if (buffered > closeBytes) {
+        closed = true;
+        detachDrain();
+        onOverflowClose();
+        return false;
+      }
+      if (writeOpts?.droppable && buffered > dropBytes) {
+        if (!writeOpts.suppressResync) {
+          droppedCount += 1;
+          needsResync = true;
+          if (writeOpts.resyncPayload) pendingResyncPayload = writeOpts.resyncPayload;
+          armDrain();
+        }
+        return false;
+      }
+      if (!res.write(chunk)) {
+        armDrain();
+      }
+      return true;
+    },
+    dispose() {
+      closed = true;
+      needsResync = false;
+      droppedCount = 0;
+      pendingResyncPayload = undefined;
+      detachDrain();
+    },
+  };
+}
+
+function waitForDrainOrClose(res: ServerResponse): Promise<void> {
+  if (res.writableEnded || res.destroyed) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      res.off("drain", done);
+      res.off("close", done);
+      res.off("error", done);
+      resolve();
+    };
+    res.once("drain", done);
+    res.once("close", done);
+    res.once("error", done);
+  });
+}
+
+function parseSinceSeq(req: IncomingMessage, sp: URLSearchParams): number {
+  const rawQuery = sp.get("sinceSeq")?.trim();
+  const rawHdr = Array.isArray(req.headers["last-event-id"])
+    ? req.headers["last-event-id"][0]?.trim()
+    : req.headers["last-event-id"]?.trim();
+  const candidate = rawQuery || rawHdr;
+  if (!candidate || !/^\d+$/.test(candidate)) return 0;
+  const parsed = Number(candidate);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
+}
+
 async function streamRunLive(
   req: IncomingMessage,
   res: ServerResponse,
   runId: S,
-  bus?: ControlBus,
+  hub: RunLiveHub,
   liveBuffer?: RunLiveBuffer,
+  sinceSeq = 0,
 ): Promise<true> {
   let safeId: S;
   try {
@@ -575,61 +833,72 @@ async function streamRunLive(
   let closed = false;
   let ready = false;
   let snapshotLastSeq = 0;
-  const pending: LiveMessage[] = [];
-  let sub: SubscriptionHandle | null = null;
-  const writeSse = (c: S) => {
-    if (closed || res.writableEnded || res.destroyed) return;
-    res.write(c);
-  };
-  const shouldEmitLive = (m: LiveMessage): boolean => {
-    if (snapshotLastSeq > 0 && m.data && typeof m.data === "object" && !Array.isArray(m.data)) {
-      const rawSeq = (m.data as Record<string, unknown>).liveSeq;
-      if (typeof rawSeq === "number" && rawSeq <= snapshotLastSeq) return false;
-    }
-    return true;
-  };
-  const writeLive = (m: LiveMessage) => {
-    if (!shouldEmitLive(m)) return;
-    writeSse(
-      `event: live\ndata: ${JSON.stringify({ subject: m.subject, data: m.data, at: m.at })}\n\n`,
-    );
-  };
-  const ping = setInterval(() => {
-    if (ready) writeSse(": ping\n\n");
-  }, 15_000);
-  ping.unref();
+  const pending: PreparedLiveFrame[] = [];
+  let detach: (() => void) | null = null;
+
   const cleanup = () => {
     if (closed) return;
     closed = true;
     pending.length = 0;
     clearInterval(ping);
-    sub?.unsubscribe();
-    sub = null;
+    sse.dispose();
+    detach?.();
+    detach = null;
   };
+  const sse = createSseWriter(res, () => {
+    cleanup();
+    if (!res.writableEnded && !res.destroyed) {
+      res.destroy();
+    }
+  });
+  const writePrepared = (prepared: PreparedLiveFrame) => {
+    if (snapshotLastSeq > 0 && prepared.seq !== null && prepared.seq <= snapshotLastSeq) {
+      return;
+    }
+    sse.write(prepared.frame, {
+      droppable: prepared.noisy,
+      resyncPayload: () => ({
+        runId: safeId,
+        lastSeq: liveBuffer?.getSnapshot(safeId).lastSeq ?? snapshotLastSeq,
+      }),
+    });
+  };
+  const ping = setInterval(() => {
+    if (ready) sse.write(": ping\n\n", { droppable: true, suppressResync: true });
+  }, 15_000);
+  ping.unref();
   req.on("close", cleanup);
   res.on("close", cleanup);
   res.on("error", cleanup);
-  if (bus) {
-    try {
-      sub = await bus.subscribeLive(`t.run.${safeId}.live.*`, (m) => {
+  try {
+    detach = await hub.attach(safeId, {
+      sendFrame(prepared) {
         if (closed || res.writableEnded || res.destroyed) return;
         if (!ready) {
-          if (pending.length < 512) pending.push(m);
+          if (pending.length < 512) pending.push(prepared);
           return;
         }
-        writeLive(m);
-      });
-    } catch (err) {
-      cleanup();
-      throw err;
-    }
-    if (closed) {
-      sub.unsubscribe();
-      sub = null;
-      return true;
+        writePrepared(prepared);
+      },
+    });
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+  if (closed) {
+    cleanup();
+    return true;
+  }
+
+  let snapshot = null;
+  if (liveBuffer) {
+    if (sinceSeq > 0) {
+      const inc = liveBuffer.getSnapshotSince(safeId, sinceSeq);
+      snapshot = inc.lastSeq > 0 && sinceSeq > inc.lastSeq ? liveBuffer.getSnapshot(safeId) : inc;
+    } else {
+      snapshot = liveBuffer.getSnapshot(safeId);
     }
   }
-  const snapshot = liveBuffer ? liveBuffer.getSnapshot(safeId) : null;
   snapshotLastSeq = snapshot?.lastSeq ?? 0;
   res.writeHead(200, {
     "content-type": "text/event-stream; charset=utf-8",
@@ -639,11 +908,12 @@ async function streamRunLive(
   });
   res.flushHeaders?.();
   ready = true;
-  writeSse(`event: connected\ndata: ${JSON.stringify({ runId: safeId })}\n\n`);
+  sse.write(`event: connected\ndata: ${JSON.stringify({ runId: safeId })}\n\n`);
   if (snapshot) {
-    writeSse(`event: snapshot\ndata: ${JSON.stringify(snapshot)}\n\n`);
+    const snapPrefix = snapshot.lastSeq > 0 ? `id: ${snapshot.lastSeq}\n` : "";
+    sse.write(`${snapPrefix}event: snapshot\ndata: ${JSON.stringify(snapshot)}\n\n`);
   }
-  for (const m of pending) writeLive(m);
+  for (const prepared of pending) writePrepared(prepared);
   pending.length = 0;
   return true;
 }
@@ -815,27 +1085,11 @@ function streamLogsLive(
 ): true {
   let closed = false;
   const unsubs: Array<() => void> = [];
-  const writeSse = (chunk: S) => {
-    if (closed || res.writableEnded || res.destroyed) return;
-    res.write(chunk);
-  };
-  const onFrame = (rawEntry: LogEntry) => {
-    if (closed || res.writableEnded || res.destroyed) return;
-    if (!isLiveEntryAuthorized(rawEntry, opts.grant, opts.now(), opts.record, opts.callerKind)) {
-      return;
-    }
-    if (!matchesLiveLogFilter(rawEntry, opts.filter)) return;
-    const safe = sanitizeLiveFrame(rawEntry);
-    writeSse(`event: log\ndata: ${JSON.stringify(safe)}\n\n`);
-  };
-  const ping = setInterval(() => {
-    writeSse(": ping\n\n");
-  }, 15_000);
-  ping.unref();
   const cleanup = () => {
     if (closed) return;
     closed = true;
     clearInterval(ping);
+    sse.dispose();
     for (const unsub of unsubs) {
       try {
         unsub();
@@ -845,6 +1099,28 @@ function streamLogsLive(
     }
     unsubs.length = 0;
   };
+  const sse = createSseWriter(res, () => {
+    cleanup();
+    if (!res.writableEnded && !res.destroyed) {
+      res.destroy();
+    }
+  });
+  const onFrame = (rawEntry: LogEntry) => {
+    if (closed || res.writableEnded || res.destroyed) return;
+    if (!isLiveEntryAuthorized(rawEntry, opts.grant, opts.now(), opts.record, opts.callerKind)) {
+      return;
+    }
+    if (!matchesLiveLogFilter(rawEntry, opts.filter)) return;
+    const safe = sanitizeLiveFrame(rawEntry);
+    sse.write(`event: log\ndata: ${JSON.stringify(safe)}\n\n`, {
+      droppable: true,
+      resyncPayload: () => ({ stream: "logs" }),
+    });
+  };
+  const ping = setInterval(() => {
+    sse.write(": ping\n\n", { droppable: true, suppressResync: true });
+  }, 15_000);
+  ping.unref();
   req.on("close", cleanup);
   res.on("close", cleanup);
   res.on("error", cleanup);
@@ -860,8 +1136,188 @@ function streamLogsLive(
     "x-accel-buffering": "no",
   });
   res.flushHeaders?.();
-  writeSse(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+  sse.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
   return true;
+}
+
+export function negotiateEncoding(
+  acceptEncoding: string | string[] | undefined,
+): "br" | "gzip" | null {
+  const raw = Array.isArray(acceptEncoding) ? acceptEncoding.join(",") : acceptEncoding;
+  if (!raw) return null;
+  let brQ = -1;
+  let gzipQ = -1;
+  for (const part of raw.split(",")) {
+    const segs = part.trim().split(";");
+    const token = segs[0]?.trim().toLowerCase();
+    if (token !== "br" && token !== "gzip") continue;
+    let q = 1;
+    for (let i = 1; i < segs.length; i += 1) {
+      const m = /^q\s*=\s*([0-9.]+)$/i.exec(segs[i]?.trim() ?? "");
+      if (m?.[1] !== undefined) {
+        const parsed = Number(m[1]);
+        if (Number.isFinite(parsed)) q = parsed;
+      }
+    }
+    if (token === "br") brQ = Math.max(brQ, q);
+    else gzipQ = Math.max(gzipQ, q);
+  }
+  if (brQ > 0 && brQ >= gzipQ) return "br";
+  if (gzipQ > 0) return "gzip";
+  return null;
+}
+
+function isCompressibleContentType(contentType: S | undefined, path?: S): boolean {
+  if (path && PRECOMPRESSED_PATH_EXT_RE.test(path)) return false;
+  const mime = (contentType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!mime || mime === "text/event-stream") return false;
+  if (mime.startsWith("text/")) return true;
+  if (mime === "application/json" || mime.endsWith("+json")) return true;
+  if (
+    mime === "application/javascript" ||
+    mime === "text/javascript" ||
+    mime === "image/svg+xml" ||
+    mime === "application/xml" ||
+    mime.endsWith("+xml")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function getHeaderCI(headers: Record<S, S>, targetLower: S): S | undefined {
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === targetLower) return v;
+  }
+  return undefined;
+}
+
+function setHeaderCI(headers: Record<S, S>, name: S, value: S): void {
+  const targetLower = name.toLowerCase();
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === targetLower) delete headers[k];
+  }
+  headers[name] = value;
+}
+
+function deleteHeaderCI(headers: Record<S, S>, targetLower: S): void {
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === targetLower) delete headers[k];
+  }
+}
+
+function mergeVaryAcceptEncoding(headers: Record<S, S>): void {
+  const existing = getHeaderCI(headers, "vary");
+  if (!existing) {
+    setHeaderCI(headers, "vary", "Accept-Encoding");
+    return;
+  }
+  const tokens = existing
+    .split(",")
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (tokens.some((t) => t === "*" || t.toLowerCase() === "accept-encoding")) return;
+  tokens.push("Accept-Encoding");
+  setHeaderCI(headers, "vary", tokens.join(", "));
+}
+
+function compressDynamicBuffer(raw: Buffer, encoding: "br" | "gzip"): Buffer | null {
+  const compressed =
+    encoding === "br"
+      ? brotliCompressSync(raw, {
+          params: {
+            [zlibConstants.BROTLI_PARAM_QUALITY]: 4,
+            [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+          },
+        })
+      : gzipSync(raw, { level: 6 });
+  return compressed.byteLength < raw.byteLength ? compressed : null;
+}
+
+function writeEncodedResponse(
+  req: IncomingMessage,
+  res: ServerResponse,
+  spec: Readonly<{
+    status: number;
+    body: Buffer | Uint8Array | S | null;
+    headers?: Readonly<Record<S, S>>;
+    defaultContentType?: S;
+    precompressed?: Ptl.PrecompressedBuffers;
+    path?: S;
+    alwaysVary?: boolean;
+  }>,
+): true {
+  const method = (req.method ?? "GET").toUpperCase();
+  const outHeaders: Record<S, S> = spec.headers ? { ...spec.headers } : {};
+  if (spec.defaultContentType && !getHeaderCI(outHeaders, "content-type")) {
+    setHeaderCI(outHeaders, "content-type", spec.defaultContentType);
+  }
+  const contentType = getHeaderCI(outHeaders, "content-type");
+  const compressible = isCompressibleContentType(contentType, spec.path);
+  if (spec.alwaysVary || compressible) {
+    mergeVaryAcceptEncoding(outHeaders);
+  }
+
+  if (spec.status === 204 || spec.status === 304 || (spec.status >= 100 && spec.status < 200)) {
+    deleteHeaderCI(outHeaders, "content-encoding");
+    deleteHeaderCI(outHeaders, "content-length");
+    res.writeHead(spec.status, outHeaders);
+    res.end();
+    return true;
+  }
+
+  if (spec.body === null) {
+    res.writeHead(spec.status, outHeaders);
+    res.end("");
+    return true;
+  }
+
+  const rawBuf = Buffer.isBuffer(spec.body)
+    ? spec.body
+    : typeof spec.body === "string"
+      ? Buffer.from(spec.body, "utf8")
+      : Buffer.from(spec.body.buffer, spec.body.byteOffset, spec.body.byteLength);
+
+  if (getHeaderCI(outHeaders, "content-encoding")) {
+    setHeaderCI(outHeaders, "content-length", String(rawBuf.byteLength));
+    res.writeHead(spec.status, outHeaders);
+    res.end(method === "HEAD" ? "" : rawBuf);
+    return true;
+  }
+
+  if (method !== "HEAD" && compressible && rawBuf.byteLength >= MIN_COMPRESS_BYTES) {
+    const encoding = negotiateEncoding(req.headers["accept-encoding"]);
+    if (encoding) {
+      const pre = spec.precompressed?.[encoding];
+      const compressed =
+        pre && pre.byteLength < rawBuf.byteLength ? pre : compressDynamicBuffer(rawBuf, encoding);
+      if (compressed) {
+        setHeaderCI(outHeaders, "content-encoding", encoding);
+        setHeaderCI(outHeaders, "content-length", String(compressed.byteLength));
+        res.writeHead(spec.status, outHeaders);
+        res.end(compressed);
+        return true;
+      }
+    }
+  }
+
+  setHeaderCI(outHeaders, "content-length", String(rawBuf.byteLength));
+  res.writeHead(spec.status, outHeaders);
+  res.end(method === "HEAD" ? "" : rawBuf);
+  return true;
+}
+
+function buildJsonArtifactFromText(jsonText: S): Ptl.SerializedJsonArtifact {
+  const raw = Buffer.from(jsonText, "utf8");
+  const etag = `"${createHash("sha256").update(raw).digest("hex").slice(0, 16)}"`;
+  const br = raw.byteLength >= MIN_COMPRESS_BYTES ? compressDynamicBuffer(raw, "br") : null;
+  const gzip = raw.byteLength >= MIN_COMPRESS_BYTES ? compressDynamicBuffer(raw, "gzip") : null;
+  return {
+    etag,
+    raw,
+    ...(br ? { br } : {}),
+    ...(gzip ? { gzip } : {}),
+  };
 }
 export const flatHeaders = (req: IncomingMessage): StrMap =>
   Object.fromEntries(
@@ -1244,6 +1700,17 @@ export function createRestHandler(opts: RestHandlerOptions) {
     if (!auth.grant) return;
     await sql`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok) VALUES (${new Date(auth.nowMs).toISOString()},${action},${capability},${auth.principalId},${auth.grant.principalKind},${auth.grant.id},TRUE)`;
   };
+  const liveHub = createRunLiveHub(opts.bus);
+  let providersCatalogCache: { json: S; artifact: Ptl.SerializedJsonArtifact } | null = null;
+  const getProvidersCatalogArtifact = (out: unknown): Ptl.SerializedJsonArtifact => {
+    const json = JSON.stringify(out);
+    if (providersCatalogCache && providersCatalogCache.json === json) {
+      return providersCatalogCache.artifact;
+    }
+    const artifact = buildJsonArtifactFromText(json);
+    providersCatalogCache = { json, artifact };
+    return artifact;
+  };
   const resolveOwnerProfile = async (
     req: IncomingMessage,
   ): Promise<{ auth: Api.DoorAuth; profile: A.OwnerProfile }> => {
@@ -1264,9 +1731,17 @@ export function createRestHandler(opts: RestHandlerOptions) {
     const url = new URL(rawUrl, "http://localhost");
     const [p, key] = [url.pathname, `${method} ${url.pathname}`];
     const send = (st: number, body: unknown, h?: StrMap): true => {
-      res.writeHead(st, body === null ? h : { "content-type": "application/json", ...h });
-      res.end(body === null ? "" : JSON.stringify(body));
-      return true;
+      if (body === null) {
+        return writeEncodedResponse(req, res, { status: st, body: null, headers: h, path: p });
+      }
+      return writeEncodedResponse(req, res, {
+        status: st,
+        body: JSON.stringify(body),
+        headers: h,
+        defaultContentType: "application/json",
+        path: p,
+        alwaysVary: true,
+      });
     };
     const sendSignInHtml = (st: number, html: S): true => {
       res.writeHead(st, {
@@ -1280,14 +1755,59 @@ export function createRestHandler(opts: RestHandlerOptions) {
       return true;
     };
     const sendPortal = (r: Ptl.PortalResponse): true => {
-      res.writeHead(r.status, {
-        "content-type": r.contentType,
-        "cache-control": r.cacheControl,
-        "x-content-type-options": "nosniff",
-        ...(r.etag ? { etag: r.etag } : {}),
+      if (r.etag && etagMatches(req.headers["if-none-match"], r.etag)) {
+        return writeEncodedResponse(req, res, {
+          status: 304,
+          body: null,
+          headers: {
+            etag: r.etag,
+            "cache-control": r.cacheControl,
+            "x-content-type-options": "nosniff",
+            ...(isCompressibleContentType(r.contentType, p) ? { vary: "Accept-Encoding" } : {}),
+          },
+          path: p,
+        });
+      }
+      return writeEncodedResponse(req, res, {
+        status: r.status,
+        body: r.body,
+        headers: {
+          "content-type": r.contentType,
+          "cache-control": r.cacheControl,
+          "x-content-type-options": "nosniff",
+          ...(r.etag ? { etag: r.etag } : {}),
+        },
+        precompressed: r.precompressed,
+        path: p,
       });
-      res.end(r.body);
-      return true;
+    };
+    const sendJsonArtifact = (artifact: Ptl.SerializedJsonArtifact, cacheControl: S): true => {
+      if (etagMatches(req.headers["if-none-match"], artifact.etag)) {
+        return writeEncodedResponse(req, res, {
+          status: 304,
+          body: null,
+          headers: {
+            etag: artifact.etag,
+            "cache-control": cacheControl,
+            vary: "Accept-Encoding",
+            "x-content-type-options": "nosniff",
+          },
+          path: p,
+        });
+      }
+      return writeEncodedResponse(req, res, {
+        status: 200,
+        body: artifact.raw,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": cacheControl,
+          etag: artifact.etag,
+          "x-content-type-options": "nosniff",
+        },
+        precompressed: artifact,
+        path: p,
+        alwaysVary: true,
+      });
     };
     try {
       if (key !== "POST /mcp") A.assertNotInternalCaller(req);
@@ -1339,9 +1859,12 @@ export function createRestHandler(opts: RestHandlerOptions) {
         }
         return sendPortal(shot);
       }
-      if (key === "GET /v1/openapi.json")
-        return send(200, Ptl.buildOpenApiSpec(door.listActions()));
-      if (key === "GET /v1/catalog.json") return send(200, Ptl.buildApiCatalog(door.listActions()));
+      if (key === "GET /v1/openapi.json") {
+        return sendJsonArtifact(Ptl.getCachedOpenApiArtifact(door.listActions()), "no-cache");
+      }
+      if (key === "GET /v1/catalog.json") {
+        return sendJsonArtifact(Ptl.getCachedApiCatalogArtifact(door.listActions()), "no-cache");
+      }
       if (key === "GET /v1/dev/demo-tokens" && opts.devDemoTokens)
         return send(200, opts.devDemoTokens(), { "cache-control": "no-store" });
       if (key === "GET /v1/health") return send(200, health);
@@ -1878,7 +2401,8 @@ export function createRestHandler(opts: RestHandlerOptions) {
       if (liveMatch) {
         const runId = liveMatch.runId ?? "";
         await requirePolicy(req, "runs:read", { runId });
-        return await streamRunLive(req, res, runId, opts.bus, opts.liveBuffer);
+        const sinceSeq = parseSinceSeq(req, url.searchParams);
+        return await streamRunLive(req, res, runId, liveHub, opts.liveBuffer, sinceSeq);
       }
       if (key === "GET /v1/logs/live") {
         const auth = await authRequest(req);
@@ -2074,6 +2598,17 @@ export function createRestHandler(opts: RestHandlerOptions) {
           ...best.params,
         });
         const out = await door.execute(best.action.name, inp, auth);
+        if (
+          best.action.name === "settings.update" ||
+          best.action.name === "plugins.set_enabled" ||
+          best.action.name === "plugins.install" ||
+          best.action.name === "plugins.uninstall"
+        ) {
+          Ptl.invalidateActiveThemeCache(sql);
+        }
+        if (best.action.name === "providers.catalog") {
+          return sendJsonArtifact(getProvidersCatalogArtifact(out), "private, max-age=300");
+        }
         if (best.action.name === "attempts.artifact_get") {
           const art = out as Api.OutputOf<"attempts.artifact_get">;
           const etag = `"${art.sha256}"`;
@@ -2098,16 +2633,18 @@ export function createRestHandler(opts: RestHandlerOptions) {
             });
           }
           const raw = Buffer.from(art.contentBase64, "base64");
-          res.writeHead(200, {
-            "content-type": art.mime,
-            "content-length": String(raw.byteLength),
-            etag,
-            "cache-control": cacheControl,
-            "x-thermite-sha256": art.sha256,
-            "x-content-type-options": "nosniff",
+          return writeEncodedResponse(req, res, {
+            status: 200,
+            body: raw,
+            headers: {
+              "content-type": art.mime,
+              etag,
+              "cache-control": cacheControl,
+              "x-thermite-sha256": art.sha256,
+              "x-content-type-options": "nosniff",
+            },
+            path: art.name,
           });
-          res.end(raw);
-          return true;
         }
         const status = best.action.http.status ?? 200;
         const headers = best.action.http.cacheControl
@@ -2237,7 +2774,14 @@ export function createRestHandler(opts: RestHandlerOptions) {
                 const { done, value } = await reader.read();
                 if (done || res.writableEnded || res.destroyed) break;
                 if (value && value.byteLength > 0) {
-                  res.write(value);
+                  if (res.writableLength > SSE_BACKPRESSURE_CLOSE_BYTES) {
+                    abortRead();
+                    res.destroy();
+                    break;
+                  }
+                  if (!res.write(value)) {
+                    await waitForDrainOrClose(res);
+                  }
                 }
               }
             } catch {
@@ -2251,9 +2795,12 @@ export function createRestHandler(opts: RestHandlerOptions) {
           }
           if (typeof out.body !== "string" && !(out.body instanceof Uint8Array))
             return send(out.status, out.body ?? null, out.headers);
-          res.writeHead(out.status, out.headers);
-          res.end(out.body);
-          return true;
+          return writeEncodedResponse(req, res, {
+            status: out.status,
+            body: out.body,
+            headers: out.headers,
+            path: p,
+          });
         }
       }
       return false;

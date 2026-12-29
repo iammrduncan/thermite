@@ -1030,8 +1030,13 @@ function handleCoreAction(
   };
 
   switch (name) {
-    case "campaigns.list":
-      return { body: { campaigns: state.campaigns } };
+    case "campaigns.list": {
+      const includeYaml = input.includeYaml !== false;
+      const campaigns = includeYaml
+        ? state.campaigns
+        : state.campaigns.map((c) => ({ ...c, yaml: "" }));
+      return { body: { campaigns } };
+    }
 
     case "campaigns.validate": {
       const yaml = str(input.yaml);
@@ -1339,10 +1344,14 @@ function handleCoreAction(
       const campaignId = str(input.campaignId);
       const status = str(input.status);
       const archived = typeof input.archived === "boolean" ? input.archived : undefined;
+      const includeCost = input.includeCost !== false;
       let runs = Object.values(state.runs);
       if (campaignId) runs = runs.filter((r) => r.campaignId === campaignId);
       if (status) runs = runs.filter((r) => r.status === status);
       if (archived !== undefined) runs = runs.filter((r) => Boolean(r.archivedAt) === archived);
+      if (!includeCost) {
+        runs = runs.map((r) => (r.usage ? { ...r, usage: { ...r.usage, costUsd: null } } : r));
+      }
       return { body: { runs } };
     }
 
@@ -1350,6 +1359,27 @@ function handleCoreAction(
       const run = state.runs[str(input.runId)];
       if (!run)
         return { status: 404, body: { error: { code: "NOT_FOUND", message: "Run not found." } } };
+      if (input.view === "summary") {
+        const cfg = run.config && typeof run.config === "object" ? { ...run.config } : run.config;
+        if (cfg && typeof cfg === "object" && "kb" in cfg && cfg.kb && typeof cfg.kb === "object") {
+          const { briefing: _omitBriefing, ...kbRest } = cfg.kb as Record<string, unknown>;
+          (cfg as Record<string, unknown>).kb = kbRest;
+        }
+        const rt =
+          run.runtime && typeof run.runtime === "object"
+            ? (() => {
+                const { dockerfileInline: _omitDf, ...rtRest } = run.runtime;
+                return rtRest;
+              })()
+            : run.runtime;
+        return {
+          body: {
+            ...run,
+            ...(cfg !== undefined ? { config: cfg } : {}),
+            ...(rt !== undefined ? { runtime: rt } : {}),
+          },
+        };
+      }
       return { body: run };
     }
 
@@ -1732,9 +1762,24 @@ function handleCoreAction(
 
     case "attempts.list": {
       const runId = str(input.runId);
-      const attempts = [...(state.attemptsByRun[runId] ?? [])];
-      if (input.order === "asc") attempts.reverse();
-      return { body: { attempts } };
+      const all = [...(state.attemptsByRun[runId] ?? [])];
+      if (input.order === "asc") all.reverse();
+      const total = all.length;
+      const offset =
+        typeof input.offset === "number" && Number.isFinite(input.offset) && input.offset > 0
+          ? Math.floor(input.offset)
+          : 0;
+      const limit =
+        typeof input.limit === "number" && Number.isFinite(input.limit) && input.limit > 0
+          ? Math.floor(input.limit)
+          : total;
+      const sliced = all.slice(offset, offset + limit);
+      const compact = input.compact === true;
+      const attempts = compact
+        ? sliced.map(({ stepResults: _sr, extraMetrics: _em, ...rest }) => rest)
+        : sliced;
+      const hasMore = offset + attempts.length < total;
+      return { body: { attempts, total, hasMore } };
     }
 
     case "attempts.diff": {
@@ -1811,7 +1856,15 @@ function handleCoreAction(
       let needs = state.needs;
       if (status) needs = needs.filter((n) => n.status === status);
       if (runId) needs = needs.filter((n) => n.runId === runId);
-      return { body: { needs } };
+      const offset =
+        typeof input.offset === "number" && Number.isFinite(input.offset) && input.offset > 0
+          ? Math.floor(input.offset)
+          : 0;
+      const limit =
+        typeof input.limit === "number" && Number.isFinite(input.limit) && input.limit > 0
+          ? Math.floor(input.limit)
+          : needs.length;
+      return { body: { needs: needs.slice(offset, offset + limit) } };
     }
 
     case "needs.resolve": {

@@ -13,6 +13,33 @@ export const DEFAULT_MAX_TEXT_BYTES = 64 * 1024;
 export const DEFAULT_MAX_REASONING_BYTES = 64 * 1024;
 export const DEFAULT_MAX_TOOL_PREVIEW_BYTES = 16 * 1024;
 export const DEFAULT_VISIBLE_EVENT_LIMIT = 300;
+export const MAX_DEDUP_KEYS = 10_000;
+
+export interface ThreadDedupStore {
+  readonly seenDomain: Set<string>;
+  readonly seenLive: Set<string>;
+  readonly seenTrace: Set<string>;
+  lastLiveSeq: number;
+}
+
+export function createThreadDedupStore(): ThreadDedupStore {
+  return {
+    seenDomain: new Set<string>(),
+    seenLive: new Set<string>(),
+    seenTrace: new Set<string>(),
+    lastLiveSeq: 0,
+  };
+}
+
+function addBounded(set: Set<string>, key: string, maxKeys = MAX_DEDUP_KEYS): void {
+  if (set.has(key)) return;
+  set.add(key);
+  while (set.size > maxKeys) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
 
 const TRUNC_SUFFIX = "\n… [truncated]";
 const TRUNC_SUFFIX_BYTES = 17;
@@ -48,7 +75,12 @@ export type LiveMessage = R<{
   at?: string | number;
 }>;
 
-export type ThreadReasoningStep = R<{ type: "reasoning"; text: string; truncated?: boolean }>;
+export type ThreadReasoningStep = R<{
+  type: "reasoning";
+  text: string;
+  textBytes?: number;
+  truncated?: boolean;
+}>;
 
 /** Structurally compatible with `@iammrduncan/magnesium/chat` `TraceToolStep` (+ optional `durationMs`). */
 export type ThreadToolCall = R<{
@@ -123,6 +155,7 @@ export type ThreadTurn = R<{
   status: ThreadTurnStatus;
   steps: readonly ThreadStep[];
   text: string;
+  textBytes?: number;
   body?: string;
   textTruncated?: boolean;
   usage?: TurnUsageTotals;
@@ -257,32 +290,10 @@ export function normalizeSpecialistRole(role: string | undefined): string {
   return clean;
 }
 
-export function formatAgentRoleLabel(role: string): string {
-  const clean = role.trim().toLowerCase();
-  switch (clean) {
-    case "teacher":
-      return "Teacher";
-    case "reviewer":
-      return "Reviewer";
-    case "auditor":
-      return "Auditor";
-    case "combiner":
-      return "Combiner";
-    case "bootstrap":
-      return "Bootstrap";
-    case "synthesis":
-      return "Synthesis";
-    case "control":
-      return "Control";
-    case "agent":
-      return "Agent";
-    case "advisor":
-    case "strategist":
-      return "Advisor";
-    default:
-      return role;
-  }
-}
+export { formatAgentRoleLabel } from "./agent-role.ts";
+
+import { formatAgentRoleLabel } from "./agent-role.ts";
+
 const HARNESS_TYPES = new Set([
   "text_delta",
   "reasoning_delta",
@@ -355,6 +366,8 @@ export const RUN_REFRESH_EVENT_KINDS: ReadonlySet<string> = new Set([
   "control.completed",
 ]);
 
+export type RunRefreshDomain = "run" | "attempts" | "needs" | "ideas" | "none";
+
 /**
  * Pure predicate deciding whether a live SSE event or reduced ThreadEvent mutates
  * run-level state and should trigger a throttled RunView refresh (HIGH-04).
@@ -370,6 +383,27 @@ export function shouldTriggerRunRefresh(
         ? ev.data.type
         : "";
   return Boolean(kind && RUN_REFRESH_EVENT_KINDS.has(kind));
+}
+
+/**
+ * Classifies a live SSE event into the minimal refresh domain needed by RunView.
+ * Drops high-frequency `idea.renewed` lease heartbeats (`"none"`).
+ */
+export function classifyRunRefreshDomain(
+  ev: Readonly<{ kind?: string; subject?: string; data?: unknown }>,
+): RunRefreshDomain {
+  if (ev.subject?.startsWith("domain.") || ev.subject?.endsWith(".job")) return "none";
+  const kind =
+    typeof ev.kind === "string" && ev.kind
+      ? ev.kind
+      : isObj(ev.data) && typeof ev.data.type === "string"
+        ? ev.data.type
+        : "";
+  if (!kind || kind === "idea.renewed" || !RUN_REFRESH_EVENT_KINDS.has(kind)) return "none";
+  if (kind.startsWith("need.")) return "needs";
+  if (kind.startsWith("idea.")) return "ideas";
+  if (kind.startsWith("attempt.")) return "attempts";
+  return "run";
 }
 
 const AGENT_CONTROL_TURN_TYPES = new Set(
@@ -407,6 +441,16 @@ function charUtf8Step(text: string, i: number): [number, number] {
   return [3, 1];
 }
 
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; ) {
+    const [b, step] = charUtf8Step(text, i);
+    bytes += b;
+    i += step;
+  }
+  return bytes;
+}
+
 function sliceUtf8(text: string, maxBytes: number): { text: string; truncated: boolean } {
   if (maxBytes <= 0) return { text: "", truncated: text.length > 0 };
   if (text.length * 3 <= maxBytes) return { text, truncated: false };
@@ -422,22 +466,27 @@ function sliceUtf8(text: string, maxBytes: number): { text: string; truncated: b
 
 function appendCapped(
   existing: string,
+  existingBytes: number | undefined,
   wasTruncated: boolean | undefined,
   delta: string,
   maxBytes: number,
-): { text: string; truncated: boolean } {
-  if (wasTruncated) return { text: existing, truncated: true };
-  if (!delta) return { text: existing, truncated: false };
-  const combined = existing + delta;
-  const full = sliceUtf8(combined, maxBytes);
-  if (!full.truncated) return full;
-  if (maxBytes > TRUNC_SUFFIX_BYTES + 16) {
-    return {
-      text: `${sliceUtf8(combined, maxBytes - TRUNC_SUFFIX_BYTES).text}${TRUNC_SUFFIX}`,
-      truncated: true,
-    };
+): { text: string; bytes: number; truncated: boolean } {
+  const prevBytes = existingBytes ?? (existing.length === 0 ? 0 : utf8ByteLength(existing));
+  if (wasTruncated) return { text: existing, bytes: prevBytes, truncated: true };
+  if (!delta) return { text: existing, bytes: prevBytes, truncated: false };
+  const deltaBytes = utf8ByteLength(delta);
+  const totalBytes = prevBytes + deltaBytes;
+  if (totalBytes <= maxBytes) {
+    return { text: existing + delta, bytes: totalBytes, truncated: false };
   }
-  return full;
+  const combined = existing + delta;
+  if (maxBytes > TRUNC_SUFFIX_BYTES + 16) {
+    const kept = sliceUtf8(combined, maxBytes - TRUNC_SUFFIX_BYTES).text;
+    const text = `${kept}${TRUNC_SUFFIX}`;
+    return { text, bytes: utf8ByteLength(text), truncated: true };
+  }
+  const full = sliceUtf8(combined, maxBytes);
+  return { text: full.text, bytes: utf8ByteLength(full.text), truncated: full.truncated };
 }
 
 const capPreview = (s: string, maxBytes: number): string => sliceUtf8(s, maxBytes).text;
@@ -645,25 +694,33 @@ interface Draft {
   seenDomain: Set<string>;
   seenLive: Set<string>;
   seenTrace: Set<string>;
+  externalDedup: ThreadDedupStore | undefined;
   nextSeq: number;
   dirty: number; // bitmask: 1=turns, 2=active, 4=events, 8=attemptLane, 16=seenDomain, 32=seenLive, 64=seenTrace
   turnsOutOfOrder: boolean;
   eventsOutOfOrder: boolean;
+  turnPushed: boolean;
+  eventPushed: boolean;
+  advisorDirty: boolean;
   readonly s: AgentThreadState;
 }
 
-const mkDraft = (s: AgentThreadState): Draft => ({
+const mkDraft = (s: AgentThreadState, externalDedup?: ThreadDedupStore): Draft => ({
   turns: s.turns as ThreadTurn[],
   active: s.activeTurnBySession as Record<string, string>,
   events: s.events as EventRow[],
   attemptLane: s.attemptLaneById as Record<string, string>,
-  seenDomain: s.seenDomainKeys as Set<string>,
-  seenLive: s.seenLiveKeys as Set<string>,
-  seenTrace: s.seenTraceTurnKeys as Set<string>,
+  seenDomain: externalDedup ? externalDedup.seenDomain : (s.seenDomainKeys as Set<string>),
+  seenLive: externalDedup ? externalDedup.seenLive : (s.seenLiveKeys as Set<string>),
+  seenTrace: externalDedup ? externalDedup.seenTrace : (s.seenTraceTurnKeys as Set<string>),
+  externalDedup,
   nextSeq: s.nextSeq,
   dirty: 0,
   turnsOutOfOrder: false,
   eventsOutOfOrder: false,
+  turnPushed: false,
+  eventPushed: false,
+  advisorDirty: false,
   s,
 });
 
@@ -696,6 +753,7 @@ function mutAttempt(d: Draft): Record<string, string> {
   return d.attemptLane;
 }
 function mutDomain(d: Draft): Set<string> {
+  if (d.externalDedup) return d.seenDomain;
   if (!(d.dirty & 16)) {
     d.seenDomain = new Set(d.seenDomain);
     d.dirty |= 16;
@@ -703,6 +761,7 @@ function mutDomain(d: Draft): Set<string> {
   return d.seenDomain;
 }
 function mutLive(d: Draft): Set<string> {
+  if (d.externalDedup) return d.seenLive;
   if (!(d.dirty & 32)) {
     d.seenLive = new Set(d.seenLive);
     d.dirty |= 32;
@@ -710,6 +769,7 @@ function mutLive(d: Draft): Set<string> {
   return d.seenLive;
 }
 function mutTrace(d: Draft): Set<string> {
+  if (d.externalDedup) return d.seenTrace;
   if (!(d.dirty & 64)) {
     d.seenTrace = new Set(d.seenTrace);
     d.dirty |= 64;
@@ -801,7 +861,15 @@ function pushTurn(d: Draft, turn: ThreadTurn): number {
   const stamped: ThreadTurn =
     turn.orderSeq !== undefined ? turn : { ...turn, orderSeq: nextOrderSeq(d) };
   turns.push(stamped);
-  if (!d.turnsOutOfOrder) trimBuffers(d);
+  d.turnPushed = true;
+  if (
+    stamped.advisorOutcome ||
+    ALL_ADVISOR_ROLES.has(stamped.laneKey) ||
+    (stamped.role !== undefined && ALL_ADVISOR_ROLES.has(stamped.role)) ||
+    stamped.notices.some((n) => n.eventType === "advisor.completed")
+  ) {
+    d.advisorDirty = true;
+  }
   return d.turns.length - 1;
 }
 
@@ -862,7 +930,7 @@ function appendEvent(
     ...(coalesce ? { coalescedCount: 1 } : {}),
     orderSeq: row.orderSeq ?? nextOrderSeq(d),
   });
-  if (!d.eventsOutOfOrder) trimBuffers(d);
+  d.eventPushed = true;
 }
 
 function emitMilestone(
@@ -1173,29 +1241,44 @@ function applyHarness(
     const prev = turns[idx];
     if (!prev) return;
     if (evType === "text_delta") {
-      const next = appendCapped(prev.text, prev.textTruncated, delta, d.s.maxTextBytes);
+      const next = appendCapped(
+        prev.text,
+        prev.textBytes,
+        prev.textTruncated,
+        delta,
+        d.s.maxTextBytes,
+      );
       turns[idx] = {
         ...prev,
         status: "streaming",
         updatedAtMs: Math.max(prev.updatedAtMs, atMs),
         text: next.text,
+        textBytes: next.bytes,
         ...(next.truncated ? { textTruncated: true } : {}),
       };
     } else {
       const steps = prev.steps.slice();
       const last = steps[steps.length - 1];
       if (last?.type === "reasoning") {
-        const r = appendCapped(last.text, last.truncated, delta, d.s.maxReasoningBytes);
+        const r = appendCapped(
+          last.text,
+          last.textBytes,
+          last.truncated,
+          delta,
+          d.s.maxReasoningBytes,
+        );
         steps[steps.length - 1] = {
           type: "reasoning",
           text: r.text,
+          textBytes: r.bytes,
           ...(r.truncated ? { truncated: true } : {}),
         };
       } else {
-        const r = appendCapped("", false, delta, d.s.maxReasoningBytes);
+        const r = appendCapped("", 0, false, delta, d.s.maxReasoningBytes);
         steps.push({
           type: "reasoning",
           text: r.text,
+          textBytes: r.bytes,
           ...(r.truncated ? { truncated: true } : {}),
         });
       }
@@ -1424,6 +1507,7 @@ function applyHarness(
     }
     const prev = turns[idx];
     if (prev) {
+      if (ALL_ADVISOR_ROLES.has(prev.laneKey)) d.advisorDirty = true;
       turns[idx] = {
         ...prev,
         status,
@@ -1452,7 +1536,10 @@ function applyLiveMsg(d: Draft, msg: LiveMessage, nowMs: number, fromSnap: boole
   const key = liveDedupKey(msg, fromSnap);
   if (key) {
     if (d.seenLive.has(key)) return;
-    mutLive(d).add(key);
+    addBounded(mutLive(d), key);
+  }
+  if (d.externalDedup && typeof msg.seq === "number" && Number.isFinite(msg.seq) && msg.seq > 0) {
+    if (msg.seq > d.externalDedup.lastLiveSeq) d.externalDedup.lastLiveSeq = msg.seq;
   }
   const obj = isObj(msg.data) ? msg.data : null;
   const atMs = parseTs(msg.at ?? obj?.at ?? obj?.atMs, nowMs);
@@ -1642,7 +1729,7 @@ function applyLiveMsg(d: Draft, msg: LiveMessage, nowMs: number, fromSnap: boole
   if (obj && PERSISTED_DOMAIN_TYPES.has(evType)) {
     const sem = domainSemKey(evType, obj, atMs);
     if (hasSemKey(d.seenDomain, sem)) return;
-    if (sem) mutDomain(d).add(sem.key);
+    if (sem) addBounded(mutDomain(d), sem.key);
     applyDomainEvent(d, {
       key: sem?.key ?? nextId(d, "dom"),
       atMs,
@@ -1932,19 +2019,19 @@ function isDuplicateTraceTurn(
 }
 
 function finalize(s: AgentThreadState, d: Draft): AgentThreadState {
-  const needTrim = d.turnsOutOfOrder || d.eventsOutOfOrder;
+  const needTrim = d.turnsOutOfOrder || d.eventsOutOfOrder || d.turnPushed || d.eventPushed;
   if (d.turnsOutOfOrder) {
     mutTurns(d).sort(compareTurns);
     d.turnsOutOfOrder = false;
   }
-  if (d.dirty & 1) {
+  if (d.advisorDirty && d.dirty & 1) {
     reconcileAdvisorTurns(d);
   }
   if (d.eventsOutOfOrder) {
     mutEvents(d).sort(compareEvents);
     d.eventsOutOfOrder = false;
   }
-  if (needTrim || d.dirty & 1) trimBuffers(d);
+  if (needTrim) trimBuffers(d);
   if (d.dirty === 0 && d.nextSeq === s.nextSeq) return s;
   return {
     ...s,
@@ -1952,9 +2039,9 @@ function finalize(s: AgentThreadState, d: Draft): AgentThreadState {
     activeTurnBySession: d.active,
     events: d.events,
     attemptLaneById: d.attemptLane,
-    seenDomainKeys: d.seenDomain,
-    seenLiveKeys: d.seenLive,
-    seenTraceTurnKeys: d.seenTrace,
+    seenDomainKeys: d.externalDedup ? s.seenDomainKeys : d.seenDomain,
+    seenLiveKeys: d.externalDedup ? s.seenLiveKeys : d.seenLive,
+    seenTraceTurnKeys: d.externalDedup ? s.seenTraceTurnKeys : d.seenTrace,
     nextSeq: d.nextSeq,
   };
 }
@@ -1964,6 +2051,7 @@ export function seedPersistedTrace(
   laneKey: string,
   entries: readonly TraceLogEntry[],
   _nowMs = 0,
+  dedup?: ThreadDedupStore,
 ): AgentThreadState {
   const lane = laneKey.trim();
   if (!lane || lane === "all" || lane === "*" || entries.length === 0) return state;
@@ -1981,7 +2069,7 @@ export function seedPersistedTrace(
     }
   }
 
-  const d = mkDraft(state);
+  const d = mkDraft(state, dedup);
   let inserted = false;
 
   for (const traceTurn of reconstructed) {
@@ -2014,10 +2102,11 @@ export function seedPersistedTrace(
       };
       mutTurns(d)[domIdx] = replacement;
       d.turnsOutOfOrder = true;
+      if (ALL_ADVISOR_ROLES.has(traceTurn.laneKey)) d.advisorDirty = true;
     } else {
       pushTurn(d, traceTurn);
     }
-    mutTrace(d).add(traceKey);
+    addBounded(mutTrace(d), traceKey);
     inserted = true;
   }
 
@@ -2029,8 +2118,9 @@ export function reduceLiveMessage(
   state: AgentThreadState,
   msg: LiveMessage,
   nowMs = 0,
+  dedup?: ThreadDedupStore,
 ): AgentThreadState {
-  const d = mkDraft(state);
+  const d = mkDraft(state, dedup);
   applyLiveMsg(d, msg, nowMs, false);
   return finalize(state, d);
 }
@@ -2039,9 +2129,10 @@ export function reduceLiveBatch(
   state: AgentThreadState,
   msgs: readonly LiveMessage[],
   nowMs = 0,
+  dedup?: ThreadDedupStore,
 ): AgentThreadState {
   if (msgs.length === 0) return state;
-  const d = mkDraft(state);
+  const d = mkDraft(state, dedup);
   for (const msg of msgs) applyLiveMsg(d, msg, nowMs, false);
   return finalize(state, d);
 }
@@ -2050,6 +2141,7 @@ export function applySnapshot(
   state: AgentThreadState,
   snapshotEvents: SnapshotInput,
   nowMs = 0,
+  dedup?: ThreadDedupStore,
 ): AgentThreadState {
   const env = snapshotEvents as R<{
     entries?: readonly LiveMessage[];
@@ -2059,7 +2151,7 @@ export function applySnapshot(
     ? snapshotEvents
     : (env.entries ?? env.events ?? []);
   if (list.length === 0) return state;
-  const d = mkDraft(state);
+  const d = mkDraft(state, dedup);
   for (const msg of list) applyLiveMsg(d, msg, nowMs, true);
   return finalize(state, d);
 }
@@ -2225,8 +2317,10 @@ export function seedPersistedEvents(
   state: AgentThreadState,
   events: readonly PersistedEventInput[],
   nowMs = 0,
+  dedup?: ThreadDedupStore,
 ): AgentThreadState {
   if (events.length === 0) return state;
+  const activeSeenDomain = dedup ? dedup.seenDomain : state.seenDomainKeys;
   const norm: Array<{
     key: string;
     sem: SemKeySpec | null;
@@ -2253,14 +2347,14 @@ export function seedPersistedEvents(
           ? `id:${id}`
           : `dom:${type}|${atMs}|${str(p.attemptId) ?? str(p.targetId) ?? ""}|${str(p.needId) ?? ""}|${str(p.status) ?? ""}|${num(p.epoch) ?? ""}|${i}`;
     const sem = domainSemKey(type, p, atMs);
-    if (!state.seenDomainKeys.has(key) && !hasSemKey(state.seenDomainKeys, sem)) {
+    if (!activeSeenDomain.has(key) && !hasSemKey(activeSeenDomain, sem)) {
       norm.push({ key, sem, seq, atMs, type, p });
     }
   }
   if (norm.length === 0) return state;
   norm.sort((a, b) => (a.atMs !== b.atMs ? a.atMs - b.atMs : (a.seq ?? 0) - (b.seq ?? 0)));
 
-  const d = mkDraft(state);
+  const d = mkDraft(state, dedup);
   const seen = mutDomain(d);
 
   for (const ev of norm) {
@@ -2271,8 +2365,8 @@ export function seedPersistedEvents(
 
   for (const { key, sem, atMs, type, p } of norm) {
     if (seen.has(key) || hasSemKey(seen, sem)) continue;
-    seen.add(key);
-    if (sem) seen.add(sem.key);
+    addBounded(seen, key);
+    if (sem) addBounded(seen, sem.key);
     applyDomainEvent(d, { key: sem?.key ?? key, atMs, type, p, subject: `domain.${type}` });
   }
 

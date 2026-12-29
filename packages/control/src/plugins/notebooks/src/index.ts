@@ -57,7 +57,7 @@ export function createNotebooksPlugin(
 
     // Mount standard Jupyter Server REST API, Notebook 7 static UI host, export/blobs, and WS bridge.
     registerJupyterApiRoutes(t, store, sessions, deps);
-    registerNotebookUiRoutes(t, store, deps, opts);
+    await registerNotebookUiRoutes(t, store, deps, opts);
     registerNotebookWsBridge(t, sessions);
 
     if (!opts?.skipBootReconcile) {

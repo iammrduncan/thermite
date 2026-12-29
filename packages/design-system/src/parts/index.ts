@@ -1,4 +1,12 @@
 export * from "../avatars/index.ts";
+export {
+  type ToolLabelSpec,
+  type TraceReasoningStep,
+  type TraceStep,
+  TraceSteps,
+  type TraceToolStep,
+} from "../chat/trace-steps.tsx";
+export * from "../hooks/use-virtual-list.ts";
 export * from "./act.tsx";
 export * from "./beside.tsx";
 export * from "./change.tsx";

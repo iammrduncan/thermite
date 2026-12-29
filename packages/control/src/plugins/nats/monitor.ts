@@ -457,10 +457,13 @@ function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+const STREAMS_CACHE_TTL_MS = 2_000;
+
 export function createNatsMonitor(opts: NatsMonitorOptions) {
   const fetchImpl = opts.fetch ?? globalThis.fetch;
   const now = opts.now ?? Date.now;
   const rateTracker = createRateTracker(opts.monoNow);
+  const streamsCache = new Map<string, { at: number; value: NatsStreamsOutput }>();
   const ac = new AbortController();
   const onParentAbort = () => ac.abort();
   if (opts.signal.aborted) ac.abort();
@@ -667,52 +670,63 @@ export function createNatsMonitor(opts: NatsMonitorOptions) {
           }),
         };
       }
-      const streams = [];
-      for (const name of names) {
-        let info: StreamInfo;
-        try {
-          info = await admin.getStreamInfo(name);
-        } catch (err) {
-          throw new ThermiteError(
-            "SERVICE_UNAVAILABLE",
-            `NATS JetStream stream "${name}" unreachable: ${errSummary(err)}`,
-          );
-        }
-        const consumers = (await admin.listStreamConsumers(name).catch(() => [])).map(
-          projectConsumer,
-        );
-        const ov = params.overridesByStream.get(name) ?? {};
-        const norm = streamInfoToNormalized(info);
-        const subjExtras = params.includeSubjects
-          ? await admin.getStreamSubjectsBounded(name, { maxSubjects: params.maxSubjects })
-          : null;
-        streams.push({
-          name,
-          subjects: [...norm.subjects],
-          state: {
-            messages: nonNegInt(info.state.messages),
-            bytes: nonNegInt(info.state.bytes),
-            firstSeq: nonNegInt(info.state.first_seq),
-            lastSeq: nonNegInt(info.state.last_seq),
-            consumerCount: nonNegInt(info.state.consumer_count),
-            numSubjects: nonNegInt(info.state.num_subjects),
-          },
-          config: { ...norm, subjects: [...norm.subjects] },
-          hasOverrides: Object.keys(ov).length > 0,
-          consumers,
-          ...(subjExtras
-            ? {
-                topSubjects: Object.entries(subjExtras.subjects).map(([subject, messages]) => ({
-                  subject,
-                  messages,
-                })),
-                subjectsTruncated: subjExtras.truncated,
-                totalSubjects: subjExtras.total,
-              }
-            : {}),
-        });
+      const overridesSig = names
+        .map((n) => `${n}:${JSON.stringify(params.overridesByStream.get(n) ?? {})}`)
+        .join("|");
+      const cacheKey = `${params.stream ?? "ALL"}|${params.includeSubjects ? 1 : 0}|${params.maxSubjects}|${overridesSig}`;
+      const nowMs = now();
+      const cached = streamsCache.get(cacheKey);
+      if (cached && nowMs - cached.at < STREAMS_CACHE_TTL_MS) {
+        return cached.value;
       }
-      return { collectedAt, mode: "live", degradedReason: null, streams };
+
+      const streams = await Promise.all(
+        names.map(async (name) => {
+          const [info, rawConsumers, subjExtras] = await Promise.all([
+            admin.getStreamInfo(name).catch((err) => {
+              throw new ThermiteError(
+                "SERVICE_UNAVAILABLE",
+                `NATS JetStream stream "${name}" unreachable: ${errSummary(err)}`,
+              );
+            }),
+            admin.listStreamConsumers(name).catch(() => []),
+            params.includeSubjects
+              ? admin.getStreamSubjectsBounded(name, { maxSubjects: params.maxSubjects })
+              : Promise.resolve(null),
+          ]);
+          const consumers = rawConsumers.map(projectConsumer);
+          const ov = params.overridesByStream.get(name) ?? {};
+          const norm = streamInfoToNormalized(info);
+          return {
+            name,
+            subjects: [...norm.subjects],
+            state: {
+              messages: nonNegInt(info.state.messages),
+              bytes: nonNegInt(info.state.bytes),
+              firstSeq: nonNegInt(info.state.first_seq),
+              lastSeq: nonNegInt(info.state.last_seq),
+              consumerCount: nonNegInt(info.state.consumer_count),
+              numSubjects: nonNegInt(info.state.num_subjects),
+            },
+            config: { ...norm, subjects: [...norm.subjects] },
+            hasOverrides: Object.keys(ov).length > 0,
+            consumers,
+            ...(subjExtras
+              ? {
+                  topSubjects: Object.entries(subjExtras.subjects).map(([subject, messages]) => ({
+                    subject,
+                    messages,
+                  })),
+                  subjectsTruncated: subjExtras.truncated,
+                  totalSubjects: subjExtras.total,
+                }
+              : {}),
+          };
+        }),
+      );
+      const out: NatsStreamsOutput = { collectedAt, mode: "live", degradedReason: null, streams };
+      streamsCache.set(cacheKey, { at: now(), value: out });
+      return out;
     },
 
     async getConnections(params: {
@@ -800,7 +814,12 @@ export function createNatsMonitor(opts: NatsMonitorOptions) {
       };
     },
 
+    invalidateStreamsCache() {
+      streamsCache.clear();
+    },
+
     dispose() {
+      streamsCache.clear();
       rateTracker.clear();
       opts.signal.removeEventListener("abort", onParentAbort);
       ac.abort();

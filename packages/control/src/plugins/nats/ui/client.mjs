@@ -204,8 +204,8 @@ function parseDraft(stream, d, eff) {
   return { patch, err, changed: Object.keys(patch).length, needsAck };
 }
 
-async function callNats(client, method, path, input) {
-  if (typeof client?.callPlugin === "function") return client.callPlugin(method, path, input);
+async function callNats(client, method, path, input, opts) {
+  if (typeof client?.callPlugin === "function") return client.callPlugin(method, path, input, opts);
   const isQ = method === "GET" || method === "DELETE";
   let url = path;
   if (isQ && input && typeof input === "object") {
@@ -221,6 +221,7 @@ async function callNats(client, method, path, input) {
       ...(!isQ && input !== undefined ? { "content-type": "application/json" } : {}),
     },
     ...(!isQ && input !== undefined ? { body: JSON.stringify(input) } : {}),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
   });
   const text = await res.text();
   let data = {};
@@ -1489,31 +1490,53 @@ function makeNatsSetup(rt) {
     const [mutNote, setMutNote] = useState("");
     const [readOnly, setReadOnly] = useState(false);
     const alive = useRef(true);
+    const coreInFlightRef = useRef(false);
+    const coreAbortRef = useRef(null);
 
     useEffect(() => {
       alive.current = true;
       if (typeof window === "undefined")
         return () => {
           alive.current = false;
+          coreAbortRef.current?.abort();
         };
       const mq = window.matchMedia("(max-width: 767px)");
       const onMq = () => setIsMobile(mq.matches);
       mq.addEventListener?.("change", onMq);
       return () => {
         alive.current = false;
+        coreAbortRef.current?.abort();
         mq.removeEventListener?.("change", onMq);
       };
     }, []);
 
     const loadCore = useCallback(
       async ({ sampleMs = 0, silent = false } = {}) => {
+        if (silent && coreInFlightRef.current) return;
+        coreInFlightRef.current = true;
+        coreAbortRef.current?.abort();
+        const ac = typeof AbortController === "function" ? new AbortController() : null;
+        coreAbortRef.current = ac;
+        const reqOpts = ac ? { signal: ac.signal } : undefined;
         if (!silent) setBusy(true);
         try {
           const [o, s] = await Promise.all([
-            callNats(client, "GET", "/v1/plugins/nats/overview", sampleMs > 0 ? { sampleMs } : {}),
-            callNats(client, "GET", "/v1/plugins/nats/streams", { includeSubjects: false }),
+            callNats(
+              client,
+              "GET",
+              "/v1/plugins/nats/overview",
+              sampleMs > 0 ? { sampleMs } : {},
+              reqOpts,
+            ),
+            callNats(
+              client,
+              "GET",
+              "/v1/plugins/nats/streams",
+              { includeSubjects: false },
+              reqOpts,
+            ),
           ]);
-          if (!alive.current) return;
+          if (!alive.current || ac?.signal?.aborted) return;
           setOv(o);
           setStreamsRes(s);
           setErr("");
@@ -1528,9 +1551,11 @@ function makeNatsSetup(rt) {
             setSamples((p) => [...p, pt].slice(-24));
           }
         } catch (e) {
+          if (ac?.signal?.aborted || e?.name === "AbortError") return;
           if (alive.current) setErr(errMsg(e));
         } finally {
-          if (alive.current) {
+          coreInFlightRef.current = false;
+          if (alive.current && !ac?.signal?.aborted) {
             setLoading(false);
             setBusy(false);
           }
@@ -1609,9 +1634,17 @@ function makeNatsSetup(rt) {
     useEffect(() => {
       if (!autoRef || !canAuto) return;
       const t = window.setInterval(() => {
-        if (document.visibilityState === "visible") void loadCore({ silent: true });
+        if (
+          typeof document === "undefined" ||
+          (!document.hidden && document.visibilityState === "visible")
+        ) {
+          void loadCore({ silent: true });
+        }
       }, 5000);
-      return () => window.clearInterval(t);
+      return () => {
+        window.clearInterval(t);
+        coreAbortRef.current?.abort();
+      };
     }, [autoRef, canAuto, loadCore]);
 
     useEffect(() => {

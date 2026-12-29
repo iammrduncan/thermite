@@ -15,12 +15,14 @@ import {
   libraryFileToPageDetail,
   PAGE_FRAME_DEFAULT_CSP,
   PAGE_SHELL_DEFAULT_CSP,
+  paginateThermyTurns,
   THERMY_DEFAULT_ENABLED_BOT_PLUGINS,
   type ThermyBackend,
   type ThermyBotPluginItem,
   type ThermyChatStep,
   type ThermyChatTurn,
   type ThermyConfig,
+  type ThermyGetSessionOptions,
   type ThermyLibraryFile,
   type ThermyLibraryItem,
   type ThermyMemoryItem,
@@ -2306,7 +2308,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
 
     async listSessions(ownerPrincipalId, q) {
       const { fx, profileId } = await ensureProfile(ownerPrincipalId);
-      const [profile, page, storedMetas] = await Promise.all([
+      const [profile, page, allStoredMetas] = await Promise.all([
         fx.profiles.get(profileId),
         fx.profiles.sessions(profileId, {
           ...(q?.limit ? { limit: q.limit } : {}),
@@ -2314,27 +2316,17 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         }),
         opts.sessionStore
           ? opts.sessionStore
-              .listSessionMetas(ownerPrincipalId, {
-                ...(q?.scopeKind ? { scopeKind: q.scopeKind } : {}),
-                ...(q?.scopeId !== undefined ? { scopeId: q.scopeId } : {}),
-                ...(q?.includeSuperseded !== undefined
-                  ? { includeSuperseded: q.includeSuperseded }
-                  : {}),
-              })
+              .listSessionMetas(ownerPrincipalId, { includeSuperseded: true })
               .catch(() => [] as FxbotSessionMetaRecord[])
           : Promise.resolve([] as FxbotSessionMetaRecord[]),
       ]);
-      const metaById = new Map(storedMetas.map((m) => [m.sessionId, m]));
-      const allMetasById =
-        opts.sessionStore && (q?.scopeKind || q?.scopeId !== undefined || !q?.includeSuperseded)
-          ? new Map(
-              (
-                await opts.sessionStore
-                  .listSessionMetas(ownerPrincipalId, { includeSuperseded: true })
-                  .catch(() => [] as FxbotSessionMetaRecord[])
-              ).map((m) => [m.sessionId, m]),
-            )
-          : metaById;
+      const allMetasById = new Map(allStoredMetas.map((m) => [m.sessionId, m]));
+      const storedMetas = allStoredMetas.filter((m) => {
+        if (!q?.includeSuperseded && m.supersededAt) return false;
+        if (q?.scopeKind && m.scopeKind !== q.scopeKind) return false;
+        if (q?.scopeId !== undefined && m.scopeId !== q.scopeId) return false;
+        return true;
+      });
 
       const matchesFilter = (
         id: string,
@@ -2405,34 +2397,43 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         let activeFirstUserText: string | undefined;
         let activeTurnCount = stored && stored.approxTextBytes > 0 ? 1 : 0;
         if (isPlaceholderThermyTitle(stored?.title) && isPlaceholderThermyTitle(pending?.title)) {
-          const [earlier, endCursor] = await Promise.all([
-            fx.profiles.earlier(profileId).catch(() => [] as FxClientTurn[]),
-            fx.streamEnd(profileId).catch(() => 0),
-          ]);
-          const activeTurns = [...earlier];
-          if (activeTurns.filter((t) => !t.pill && t.text).length === 0 && endCursor > 0) {
-            const drained = await fx
-              .stream(profileId, 0)
-              .then((stream) => drainFxbotStreamToTurns(stream, endCursor))
-              .catch(() => [] as FxClientTurn[]);
-            activeTurns.push(...drained);
-          }
-          const visible = activeTurns.filter((t) => !t.pill);
+          const earlier = await fx.profiles.earlier(profileId).catch(() => [] as FxClientTurn[]);
+          const visible = earlier.filter((t) => !t.pill);
           if (visible.length > 0) activeTurnCount = visible.length;
           const firstTurn = visible.find((t) => typeof t.text === "string" && t.text.trim());
           if (firstTurn?.text) {
             activeFirstUserText = firstTurn.text;
           }
         }
+        const resolvedActiveTitle = resolveThermySessionTitle({
+          scopeKind: activeScopeKind,
+          storedTitle: stored?.title,
+          pendingTitle: pending?.title,
+          firstUserText: activeFirstUserText,
+          fallback: "New conversation",
+        });
+        if (
+          opts.sessionStore &&
+          isPlaceholderThermyTitle(stored?.title) &&
+          !isPlaceholderThermyTitle(resolvedActiveTitle)
+        ) {
+          void opts.sessionStore
+            .upsertSessionMeta({
+              sessionId: profile.sessionId,
+              ownerPrincipalId,
+              title: resolvedActiveTitle,
+              inboxItemId: stored?.inboxItemId ?? pending?.inboxItemId ?? null,
+              scopeKind: activeScopeKind,
+              scopeId: stored?.scopeId ?? pending?.scopeId ?? "",
+              runId: stored?.runId ?? pending?.runId ?? null,
+              compactedFrom: stored?.compactedFrom ?? pending?.compactedFrom ?? null,
+              supersedeExistingActive: false,
+            })
+            .catch(() => undefined);
+        }
         out.unshift({
           id: profile.sessionId,
-          title: resolveThermySessionTitle({
-            scopeKind: activeScopeKind,
-            storedTitle: stored?.title,
-            pendingTitle: pending?.title,
-            firstUserText: activeFirstUserText,
-            fallback: "New conversation",
-          }),
+          title: resolvedActiveTitle,
           updatedAt: stored?.updatedAt || pending?.updatedAt || iso(),
           current: true,
           ...(stored?.inboxItemId || pending?.inboxItemId
@@ -2500,7 +2501,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       };
     },
 
-    async getSession(ownerPrincipalId, sessionId) {
+    async getSession(ownerPrincipalId, sessionId, q?: ThermyGetSessionOptions) {
       const { fx, profileId } = await ensureProfile(ownerPrincipalId);
       const pending = pendingSessions.get(sessionId);
       if (pending && pending.ownerPrincipalId !== ownerPrincipalId) {
@@ -2538,22 +2539,44 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           .filter((t) => !t.pill)
           .map(mapFxbotTurnToThermyTurn);
         const firstText = allTurns.find((t) => t.userText)?.userText;
+        const resolvedTitle = resolveThermySessionTitle({
+          scopeKind: scopeFields.scopeKind,
+          storedTitle: storedMeta?.title,
+          pendingTitle: pending?.title,
+          firstUserText: firstText,
+          fallback: "New conversation",
+        });
+        if (
+          opts.sessionStore &&
+          isPlaceholderThermyTitle(storedMeta?.title) &&
+          !isPlaceholderThermyTitle(resolvedTitle)
+        ) {
+          void opts.sessionStore
+            .upsertSessionMeta({
+              sessionId,
+              ownerPrincipalId,
+              title: resolvedTitle,
+              inboxItemId: storedMeta?.inboxItemId ?? pending?.inboxItemId ?? null,
+              scopeKind: scopeFields.scopeKind,
+              scopeId: scopeFields.scopeId ?? "",
+              runId: scopeFields.runId ?? null,
+              compactedFrom: scopeFields.compactedFrom ?? null,
+              supersedeExistingActive: false,
+            })
+            .catch(() => undefined);
+        }
+        const paged = paginateThermyTurns(allTurns, q);
         return {
           id: sessionId,
-          title: resolveThermySessionTitle({
-            scopeKind: scopeFields.scopeKind,
-            storedTitle: storedMeta?.title,
-            pendingTitle: pending?.title,
-            firstUserText: firstText,
-            fallback: "New conversation",
-          }),
+          title: resolvedTitle,
           updatedAt: storedMeta?.updatedAt || pending?.updatedAt || iso(),
           current: true,
           ...(storedMeta?.inboxItemId || pending?.inboxItemId
             ? { inboxItemId: (storedMeta?.inboxItemId ?? pending?.inboxItemId) as string }
             : {}),
           ...scopeFields,
-          turns: allTurns,
+          turns: paged.turns,
+          ...(paged.hasMore !== undefined ? { hasMore: paged.hasMore } : {}),
         };
       }
 
@@ -2561,6 +2584,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       const isPluginSession = isIsolatedOverlayScope(scopeFields.scopeKind);
       if (!sess && !isPluginSession) {
         if (pending || storedMeta) {
+          const paged = paginateThermyTurns([], q);
           return {
             id: sessionId,
             title: storedMeta?.title || pending?.title || "Conversation",
@@ -2570,7 +2594,8 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
               ? { inboxItemId: (storedMeta?.inboxItemId ?? pending?.inboxItemId) as string }
               : {}),
             ...scopeFields,
-            turns: [],
+            turns: paged.turns,
+            ...(paged.hasMore !== undefined ? { hasMore: paged.hasMore } : {}),
           };
         }
         throw new ThermiteError("NOT_FOUND", `Thermy session "${sessionId}" not found.`);
@@ -2594,17 +2619,38 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           : [];
       const mappedTurns = rawTurns.filter((t) => !t.pill).map(mapFxbotTurnToThermyTurn);
       const firstTurnText = mappedTurns.find((t) => t.userText)?.userText;
+      const resolvedTitle = resolveThermySessionTitle({
+        scopeKind: scopeFields.scopeKind,
+        storedTitle: storedMeta?.title,
+        pendingTitle: pending?.title,
+        fxTitle: sess?.title,
+        fxTitled: Boolean(sess?.titled),
+        firstUserText: firstTurnText,
+        fallback: "Conversation",
+      });
+      if (
+        opts.sessionStore &&
+        isPlaceholderThermyTitle(storedMeta?.title) &&
+        !isPlaceholderThermyTitle(resolvedTitle)
+      ) {
+        void opts.sessionStore
+          .upsertSessionMeta({
+            sessionId: sess?.id ?? sessionId,
+            ownerPrincipalId,
+            title: resolvedTitle,
+            inboxItemId: storedMeta?.inboxItemId ?? pending?.inboxItemId ?? null,
+            scopeKind: scopeFields.scopeKind,
+            scopeId: scopeFields.scopeId ?? "",
+            runId: scopeFields.runId ?? null,
+            compactedFrom: scopeFields.compactedFrom ?? null,
+            supersedeExistingActive: false,
+          })
+          .catch(() => undefined);
+      }
+      const paged = paginateThermyTurns(mappedTurns, q);
       return {
         id: sess?.id ?? sessionId,
-        title: resolveThermySessionTitle({
-          scopeKind: scopeFields.scopeKind,
-          storedTitle: storedMeta?.title,
-          pendingTitle: pending?.title,
-          fxTitle: sess?.title,
-          fxTitled: Boolean(sess?.titled),
-          firstUserText: firstTurnText,
-          fallback: "Conversation",
-        }),
+        title: resolvedTitle,
         updatedAt:
           sess?.last || sess?.started || storedMeta?.updatedAt || pending?.updatedAt || iso(),
         current: isPluginSession ? !storedMeta?.supersededAt : false,
@@ -2612,7 +2658,8 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           ? { inboxItemId: (storedMeta?.inboxItemId ?? pending?.inboxItemId) as string }
           : {}),
         ...scopeFields,
-        turns: mappedTurns,
+        turns: paged.turns,
+        ...(paged.hasMore !== undefined ? { hasMore: paged.hasMore } : {}),
       };
     },
 

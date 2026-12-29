@@ -610,12 +610,22 @@ describe("M2 End-to-End bundled nats plugin: parity, PolicyGrant, persistence, H
       const advisor = makeAuth("owner", {}, { callerKind: "run_advisor" });
       const webPairing = makeAuth("owner", {}, { viaWebPairing: true });
 
-      // 1. Dynamic UI asset served cleanly
+      // 1. Dynamic UI asset served cleanly with ETag/304 & versioned immutable caching
       const uiRes = await fetch(`${rt.url}/v1/plugins/nats/ui.js`);
       assert.equal(uiRes.status, 200);
       assert.equal(uiRes.headers.get("content-type"), "text/javascript; charset=utf-8");
-      assert.equal(uiRes.headers.get("cache-control"), "no-store");
+      assert.equal(uiRes.headers.get("cache-control"), "no-cache");
       assert.equal(uiRes.headers.get("x-content-type-options"), "nosniff");
+      const uiEtag = uiRes.headers.get("etag") ?? "";
+      assert.match(uiEtag, /^"[a-f0-9]{12}"$/);
+      const ui304 = await fetch(`${rt.url}/v1/plugins/nats/ui.js`, {
+        headers: { "if-none-match": uiEtag },
+      });
+      assert.equal(ui304.status, 304);
+      const uiHash = uiEtag.slice(1, -1);
+      const uiImmutable = await fetch(`${rt.url}/v1/plugins/nats/ui.js?v=${uiHash}`);
+      assert.equal(uiImmutable.status, 200);
+      assert.equal(uiImmutable.headers.get("cache-control"), "public, max-age=31536000, immutable");
 
       // 2. /v1/catalog.json exposes all 7 actions with truthful policyCoverage
       const cat = (await (await fetch(`${rt.url}/v1/catalog.json`)).json()) as {

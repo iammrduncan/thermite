@@ -1,6 +1,16 @@
-import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  memo,
+  type ReactNode,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { cn } from "../lib/utils.ts";
 import { type Tone, toneText } from "./tone.ts";
+
+const STEP_CHART_DECIMATION_THRESHOLD = 250;
 
 /** Status of one attempt point on a `StepChart`. */
 export type StepChartStatus = "promoted" | "held" | "running" | "neutral" | "regressed" | "invalid";
@@ -88,7 +98,7 @@ function annotationFill(status: StepChartStatus): string {
  * step-line with subtle green area fill, dashed baseline, status-coded clickable markers, and an
  * inline annotation next to the selected attempt.
  */
-export function StepChart({
+export const StepChart = memo(function StepChart({
   title,
   headline,
   delta,
@@ -105,10 +115,14 @@ export function StepChart({
   className,
 }: StepChartProps) {
   const effectiveHint = hint ?? (onSelect ? "Click a point to load diff" : undefined);
-  const validPoints = points
-    .filter((p) => Number.isFinite(p.value) && Number.isFinite(p.seq))
-    .slice()
-    .sort((a, b) => a.seq - b.seq);
+  const validPoints = useMemo(
+    () =>
+      points
+        .filter((p) => Number.isFinite(p.value) && Number.isFinite(p.seq))
+        .slice()
+        .sort((a, b) => a.seq - b.seq),
+    [points],
+  );
 
   const hasBaseline = baseline !== undefined && Number.isFinite(baseline);
   const hasPoints = validPoints.length > 0;
@@ -134,6 +148,49 @@ export function StepChart({
     observer.observe(el);
     return () => observer.disconnect();
   }, [hasPoints]);
+
+  const orderedPoints = useMemo(() => {
+    if (validPoints.length === 0) return [];
+    let rendered: readonly StepChartPoint[] = validPoints;
+    if (validPoints.length > STEP_CHART_DECIMATION_THRESHOLD) {
+      const important: StepChartPoint[] = [];
+      const background: StepChartPoint[] = [];
+      for (const p of validPoints) {
+        if (
+          p.id === selectedId ||
+          p.status === "promoted" ||
+          p.status === "held" ||
+          p.status === "running" ||
+          p.status === "invalid"
+        ) {
+          important.push(p);
+        } else {
+          background.push(p);
+        }
+      }
+      const bgBudget = Math.max(40, STEP_CHART_DECIMATION_THRESHOLD - important.length);
+      if (background.length > bgBudget) {
+        const stride = Math.ceil(background.length / bgBudget);
+        const sampled: StepChartPoint[] = [];
+        for (let i = 0; i < background.length; i += stride) {
+          const item = background[i];
+          if (item) sampled.push(item);
+        }
+        const lastBg = background[background.length - 1];
+        if (lastBg && sampled[sampled.length - 1] !== lastBg) sampled.push(lastBg);
+        rendered = [...sampled, ...important];
+      } else {
+        rendered = [...background, ...important];
+      }
+    }
+    const zOrder = (p: StepChartPoint) => {
+      if (p.id === selectedId) return 4;
+      if (p.status === "held" || p.status === "running") return 3;
+      if (p.status === "promoted") return 2;
+      return 1;
+    };
+    return rendered.slice().sort((a, b) => zOrder(a) - zOrder(b));
+  }, [validPoints, selectedId]);
 
   if (!hasPoints) {
     return (
@@ -169,17 +226,19 @@ export function StepChart({
   const plotW = W - pad.l - pad.r;
   const plotH = H - pad.t - pad.b;
 
-  const yValues = validPoints.map((p) => p.value);
-  if (hasBaseline) yValues.push(baseline);
-  const rawMinY = Math.min(...yValues);
-  const rawMaxY = Math.max(...yValues);
+  let rawMinY = hasBaseline ? baseline : (validPoints[0]?.value ?? 0);
+  let rawMaxY = rawMinY;
+  for (const pt of validPoints) {
+    const val = pt.value;
+    if (val < rawMinY) rawMinY = val;
+    if (val > rawMaxY) rawMaxY = val;
+  }
   const ySpan = rawMaxY - rawMinY || Math.max(Math.abs(rawMaxY) * 0.1, 1);
   const minY = rawMinY - ySpan * 0.14;
   const maxY = rawMaxY + ySpan * 0.16;
 
-  const seqs = validPoints.map((p) => p.seq);
-  const firstSeq = seqs[0] ?? 0;
-  const lastSeq = seqs[seqs.length - 1] ?? 1;
+  const firstSeq = validPoints[0]?.seq ?? 0;
+  const lastSeq = validPoints[validPoints.length - 1]?.seq ?? 1;
   const minSeq = hasBaseline && firstSeq > 0 && firstSeq <= 10 ? 0 : Math.min(0, firstSeq);
   const maxSeq = Math.max(lastSeq, minSeq + 1);
   const xMax = maxSeq + Math.max(1, (maxSeq - minSeq) * 0.04);
@@ -213,15 +272,6 @@ export function StepChart({
 
   const selectedPoint =
     selectedId !== undefined ? validPoints.find((p) => p.id === selectedId) : undefined;
-
-  // Draw quieter markers underneath promoted/held/running markers, with the selected point on top.
-  const zOrder = (p: StepChartPoint) => {
-    if (p.id === selectedId) return 4;
-    if (p.status === "held" || p.status === "running") return 3;
-    if (p.status === "promoted") return 2;
-    return 1;
-  };
-  const orderedPoints = validPoints.slice().sort((a, b) => zOrder(a) - zOrder(b));
 
   const handleKey = (id: string) => (event: KeyboardEvent<SVGGElement>) => {
     if (!onSelect) return;
@@ -460,7 +510,7 @@ export function StepChart({
               const x1 = onLeft ? labelX : labelX + estW;
               const candidates = [py - 12, py + 16, py - 24, pad.t + 12, bottomY - 5];
               const overlapsPoint = (cyCand: number) =>
-                validPoints.some((pt) => {
+                orderedPoints.some((pt) => {
                   const opx = sx(pt.seq);
                   const opy = sy(pt.value);
                   return opx >= x0 - 8 && opx <= x1 + 8 && Math.abs(opy - (cyCand - 3)) < 14;
@@ -506,4 +556,4 @@ export function StepChart({
       </div>
     </section>
   );
-}
+});

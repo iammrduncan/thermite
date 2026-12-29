@@ -1,7 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { type DoorExecutor, definePluginAction } from "@thermite/core/api";
 import { parseCampaignYaml } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
@@ -14,6 +13,7 @@ import type { ResolveProviderHost } from "../../../providers/ssrf.ts";
 import type { ProviderRecord, ProviderStore } from "../../../providers/store.ts";
 import type { SecretsStore } from "../../../secrets.ts";
 import type { LlmExchangeStore } from "../../../telemetry/llm-store.ts";
+import { mountPluginUiAssetRoute } from "../../loader.ts";
 import { THERMY_PLUGIN_ACTIONS } from "./actions.ts";
 import {
   createStubThermyBackend,
@@ -31,7 +31,11 @@ import {
   createThermyDoorBridge,
   type ThermyDoorBridge,
 } from "./door-bridge.ts";
-import { createFxbotInProcessBackend, type FxbotSessionMetaRecord } from "./fxbot-backend.ts";
+import {
+  createFxbotInProcessBackend,
+  type FxbotSessionMetaRecord,
+  isPlaceholderThermyTitle,
+} from "./fxbot-backend.ts";
 import { BUNDLED_THERMY_SKILL_SLUGS } from "./skills.ts";
 import { DEFAULT_THERMY_SOUL } from "./soul.ts";
 
@@ -91,6 +95,7 @@ export type ThermyPluginOptions = Readonly<{
   fetch?: typeof fetch;
   resolveHost?: ResolveProviderHost;
   now?: () => number;
+  streamKeepaliveMs?: number;
 }>;
 
 export type ThermyProvidedApi = Readonly<{
@@ -608,12 +613,41 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       return row ?? null;
     };
 
-    const loadAllSessionOwners = async (): Promise<Map<string, SessionOwnerRow>> => {
+    const CAMPAIGN_NAMES_TTL_MS = 5_000;
+    let cachedCampaignNames: ReadonlyMap<string, string> | undefined;
+    let cachedCampaignNamesAt = 0;
+    let campaignNamesInFlight: Promise<ReadonlyMap<string, string> | undefined> | null = null;
+    const getCampaignNamesCached = async (): Promise<ReadonlyMap<string, string> | undefined> => {
+      if (!opts.getCampaignNames) return undefined;
+      const tNow = now();
+      if (cachedCampaignNames && tNow - cachedCampaignNamesAt < CAMPAIGN_NAMES_TTL_MS) {
+        return cachedCampaignNames;
+      }
+      if (campaignNamesInFlight) return campaignNamesInFlight;
+      campaignNamesInFlight = opts
+        .getCampaignNames()
+        .then((names) => {
+          cachedCampaignNames = names;
+          cachedCampaignNamesAt = now();
+          return names;
+        })
+        .catch(() => cachedCampaignNames)
+        .finally(() => {
+          campaignNamesInFlight = null;
+        });
+      return campaignNamesInFlight;
+    };
+
+    const loadSessionOwnersForOwner = async (
+      ownerPrincipalId: string,
+    ): Promise<Map<string, SessionOwnerRow>> => {
       const rows = await sql<SessionOwnerRow>`
         SELECT session_id, owner_principal_id, title, inbox_item_id,
                scope_kind, scope_id, run_id, superseded_at, compacted_from, handoff,
                last_turn_at, approx_text_bytes, created_at, updated_at
         FROM session_owners
+        WHERE owner_principal_id = ${ownerPrincipalId}
+        ORDER BY updated_at DESC
       `;
       return new Map(rows.map((r) => [r.session_id, r]));
     };
@@ -1267,30 +1301,11 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
     // Cleanup returned from PluginSetup is invoked on plugin unload.
 
     // 1. Bounded public UI asset route
-    let cachedUiJs: string | null = null;
-    t.route(
-      "GET",
-      "/ui.js",
-      async () => {
-        if (cachedUiJs === null) {
-          try {
-            cachedUiJs = await readFile(UI_CLIENT_URL, "utf8");
-          } catch {
-            cachedUiJs = "export function activate() {}\n";
-          }
-        }
-        return {
-          status: 200,
-          headers: {
-            "content-type": "text/javascript; charset=utf-8",
-            "cache-control": "no-store",
-            "x-content-type-options": "nosniff",
-          },
-          body: cachedUiJs,
-        };
-      },
-      { auth: "public" },
-    );
+    await mountPluginUiAssetRoute(t, {
+      pluginName: "thermy",
+      filePath: UI_CLIENT_URL,
+      fallbackContent: "export function activate() {}\n",
+    });
 
     // 2. Bounded live SSE stream route (chat events + permission cards + session_moved + ui_command)
     t.route(
@@ -1306,15 +1321,47 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         const clientId = req.query.clientId?.trim() || undefined;
         const encoder = new TextEncoder();
 
+        const streamKeepaliveMs =
+          typeof opts.streamKeepaliveMs === "number" && opts.streamKeepaliveMs > 0
+            ? opts.streamKeepaliveMs
+            : 15_000;
+        const pingBytes = encoder.encode(": ping\n\n");
+        let cleanupStream: (() => void) | null = null;
+
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
+            let closed = false;
+            let keepalive: ReturnType<typeof setInterval> | null = null;
+            let unsub: (() => void) | null = null;
+
+            const cleanup = () => {
+              if (closed) return;
+              closed = true;
+              if (keepalive) {
+                clearInterval(keepalive);
+                keepalive = null;
+              }
+              unsub?.();
+              unsub = null;
+              if (clientId) {
+                ensureDoorBridge()?.evictClientContext(ownerPrincipalId, clientId);
+              }
+              try {
+                controller.close();
+              } catch {
+                // Ignore double close.
+              }
+            };
+            cleanupStream = cleanup;
+
             const writeEvent = (event: string, data: Record<string, unknown>) => {
+              if (closed) return;
               try {
                 controller.enqueue(
                   encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
                 );
               } catch {
-                // Stream already closed.
+                cleanup();
               }
             };
 
@@ -1325,7 +1372,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
               at: new Date(now()).toISOString(),
             });
 
-            const unsub = backend.subscribe(
+            unsub = backend.subscribe(
               ownerPrincipalId,
               sessionId,
               (ev) => writeEvent(ev.event, ev.data as Record<string, unknown>),
@@ -1333,21 +1380,20 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
               clientId,
             );
 
-            req.signal.addEventListener(
-              "abort",
-              () => {
-                unsub();
-                if (clientId) {
-                  ensureDoorBridge()?.evictClientContext(ownerPrincipalId, clientId);
-                }
-                try {
-                  controller.close();
-                } catch {
-                  // Ignore double close.
-                }
-              },
-              { once: true },
-            );
+            keepalive = setInterval(() => {
+              if (closed) return;
+              try {
+                controller.enqueue(pingBytes);
+              } catch {
+                cleanup();
+              }
+            }, streamKeepaliveMs);
+            keepalive.unref?.();
+
+            req.signal.addEventListener("abort", cleanup, { once: true });
+          },
+          cancel() {
+            cleanupStream?.();
           },
         });
 
@@ -1941,7 +1987,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         const [perms, overlays, campaignNames] = await Promise.all([
           backend.getPermissions(owner),
           loadInboxOverlays(owner),
-          opts.getCampaignNames?.().catch(() => undefined),
+          getCampaignNamesCached(),
         ]);
         const inboxItems = buildInboxItemsFromState(opts.getState?.(), overlays, campaignNames);
         const unreadInboxCount = inboxItems.filter(
@@ -1975,8 +2021,8 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
               ? { includeSuperseded: input.includeSuperseded }
               : {}),
           }),
-          loadAllSessionOwners(),
-          opts.getCampaignNames?.().catch(() => undefined),
+          loadSessionOwnersForOwner(owner),
+          getCampaignNamesCached(),
         ]);
         const sessions = res.sessions
           .filter((s) => {
@@ -2024,8 +2070,11 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         const [ownerRow, session, campaignNames] = await Promise.all([
           assertSessionAccess(owner, input.sessionId),
-          backend.getSession(owner, input.sessionId),
-          opts.getCampaignNames?.().catch(() => undefined),
+          backend.getSession(owner, input.sessionId, {
+            ...(input.limit !== undefined ? { limit: input.limit } : {}),
+            ...(input.beforeTurnId !== undefined ? { beforeTurnId: input.beforeTurnId } : {}),
+          }),
+          getCampaignNamesCached(),
         ]);
         const state = opts.getState?.();
         const scopeKind = ownerRow?.scope_kind ?? session.scopeKind ?? "general";
@@ -2065,6 +2114,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
               ...(turn.error !== undefined ? { error: turn.error } : {}),
               ...(turn.createdAt !== undefined ? { createdAt: turn.createdAt } : {}),
             })),
+            ...(session.hasMore !== undefined ? { hasMore: session.hasMore } : {}),
           },
         };
       }),
@@ -2129,12 +2179,13 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             }
             const isStubCompaction = /^\s*\/compact(?:\s|$)/i.test(input.text);
             const title =
-              prevOwnerRow?.title ||
-              (scope.scopeKind === "campaign" && input.routeContext?.campaignName
-                ? input.routeContext.campaignName
-                : scope.scopeKind === "page" && input.routeContext?.label
-                  ? input.routeContext.label.split(" · ")[0]?.trim() || input.routeContext.label
-                  : (input.shown ?? input.text).slice(0, 64));
+              prevOwnerRow?.title && !isPlaceholderThermyTitle(prevOwnerRow.title)
+                ? prevOwnerRow.title
+                : scope.scopeKind === "campaign" && input.routeContext?.campaignName
+                  ? input.routeContext.campaignName
+                  : scope.scopeKind === "page" && input.routeContext?.label
+                    ? input.routeContext.label.split(" · ")[0]?.trim() || input.routeContext.label
+                    : (input.shown ?? input.text).slice(0, 64);
             await upsertSessionOwnerRow({
               sessionId: res.sessionId,
               ownerPrincipalId: owner,
@@ -2405,7 +2456,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         const [overlays, campaignNames] = await Promise.all([
           loadInboxOverlays(owner),
-          opts.getCampaignNames?.().catch(() => undefined),
+          getCampaignNamesCached(),
         ]);
         const allItems = buildInboxItemsFromState(opts.getState?.(), overlays, campaignNames);
         const unreadCount = allItems.filter(
@@ -2468,7 +2519,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
           await ensureBackendConfigSynced(owner);
           const [overlays, campaignNames] = await Promise.all([
             loadInboxOverlays(owner),
-            opts.getCampaignNames?.().catch(() => undefined),
+            getCampaignNamesCached(),
           ]);
           const prev = overlays.get(input.itemId);
           const { matchedItem, routeContext } = buildInboxRouteContext(

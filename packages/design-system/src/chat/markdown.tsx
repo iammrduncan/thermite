@@ -2,6 +2,7 @@ import {
   type ComponentProps,
   createContext,
   type MouseEvent,
+  memo,
   useContext,
   useMemo,
   useSyncExternalStore,
@@ -145,7 +146,7 @@ export interface MarkdownProps extends ComponentProps<typeof Streamdown> {
  * Streaming-capable Markdown renderer built on `streamdown`, with lazy `@streamdown/mermaid`
  * diagram rendering (themed for Light/Dark modes) and optional internal-link interception.
  */
-export function Markdown({
+export const Markdown = memo(function Markdown({
   components,
   onInternalLink,
   plugins,
@@ -180,13 +181,19 @@ export function Markdown({
       />
     </InternalLinkContext.Provider>
   );
-}
+});
 
 /**
  * Renders user-entered Markdown preserving single line breaks outside fenced code blocks and
  * escaping raw angle-bracket tokens outside autolinks.
  */
-export function SaidMarkdown({ text, className }: { text: string; className?: string }) {
+export const SaidMarkdown = memo(function SaidMarkdown({
+  text,
+  className,
+}: {
+  text: string;
+  className?: string;
+}) {
   const escaped = useMemo(
     () =>
       text
@@ -207,4 +214,4 @@ export function SaidMarkdown({ text, className }: { text: string; className?: st
       {breaks(escaped)}
     </Markdown>
   );
-}
+});

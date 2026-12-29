@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
-import { extname, join, resolve, sep } from "node:path";
+import { lstatSync, readFileSync, statSync } from "node:fs";
+import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { brotliCompressSync, gzipSync, constants as zlibConstants } from "node:zlib";
 import { THERMITE_VERSION } from "@thermite/core";
 import * as Api from "@thermite/core/api";
 import type { PluginHost, PluginSql } from "@thermite/core/plugin";
@@ -943,13 +944,130 @@ export function buildOpenApiSpec(
   };
 }
 
+export type PrecompressedBuffers = Readonly<{
+  br?: Buffer;
+  gzip?: Buffer;
+}>;
+
+export type SerializedJsonArtifact = Readonly<{
+  etag: S;
+  raw: Buffer;
+  br?: Buffer;
+  gzip?: Buffer;
+}>;
+
 export type PortalResponse = Readonly<{
   status: number;
   contentType: S;
   cacheControl: S;
   etag?: S;
   body: Buffer | S;
+  precompressed?: PrecompressedBuffers;
 }>;
+
+const MIN_PORTAL_COMPRESS_BYTES = 1024;
+const MAX_METADATA_CACHE_ENTRIES = 8;
+const MAX_PORTAL_ASSET_CACHE_ENTRIES = 256;
+const MAX_PORTAL_TEMPLATE_CACHE_ENTRIES = 32;
+const MAX_PORTAL_FAVICON_CACHE_ENTRIES = 32;
+const ACTIVE_THEME_CACHE_TTL_MS = 5_000;
+
+function precompressPortalBuffer(raw: Buffer): PrecompressedBuffers {
+  if (raw.byteLength < MIN_PORTAL_COMPRESS_BYTES) return {};
+  const br = brotliCompressSync(raw, {
+    params: {
+      [zlibConstants.BROTLI_PARAM_QUALITY]: 4,
+      [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+    },
+  });
+  const gzip = gzipSync(raw, { level: 6 });
+  return {
+    ...(br.byteLength < raw.byteLength ? { br } : {}),
+    ...(gzip.byteLength < raw.byteLength ? { gzip } : {}),
+  };
+}
+
+function serializeJsonArtifact(value: unknown): SerializedJsonArtifact {
+  const raw = Buffer.from(JSON.stringify(value), "utf8");
+  const etag = `"${createHash("sha256").update(raw).digest("hex").slice(0, 16)}"`;
+  const compressed = precompressPortalBuffer(raw);
+  return {
+    etag,
+    raw,
+    ...(compressed.br ? { br: compressed.br } : {}),
+    ...(compressed.gzip ? { gzip: compressed.gzip } : {}),
+  };
+}
+
+function sameActionList(a: readonly Api.ActionDef[], b: readonly Api.ActionDef[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+type CatalogArtifactCacheEntry = {
+  actions: readonly Api.ActionDef[];
+  artifact: SerializedJsonArtifact;
+};
+type OpenApiArtifactCacheEntry = {
+  actions: readonly Api.ActionDef[];
+  serverUrl: S;
+  artifact: SerializedJsonArtifact;
+};
+
+const catalogArtifactCache: CatalogArtifactCacheEntry[] = [];
+const openApiArtifactCache: OpenApiArtifactCacheEntry[] = [];
+
+export function getCachedApiCatalogArtifact(
+  actions: readonly Api.ActionDef[],
+): SerializedJsonArtifact {
+  for (let i = catalogArtifactCache.length - 1; i >= 0; i -= 1) {
+    const entry = catalogArtifactCache[i];
+    if (entry && sameActionList(entry.actions, actions)) {
+      if (i !== catalogArtifactCache.length - 1) {
+        catalogArtifactCache.splice(i, 1);
+        catalogArtifactCache.push(entry);
+      }
+      return entry.artifact;
+    }
+  }
+  const artifact = serializeJsonArtifact(buildApiCatalog(actions));
+  catalogArtifactCache.push({ actions: [...actions], artifact });
+  while (catalogArtifactCache.length > MAX_METADATA_CACHE_ENTRIES) {
+    catalogArtifactCache.shift();
+  }
+  return artifact;
+}
+
+export function getCachedOpenApiArtifact(
+  actions: readonly Api.ActionDef[],
+  opts?: { readonly serverUrl?: S },
+): SerializedJsonArtifact {
+  const serverUrl = opts?.serverUrl ?? "/";
+  for (let i = openApiArtifactCache.length - 1; i >= 0; i -= 1) {
+    const entry = openApiArtifactCache[i];
+    if (entry && entry.serverUrl === serverUrl && sameActionList(entry.actions, actions)) {
+      if (i !== openApiArtifactCache.length - 1) {
+        openApiArtifactCache.splice(i, 1);
+        openApiArtifactCache.push(entry);
+      }
+      return entry.artifact;
+    }
+  }
+  const artifact = serializeJsonArtifact(buildOpenApiSpec(actions, opts));
+  openApiArtifactCache.push({ actions: [...actions], serverUrl, artifact });
+  while (openApiArtifactCache.length > MAX_METADATA_CACHE_ENTRIES) {
+    openApiArtifactCache.shift();
+  }
+  return artifact;
+}
+
+export function invalidatePortalMetadataCache(): void {
+  catalogArtifactCache.length = 0;
+  openApiArtifactCache.length = 0;
+}
 
 export const DEFAULT_PORTAL_DIST_DIR = fileURLToPath(new URL("../../../ui/dist", import.meta.url));
 export const DEFAULT_PORTAL_SCREENSHOTS_DIR = fileURLToPath(
@@ -969,6 +1087,38 @@ const ASSET_MIMES: Readonly<Record<S, S>> = {
   ".json": "application/json; charset=utf-8",
   ".map": "application/json; charset=utf-8",
 };
+const COMPRESSIBLE_ASSET_EXTS = new Set([".js", ".mjs", ".css", ".svg", ".json", ".map"]);
+
+type CachedFileResponse = Readonly<{
+  mtimeMs: number;
+  size: number;
+  response: PortalResponse;
+}>;
+type CachedTemplateEntry = Readonly<{
+  mtimeMs: number;
+  size: number;
+  html: S;
+}>;
+
+const portalAssetCache = new Map<S, CachedFileResponse>();
+const portalFaviconCache = new Map<S, CachedFileResponse>();
+const portalTemplateCache = new Map<S, CachedTemplateEntry>();
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+export function invalidatePortalAssetCache(): void {
+  portalAssetCache.clear();
+  portalFaviconCache.clear();
+  portalTemplateCache.clear();
+}
 
 const missingHtml = (title: S, heading: S, bundle: S): S => `<!doctype html>
 <html lang="en">
@@ -1001,16 +1151,89 @@ const MISSING_APP_HTML = missingHtml(
   "packages/ui/dist/index.html",
 );
 
+export type UiSurfaceStyle = "cozy" | "glass" | "crisp";
+export type ActiveThemeAvatar = Readonly<Record<S, S>>;
+
 export type ActiveThemeLink = Readonly<{
-  name: S;
-  cssEntry: S;
+  name?: S;
+  cssEntry?: S;
+  surface?: UiSurfaceStyle;
+  avatar?: ActiveThemeAvatar;
 }>;
+
+const ALLOWED_AVATAR_KEYS = new Set<S>([
+  "shape",
+  "color",
+  "mood",
+  "head",
+  "face",
+  "outfit",
+  "tint",
+]);
+const AVATAR_TOKEN_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+
+type ActiveThemeCacheEntry = Readonly<{
+  epoch: number;
+  expiresAt: number;
+  pluginHostRef: PluginHost | undefined;
+  themeRoutesKey: S;
+  value: ActiveThemeLink | null;
+}>;
+
+const activeThemeCache = new WeakMap<PluginSql, ActiveThemeCacheEntry>();
+let activeThemeCacheEpoch = 0;
+
+export function invalidateActiveThemeCache(sql?: PluginSql): void {
+  if (sql) {
+    activeThemeCache.delete(sql);
+    return;
+  }
+  activeThemeCacheEpoch += 1;
+}
+
+function themeRoutesFingerprint(pluginHost: PluginHost | undefined): S {
+  if (!pluginHost) return "";
+  const parts: S[] = [];
+  for (const key of pluginHost.routes.keys()) {
+    if (!key.startsWith("GET /v1/plugins/") || !key.endsWith("/theme.css")) continue;
+    const slug = key.slice("GET /v1/plugins/".length, -"/theme.css".length);
+    const entry = getLoadedPluginCssEntry(pluginHost, slug) ?? "";
+    parts.push(`${slug}=${entry}`);
+  }
+  parts.sort();
+  return parts.join("|");
+}
+
+function sanitizeThemeAvatar(raw: unknown): ActiveThemeAvatar | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const clean: Record<S, S> = {};
+  let count = 0;
+  for (const [key, val] of Object.entries(raw as Record<S, unknown>)) {
+    if (!ALLOWED_AVATAR_KEYS.has(key)) continue;
+    if (typeof val !== "string" || !AVATAR_TOKEN_RE.test(val)) continue;
+    clean[key] = val;
+    count += 1;
+  }
+  return count > 0 ? clean : undefined;
+}
 
 export async function resolveActiveTheme(
   sql: PluginSql,
   pluginHost?: PluginHost,
 ): Promise<ActiveThemeLink | null> {
-  if (!pluginHost) return null;
+  const now = Date.now();
+  const themeRoutesKey = themeRoutesFingerprint(pluginHost);
+  const cached = activeThemeCache.get(sql);
+  if (
+    cached &&
+    cached.epoch === activeThemeCacheEpoch &&
+    cached.expiresAt > now &&
+    cached.pluginHostRef === pluginHost &&
+    cached.themeRoutesKey === themeRoutesKey
+  ) {
+    return cached.value;
+  }
+
   let rows: readonly { value: unknown }[];
   try {
     rows = await sql<{ value: unknown }>`
@@ -1019,27 +1242,58 @@ export async function resolveActiveTheme(
   } catch {
     return null;
   }
+
+  let resolved: ActiveThemeLink | null = null;
   const row = rows[0];
-  if (!row) return null;
-  let parsed: unknown = row.value;
-  if (typeof parsed === "string") {
-    try {
-      parsed = JSON.parse(parsed);
-    } catch {
-      return null;
+  if (row) {
+    let parsed: unknown = row.value;
+    if (typeof parsed === "string") {
+      try {
+        parsed = JSON.parse(parsed);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const obj = parsed as Record<S, unknown>;
+      let name: S | undefined;
+      let cssEntry: S | undefined;
+      const rawPlugin = obj.plugin;
+      if (pluginHost && typeof rawPlugin === "string" && PLUGIN_SLUG_STRICT_RE.test(rawPlugin)) {
+        try {
+          const found = getLoadedPluginCssEntry(pluginHost, rawPlugin);
+          if (found?.startsWith("/v1/plugins/")) {
+            name = rawPlugin;
+            cssEntry = found;
+          }
+        } catch {
+          // Ignore plugin host lookup error; fall back to surface/avatar only.
+        }
+      }
+      const rawSurface = obj.surface;
+      const surface: UiSurfaceStyle | undefined =
+        rawSurface === "cozy" || rawSurface === "glass" || rawSurface === "crisp"
+          ? rawSurface
+          : undefined;
+      const avatar = sanitizeThemeAvatar(obj.avatar);
+      if (cssEntry || surface || avatar) {
+        resolved = {
+          ...(name && cssEntry ? { name, cssEntry } : {}),
+          ...(surface ? { surface } : {}),
+          ...(avatar ? { avatar } : {}),
+        };
+      }
     }
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const rawPlugin = (parsed as Record<S, unknown>).plugin;
-  if (typeof rawPlugin !== "string" || !PLUGIN_SLUG_STRICT_RE.test(rawPlugin)) return null;
-  let cssEntry: S | undefined;
-  try {
-    cssEntry = getLoadedPluginCssEntry(pluginHost, rawPlugin);
-  } catch {
-    return null;
-  }
-  if (!cssEntry) return null;
-  return { name: rawPlugin, cssEntry };
+
+  activeThemeCache.set(sql, {
+    epoch: activeThemeCacheEpoch,
+    expiresAt: now + ACTIVE_THEME_CACHE_TTL_MS,
+    pluginHostRef: pluginHost,
+    themeRoutesKey,
+    value: resolved,
+  });
+  return resolved;
 }
 
 const escAttr = (v: S): S =>
@@ -1049,12 +1303,69 @@ const escAttr = (v: S): S =>
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;");
 
+function safeInlineJson(value: unknown): S {
+  return JSON.stringify(value)
+    .replaceAll("<", "\\u003c")
+    .replaceAll(">", "\\u003e")
+    .replaceAll("&", "\\u0026")
+    .replaceAll("\u2028", "\\u2028")
+    .replaceAll("\u2029", "\\u2029");
+}
+
 function injectThemeLink(html: S, activeTheme?: ActiveThemeLink | null): S {
   if (!activeTheme) return html;
+  const hasPlugin = Boolean(activeTheme.name && activeTheme.cssEntry);
+  const hasSurface = Boolean(activeTheme.surface);
+  const hasAvatar = Boolean(activeTheme.avatar && Object.keys(activeTheme.avatar).length > 0);
+  if (!hasPlugin && !hasSurface && !hasAvatar) return html;
   const headCloseIdx = html.search(/<\/head>/i);
   if (headCloseIdx === -1) return html;
-  const tag = `<link id="thermite-theme-css" rel="stylesheet" href="${escAttr(activeTheme.cssEntry)}" data-theme-plugin="${escAttr(activeTheme.name)}" />`;
-  return `${html.slice(0, headCloseIdx)}${tag}\n${html.slice(headCloseIdx)}`;
+  const snippets: S[] = [];
+  if (hasPlugin && activeTheme.name && activeTheme.cssEntry) {
+    snippets.push(
+      `<link id="thermite-theme-css" rel="stylesheet" href="${escAttr(activeTheme.cssEntry)}" data-theme-plugin="${escAttr(activeTheme.name)}" />`,
+    );
+  }
+  const bootTheme = {
+    surface: activeTheme.surface ?? null,
+    plugin: hasPlugin ? (activeTheme.name ?? null) : null,
+    cssEntry: hasPlugin ? (activeTheme.cssEntry ?? null) : null,
+    avatar: hasAvatar ? (activeTheme.avatar ?? null) : null,
+  };
+  const bootJson = safeInlineJson(bootTheme);
+  const bootScript = `<script id="thermite-boot-theme">(()=>{const b=${bootJson};window.__THERMITE_BOOT_THEME__=b;const r=document.documentElement;if(b.surface){r.dataset.uiStyle=b.surface;try{localStorage.setItem("thermite-theme-surface",b.surface);localStorage.removeItem("thermite-ui-style")}catch{}}if(b.plugin){r.dataset.theme=b.plugin}if(b.avatar){try{localStorage.setItem("thermite-theme-avatar",JSON.stringify(b.avatar))}catch{}}})();</script>`;
+  let out = html;
+  const headOpenMatch = /<head[^>]*>/i.exec(out);
+  if (headOpenMatch) {
+    const insertAt = headOpenMatch.index + headOpenMatch[0].length;
+    out = `${out.slice(0, insertAt)}\n${bootScript}${out.slice(insertAt)}`;
+  } else {
+    snippets.push(bootScript);
+  }
+  if (snippets.length === 0) return out;
+  const outHeadCloseIdx = out.search(/<\/head>/i);
+  if (outHeadCloseIdx === -1) return out;
+  return `${out.slice(0, outHeadCloseIdx)}${snippets.join("\n")}\n${out.slice(outHeadCloseIdx)}`;
+}
+
+function readCachedTemplate(target: S): S | null {
+  const st = statSync(target, { throwIfNoEntry: false });
+  if (!st?.isFile()) {
+    portalTemplateCache.delete(target);
+    return null;
+  }
+  const cached = portalTemplateCache.get(target);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return cached.html;
+  }
+  const html = readFileSync(target, "utf8");
+  setBoundedMap(
+    portalTemplateCache,
+    target,
+    { mtimeMs: st.mtimeMs, size: st.size, html },
+    MAX_PORTAL_TEMPLATE_CACHE_ENTRIES,
+  );
+  return html;
 }
 
 function renderDistHtml(
@@ -1063,8 +1374,9 @@ function renderDistHtml(
   fallback: S,
   activeTheme?: ActiveThemeLink | null,
 ): PortalResponse {
-  const target = join(distDir, filename);
-  if (!existsSync(target)) {
+  const target = resolve(distDir, filename);
+  const raw = readCachedTemplate(target);
+  if (raw === null) {
     return {
       status: 503,
       contentType: "text/html; charset=utf-8",
@@ -1072,7 +1384,6 @@ function renderDistHtml(
       body: fallback,
     };
   }
-  const raw = readFileSync(target, "utf8");
   return {
     status: 200,
     contentType: "text/html; charset=utf-8",
@@ -1113,18 +1424,42 @@ export function readPortalAsset(
   if (!SAFE_ASSET_RE.test(decoded) || decoded.startsWith(".") || decoded.includes("..")) {
     return null;
   }
-  const contentType = ASSET_MIMES[extname(decoded).toLowerCase()];
+  const ext = extname(decoded).toLowerCase();
+  const contentType = ASSET_MIMES[ext];
   if (!contentType) return null;
   const assetsRoot = resolve(distDir, "assets");
   const target = resolve(assetsRoot, decoded);
   if (!target.startsWith(`${assetsRoot}${sep}`)) return null;
-  if (!existsSync(target) || !statSync(target).isFile()) return null;
-  return {
+  const st = statSync(target, { throwIfNoEntry: false });
+  if (!st?.isFile()) {
+    portalAssetCache.delete(target);
+    return null;
+  }
+  const cached = portalAssetCache.get(target);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    setBoundedMap(portalAssetCache, target, cached, MAX_PORTAL_ASSET_CACHE_ENTRIES);
+    return cached.response;
+  }
+  const body = readFileSync(target);
+  const etag = `"${createHash("sha256").update(body).digest("hex").slice(0, 16)}"`;
+  const precompressed = COMPRESSIBLE_ASSET_EXTS.has(ext)
+    ? precompressPortalBuffer(body)
+    : undefined;
+  const response: PortalResponse = {
     status: 200,
     contentType,
     cacheControl: "public, max-age=31536000, immutable",
-    body: readFileSync(target),
+    etag,
+    body,
+    ...(precompressed && (precompressed.br || precompressed.gzip) ? { precompressed } : {}),
   };
+  setBoundedMap(
+    portalAssetCache,
+    target,
+    { mtimeMs: st.mtimeMs, size: st.size, response },
+    MAX_PORTAL_ASSET_CACHE_ENTRIES,
+  );
+  return response;
 }
 
 export function readPortalScreenshot(
@@ -1158,12 +1493,33 @@ export function readPortalScreenshot(
 }
 
 export function readPortalFavicon(distDir: S = DEFAULT_PORTAL_DIST_DIR): PortalResponse | null {
-  const target = join(distDir, "favicon.svg");
-  if (!existsSync(target) || !statSync(target).isFile()) return null;
-  return {
+  const target = resolve(distDir, "favicon.svg");
+  const st = statSync(target, { throwIfNoEntry: false });
+  if (!st?.isFile()) {
+    portalFaviconCache.delete(target);
+    return null;
+  }
+  const cached = portalFaviconCache.get(target);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    setBoundedMap(portalFaviconCache, target, cached, MAX_PORTAL_FAVICON_CACHE_ENTRIES);
+    return cached.response;
+  }
+  const body = readFileSync(target);
+  const etag = `"${createHash("sha256").update(body).digest("hex").slice(0, 16)}"`;
+  const precompressed = precompressPortalBuffer(body);
+  const response: PortalResponse = {
     status: 200,
     contentType: "image/svg+xml",
     cacheControl: "public, max-age=3600",
-    body: readFileSync(target),
+    etag,
+    body,
+    ...(precompressed.br || precompressed.gzip ? { precompressed } : {}),
   };
+  setBoundedMap(
+    portalFaviconCache,
+    target,
+    { mtimeMs: st.mtimeMs, size: st.size, response },
+    MAX_PORTAL_FAVICON_CACHE_ENTRIES,
+  );
+  return response;
 }

@@ -1091,11 +1091,179 @@ export function createKnowledgeStore(opts: KnowledgeStoreOptions) {
         }
       }
       const incTx = Boolean(treeOpts.includeTranscripts);
+      const depth = Math.max(1, Math.min(16, Math.trunc(treeOpts.depth ?? 1)));
       const likePat = normPrefix ? `${escLike(normPrefix)}/%` : null;
+
+      const virtualFiles: KbTreeFileInput[] = [];
+      if (treeOpts.virtualFiles?.length) {
+        virtualFiles.push(...treeOpts.virtualFiles);
+      } else if (treeOpts.state && col.kind === "campaign") {
+        const cid = treeOpts.campaignId ?? col.campaignId;
+        if (cid) {
+          virtualFiles.push(
+            ...projectVirtualAttemptLogTreeFiles({
+              state: treeOpts.state,
+              collectionId: col.collectionId,
+              campaignId: cid,
+              ...(treeOpts.runId ? { runId: treeOpts.runId } : {}),
+              prefix: normPrefix,
+              depth,
+              includeHidden: treeOpts.includeHidden,
+            }),
+          );
+        }
+      }
+
+      if (depth === 1) {
+        const prefixLen = normPrefix ? normPrefix.length + 1 : 0;
+        const baseParams: unknown[] = [treeOpts.collectionId, incTx];
+        let prefixSql = "";
+        if (likePat !== null) {
+          const pLike = baseParams.push(likePat);
+          prefixSql = ` AND i.path LIKE $${pLike} ESCAPE '\\'`;
+        }
+        const relExpr = prefixLen > 0 ? `SUBSTRING(i.path FROM ${prefixLen + 1})` : "i.path";
+
+        const [folderRows, fileRows] = await Promise.all([
+          qSql<Row>(
+            sql,
+            `SELECT
+               SPLIT_PART(rel, '/', 1) AS folder_name,
+               COUNT(DISTINCT SPLIT_PART(rel, '/', 2))::INT AS child_count,
+               MAX(updated_at) AS max_updated_at
+             FROM (
+               SELECT ${relExpr} AS rel, i.updated_at
+                 FROM kb_items i
+                WHERE i.collection_id = $1
+                  AND ($2::boolean OR i.kind <> 'transcript')${prefixSql}
+                  AND i.path <> ''
+             ) sub
+             WHERE POSITION('/' IN rel) > 0
+             GROUP BY 1`,
+            baseParams,
+          ),
+          qSql<Row>(
+            sql,
+            `SELECT i.id, i.path, i.kind, i.title, i.updated_at, i.meta,
+                    b.bytes AS blob_bytes, OCTET_LENGTH(COALESCE(v.body, '')) AS body_bytes
+               FROM kb_items i
+               LEFT JOIN kb_versions v ON v.item_id = i.id AND v.version = i.version
+               LEFT JOIN kb_blobs b ON b.sha256 = i.blob_sha256
+              WHERE i.collection_id = $1
+                AND ($2::boolean OR i.kind <> 'transcript')${prefixSql}
+                AND POSITION('/' IN (${relExpr})) = 0
+              ORDER BY i.path ASC, i.id ASC`,
+            baseParams,
+          ),
+        ]);
+
+        const folderByPath = new Map<S, KbTreeEntry>();
+        for (const r of folderRows) {
+          const name = str(r.folder_name ?? "");
+          if (!name) continue;
+          const folderPath = normPrefix ? `${normPrefix}/${name}` : name;
+          folderByPath.set(folderPath, {
+            path: folderPath,
+            name,
+            type: "folder",
+            childCount: num(r.child_count ?? 0),
+            ...(r.max_updated_at != null ? { updatedAt: iso(r.max_updated_at) } : {}),
+          });
+        }
+
+        const directFiles: KbTreeEntry[] = [];
+        for (const r of fileRows) {
+          const itemPath = str(r.path ?? "");
+          const title = str(r.title);
+          const itemId = str(r.id);
+          const meta = asRec(r.meta);
+          const metaSize =
+            typeof meta.sizeBytes === "number" && Number.isFinite(meta.sizeBytes)
+              ? meta.sizeBytes
+              : undefined;
+          const sizeBytes =
+            metaSize ?? (r.blob_bytes != null ? num(r.blob_bytes) : num(r.body_bytes ?? 0));
+          const updatedAt = iso(r.updated_at);
+          if (!itemPath) {
+            if (normPrefix === "") {
+              directFiles.push({
+                path: "",
+                name: title || `#${itemId}`,
+                type: "file",
+                itemId,
+                kind: str(r.kind),
+                title,
+                updatedAt,
+                sizeBytes,
+              });
+            }
+            continue;
+          }
+          const leaf = normPrefix ? itemPath.slice(normPrefix.length + 1) : itemPath;
+          directFiles.push({
+            path: itemPath,
+            name: leaf || itemPath,
+            type: "file",
+            itemId,
+            kind: str(r.kind),
+            title,
+            updatedAt,
+            sizeBytes,
+          });
+        }
+
+        const virtualEntries =
+          virtualFiles.length > 0
+            ? buildKbTreeEntries({ files: virtualFiles, prefix: normPrefix, depth: 1 })
+            : [];
+        for (const ve of virtualEntries) {
+          if (ve.type === "folder") {
+            const existing = folderByPath.get(ve.path);
+            if (!existing) {
+              folderByPath.set(ve.path, ve);
+            } else {
+              const mergedUpdated =
+                ve.updatedAt && (!existing.updatedAt || ve.updatedAt > existing.updatedAt)
+                  ? ve.updatedAt
+                  : existing.updatedAt;
+              folderByPath.set(ve.path, {
+                ...existing,
+                childCount: (existing.childCount ?? 0) + (ve.childCount ?? 0),
+                ...(mergedUpdated ? { updatedAt: mergedUpdated } : {}),
+              });
+            }
+          } else {
+            directFiles.push(ve);
+          }
+        }
+
+        const parentOf = (p: S) => {
+          const idx = p.lastIndexOf("/");
+          return idx < 0 ? "" : p.slice(0, idx);
+        };
+        const entries = [...folderByPath.values(), ...directFiles];
+        entries.sort((a, b) => {
+          const pa = parentOf(a.path);
+          const pb = parentOf(b.path);
+          if (pa !== pb) return pa.localeCompare(pb);
+          if (a.type !== b.type) return a.type === "folder" ? -1 : 1;
+          const byName = a.name.localeCompare(b.name);
+          if (byName !== 0) return byName;
+          return (a.itemId ?? "").localeCompare(b.itemId ?? "");
+        });
+        return { collectionId: treeOpts.collectionId, prefix: normPrefix, entries };
+      }
+
+      const params: unknown[] = [treeOpts.collectionId, incTx];
+      let prefixSql = "";
+      if (likePat !== null) {
+        const pLike = params.push(likePat);
+        prefixSql = ` AND i.path LIKE $${pLike} ESCAPE '\\'`;
+      }
       const rows = await qSql<Row>(
         sql,
-        `SELECT i.id,i.path,i.kind,i.title,i.updated_at,i.meta,b.bytes AS blob_bytes,OCTET_LENGTH(COALESCE(v.body,'')) AS body_bytes FROM kb_items i LEFT JOIN kb_versions v ON v.item_id=i.id AND v.version=i.version LEFT JOIN kb_blobs b ON b.sha256=i.blob_sha256 WHERE i.collection_id=$1 AND ($2::boolean OR i.kind<>'transcript') AND ($3::text IS NULL OR i.path LIKE $3 ESCAPE '\\') ORDER BY i.path ASC,i.id ASC`,
-        [treeOpts.collectionId, incTx, likePat],
+        `SELECT i.id,i.path,i.kind,i.title,i.updated_at,i.meta,b.bytes AS blob_bytes,OCTET_LENGTH(COALESCE(v.body,'')) AS body_bytes FROM kb_items i LEFT JOIN kb_versions v ON v.item_id=i.id AND v.version=i.version LEFT JOIN kb_blobs b ON b.sha256=i.blob_sha256 WHERE i.collection_id=$1 AND ($2::boolean OR i.kind<>'transcript')${prefixSql} ORDER BY i.path ASC,i.id ASC`,
+        params,
       );
       const files: KbTreeFileInput[] = rows.map((r) => {
         const meta = asRec(r.meta);
@@ -1114,28 +1282,12 @@ export function createKnowledgeStore(opts: KnowledgeStoreOptions) {
           sizeBytes,
         };
       });
-
-      if (treeOpts.virtualFiles?.length) {
-        files.push(...treeOpts.virtualFiles);
-      } else if (treeOpts.state && col.kind === "campaign") {
-        const cid = treeOpts.campaignId ?? col.campaignId;
-        if (cid) {
-          files.push(
-            ...projectVirtualAttemptLogTreeFiles({
-              state: treeOpts.state,
-              collectionId: col.collectionId,
-              campaignId: cid,
-              ...(treeOpts.runId ? { runId: treeOpts.runId } : {}),
-              includeHidden: treeOpts.includeHidden,
-            }),
-          );
-        }
-      }
+      if (virtualFiles.length > 0) files.push(...virtualFiles);
 
       const entries = buildKbTreeEntries({
         files,
         prefix: normPrefix,
-        depth: treeOpts.depth,
+        depth,
       });
       return { collectionId: treeOpts.collectionId, prefix: normPrefix, entries };
     },

@@ -1,5 +1,4 @@
 import { readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { definePluginAction } from "@thermite/core/api";
 import { ThermiteError } from "@thermite/core/errors";
 import {
@@ -14,6 +13,7 @@ import {
 } from "@thermite/core/plugin";
 import { sliceUtf8HeadTail, utf8ByteLength } from "@thermite/core/telemetry";
 import type { ResolveHost } from "../../../walls/ssrf.ts";
+import { mountPluginUiAssetRoute } from "../../loader.ts";
 import {
   ConfigureWebProviderBodySchema,
   TestWebProviderBodySchema,
@@ -259,26 +259,10 @@ export function createWebPlugin(deps?: WebPluginDeps): {
     // -------------------------------------------------------------------------
     // 1. Public Browser ESM UI Asset (`GET /v1/plugins/web/ui.js`)
     // -------------------------------------------------------------------------
-    let cachedUiJs: string | null = null;
-    t.route(
-      "GET",
-      "/ui.js",
-      async () => {
-        if (cachedUiJs === null) {
-          cachedUiJs = await readFile(UI_CLIENT_URL, "utf8");
-        }
-        return {
-          status: 200,
-          headers: {
-            "content-type": "text/javascript; charset=utf-8",
-            "cache-control": "no-store",
-            "x-content-type-options": "nosniff",
-          },
-          body: cachedUiJs,
-        };
-      },
-      { auth: "public" },
-    );
+    await mountPluginUiAssetRoute(t, {
+      pluginName: "web",
+      filePath: UI_CLIENT_URL,
+    });
 
     // -------------------------------------------------------------------------
     // 2. Five Plugin Actions (`web.{status,providers_list,search,fetch,research}`)

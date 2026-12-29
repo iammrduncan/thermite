@@ -1,4 +1,3 @@
-import type { Tone } from "@iammrduncan/magnesium/parts";
 import type { DeviceSignInState, ProviderCatalogEntry } from "@iammrduncan/magnesium/providers";
 import {
   type CampaignDraftDetail,
@@ -16,7 +15,7 @@ import {
   type RunArtifactSyncPreview,
   type ThemeMeta,
 } from "@thermite/core/api";
-import { createThermiteClient, type ThermiteClient } from "@thermite/core/client";
+import type { CallOptions, ThermiteClient } from "@thermite/core/client";
 import type {
   GitCheckMatchedCredential,
   GitCheckResult,
@@ -29,8 +28,8 @@ import type {
   ValidateGitRemoteResult,
 } from "@thermite/core/git";
 import type { KbPathValidationResult } from "@thermite/core/kb";
-import type { DeviceInfo, NeedResolution, ResourceAllocation } from "@thermite/core/machine";
-import type { PolicyGrant as CorePolicyGrant, PolicyScope } from "@thermite/core/policy";
+import type { DeviceInfo, ResourceAllocation } from "@thermite/core/machine";
+import type { PolicyScope } from "@thermite/core/policy";
 import type { ProviderAuthStatus } from "@thermite/core/providers";
 import {
   type AnalyticsQueryInput,
@@ -61,7 +60,6 @@ import {
   LOG_SOURCES,
   LOG_STREAMS,
   type LogEntry,
-  LogEntrySchema,
   type LogLevel,
   type LogQueryChip,
   type LogSort,
@@ -77,6 +75,27 @@ import {
   parseLevelFilterValues,
   parseLogQuery,
 } from "@thermite/core/telemetry";
+import {
+  getClientQueryCache,
+  invalidateActiveQueryTags,
+  invalidateClientQueries,
+  stableQueryKey,
+} from "./query-cache.ts";
+import {
+  CATALOG_SWR_MS,
+  type CachedCallOpts,
+  createAppClient,
+  type MachineSummary,
+  METADATA_SWR_MS,
+  type OwnerProfile,
+  type ProviderRecord,
+  postJson,
+  type RunDetail,
+  reqJson,
+  type SettingsResult,
+  type UpdateOwnerProfileBody,
+  type UpdateSettingsInput,
+} from "./shell-api.ts";
 
 export {
   DEFAULT_RUNTIME_MAX_PROCS,
@@ -274,6 +293,7 @@ export {
   resolveSystemRegistriesSettings,
   SYSTEM_REGISTRY_KEYS,
 } from "@thermite/core/registries";
+export * from "./shell-api.ts";
 export { MAX_KB_UPLOAD_BODY_BYTES };
 export const MAX_KB_UPLOAD_DECODED_BYTES = 10 * 1024 * 1024;
 export type {
@@ -350,8 +370,6 @@ type S = string;
 type B = boolean;
 export type RunLaneDetail = NonNullable<OutputOf<"runs.get">["lanes"]>[number];
 export type GoalProgressWithDeps = GoalProgress;
-export type RunSummary = OutputOf<"runs.list">["runs"][number];
-export type RunDetail = OutputOf<"runs.get">;
 export type AttemptSummary = OutputOf<"attempts.list">["attempts"][number];
 export type AttemptRow = AttemptSummary;
 export type StartRunInput = InputOf<"runs.start">;
@@ -362,15 +380,11 @@ export type UpdateRunCampaignResult = OutputOf<"runs.update_campaign">;
 export type CampaignRevisionSummary = NonNullable<RunCampaignInfo["revisions"]>[number];
 export type EpochBaselineSummary = NonNullable<RunCampaignInfo["epochBaseline"]>;
 export type CampaignMutabilityInfo = RunCampaignInfo["mutability"];
-export type AuthMe = Readonly<{ principalId: S; grant: CorePolicyGrant }>;
-export type { CorePolicyGrant };
 export type ConfirmBootstrapInput = InputOf<"runs.confirm_bootstrap">;
 export type ConfirmBootstrapResult = OutputOf<"runs.confirm_bootstrap">;
 export type RetryBootstrapInput = InputOf<"runs.retry_bootstrap">;
 export type RetryBootstrapResult = OutputOf<"runs.retry_bootstrap">;
 export type BootstrapLogResult = Readonly<{ runId: S; entries: readonly LiveMessage[] }>;
-export type NeedSummary = OutputOf<"needs.list">["needs"][number];
-export type MachineSummary = OutputOf<"machines.list">["machines"][number];
 export type PruneRuntimeCacheInput = InputOf<"machines.prune_runtime_cache">;
 export type PruneRuntimeCacheResult = OutputOf<"machines.prune_runtime_cache">;
 export type SetArtifactStorageInput = InputOf<"machines.set_artifact_storage">;
@@ -420,10 +434,6 @@ export type CreateTokenInput = Omit<InputOf<"tokens.create">, "capabilities" | "
   scope?: PolicyScope;
 };
 export type CreateTokenResult = OutputOf<"tokens.create">;
-export type PluginSummary = OutputOf<"plugins.list">["plugins"][number];
-export type PluginCatalogItem = NonNullable<OutputOf<"plugins.list">["available"]>[number];
-export type ListPluginsInput = InputOf<"plugins.list">;
-export type PluginsListResult = OutputOf<"plugins.list">;
 export type PluginUpdateInput = InputOf<"plugins.update">;
 export type PluginUpdateResult = OutputOf<"plugins.update">;
 export type SystemUpdatesInput = InputOf<"system.updates">;
@@ -453,32 +463,9 @@ export type PushRunToRemoteResult = Readonly<{
   error?: S;
 }>;
 export type HealthInfo = { ok: B; version: S; natsUrl: S; wsFallbackUrl: S };
-export type AuthStatus = {
-  hasOwner: B;
-  authenticated: B;
-  username?: S;
-  displayName?: S;
-  avatarUrl?: S | null;
-  principalId?: S;
-  noAuthLoopback: B;
-};
-export type OwnerProfile = Readonly<{
-  ownerId: S;
-  username: S;
-  displayName: S | null;
-  avatarUrl: S | null;
-  createdAt: S;
-  updatedAt: S;
-}>;
-export type UpdateOwnerProfileBody = Readonly<{
-  username?: S;
-  displayName?: S | null;
-  avatarUrl?: S | null;
-}>;
 export type DemoLoginInfo = { username: S; password: S };
 export type { ProviderAuthStatus };
 export type ProviderCatalogItem = ProviderCatalogEntry & { defaultModels?: readonly S[] };
-export type ProviderRecord = OutputOf<"providers.list">["providers"][number];
 export type ProviderModelOption = OutputOf<"providers.models">["models"][number];
 export type ProviderModelsResult = OutputOf<"providers.models">;
 export type UpdateProviderPatch = Omit<InputOf<"providers.update">, "providerId">;
@@ -511,12 +498,6 @@ export type ConnectProviderBody = {
   apiKey?: S;
   serviceAccount?: S;
   config?: Record<S, unknown>;
-};
-export type OnboardingState = {
-  step?: number;
-  completed?: B;
-  skippedProvider?: B;
-  skippedCampaign?: B;
 };
 export type GitSettings = { mode?: "push" | "pr" | "tag" | "none"; remote?: S };
 export type CreateGitCredentialInput = Readonly<{
@@ -629,14 +610,6 @@ export type TemplateDetail = OutputOf<"templates.get">;
 export type ListTemplatesInput = InputOf<"templates.list">;
 export type ListTemplatesResult = OutputOf<"templates.list">;
 export type GetTemplateInput = InputOf<"templates.get">;
-export type EventListItem = Readonly<{
-  seq: number;
-  at: number;
-  type: S;
-  runId: S | null;
-  machineId: S | null;
-  payload: Record<S, unknown>;
-}>;
 export type AttemptDiffCompareTo = NonNullable<InputOf<"attempts.diff">["compareTo"]>;
 export type AttemptDiffResult = OutputOf<"attempts.diff">;
 export type LogsQueryInput = InputOf<"logs.query">;
@@ -700,56 +673,14 @@ export type AddDirectiveInput = Readonly<{
   condition?: S;
 }>;
 
-export const createAppClient = (): ThermiteClient =>
-  createThermiteClient({
-    baseUrl:
-      typeof window !== "undefined" && window.location.origin && window.location.origin !== "null"
-        ? window.location.origin
-        : "",
-    fetch: (u, init) => fetch(u, { ...init, credentials: "same-origin" }),
-  });
-export const errMsg = (e: unknown): S => (e instanceof Error ? e.message : String(e));
-
-async function reqJson<T>(path: S, init?: RequestInit): Promise<T> {
-  const headers = {
-    accept: "application/json",
-    ...(init?.body ? { "content-type": "application/json" } : {}),
-    ...init?.headers,
-  };
-  const res = await fetch(path, { ...init, credentials: "same-origin", headers });
-  const text = await res.text();
-  let data: unknown = null;
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = { message: text };
-    }
-  }
-  if (!res.ok) {
-    const r = data && typeof data === "object" ? (data as Record<S, unknown>) : {};
-    const inner = r.error && typeof r.error === "object" ? (r.error as Record<S, unknown>) : r;
-    throw new Error(
-      typeof inner.message === "string" && inner.message ? inner.message : `HTTP ${res.status}`,
-    );
-  }
-  return data as T;
-}
-
-const post = <T>(path: S, body?: unknown) =>
-  reqJson<T>(path, {
-    method: "POST",
-    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-  });
+const HIDDEN_SSE_GRACE_MS = 25_000;
+const post = postJson;
 
 export const getHealth = () => reqJson<HealthInfo>("/v1/health");
-export const getAuthStatus = () => reqJson<AuthStatus>("/v1/auth/status");
-export const getAuthMe = () => reqJson<AuthMe>("/v1/auth/me");
 export const bootstrapOwner = (username: S, password: S) =>
   post<{ ownerId: S; username: S }>("/v1/auth/bootstrap", { username, password });
 export const loginOwner = (username: S, password: S) =>
   post<{ ownerId: S; username: S }>("/v1/auth/login", { username, password });
-export const logoutOwner = () => post<{ ok: true }>("/v1/auth/logout");
 export const getOwnerProfile = () => reqJson<{ profile: OwnerProfile }>("/v1/auth/profile");
 export const updateOwnerProfile = (body: UpdateOwnerProfileBody) =>
   reqJson<{ profile: OwnerProfile }>("/v1/auth/profile", {
@@ -760,34 +691,6 @@ export const changeOwnerPassword = (currentPassword: S, newPassword: S) =>
   post<{ ok: true }>("/v1/auth/password", { currentPassword, newPassword });
 
 /** Reads ONLY optional dev ownerLogin credentials; never reads or exposes any raw tokens. */
-export type SetRunArchivedResult = OutputOf<"runs.archive">;
-
-export function listRuns(
-  client: ThermiteClient,
-  input: InputOf<"runs.list"> = {},
-): Promise<OutputOf<"runs.list">> {
-  return client.call("runs.list", input);
-}
-
-export function getRun(client: ThermiteClient, runId: S): Promise<RunDetail> {
-  return client.call("runs.get", { runId });
-}
-
-export function listNeeds(
-  client: ThermiteClient,
-  input: InputOf<"needs.list"> = {},
-): Promise<OutputOf<"needs.list">> {
-  return client.call("needs.list", input);
-}
-
-export function setRunArchived(
-  client: ThermiteClient,
-  runId: S,
-  archived: B,
-): Promise<SetRunArchivedResult> {
-  return client.call(archived ? "runs.archive" : "runs.unarchive", { runId });
-}
-
 export async function getDevDemoLogin(): Promise<DemoLoginInfo | null> {
   try {
     const res = await fetch("/v1/dev/demo-tokens", { credentials: "same-origin" });
@@ -802,16 +705,36 @@ export async function getDevDemoLogin(): Promise<DemoLoginInfo | null> {
   }
 }
 
-export const getProviderCatalog = (): Promise<{ providers: ProviderCatalogItem[] }> =>
-  createAppClient().call("providers.catalog", {}) as Promise<{ providers: ProviderCatalogItem[] }>;
-export const listProviders = () => createAppClient().call("providers.list", {});
+export const getProviderCatalog = (
+  opts?: CachedCallOpts,
+  client: ThermiteClient = createAppClient(),
+): Promise<{ providers: ProviderCatalogItem[] }> =>
+  getClientQueryCache(client).fetch(
+    "providers.catalog",
+    (signal) =>
+      client.call("providers.catalog", {}, { signal }) as Promise<{
+        providers: ProviderCatalogItem[];
+      }>,
+    {
+      staleTimeMs: opts?.staleTimeMs ?? CATALOG_SWR_MS,
+      tags: ["providers-catalog"],
+      retries: 2,
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+      ...(opts?.force ? { force: true } : {}),
+    },
+  );
 export const listProviderModels = (id: S, refresh?: B) =>
   createAppClient().call("providers.models", {
     providerId: id,
     ...(refresh !== undefined ? { refresh } : {}),
   });
 export const updateProvider = (id: S, patch: UpdateProviderPatch) =>
-  createAppClient().call("providers.update", { providerId: id, ...patch });
+  createAppClient()
+    .call("providers.update", { providerId: id, ...patch })
+    .then((res) => {
+      invalidateActiveQueryTags(["providers"]);
+      return res;
+    });
 export const updateProviderEndpoint = (providerId: S, baseUrl: S) =>
   reqJson<{ provider: ProviderRecord }>(
     `/v1/providers/${encodeURIComponent(providerId)}/endpoint`,
@@ -819,7 +742,10 @@ export const updateProviderEndpoint = (providerId: S, baseUrl: S) =>
       method: "PATCH",
       body: JSON.stringify({ baseUrl }),
     },
-  );
+  ).then((res) => {
+    invalidateActiveQueryTags(["providers"]);
+    return res;
+  });
 export const updateProviderCredentials = (
   providerId: S,
   body: { apiKey?: S; serviceAccount?: S },
@@ -830,9 +756,15 @@ export const updateProviderCredentials = (
       method: "PATCH",
       body: JSON.stringify(body),
     },
-  );
+  ).then((res) => {
+    invalidateActiveQueryTags(["providers"]);
+    return res;
+  });
 export const connectProvider = (body: ConnectProviderBody) =>
-  post<{ provider: ProviderRecord }>("/v1/providers", body);
+  post<{ provider: ProviderRecord }>("/v1/providers", body).then((res) => {
+    invalidateActiveQueryTags(["providers"]);
+    return res;
+  });
 export const startProviderSignIn = (body: {
   kind: S;
   providerId?: S;
@@ -841,12 +773,20 @@ export const startProviderSignIn = (body: {
   callbackOrigin?: S;
 }) => post<{ signIn: ProviderSignInState }>("/v1/providers/signin/start", body);
 export const pollProviderSignIn = (id: S) =>
-  reqJson<ProviderSignInPollResult>(`/v1/providers/signin/${encodeURIComponent(id)}`);
+  reqJson<ProviderSignInPollResult>(`/v1/providers/signin/${encodeURIComponent(id)}`).then(
+    (res) => {
+      if (res.status === "done") invalidateActiveQueryTags(["providers"]);
+      return res;
+    },
+  );
 export const finishProviderSignIn = (id: S, code: S) =>
   post<{ status: "done"; provider: ProviderRecord }>(
     `/v1/providers/signin/${encodeURIComponent(id)}/finish`,
     { code },
-  );
+  ).then((res) => {
+    invalidateActiveQueryTags(["providers"]);
+    return res;
+  });
 export const cancelProviderSignIn = (id: S) =>
   reqJson<{ cancelled: true }>(`/v1/providers/signin/${encodeURIComponent(id)}`, {
     method: "DELETE",
@@ -856,19 +796,44 @@ export const testProvider = (body: { providerId?: S; kind: S; baseUrl?: S; apiKe
 export const removeProvider = (id: S) =>
   reqJson<{ providerId: S; removed: true }>(`/v1/providers/${encodeURIComponent(id)}`, {
     method: "DELETE",
+  }).then((res) => {
+    invalidateActiveQueryTags(["providers"]);
+    return res;
   });
-export const listGitCredentials = () =>
-  reqJson<{ credentials: GitCredentialSummary[] }>("/v1/git/credentials");
+export const listGitCredentials = (
+  opts?: CachedCallOpts,
+  client: ThermiteClient = createAppClient(),
+) =>
+  getClientQueryCache(client).fetch(
+    "git.credentials",
+    (signal) => reqJson<{ credentials: GitCredentialSummary[] }>("/v1/git/credentials", { signal }),
+    {
+      staleTimeMs: opts?.staleTimeMs ?? METADATA_SWR_MS,
+      tags: ["git-credentials"],
+      retries: 2,
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+      ...(opts?.force ? { force: true } : {}),
+    },
+  );
 export const createGitCredential = (input: CreateGitCredentialInput) =>
-  post<{ credential: GitCredentialSummary }>("/v1/git/credentials", input);
+  post<{ credential: GitCredentialSummary }>("/v1/git/credentials", input).then((res) => {
+    invalidateActiveQueryTags(["git-credentials"]);
+    return res;
+  });
 export const updateGitCredential = (id: S, patch: UpdateGitCredentialInput) =>
   reqJson<{ credential: GitCredentialSummary }>(`/v1/git/credentials/${encodeURIComponent(id)}`, {
     method: "PATCH",
     body: JSON.stringify(patch),
+  }).then((res) => {
+    invalidateActiveQueryTags(["git-credentials"]);
+    return res;
   });
 export const deleteGitCredential = (id: S) =>
   reqJson<{ deleted: true; id: S }>(`/v1/git/credentials/${encodeURIComponent(id)}`, {
     method: "DELETE",
+  }).then((res) => {
+    invalidateActiveQueryTags(["git-credentials"]);
+    return res;
   });
 export const testGitCredential = (input: TestGitCredentialInput) =>
   post<TestGitCredentialResult>("/v1/git/credentials/test", input);
@@ -923,8 +888,10 @@ export const setMachineArtifactStorage = (
   artifactStorage: SetArtifactStorageInput["artifactStorage"],
 ): Promise<SetArtifactStorageResult> =>
   createAppClient().call("machines.set_artifact_storage", { machineId, artifactStorage });
-export const listCampaigns = (): Promise<{ campaigns: CampaignListItem[] }> =>
-  createAppClient().call("campaigns.list", {});
+export const listCampaigns = (
+  input: InputOf<"campaigns.list"> = {},
+  client: ThermiteClient = createAppClient(),
+): Promise<{ campaigns: CampaignListItem[] }> => client.call("campaigns.list", input);
 export type ListCampaignDraftsInput = InputOf<"campaigns.drafts_list">;
 export type ListCampaignDraftsResult = OutputOf<"campaigns.drafts_list">;
 export type GetCampaignDraftResult = OutputOf<"campaigns.drafts_get">;
@@ -946,26 +913,16 @@ export const deleteCampaignDraft = (
   draftId: S,
   client: ThermiteClient = createAppClient(),
 ): Promise<DeleteCampaignDraftResult> => client.call("campaigns.drafts_delete", { draftId });
-export const listEvents = (params?: {
-  runId?: S;
-  type?: S;
-  sinceSeq?: number;
-  limit?: number;
-}): Promise<{ events: EventListItem[] }> =>
-  createAppClient().call("events.list", {
-    ...(params?.runId ? { runId: params.runId } : {}),
-    ...(params?.type ? { type: params.type } : {}),
-    ...(params?.sinceSeq !== undefined ? { sinceSeq: params.sinceSeq } : {}),
-    ...(params?.limit !== undefined ? { limit: params.limit } : {}),
-  });
 export const queryLogs = (
   input: LogsQueryInput = {},
   client: ThermiteClient = createAppClient(),
-): Promise<LogsQueryResult> => client.call("logs.query", input);
+  opts?: CallOptions,
+): Promise<LogsQueryResult> => client.call("logs.query", input, opts);
 export const getLogFacets = (
   input: LogsFacetsInput = {},
   client: ThermiteClient = createAppClient(),
-): Promise<LogsFacetsResult> => client.call("logs.facets", input);
+  opts?: CallOptions,
+): Promise<LogsFacetsResult> => client.call("logs.facets", input, opts);
 export const getLogContext = (
   input: LogsContextInput,
   client: ThermiteClient = createAppClient(),
@@ -1239,30 +1196,46 @@ export const createToken = (
 };
 export const revokeToken = (grantId: S, client: ThermiteClient = createAppClient()) =>
   client.call("tokens.revoke", { grantId });
-export const listPlugins = (
-  client: ThermiteClient = createAppClient(),
-  input: ListPluginsInput = {},
-): Promise<PluginsListResult> => client.call("plugins.list", input);
 export const updatePlugin = (
   client: ThermiteClient,
   input: PluginUpdateInput,
-): Promise<PluginUpdateResult> => client.call("plugins.update", input);
+): Promise<PluginUpdateResult> =>
+  client.call("plugins.update", input).then((res) => {
+    invalidateClientQueries(client, ["plugins"]);
+    invalidateActiveQueryTags(["plugins"]);
+    return res;
+  });
 export const setPluginEnabled = (name: S, enabled: B) =>
-  createAppClient().call("plugins.set_enabled", { name, enabled });
+  createAppClient()
+    .call("plugins.set_enabled", { name, enabled })
+    .then((res) => {
+      invalidateActiveQueryTags(["plugins"]);
+      return res;
+    });
 export const getSystemUpdates = (
   client: ThermiteClient = createAppClient(),
   input: SystemUpdatesInput = {},
-): Promise<SystemUpdatesResult> => client.call("system.updates", input);
-export type SettingsResult = OutputOf<"settings.get">;
-export type UpdateSettingsInput = InputOf<"settings.update">;
-export const getSettings = (
-  section?: S,
-  client: ThermiteClient = createAppClient(),
-): Promise<SettingsResult> => client.call("settings.get", section !== undefined ? { section } : {});
+  opts?: CachedCallOpts,
+): Promise<SystemUpdatesResult> =>
+  getClientQueryCache(client).fetch(
+    stableQueryKey("system.updates", input),
+    (signal) => client.call("system.updates", input, { signal }),
+    {
+      staleTimeMs: opts?.staleTimeMs ?? METADATA_SWR_MS,
+      tags: ["system-updates"],
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+      ...(opts?.force ? { force: true } : {}),
+    },
+  );
 export const updateSettings = (
   input: UpdateSettingsInput,
   client: ThermiteClient = createAppClient(),
-): Promise<SettingsResult> => client.call("settings.update", input);
+): Promise<SettingsResult> =>
+  client.call("settings.update", input).then((res) => {
+    invalidateClientQueries(client, ["settings"]);
+    invalidateActiveQueryTags(["settings"]);
+    return res;
+  });
 
 function normalizeIsoTimestamp(raw: unknown): S {
   if (typeof raw === "number" && Number.isFinite(raw)) {
@@ -1287,81 +1260,149 @@ export function subscribeRunLive(
   onStatus: (s: LiveStatus) => void,
   onSnapshot?: (snapshot: RunLiveSnapshot) => void,
 ): () => void {
-  onStatus("connecting");
-  const es = new EventSource(`/v1/runs/${encodeURIComponent(runId)}/live`);
-  es.addEventListener("connected", () => onStatus("open"));
-  es.addEventListener("snapshot", (ev) => {
-    if (!onSnapshot) return;
-    const raw = (ev as MessageEvent<S>).data;
-    try {
-      const parsed = JSON.parse(raw) as Partial<RunLiveSnapshot> | null;
-      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.entries)) return;
-      const entries: RunLiveSnapshotEntry[] = [];
-      for (const item of parsed.entries) {
-        if (!item || typeof item !== "object") continue;
-        const rec = item as Partial<RunLiveSnapshotEntry>;
-        if (typeof rec.subject !== "string") continue;
-        entries.push({
-          seq: typeof rec.seq === "number" && Number.isFinite(rec.seq) ? rec.seq : 0,
-          subject: rec.subject,
-          data: rec.data,
-          at: typeof rec.at === "number" && Number.isFinite(rec.at) ? rec.at : Date.now(),
-        });
-      }
-      onSnapshot({
-        runId: typeof parsed.runId === "string" ? parsed.runId : runId,
-        lastSeq:
+  let disposed = false;
+  let es: EventSource | null = null;
+  let hideTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastSeq = 0;
+
+  const openStream = () => {
+    if (disposed || es) return;
+    onStatus("connecting");
+    const base = `/v1/runs/${encodeURIComponent(runId)}/live`;
+    const url = lastSeq > 0 ? `${base}?sinceSeq=${lastSeq}` : base;
+    const next = new EventSource(url);
+    es = next;
+
+    next.addEventListener("connected", () => {
+      if (!disposed && es === next) onStatus("open");
+    });
+    next.addEventListener("snapshot", (ev) => {
+      if (disposed || es !== next) return;
+      const raw = (ev as MessageEvent<S>).data;
+      try {
+        const parsed = JSON.parse(raw) as Partial<RunLiveSnapshot> | null;
+        if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.entries)) return;
+        const parsedLastSeq =
           typeof parsed.lastSeq === "number" && Number.isFinite(parsed.lastSeq)
             ? parsed.lastSeq
-            : 0,
-        entries,
-        truncated: Boolean(parsed.truncated),
-        bytes: typeof parsed.bytes === "number" && Number.isFinite(parsed.bytes) ? parsed.bytes : 0,
-      });
-    } catch {
-      // Ignore malformed SSE snapshot payload; subsequent live frames continue normally.
+            : 0;
+        if (parsedLastSeq > lastSeq) lastSeq = parsedLastSeq;
+        if (!onSnapshot) return;
+        const entries: RunLiveSnapshotEntry[] = [];
+        for (const item of parsed.entries) {
+          if (!item || typeof item !== "object") continue;
+          const rec = item as Partial<RunLiveSnapshotEntry>;
+          if (typeof rec.subject !== "string") continue;
+          const itemSeq = typeof rec.seq === "number" && Number.isFinite(rec.seq) ? rec.seq : 0;
+          if (itemSeq > lastSeq) lastSeq = itemSeq;
+          entries.push({
+            seq: itemSeq,
+            subject: rec.subject,
+            data: rec.data,
+            at: typeof rec.at === "number" && Number.isFinite(rec.at) ? rec.at : Date.now(),
+          });
+        }
+        onSnapshot({
+          runId: typeof parsed.runId === "string" ? parsed.runId : runId,
+          lastSeq: parsedLastSeq,
+          entries,
+          truncated: Boolean(parsed.truncated),
+          bytes:
+            typeof parsed.bytes === "number" && Number.isFinite(parsed.bytes) ? parsed.bytes : 0,
+        });
+      } catch {
+        // Ignore malformed SSE snapshot payload; subsequent live frames continue normally.
+      }
+    });
+    next.addEventListener("live", (ev) => {
+      if (disposed || es !== next) return;
+      const raw = (ev as MessageEvent<S>).data;
+      try {
+        const p = JSON.parse(raw) as {
+          id?: unknown;
+          seq?: unknown;
+          subject?: unknown;
+          data?: unknown;
+          at?: unknown;
+        };
+        const dataObj =
+          p.data && typeof p.data === "object" && !Array.isArray(p.data)
+            ? (p.data as Record<S, unknown>)
+            : null;
+        const seq =
+          typeof p.seq === "number" && Number.isFinite(p.seq)
+            ? p.seq
+            : typeof dataObj?.liveSeq === "number" && Number.isFinite(dataObj.liveSeq)
+              ? dataObj.liveSeq
+              : undefined;
+        if (seq !== undefined && seq > lastSeq) lastSeq = seq;
+        const entryId =
+          typeof p.id === "string" && p.id.trim()
+            ? p.id.trim()
+            : typeof dataObj?.entryId === "string" && dataObj.entryId.trim()
+              ? dataObj.entryId.trim()
+              : undefined;
+        onEvent({
+          id: ++liveSeq,
+          ...(entryId ? { entryId } : {}),
+          ...(seq !== undefined ? { seq } : {}),
+          subject: typeof p.subject === "string" ? p.subject : "live",
+          data: p.data,
+          at: normalizeIsoTimestamp(p.at),
+        });
+      } catch {
+        onEvent({ id: ++liveSeq, subject: "live", data: raw, at: new Date().toISOString() });
+      }
+    });
+    next.onerror = () => {
+      if (!disposed && es === next) onStatus("error");
+    };
+  };
+
+  const closeStream = () => {
+    if (es) {
+      es.close();
+      es = null;
     }
-  });
-  es.addEventListener("live", (ev) => {
-    const raw = (ev as MessageEvent<S>).data;
-    try {
-      const p = JSON.parse(raw) as {
-        id?: unknown;
-        seq?: unknown;
-        subject?: unknown;
-        data?: unknown;
-        at?: unknown;
-      };
-      const dataObj =
-        p.data && typeof p.data === "object" && !Array.isArray(p.data)
-          ? (p.data as Record<S, unknown>)
-          : null;
-      const seq =
-        typeof p.seq === "number" && Number.isFinite(p.seq)
-          ? p.seq
-          : typeof dataObj?.liveSeq === "number" && Number.isFinite(dataObj.liveSeq)
-            ? dataObj.liveSeq
-            : undefined;
-      const entryId =
-        typeof p.id === "string" && p.id.trim()
-          ? p.id.trim()
-          : typeof dataObj?.entryId === "string" && dataObj.entryId.trim()
-            ? dataObj.entryId.trim()
-            : undefined;
-      onEvent({
-        id: ++liveSeq,
-        ...(entryId ? { entryId } : {}),
-        ...(seq !== undefined ? { seq } : {}),
-        subject: typeof p.subject === "string" ? p.subject : "live",
-        data: p.data,
-        at: normalizeIsoTimestamp(p.at),
-      });
-    } catch {
-      onEvent({ id: ++liveSeq, subject: "live", data: raw, at: new Date().toISOString() });
+  };
+
+  const clearHideTimer = () => {
+    if (hideTimer !== null) {
+      clearTimeout(hideTimer);
+      hideTimer = null;
     }
-  });
-  es.onerror = () => onStatus("error");
-  return () => es.close();
+  };
+
+  const onVisibility = () => {
+    if (disposed || typeof document === "undefined") return;
+    if (document.hidden) {
+      if (hideTimer === null && es) {
+        hideTimer = setTimeout(() => {
+          hideTimer = null;
+          if (!disposed && document.hidden) closeStream();
+        }, HIDDEN_SSE_GRACE_MS);
+      }
+    } else {
+      clearHideTimer();
+      if (!es) openStream();
+    }
+  };
+
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibility);
+  }
+  if (typeof document === "undefined" || !document.hidden) {
+    openStream();
+  }
+
+  return () => {
+    disposed = true;
+    clearHideTimer();
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibility);
+    }
+    closeStream();
+  };
 }
 
 export function buildLogsLiveUrl(params: LogsLiveParams = {}): S {
@@ -1398,6 +1439,95 @@ export function buildLogsLiveUrl(params: LogsLiveParams = {}): S {
   return query ? `/v1/logs/live?${query}` : "/v1/logs/live";
 }
 
+const LOG_SOURCE_SET = new Set<string>(LOG_SOURCES);
+const LOG_STREAM_SET = new Set<string>(LOG_STREAMS);
+const LOG_LEVEL_SET = new Set<string>(LOG_LEVELS);
+
+function optNullStr(v: unknown): string | null | undefined {
+  if (v === null) return null;
+  if (typeof v === "string") return v;
+  return undefined;
+}
+
+/** Fast structural validator for high-frequency SSE log frames (avoids Zod overhead per frame). */
+function normalizeFastLogEntry(item: unknown): LogEntry | null {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+  const r = item as Record<string, unknown>;
+  if (
+    typeof r.id !== "string" ||
+    typeof r.atMs !== "number" ||
+    !Number.isInteger(r.atMs) ||
+    typeof r.seq !== "number" ||
+    !Number.isInteger(r.seq) ||
+    typeof r.source !== "string" ||
+    !LOG_SOURCE_SET.has(r.source) ||
+    typeof r.stream !== "string" ||
+    !LOG_STREAM_SET.has(r.stream) ||
+    typeof r.level !== "string" ||
+    !LOG_LEVEL_SET.has(r.level) ||
+    typeof r.message !== "string"
+  ) {
+    return null;
+  }
+  const runId = optNullStr(r.runId);
+  const campaignId = optNullStr(r.campaignId);
+  const attemptId = optNullStr(r.attemptId);
+  const jobId = optNullStr(r.jobId);
+  const stepId = optNullStr(r.stepId);
+  const machineId = optNullStr(r.machineId);
+  const laneId = optNullStr(r.laneId);
+  const modelId = optNullStr(r.modelId);
+  const providerId = optNullStr(r.providerId);
+  const requestId = optNullStr(r.requestId);
+  const outcome = optNullStr(r.outcome);
+  if (
+    runId === undefined ||
+    campaignId === undefined ||
+    attemptId === undefined ||
+    jobId === undefined ||
+    stepId === undefined ||
+    machineId === undefined ||
+    laneId === undefined ||
+    modelId === undefined ||
+    providerId === undefined ||
+    requestId === undefined ||
+    outcome === undefined
+  ) {
+    return null;
+  }
+  return {
+    id: r.id,
+    atMs: r.atMs,
+    seq: r.seq,
+    source: r.source as LogSource,
+    stream: r.stream as LogStream,
+    level: r.level as LogLevel,
+    runId,
+    campaignId,
+    attemptId,
+    jobId,
+    stepId,
+    machineId,
+    laneId,
+    modelId,
+    providerId,
+    requestId,
+    outcome,
+    message: r.message,
+    ...(r.contentPreview === null || typeof r.contentPreview === "string"
+      ? { contentPreview: r.contentPreview }
+      : {}),
+    ...(r.durationMs === null ||
+    (typeof r.durationMs === "number" && Number.isFinite(r.durationMs) && r.durationMs >= 0)
+      ? { durationMs: r.durationMs }
+      : {}),
+    ...(typeof r.truncated === "boolean" ? { truncated: r.truncated } : {}),
+    ...(r.meta && typeof r.meta === "object" && !Array.isArray(r.meta)
+      ? { meta: r.meta as Record<string, unknown> }
+      : {}),
+  };
+}
+
 export function parseLogsLivePayload(raw: S): LogEntry[] {
   let parsed: unknown;
   try {
@@ -1421,8 +1551,8 @@ export function parseLogsLivePayload(raw: S): LogEntry[] {
   }
   const out: LogEntry[] = [];
   for (const item of candidates) {
-    const res = LogEntrySchema.safeParse(item);
-    if (res.success) out.push(res.data);
+    const normalized = normalizeFastLogEntry(item);
+    if (normalized) out.push(normalized);
   }
   return out;
 }
@@ -1432,359 +1562,81 @@ export function subscribeLogsLive(
   onEntry: (entry: LogEntry) => void,
   onStatus: (status: LiveStatus) => void,
 ): () => void {
-  onStatus("connecting");
-  const es = new EventSource(buildLogsLiveUrl(params));
-  const deliver = (ev: Event) => {
-    const raw = (ev as MessageEvent<S>).data;
-    if (typeof raw !== "string" || !raw) return;
-    for (const entry of parseLogsLivePayload(raw)) {
-      onEntry(entry);
+  let disposed = false;
+  let es: EventSource | null = null;
+  let hideTimer: ReturnType<typeof setTimeout> | null = null;
+  const url = buildLogsLiveUrl(params);
+
+  const openStream = () => {
+    if (disposed || es) return;
+    onStatus("connecting");
+    const next = new EventSource(url);
+    es = next;
+    const deliver = (ev: Event) => {
+      if (disposed || es !== next) return;
+      const raw = (ev as MessageEvent<S>).data;
+      if (typeof raw !== "string" || !raw) return;
+      for (const entry of parseLogsLivePayload(raw)) {
+        onEntry(entry);
+      }
+    };
+    next.onopen = () => {
+      if (!disposed && es === next) onStatus("open");
+    };
+    next.addEventListener("connected", () => {
+      if (!disposed && es === next) onStatus("open");
+    });
+    next.addEventListener("log", deliver);
+    next.addEventListener("entry", deliver);
+    next.addEventListener("live", deliver);
+    next.onmessage = deliver;
+    next.onerror = () => {
+      if (!disposed && es === next) onStatus("error");
+    };
+  };
+
+  const closeStream = () => {
+    if (es) {
+      es.close();
+      es = null;
     }
   };
-  es.onopen = () => onStatus("open");
-  es.addEventListener("connected", () => onStatus("open"));
-  es.addEventListener("log", deliver);
-  es.addEventListener("entry", deliver);
-  es.addEventListener("live", deliver);
-  es.onmessage = deliver;
-  es.onerror = () => onStatus("error");
-  return () => es.close();
-}
 
-export const isOpenRun = (run: Pick<RunSummary, "status">): B =>
-  run.status === "bootstrapping" ||
-  run.status === "awaiting_confirmation" ||
-  run.status === "running" ||
-  run.status === "paused";
+  const clearHideTimer = () => {
+    if (hideTimer !== null) {
+      clearTimeout(hideTimer);
+      hideTimer = null;
+    }
+  };
 
-export type NeedActionLook = "plain" | "main" | "red";
-export type NeedActionSpec = Readonly<{
-  resolution: NeedResolution;
-  label: S;
-  look: NeedActionLook;
-  description?: S;
-}>;
-
-/**
- * Context-specific NeedCard resolution actions matching `need.kind` (Subtraction #8 / GOAL-21).
- * Never emits one-size-fits-all buttons across unrelated Need kinds.
- */
-export function getNeedResolutionActions(
-  kind: S,
-  opts?: Readonly<{ goalId?: S }>,
-): readonly NeedActionSpec[] {
-  switch (kind) {
-    case "worker_blocked":
-      return opts?.goalId
-        ? [
-            { resolution: "dismiss", label: "Dismiss", look: "plain" },
-            { resolution: "override", label: "Redirect lane to other goal", look: "plain" },
-            { resolution: "resume", label: "Resolve & resume lane", look: "main" },
-          ]
-        : [
-            { resolution: "dismiss", label: "Dismiss", look: "plain" },
-            { resolution: "resume", label: "Resolve & resume lane", look: "main" },
-          ];
-    case "build_loop":
-    case "goal_stalled":
-      return [
-        { resolution: "override", label: "Override", look: "plain" },
-        { resolution: "resume", label: "Resume lane", look: "main" },
-      ];
-    case "audit_hold":
-      return [
-        {
-          resolution: "decline",
-          label: "Decline attempt & continue",
-          look: "red",
-          description:
-            "Agree with the Auditor, reject this candidate attempt, and resume the lane to fix the finding.",
-        },
-        {
-          resolution: "approve",
-          label: "Override hold & allow attempt",
-          look: "main",
-          description:
-            "Override the Auditor hold, release this attempt to judged (ready to promote), and resume the lane.",
-        },
-      ];
-    case "audit_timeout":
-      return [
-        {
-          resolution: "decline",
-          label: "Decline attempt & continue",
-          look: "red",
-          description: "Reject this unaudited candidate attempt and resume the lane.",
-        },
-        {
-          resolution: "approve",
-          label: "Allow attempt (skip audit)",
-          look: "main",
-          description:
-            "Override the Auditor timeout, release this attempt to judged (ready to promote), and resume the lane.",
-        },
-      ];
-    case "approval":
-      return [
-        {
-          resolution: "decline",
-          label: "Decline attempt",
-          look: "red",
-          description: "Reject this candidate attempt so it will not be promoted.",
-        },
-        {
-          resolution: "approve",
-          label: "Approve attempt",
-          look: "main",
-          description: "Approve this candidate attempt and release it for promotion.",
-        },
-      ];
-    case "research_question_proposal":
-      return [
-        { resolution: "dismiss", label: "Dismiss", look: "plain" },
-        { resolution: "approve", label: "Add to research", look: "main" },
-      ];
-    case "research_oscillation":
-      return [
-        {
-          resolution: "dismiss",
-          label: "Accept grade & settle",
-          look: "plain",
-          description:
-            "Mark this question settled at its current Judge grade so remaining questions or final synthesis can proceed.",
-        },
-        {
-          resolution: "resume",
-          label: "Keep researching",
-          look: "main",
-          description:
-            "Reset the oscillation streak and keep researching this question without wrapping up.",
-        },
-      ];
-    case "infra_paused":
-      return [
-        { resolution: "dismiss", label: "Dismiss", look: "plain" },
-        { resolution: "resume", label: "Resume run", look: "main" },
-      ];
-    default:
-      return [{ resolution: "dismiss", label: "Dismiss", look: "plain" }];
-  }
-}
-export const runTone = (s: S): Tone =>
-  s === "running" || s === "bootstrapping"
-    ? "working"
-    : s === "completed"
-      ? "good"
-      : s === "paused" || s === "awaiting_confirmation"
-        ? "needs"
-        : "none";
-export const machineTone = (s: S): Tone =>
-  s === "online" ? "good" : s === "draining" ? "needs" : s === "offline" ? "wrong" : "none";
-
-export function formatRelativeAge(iso?: S | number): S {
-  if (iso === undefined || iso === null || iso === "") return "";
-  const ms = typeof iso === "number" ? iso : Date.parse(iso);
-  if (!Number.isFinite(ms)) return "";
-  const diffSec = Math.floor((Date.now() - ms) / 1000);
-  if (diffSec < 5) return "just now";
-  if (diffSec < 60) return `${diffSec}s ago`;
-  const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return `${mins}m ago`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h ago`;
-  return `${Math.floor(hours / 24)}d ago`;
-}
-export const formatBytes = (b?: number): S =>
-  !b || b <= 0
-    ? ""
-    : b >= 1024 ** 3
-      ? `${(b / 1024 ** 3).toFixed(1)} GiB`
-      : `${Math.round(b / 1024 ** 2)} MiB`;
-
-export const formatMemoryMb = (mb?: number): S => {
-  if (!mb || !Number.isFinite(mb) || mb <= 0) return "";
-  if (mb >= 1024) {
-    const gib = mb / 1024;
-    const rounded = Math.round(gib);
-    return Math.abs(gib - rounded) < 0.05 ? `${rounded} GiB` : `${gib.toFixed(1)} GiB`;
-  }
-  return `${Math.round(mb)} MiB`;
-};
-
-export type GpuDeviceSummary = Readonly<{
-  id: S;
-  kind: S;
-  name: S;
-  memoryBytes: number;
-}>;
-
-export type MachineResourceSummary = Readonly<{
-  cpuCores: number;
-  ramBytes: number;
-  gpus: readonly GpuDeviceSummary[];
-  totalGpuVramBytes: number;
-}>;
-
-const CPU_CORES_RE = /\((\d+)\s+cores?\)/i;
-
-function extractCpuCores(device: DeviceInfo): number {
-  if (
-    typeof device.cpuCores === "number" &&
-    Number.isFinite(device.cpuCores) &&
-    device.cpuCores > 0
-  ) {
-    return Math.round(device.cpuCores);
-  }
-  const match = CPU_CORES_RE.exec(device.name);
-  if (!match?.[1]) return 0;
-  const parsed = Number.parseInt(match[1], 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
-}
-
-export function summarizeMachineResources(devices: readonly DeviceInfo[]): MachineResourceSummary {
-  let cpuCores = 0;
-  let ramBytes = 0;
-  const gpus: GpuDeviceSummary[] = [];
-  let totalGpuVramBytes = 0;
-
-  for (const d of devices) {
-    const isGpu = d.kind !== "cpu" || Boolean(d.capabilities?.includes("gpu"));
-    if (isGpu) {
-      const memoryBytes =
-        typeof d.memoryBytes === "number" && Number.isFinite(d.memoryBytes) && d.memoryBytes > 0
-          ? d.memoryBytes
-          : 0;
-      gpus.push({ id: d.id, kind: d.kind, name: d.name, memoryBytes });
-      totalGpuVramBytes += memoryBytes;
+  const onVisibility = () => {
+    if (disposed || typeof document === "undefined") return;
+    if (document.hidden) {
+      if (hideTimer === null && es) {
+        hideTimer = setTimeout(() => {
+          hideTimer = null;
+          if (!disposed && document.hidden) closeStream();
+        }, HIDDEN_SSE_GRACE_MS);
+      }
     } else {
-      cpuCores += extractCpuCores(d);
-      const memoryBytes =
-        typeof d.memoryBytes === "number" && Number.isFinite(d.memoryBytes) && d.memoryBytes > 0
-          ? d.memoryBytes
-          : 0;
-      if (memoryBytes > ramBytes) ramBytes = memoryBytes;
+      clearHideTimer();
+      if (!es) openStream();
     }
+  };
+
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibility);
+  }
+  if (typeof document === "undefined" || !document.hidden) {
+    openStream();
   }
 
-  return { cpuCores, ramBytes, gpus, totalGpuVramBytes };
-}
-
-export function formatMachineResources(summary: MachineResourceSummary): S {
-  const parts: S[] = [];
-  if (summary.cpuCores > 0) {
-    parts.push(`${summary.cpuCores} ${summary.cpuCores === 1 ? "CPU core" : "CPU cores"}`);
-  }
-  if (summary.ramBytes > 0) {
-    parts.push(`${formatBytes(summary.ramBytes)} RAM`);
-  }
-  if (summary.gpus.length > 0) {
-    const gpuLabel = `${summary.gpus.length} ${summary.gpus.length === 1 ? "GPU" : "GPUs"}`;
-    const vram =
-      summary.totalGpuVramBytes > 0 ? formatMemoryMb(summary.totalGpuVramBytes / 1024 ** 2) : "";
-    parts.push(vram ? `${gpuLabel} (${vram} VRAM)` : gpuLabel);
-  }
-  return parts.join(" · ");
-}
-
-function formatAllocationSlice(
-  cpuCores?: number,
-  memoryMb?: number,
-  gpuCount?: number,
-  gpuMemoryMb?: number,
-): S[] {
-  const parts: S[] = [];
-  if (typeof cpuCores === "number" && Number.isFinite(cpuCores) && cpuCores > 0) {
-    const cores = Number.isInteger(cpuCores) ? cpuCores : Number(cpuCores.toFixed(1));
-    parts.push(`${cores} ${cores === 1 ? "CPU core" : "CPU cores"}`);
-  }
-  if (typeof memoryMb === "number" && Number.isFinite(memoryMb) && memoryMb > 0) {
-    parts.push(`${formatMemoryMb(memoryMb)} RAM`);
-  }
-  if (typeof gpuCount === "number" && Number.isFinite(gpuCount) && gpuCount > 0) {
-    const gpuLabel = `${gpuCount} ${gpuCount === 1 ? "GPU" : "GPUs"}`;
-    const vram =
-      typeof gpuMemoryMb === "number" && Number.isFinite(gpuMemoryMb) && gpuMemoryMb > 0
-        ? formatMemoryMb(gpuMemoryMb)
-        : "";
-    parts.push(vram ? `${gpuLabel} (${vram} VRAM)` : gpuLabel);
-  } else if (typeof gpuMemoryMb === "number" && Number.isFinite(gpuMemoryMb) && gpuMemoryMb > 0) {
-    parts.push(`${formatMemoryMb(gpuMemoryMb)} VRAM`);
-  }
-  return parts;
-}
-
-export function formatResourceAllocation(res?: ResourceAllocation | null): S {
-  if (!res) return "";
-  if (res.pools && res.pools.length > 0) {
-    let cpuCores = 0;
-    let memoryMb = 0;
-    let gpuShare = 0;
-    let gpuMemoryMb = 0;
-    for (const p of res.pools) {
-      if (typeof p.cpuCores === "number" && Number.isFinite(p.cpuCores) && p.cpuCores > 0)
-        cpuCores += p.cpuCores;
-      if (typeof p.memoryMb === "number" && Number.isFinite(p.memoryMb) && p.memoryMb > 0)
-        memoryMb += p.memoryMb;
-      if (p.devices?.length) {
-        for (const d of p.devices) {
-          const share = d.gpuMilliShare !== undefined ? d.gpuMilliShare / 1000 : (d.gpuShare ?? 1);
-          if (Number.isFinite(share) && share > 0) gpuShare += share;
-          if (
-            typeof d.gpuMemoryMb === "number" &&
-            Number.isFinite(d.gpuMemoryMb) &&
-            d.gpuMemoryMb > 0
-          ) {
-            gpuMemoryMb += d.gpuMemoryMb;
-          }
-        }
-      } else if (typeof p.gpuShare === "number" && Number.isFinite(p.gpuShare) && p.gpuShare > 0) {
-        gpuShare += p.gpuShare;
-      } else if (p.deviceIds?.length) {
-        gpuShare += p.deviceIds.length;
-      }
-      if (
-        typeof p.gpuMemoryMb === "number" &&
-        Number.isFinite(p.gpuMemoryMb) &&
-        p.gpuMemoryMb > 0
-      ) {
-        gpuMemoryMb += p.gpuMemoryMb;
-      }
+  return () => {
+    disposed = true;
+    clearHideTimer();
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibility);
     }
-    const parts: S[] = [`${res.pools.length} ${res.pools.length === 1 ? "pool" : "pools"}`];
-    if (gpuShare > 0) {
-      const shareFmt = Number.isInteger(gpuShare) ? String(gpuShare) : gpuShare.toFixed(2);
-      parts.push(`${shareFmt} GPU`);
-    }
-    if (cpuCores > 0) {
-      const cores = Number.isInteger(cpuCores) ? cpuCores : Number(cpuCores.toFixed(1));
-      parts.push(`${cores} ${cores === 1 ? "CPU core" : "CPU cores"}`);
-    }
-    if (memoryMb > 0) parts.push(`${formatMemoryMb(memoryMb)} RAM`);
-    if (gpuMemoryMb > 0) parts.push(`${formatMemoryMb(gpuMemoryMb)} VRAM`);
-    return parts.join(" · ");
-  }
-  if (res.machines && res.machines.length > 0) {
-    let cpuCores = 0;
-    let memoryMb = 0;
-    let gpuCount = 0;
-    let gpuMemoryMb = 0;
-    for (const m of res.machines) {
-      if (typeof m.cpuCores === "number" && Number.isFinite(m.cpuCores) && m.cpuCores > 0)
-        cpuCores += m.cpuCores;
-      if (typeof m.memoryMb === "number" && Number.isFinite(m.memoryMb) && m.memoryMb > 0)
-        memoryMb += m.memoryMb;
-      if (typeof m.gpuCount === "number" && Number.isFinite(m.gpuCount) && m.gpuCount > 0)
-        gpuCount += m.gpuCount;
-      if (typeof m.gpuMemoryMb === "number" && Number.isFinite(m.gpuMemoryMb) && m.gpuMemoryMb > 0)
-        gpuMemoryMb += m.gpuMemoryMb;
-    }
-    const parts = formatAllocationSlice(cpuCores, memoryMb, gpuCount, gpuMemoryMb);
-    if (res.machines.length > 1) {
-      parts.unshift(`${res.machines.length} machines`);
-    }
-    return parts.join(" · ");
-  }
-  return formatAllocationSlice(res.cpuCores, res.memoryMb, res.gpuCount, res.gpuMemoryMb).join(
-    " · ",
-  );
+    closeStream();
+  };
 }

@@ -283,7 +283,12 @@ export function scheduleRejudgeJob(ctx: BreakerCtx, i: RejIn) {
   };
   const pendingRejudges = run.pendingRejudges.filter((id) => id !== attemptId);
   const activeJobs = m.activeJobs.includes(jobId) ? m.activeJobs : [...m.activeJobs, jobId];
-  const job: S.JobState = { ...spec, machineId: m.machineId, status: "running" };
+  const job: S.JobState = {
+    ...spec,
+    machineId: m.machineId,
+    status: "running",
+    dispatchedAt: ctx.now,
+  };
   const jobEvent: JobDispEv = { type: "job.dispatched", machineId: m.machineId, ...spec };
   const syntheticJob: SyntheticJob = { seq: jobSeq, job, event: jobEvent };
   const jSpec: T.JobSpec = { ...spec, commitRef, reason };

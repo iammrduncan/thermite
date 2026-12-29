@@ -5,6 +5,7 @@
 const PLUGIN_NAME = "notebooks";
 const TAB_ID = "notebooks";
 const KERNEL_POLL_MS = 5_000;
+const FOCUS_REFRESH_COOLDOWN_MS = 2_000;
 const DEFAULT_NOTEBOOK_IMAGE = "quay.io/jupyter/minimal-notebook:python-3.12";
 
 function errMsg(err) {
@@ -1374,15 +1375,28 @@ function makeNotebooksWorkbench(rt, icons) {
       });
     }, []);
 
+    const refreshInFlightRef = useRef(false);
+    const refreshAbortRef = useRef(null);
+    const sessionPollInFlightRef = useRef(false);
+    const sessionPollAbortRef = useRef(null);
+    const lastFocusRefreshAtRef = useRef(0);
+
     const refreshData = useCallback(
       async ({ silent = false } = {}) => {
+        if (silent && refreshInFlightRef.current) return;
+        refreshInFlightRef.current = true;
+        refreshAbortRef.current?.abort();
+        const ac = typeof AbortController === "function" ? new AbortController() : null;
+        refreshAbortRef.current = ac;
+        const callOpts = ac ? { signal: ac.signal } : undefined;
         if (!silent) setError("");
         try {
           const [nbRes, machRes, runsRes] = await Promise.all([
-            client.callPlugin("GET", "/v1/plugins/notebooks/items"),
-            client.call("machines.list", {}).catch(() => ({ machines: [] })),
-            client.call("runs.list", {}).catch(() => ({ runs: [] })),
+            client.callPlugin("GET", "/v1/plugins/notebooks/items", undefined, callOpts),
+            client.call("machines.list", {}, callOpts).catch(() => ({ machines: [] })),
+            client.call("runs.list", { includeCost: false }, callOpts).catch(() => ({ runs: [] })),
           ]);
+          if (ac?.signal?.aborted) return;
           const list = Array.isArray(nbRes?.notebooks) ? nbRes.notebooks : [];
           setNotebooks(list);
           setMachines(Array.isArray(machRes?.machines) ? machRes.machines : []);
@@ -1392,16 +1406,75 @@ function makeNotebooksWorkbench(rt, icons) {
             return list[0]?.id ?? null;
           });
         } catch (err) {
+          if (ac?.signal?.aborted || err?.name === "AbortError") return;
           if (!silent) setError(errMsg(err));
         } finally {
-          setLoading(false);
+          refreshInFlightRef.current = false;
+          if (!ac?.signal?.aborted) setLoading(false);
         }
       },
       [client],
     );
 
+    const pollActiveSessions = useCallback(async () => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      if (sessionPollInFlightRef.current) return;
+      sessionPollInFlightRef.current = true;
+      sessionPollAbortRef.current?.abort();
+      const ac = typeof AbortController === "function" ? new AbortController() : null;
+      sessionPollAbortRef.current = ac;
+      try {
+        const res = await client.callPlugin(
+          "GET",
+          "/v1/plugins/notebooks/sessions",
+          { activeOnly: true },
+          ac ? { signal: ac.signal } : undefined,
+        );
+        if (ac?.signal?.aborted) return;
+        const activeList = Array.isArray(res?.sessions) ? res.sessions : [];
+        const byNotebook = new Map();
+        for (const sess of activeList) {
+          if (
+            sess?.notebookId &&
+            isActiveSessionState(sess.state) &&
+            !byNotebook.has(sess.notebookId)
+          ) {
+            byNotebook.set(sess.notebookId, sess);
+          }
+        }
+        setNotebooks((prev) => {
+          let changed = false;
+          const next = prev.map((nb) => {
+            const nextSession = byNotebook.get(nb.id) ?? null;
+            const prevSession = nb.activeSession ?? null;
+            const same =
+              prevSession === nextSession ||
+              (prevSession &&
+                nextSession &&
+                prevSession.sessionId === nextSession.sessionId &&
+                prevSession.state === nextSession.state &&
+                prevSession.lastActivityAt === nextSession.lastActivityAt &&
+                prevSession.connections === nextSession.connections &&
+                prevSession.telemetry?.at === nextSession.telemetry?.at);
+            if (same) return nb;
+            changed = true;
+            return { ...nb, activeSession: nextSession };
+          });
+          return changed ? next : prev;
+        });
+      } catch {
+        // Ignore transient or aborted active-session poll errors.
+      } finally {
+        sessionPollInFlightRef.current = false;
+      }
+    }, [client]);
+
     useEffect(() => {
       void refreshData();
+      return () => {
+        refreshAbortRef.current?.abort();
+        sessionPollAbortRef.current?.abort();
+      };
     }, [refreshData]);
 
     // Deep-link handling (`?run=...&machine=...&new=1` or `?notebook=<id>`)
@@ -1426,32 +1499,38 @@ function makeNotebooksWorkbench(rt, icons) {
       [notebooks],
     );
 
-    // Zero idle timers when 0 kernels are active; poll every 5s strictly while a kernel is live
+    // Zero idle timers when 0 kernels are active; poll ONLY lightweight active sessions every 5s strictly when visible
     useEffect(() => {
       if (!hasActiveKernel) return undefined;
       const timer = window.setInterval(() => {
-        void refreshData({ silent: true });
+        if (typeof document === "undefined" || document.visibilityState === "visible") {
+          void pollActiveSessions();
+        }
       }, KERNEL_POLL_MS);
-      return () => window.clearInterval(timer);
-    }, [hasActiveKernel, refreshData]);
+      return () => {
+        window.clearInterval(timer);
+        sessionPollAbortRef.current?.abort();
+      };
+    }, [hasActiveKernel, pollActiveSessions]);
 
-    // Re-sync notebook revisions and live GPU availability on tab focus without idle polling
+    // Re-sync notebook revisions and live GPU availability on tab focus/visibility with a 2s coalescing cooldown
     useEffect(() => {
       if (typeof window === "undefined") return undefined;
-      const onFocus = () => void refreshData({ silent: true });
-      const onVisibility = () => {
-        if (typeof document !== "undefined" && document.visibilityState === "visible") {
-          void refreshData({ silent: true });
-        }
+      const triggerCoalescedRefresh = () => {
+        if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+        const nowMs = Date.now();
+        if (nowMs - lastFocusRefreshAtRef.current < FOCUS_REFRESH_COOLDOWN_MS) return;
+        lastFocusRefreshAtRef.current = nowMs;
+        void refreshData({ silent: true });
       };
-      window.addEventListener("focus", onFocus);
+      window.addEventListener("focus", triggerCoalescedRefresh);
       if (typeof document !== "undefined") {
-        document.addEventListener("visibilitychange", onVisibility);
+        document.addEventListener("visibilitychange", triggerCoalescedRefresh);
       }
       return () => {
-        window.removeEventListener("focus", onFocus);
+        window.removeEventListener("focus", triggerCoalescedRefresh);
         if (typeof document !== "undefined") {
-          document.removeEventListener("visibilitychange", onVisibility);
+          document.removeEventListener("visibilitychange", triggerCoalescedRefresh);
         }
       };
     }, [refreshData]);

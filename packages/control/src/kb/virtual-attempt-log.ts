@@ -73,6 +73,46 @@ const MAX_LOG_SNIPPET_CHARS = 8_192;
 const VIRTUAL_PREFIX_RE = /^virtual:/i;
 const SAFE_SEG_RE = /^[A-Za-z0-9._:@-]+$/;
 
+type VirtualStateIndex = R<{
+  attemptsByRun: ReadonlyMap<S, readonly AttemptState[]>;
+  nonPreviewJobsByRun: ReadonlyMap<S, readonly JobState[]>;
+  nonPreviewJobsByRunAttempt: ReadonlyMap<S, readonly JobState[]>;
+}>;
+
+const virtualStateIndexCache = new WeakMap<ControlState, VirtualStateIndex>();
+
+function getVirtualStateIndex(state: ControlState): VirtualStateIndex {
+  const cached = virtualStateIndexCache.get(state);
+  if (cached) return cached;
+  const attemptsByRun = new Map<S, AttemptState[]>();
+  for (const a of Object.values(state.attempts)) {
+    const list = attemptsByRun.get(a.runId);
+    if (list) list.push(a);
+    else attemptsByRun.set(a.runId, [a]);
+  }
+  const nonPreviewJobsByRun = new Map<S, JobState[]>();
+  const nonPreviewJobsByRunAttempt = new Map<S, JobState[]>();
+  for (const j of Object.values(state.jobs)) {
+    if (j.kind === "worker_preview") continue;
+    const rList = nonPreviewJobsByRun.get(j.runId);
+    if (rList) rList.push(j);
+    else nonPreviewJobsByRun.set(j.runId, [j]);
+    if (j.attemptId) {
+      const key = `${j.runId}\0${j.attemptId}`;
+      const aList = nonPreviewJobsByRunAttempt.get(key);
+      if (aList) aList.push(j);
+      else nonPreviewJobsByRunAttempt.set(key, [j]);
+    }
+  }
+  const idx: VirtualStateIndex = {
+    attemptsByRun,
+    nonPreviewJobsByRun,
+    nonPreviewJobsByRunAttempt,
+  };
+  virtualStateIndexCache.set(state, idx);
+  return idx;
+}
+
 const isoMs = (ms: number | undefined): S =>
   typeof ms === "number" && Number.isFinite(ms) && ms > 0
     ? new Date(ms).toISOString()
@@ -132,29 +172,24 @@ function outcomeOfAttempt(a: AttemptState): S {
   return a.verdict?.outcome ?? a.status;
 }
 
-function jobsForAttempt(state: ControlState, runId: S, attemptId: S): JobState[] {
-  const out: JobState[] = [];
-  for (const j of Object.values(state.jobs)) {
-    if (j.runId === runId && j.attemptId === attemptId && j.kind !== "worker_preview") {
-      out.push(j);
-    }
-  }
-  return out;
+function jobsForAttempt(state: ControlState, runId: S, attemptId: S): readonly JobState[] {
+  return getVirtualStateIndex(state).nonPreviewJobsByRunAttempt.get(`${runId}\0${attemptId}`) ?? [];
 }
 
-function updatedAtOfAttempt(run: RunState, a: AttemptState, jobs: readonly JobState[]): S {
-  let latest = run.startedAt ?? 0;
+function updatedAtMsOfAttempt(run: RunState, a: AttemptState): number {
+  let latest = run.startedAt ?? run.createdAt ?? 0;
+  if (a.submittedAt !== undefined && a.submittedAt > latest) latest = a.submittedAt;
   for (const v of a.verdicts) {
     if (v.judgedAt > latest) latest = v.judgedAt;
   }
   for (const r of a.rejudges) {
     if (r.judgedAt > latest) latest = r.judgedAt;
   }
-  for (const j of jobs) {
-    if (j.deadlineAt > latest && j.status === "finished")
-      latest = Math.max(latest, run.startedAt ?? 0);
-  }
-  return isoMs(latest);
+  return latest;
+}
+
+function updatedAtOfAttempt(run: RunState, a: AttemptState, _jobs: readonly JobState[]): S {
+  return isoMs(updatedAtMsOfAttempt(run, a));
 }
 
 function formatGoalChecks(
@@ -349,16 +384,15 @@ function buildRunSummaryItem(
   run: RunState,
   collectionId: S,
 ): VirtualAttemptLogItem {
-  const attempts = Object.values(state.attempts).filter((a) => a.runId === run.runId);
-  const jobs = Object.values(state.jobs).filter(
-    (j) => j.runId === run.runId && j.kind !== "worker_preview",
-  );
+  const idx = getVirtualStateIndex(state);
+  const attempts = idx.attemptsByRun.get(run.runId) ?? [];
+  const jobs = idx.nonPreviewJobsByRun.get(run.runId) ?? [];
   const path = `${ATTEMPT_LOG_PREFIX}/${run.runId}/summary.md`;
   const content = renderRunSummaryMarkdown(run, attempts, jobs);
-  let latestMs = run.startedAt ?? 0;
+  let latestMs = run.startedAt ?? run.createdAt ?? 0;
   for (const a of attempts) {
-    for (const v of a.verdicts) if (v.judgedAt > latestMs) latestMs = v.judgedAt;
-    for (const r of a.rejudges) if (r.judgedAt > latestMs) latestMs = r.judgedAt;
+    const aMs = updatedAtMsOfAttempt(run, a);
+    if (aMs > latestMs) latestMs = aMs;
   }
   return {
     itemId: path,
@@ -437,6 +471,7 @@ export function projectVirtualAttemptLogItems(
     includeHidden?: boolean;
   }>,
 ): VirtualAttemptLogItem[] {
+  const idx = getVirtualStateIndex(opts.state);
   const runs = Object.values(opts.state.runs)
     .filter((r) => r.campaignId === opts.campaignId && (!opts.runId || r.runId === opts.runId))
     .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0) || a.runId.localeCompare(b.runId));
@@ -444,7 +479,7 @@ export function projectVirtualAttemptLogItems(
   const out: VirtualAttemptLogItem[] = [];
   for (const run of runs) {
     out.push(buildRunSummaryItem(opts.state, run, opts.collectionId));
-    const attempts = Object.values(opts.state.attempts).filter((a) => a.runId === run.runId);
+    const attempts = idx.attemptsByRun.get(run.runId) ?? [];
     for (const a of attempts) {
       out.push(
         buildAttemptItem(opts.state, run, a, opts.collectionId, {
@@ -492,24 +527,82 @@ export async function getVirtualAttemptLogItem(
   });
 }
 
+/**
+ * Metadata-only virtual attempt-log projection for `kb.tree` (zero Markdown rendering).
+ * Uses `WeakMap`-cached `attemptsByRun` index and prunes outside `prefix`/`depth`.
+ */
 export function projectVirtualAttemptLogTreeFiles(
   opts: R<{
     state: ControlState;
     collectionId: S;
     campaignId: S;
     runId?: S;
+    prefix?: S;
+    depth?: number;
     includeHidden?: boolean;
   }>,
 ): KbTreeFileInput[] {
-  return projectVirtualAttemptLogItems(opts).map((item) => ({
-    path: item.path,
-    itemId: item.itemId,
-    kind: item.kind,
-    title: item.title,
-    virtual: true,
-    updatedAt: item.updatedAt,
-    sizeBytes: item.sizeBytes,
-  }));
+  const prefix = normPrefix(opts.prefix);
+  if (prefix && prefix !== ATTEMPT_LOG_PREFIX && !prefix.startsWith(`${ATTEMPT_LOG_PREFIX}/`)) {
+    return [];
+  }
+  let prefixRunId: S | undefined;
+  if (prefix.startsWith(`${ATTEMPT_LOG_PREFIX}/`)) {
+    const rest = prefix.slice(ATTEMPT_LOG_PREFIX.length + 1);
+    const slash = rest.indexOf("/");
+    // Virtual attempt logs live at depth 3 (`attempt-log/<runId>/<file>.md`); deeper prefixes have no children.
+    if (slash >= 0) return [];
+    prefixRunId = rest || undefined;
+  }
+  const effectiveRunId = opts.runId ?? prefixRunId;
+  if (opts.runId && prefixRunId && opts.runId !== prefixRunId) return [];
+
+  const idx = getVirtualStateIndex(opts.state);
+  const runs: RunState[] = [];
+  if (effectiveRunId) {
+    const r = opts.state.runs[effectiveRunId];
+    if (r && r.campaignId === opts.campaignId) runs.push(r);
+  } else {
+    for (const r of Object.values(opts.state.runs)) {
+      if (r.campaignId === opts.campaignId) runs.push(r);
+    }
+    runs.sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0) || a.runId.localeCompare(b.runId));
+  }
+
+  const rootDepth1 = prefix === "" && opts.depth === 1;
+  const out: KbTreeFileInput[] = [];
+  for (const run of runs) {
+    const attempts = idx.attemptsByRun.get(run.runId) ?? [];
+    let latestMs = run.startedAt ?? run.createdAt ?? 0;
+    for (const a of attempts) {
+      const aMs = updatedAtMsOfAttempt(run, a);
+      if (aMs > latestMs) latestMs = aMs;
+    }
+    const summaryPath = `${ATTEMPT_LOG_PREFIX}/${run.runId}/summary.md`;
+    out.push({
+      path: summaryPath,
+      itemId: summaryPath,
+      kind: "summary",
+      title: `Run ${run.runId} Attempt Summary`,
+      virtual: true,
+      updatedAt: isoMs(latestMs || opts.state.lastNow),
+    });
+    if (rootDepth1) continue;
+    for (const a of attempts) {
+      const outcome = outcomeOfAttempt(a);
+      const path = `${ATTEMPT_LOG_PREFIX}/${run.runId}/${a.attemptId}.md`;
+      const aMs = updatedAtMsOfAttempt(run, a);
+      out.push({
+        path,
+        itemId: path,
+        kind: "verdict",
+        title: `Attempt ${a.attemptId} (${outcome})`,
+        virtual: true,
+        updatedAt: isoMs(aMs || opts.state.lastNow),
+      });
+    }
+  }
+  return out;
 }
 
 export function buildKbTreeEntries(

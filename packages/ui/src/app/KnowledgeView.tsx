@@ -1,4 +1,3 @@
-import { Markdown } from "@iammrduncan/magnesium/chat";
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
 import type { ThermiteClient } from "@thermite/core/client";
@@ -37,6 +36,7 @@ import {
   useState,
 } from "react";
 import * as Api from "./api.ts";
+import { LazyMarkdown } from "./LazyMarkdown.tsx";
 import { PluginErrorBoundary, usePluginSlots } from "./plugin-bridge.ts";
 import { useAsync, useForm } from "./ui.tsx";
 
@@ -1439,9 +1439,9 @@ export function KbDocumentPane({
             </pre>
           ) : (
             <div className="min-w-0 overflow-x-auto text-[13.5px] leading-relaxed text-foreground">
-              <Markdown mode="static" parseIncompleteMarkdown={false}>
+              <LazyMarkdown mode="static" parseIncompleteMarkdown={false}>
                 {detail ? detail.content || "(empty)" : (fallbackHit?.snippet ?? "")}
-              </Markdown>
+              </LazyMarkdown>
             </div>
           )}
 
@@ -1727,22 +1727,23 @@ export function KnowledgeView({
   });
 
   const view = useAsync(async () => {
-    const [colsRes, runsRes, tokensRes] = await Promise.all([
-      Api.listKbCollections({}, client),
-      client.call("runs.list", {}).catch(() => ({ runs: [] as Api.RunSummary[] })),
+    const colsRes = await Api.listKbCollections({}, client);
+    return { collections: colsRes.collections };
+  });
+  const auxView = useAsync(async (signal) => {
+    const [runsRes, tokensRes] = await Promise.all([
+      Api.listRuns(client, { archived: false, includeCost: false }, { signal }).catch(() => ({
+        runs: [] as Api.RunSummary[],
+      })),
       Api.listTokens({ includeRevoked: false }, client).catch(() => ({
         grants: [] as Api.PolicyGrant[],
       })),
     ]);
-    return {
-      collections: colsRes.collections,
-      runs: runsRes.runs,
-      grants: tokensRes.grants,
-    };
-  });
+    return { runs: runsRes.runs, grants: tokensRes.grants };
+  }, "knowledge-aux");
   const cols = view.data?.collections ?? [];
-  const runs = view.data?.runs ?? [];
-  const policyGrants = view.data?.grants ?? [];
+  const runs = auxView.data?.runs ?? [];
+  const policyGrants = auxView.data?.grants ?? [];
   const colById = useMemo(() => new Map(cols.map((c) => [c.collectionId, c])), [cols]);
 
   const selectedCol = useMemo(
@@ -3030,6 +3031,7 @@ export function KnowledgeView({
                           key={`dir:${entry.path}`}
                           type="button"
                           onClick={() => onSelectFolder(selectedCol.collectionId, entry.path)}
+                          style={{ contentVisibility: "auto", containIntrinsicSize: "auto 40px" }}
                           className="flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs outline-none transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                         >
                           <span className="flex min-w-0 items-center gap-2">
@@ -3062,6 +3064,7 @@ export function KnowledgeView({
                         key={`file:${entry.itemId ?? entry.path}`}
                         type="button"
                         onClick={() => onSelectFile(selectedCol.collectionId, entry)}
+                        style={{ contentVisibility: "auto", containIntrinsicSize: "auto 40px" }}
                         className="flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs outline-none transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                       >
                         <span className="flex min-w-0 items-center gap-2">

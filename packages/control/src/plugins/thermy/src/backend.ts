@@ -145,6 +145,34 @@ export type ThermySessionSummary = Readonly<{
   lastPreview?: string;
 }>;
 
+export type ThermyGetSessionOptions = Readonly<{
+  limit?: number;
+  beforeTurnId?: string;
+}>;
+
+export function paginateThermyTurns(
+  turns: readonly ThermyChatTurn[],
+  opts?: ThermyGetSessionOptions,
+): Readonly<{ turns: ThermyChatTurn[]; hasMore?: boolean }> {
+  const hasLimit = typeof opts?.limit === "number" && Number.isFinite(opts.limit) && opts.limit > 0;
+  const beforeId = opts?.beforeTurnId?.trim() || "";
+  if (!hasLimit && !beforeId) {
+    return { turns: [...turns] };
+  }
+  const end = beforeId
+    ? (() => {
+        const idx = turns.findIndex((t) => t.id === beforeId);
+        return Math.max(idx, 0);
+      })()
+    : turns.length;
+  const lim = hasLimit ? Math.max(1, Math.min(200, Math.floor(opts.limit as number))) : end;
+  const start = Math.max(0, end - lim);
+  return {
+    turns: turns.slice(start, end),
+    hasMore: start > 0,
+  };
+}
+
 export type ThermySessionDetail = Readonly<{
   id: string;
   title: string;
@@ -157,6 +185,7 @@ export type ThermySessionDetail = Readonly<{
   runId?: string;
   compactedFrom?: string;
   turns: readonly ThermyChatTurn[];
+  hasMore?: boolean;
 }>;
 
 export type ThermyPermissionAsk = Readonly<{
@@ -370,7 +399,11 @@ export type ThermyBackend = Readonly<{
       includeSuperseded?: boolean;
     },
   ): Promise<{ sessions: ThermySessionSummary[]; next: string | null }>;
-  getSession(ownerPrincipalId: string, sessionId: string): Promise<ThermySessionDetail>;
+  getSession(
+    ownerPrincipalId: string,
+    sessionId: string,
+    opts?: ThermyGetSessionOptions,
+  ): Promise<ThermySessionDetail>;
   newSession(
     ownerPrincipalId: string,
     opts?: {
@@ -864,11 +897,12 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
       };
     },
 
-    async getSession(ownerPrincipalId, sessionId) {
+    async getSession(ownerPrincipalId, sessionId, q) {
       const s = sessions.get(sessionId);
       if (!s || s.ownerPrincipalId !== ownerPrincipalId) {
         throw new ThermiteError("NOT_FOUND", `Thermy session "${sessionId}" not found.`);
       }
+      const paged = paginateThermyTurns(s.turns, q);
       return {
         id: s.id,
         title: s.title,
@@ -882,7 +916,8 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
         ...(s.scopeId ? { scopeId: s.scopeId } : {}),
         ...(s.runId ? { runId: s.runId } : {}),
         ...(s.compactedFrom ? { compactedFrom: s.compactedFrom } : {}),
-        turns: [...s.turns],
+        turns: paged.turns,
+        ...(paged.hasMore !== undefined ? { hasMore: paged.hasMore } : {}),
       };
     },
 

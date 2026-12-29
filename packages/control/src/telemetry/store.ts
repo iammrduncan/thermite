@@ -19,7 +19,6 @@ import {
   type LogSort,
   type LogSource,
   type LogStream,
-  MAX_LOG_CONTENT_PREVIEW_CHARS,
   MAX_LOG_ENTRY_MESSAGE_BYTES,
   type ObservabilitySettings,
   parseExcludeSpec,
@@ -29,7 +28,14 @@ import {
   scrubLogText,
   sliceUtf8HeadTail,
 } from "@thermite/core/telemetry";
-import { deriveLlmLogLevel, formatLlmSummaryMessage } from "./llm-store.ts";
+import {
+  deriveLlmLogLevel,
+  extractLlmContentPreview,
+  formatLlmSummaryMessage,
+} from "./llm-store.ts";
+
+export { extractLlmContentPreview };
+
 import {
   isEmptyScope,
   isRowAuthorized,
@@ -161,6 +167,9 @@ type LlmRow = {
   cache_write_tokens: string | number;
   reasoning_tokens: string | number;
   cost_usd: string | number | null;
+  modeled_cost_usd?: string | number | null;
+  pricing_version?: string | number | null;
+  content_preview?: string | null;
   stop_reason: string | null;
   error_message: string | null;
   payload_mode: string;
@@ -217,15 +226,53 @@ const CHUNK_SELECT_SQL = `
 `;
 
 const LLM_SUMMARY_COLUMNS = `
-  request_id, run_id, campaign_id, attempt_id, lane_id, role, session_id, turn_id,
-  provider_id, model_id, api_shape, purpose, retry_attempt, http_status,
-  started_at_ms, ttft_ms, duration_ms, server_completion_ms,
-  tokens_in, tokens_out, total_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
-  cost_usd, stop_reason, error_message, payload_mode,
-  request_bytes, response_bytes, request_truncated, response_truncated,
-  (SELECT p.auth_kind FROM thermite_providers p WHERE p.id = thermite_llm_requests.provider_id) AS provider_auth_kind,
-  (SELECT p.kind FROM thermite_providers p WHERE p.id = thermite_llm_requests.provider_id) AS provider_kind
+  lr.request_id, lr.run_id, lr.campaign_id, lr.attempt_id, lr.lane_id, lr.role, lr.session_id, lr.turn_id,
+  lr.provider_id, lr.model_id, lr.api_shape, lr.purpose, lr.retry_attempt, lr.http_status,
+  lr.started_at_ms, lr.ttft_ms, lr.duration_ms, lr.server_completion_ms,
+  lr.tokens_in, lr.tokens_out, lr.total_tokens, lr.cache_read_tokens, lr.cache_write_tokens, lr.reasoning_tokens,
+  lr.cost_usd, lr.modeled_cost_usd, lr.pricing_version, lr.content_preview,
+  lr.stop_reason, lr.error_message, lr.payload_mode,
+  lr.request_bytes, lr.response_bytes, lr.request_truncated, lr.response_truncated,
+  p.auth_kind AS provider_auth_kind,
+  p.kind AS provider_kind
 `;
+
+const LLM_FROM_JOIN_SQL = `FROM thermite_llm_requests lr LEFT JOIN thermite_providers p ON p.id = lr.provider_id`;
+
+const LLM_LEVEL_SQL_EXPR = `(CASE
+  WHEN lr.http_status IS NULL OR lr.http_status >= 500 THEN 'error'
+  WHEN lr.http_status = 429 THEN 'warn'
+  WHEN lr.http_status >= 400 THEN (CASE WHEN lr.error_message IS NOT NULL THEN 'error' ELSE 'warn' END)
+  WHEN lr.error_message IS NOT NULL THEN 'error'
+  ELSE 'info'
+END)`;
+
+const LLM_OUTCOME_SQL_EXPR =
+  "COALESCE(lr.stop_reason, CASE WHEN lr.http_status IS NOT NULL THEN lr.http_status::TEXT ELSE 'error' END)";
+
+const LLM_STATUS_SQL_EXPR =
+  "(CASE WHEN lr.http_status IS NOT NULL THEN lr.http_status::TEXT ELSE 'error' END)";
+
+const EVENT_OUTCOME_SQL_EXPR =
+  "COALESCE(NULLIF(e.payload->>'outcome', ''), NULLIF(e.payload->'verdict'->>'outcome', ''))";
+
+const EVENT_LEVEL_SQL_EXPR = `(CASE
+  WHEN e.type LIKE '%failed%' OR e.type LIKE '%error%' OR e.type LIKE '%crash%'
+    OR COALESCE(${EVENT_OUTCOME_SQL_EXPR}, '') IN ('crash_infra', 'invalid')
+    OR (e.payload->'passed') = 'false'::jsonb
+  THEN 'error'
+  WHEN e.type LIKE '%paused%' OR e.type LIKE '%need%' OR e.type LIKE '%degraded%' OR e.type LIKE '%warn%'
+    OR COALESCE(${EVENT_OUTCOME_SQL_EXPR}, '') = 'timeout'
+  THEN 'warn'
+  ELSE 'info'
+END)`;
+
+const AUDIT_AT_MS_SQL_EXPR = "(FLOOR(EXTRACT(EPOCH FROM at) * 1000))::BIGINT";
+const AUDIT_LEVEL_SQL_EXPR =
+  "(CASE WHEN ok THEN 'info' WHEN error_code = 'INTERNAL' THEN 'error' ELSE 'warn' END)";
+const AUDIT_OUTCOME_SQL_EXPR = "(CASE WHEN ok THEN 'ok' ELSE COALESCE(error_code, 'denied') END)";
+const CHUNK_ILIKE_TIMEOUT_MS = 3_000;
+const PUNCTUATION_TERM_RE = /[^a-zA-Z0-9]/;
 
 function qSql<T extends Row>(
   sql: PluginSql,
@@ -610,118 +657,6 @@ function mapLlmSummary(r: LlmRow, modelSubscriptionCostWithApiPricing = true): L
   };
 }
 
-function extractMessageText(raw: unknown): string {
-  if (typeof raw === "string") return raw;
-  if (Array.isArray(raw)) {
-    const parts: string[] = [];
-    for (const item of raw) {
-      if (typeof item === "string") {
-        parts.push(item);
-      } else if (item && typeof item === "object") {
-        const rec = item as Record<string, unknown>;
-        if (typeof rec.text === "string") parts.push(rec.text);
-        else if (typeof rec.content === "string") parts.push(rec.content);
-      }
-    }
-    return parts.join(" ");
-  }
-  if (raw && typeof raw === "object") {
-    const rec = raw as Record<string, unknown>;
-    if (typeof rec.text === "string") return rec.text;
-    if (typeof rec.content === "string") return rec.content;
-  }
-  return "";
-}
-
-function cleanPreviewText(raw: string): string {
-  return raw.replaceAll("\0", "").replace(/\s+/g, " ").trim();
-}
-
-function clampPreview(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  if (maxChars <= 1) return text.slice(0, Math.max(0, maxChars));
-  return `${text.slice(0, maxChars - 1).trimEnd()}…`;
-}
-
-/**
- * Extracts a bounded (`<= 240` chars) pre-scrubbed snippet from scrubbed LLM request/response JSONB.
- */
-export function extractLlmContentPreview(
-  rawRequestBody: unknown,
-  rawResponseBody: unknown,
-): string | null {
-  const reqObj = asNullableRecord(rawRequestBody);
-  const resObj = asNullableRecord(rawResponseBody);
-
-  let promptSnippet = "";
-  if (reqObj) {
-    if (Array.isArray(reqObj.messages) && reqObj.messages.length > 0) {
-      for (let i = reqObj.messages.length - 1; i >= 0; i -= 1) {
-        const msg = reqObj.messages[i];
-        if (!msg || typeof msg !== "object") continue;
-        const m = msg as Record<string, unknown>;
-        if (m.role === "user") {
-          const t = cleanPreviewText(extractMessageText(m.content ?? m.text));
-          if (t) {
-            promptSnippet = t;
-            break;
-          }
-        }
-      }
-      if (!promptSnippet) {
-        for (let i = reqObj.messages.length - 1; i >= 0; i -= 1) {
-          const msg = reqObj.messages[i];
-          if (!msg || typeof msg !== "object") continue;
-          const m = msg as Record<string, unknown>;
-          const t = cleanPreviewText(extractMessageText(m.content ?? m.text));
-          if (t) {
-            promptSnippet = t;
-            break;
-          }
-        }
-      }
-    }
-    if (!promptSnippet) {
-      promptSnippet = cleanPreviewText(
-        extractMessageText(reqObj.prompt ?? reqObj.input ?? reqObj.system),
-      );
-    }
-  }
-
-  let replySnippet = "";
-  if (resObj) {
-    replySnippet = cleanPreviewText(
-      extractMessageText(resObj.text ?? resObj.content ?? resObj.reasoning ?? resObj.error),
-    );
-    if (!replySnippet && Array.isArray(resObj.toolCalls) && resObj.toolCalls.length > 0) {
-      const names = resObj.toolCalls
-        .map((tc) =>
-          tc && typeof tc === "object" && typeof (tc as Record<string, unknown>).name === "string"
-            ? String((tc as Record<string, unknown>).name)
-            : "",
-        )
-        .filter(Boolean);
-      if (names.length > 0) {
-        replySnippet = `tools: ${names.join(", ")}`;
-      }
-    }
-  }
-
-  let combined = "";
-  if (promptSnippet && replySnippet) {
-    combined = `${clampPreview(promptSnippet, 100)} → ${clampPreview(replySnippet, 134)}`;
-  } else if (replySnippet) {
-    combined = replySnippet;
-  } else if (promptSnippet) {
-    combined = promptSnippet;
-  }
-
-  if (!combined) return null;
-  const scrubbed = cleanPreviewText(scrubLogText(combined));
-  if (!scrubbed) return null;
-  return clampPreview(scrubbed, MAX_LOG_CONTENT_PREVIEW_CHARS);
-}
-
 function llmRowToLogEntry(
   r: LlmRow,
   previewOpts?: Readonly<{
@@ -748,12 +683,18 @@ function llmRowToLogEntry(
     stopReason: s.stopReason,
     errorMessage: s.errorMessage,
   });
-  const contentPreview =
-    previewOpts?.includeContentPreview === true
-      ? previewOpts.allowPreview && s.payloadMode !== "metadata_only"
-        ? extractLlmContentPreview(r.request_body, r.response_body)
-        : null
-      : undefined;
+  let contentPreview: string | null | undefined;
+  if (previewOpts?.includeContentPreview === true) {
+    if (!previewOpts.allowPreview || s.payloadMode === "metadata_only") {
+      contentPreview = null;
+    } else if (typeof r.content_preview === "string" && r.content_preview.length > 0) {
+      contentPreview = r.content_preview;
+    } else if (r.request_body !== undefined || r.response_body !== undefined) {
+      contentPreview = extractLlmContentPreview(r.request_body, r.response_body);
+    } else {
+      contentPreview = null;
+    }
+  }
 
   return {
     id: `llm:${s.requestId}`,
@@ -1217,21 +1158,13 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
       primary.params,
     );
 
-    // Scoped / zero-hit fallback substring match so partial identifiers (`cudaErr`, `exit=134`)
-    // not matched by `to_tsvector('simple')` whole lexemes still resolve cleanly.
-    const isNarrowed =
-      !scopeCtx.unrestricted ||
-      filter.include.has("runId") ||
-      filter.include.has("campaignId") ||
-      filter.include.has("attemptId") ||
-      filter.include.has("jobId") ||
-      filter.include.has("stepId") ||
-      filter.fromMs !== undefined ||
-      filter.toMs !== undefined;
-
+    // Fallback substring match ONLY when FTS returned 0 rows or a query term contains
+    // punctuation/symbol tokens (`exit=134`, `foo.bar`) that `to_tsvector('simple')` splits,
+    // guarded by a bounded `statement_timeout`.
+    const hasPunctuationTerm = hasTerms && filter.terms.some((t) => PUNCTUATION_TERM_RE.test(t));
     if (
       hasTerms &&
-      (primaryRows.length === 0 || (isNarrowed && primaryRows.length < qOpts.chunkLimit))
+      (primaryRows.length === 0 || (hasPunctuationTerm && primaryRows.length < qOpts.chunkLimit))
     ) {
       const seenIds = primaryRows.map((r) => num(r.id));
       const fallback = buildChunkWhere(filter, scopeCtx, {
@@ -1243,12 +1176,32 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
       if (fallback.active) {
         const rem = Math.max(1, qOpts.chunkLimit - primaryRows.length);
         const pFallbackLim = fallback.params.push(rem);
-        const fbRows = await qSql<ChunkRow>(
-          sql,
-          `${CHUNK_SELECT_SQL} WHERE ${fallback.whereSql} ORDER BY ${orderSql} LIMIT $${pFallbackLim}`,
-          fallback.params,
-        );
-        return [...primaryRows, ...fbRows];
+        const fbQuery = `${CHUNK_SELECT_SQL} WHERE ${fallback.whereSql} ORDER BY ${orderSql} LIMIT $${pFallbackLim}`;
+        const runIlike = async (tx: PluginSql): Promise<ChunkRow[]> => {
+          if (!tx.unsafe) throw new ThermiteError("INTERNAL", "PluginSql requires unsafe()");
+          if (sql.begin) {
+            await tx.unsafe("SAVEPOINT thermite_ilike_timeout");
+            try {
+              await tx.unsafe(`SET LOCAL statement_timeout = '${CHUNK_ILIKE_TIMEOUT_MS}ms'`);
+              await tx.unsafe("RELEASE SAVEPOINT thermite_ilike_timeout");
+            } catch {
+              // PGlite single-threaded WASM may reject statement_timeout GUC.
+              await tx.unsafe("ROLLBACK TO SAVEPOINT thermite_ilike_timeout");
+            }
+          }
+          return tx.unsafe<ChunkRow>(fbQuery, fallback.params);
+        };
+        try {
+          const fbRows = await (sql.begin ? sql.begin(runIlike) : runIlike(sql));
+          return [...primaryRows, ...fbRows];
+        } catch (err) {
+          const pgCode =
+            err && typeof err === "object" && "code" in err
+              ? String((err as { code?: unknown }).code ?? "")
+              : "";
+          if (pgCode === "57014") return primaryRows;
+          throw err;
+        }
       }
     }
 
@@ -1280,15 +1233,15 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
 
     const where: string[] = [];
     const params: unknown[] = [];
-    if (!pushScopeClause(where, params, scopeCtx, "run_id", "campaign_id", false)) return [];
+    if (!pushScopeClause(where, params, scopeCtx, "lr.run_id", "lr.campaign_id", false)) return [];
 
     // Push derived LogLevel filters down to SQL so multi-value `level:error,warn` stays accurate
     // even when thousands of `info` LLM rows sit ahead of errors.
     const llmLevelSql: Readonly<Record<string, string>> = {
       error:
-        "(http_status IS NULL OR http_status >= 500 OR (http_status <> 429 AND error_message IS NOT NULL))",
-      warn: "(http_status = 429 OR (http_status >= 400 AND http_status < 500 AND error_message IS NULL))",
-      info: "(http_status IS NOT NULL AND http_status < 400 AND error_message IS NULL)",
+        "(lr.http_status IS NULL OR lr.http_status >= 500 OR (lr.http_status <> 429 AND lr.error_message IS NOT NULL))",
+      warn: "(lr.http_status = 429 OR (lr.http_status >= 400 AND lr.http_status < 500 AND lr.error_message IS NULL))",
+      info: "(lr.http_status IS NOT NULL AND lr.http_status < 400 AND lr.error_message IS NULL)",
       debug: "(FALSE)",
     };
     if (filter.levels && filter.levels.size > 0) {
@@ -1308,64 +1261,72 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
       }
     }
 
-    pushDimSql(where, params, "run_id", filter.include.get("runId"), filter.exclude.get("runId"));
     pushDimSql(
       where,
       params,
-      "campaign_id",
+      "lr.run_id",
+      filter.include.get("runId"),
+      filter.exclude.get("runId"),
+    );
+    pushDimSql(
+      where,
+      params,
+      "lr.campaign_id",
       filter.include.get("campaignId"),
       filter.exclude.get("campaignId"),
     );
     pushDimSql(
       where,
       params,
-      "attempt_id",
+      "lr.attempt_id",
       filter.include.get("attemptId"),
       filter.exclude.get("attemptId"),
     );
     pushDimSql(
       where,
       params,
-      "lane_id",
+      "lr.lane_id",
       filter.include.get("laneId"),
       filter.exclude.get("laneId"),
     );
     pushDimSql(
       where,
       params,
-      "model_id",
+      "lr.model_id",
       filter.include.get("modelId"),
       filter.exclude.get("modelId"),
     );
     pushDimSql(
       where,
       params,
-      "provider_id",
+      "lr.provider_id",
       filter.include.get("providerId"),
       filter.exclude.get("providerId"),
     );
     pushDimSql(
       where,
       params,
-      "request_id",
+      "lr.request_id",
       filter.include.get("requestId"),
       filter.exclude.get("requestId"),
     );
-    pushDimSql(where, params, "role", filter.include.get("role"), filter.exclude.get("role"));
+    pushDimSql(where, params, "lr.role", filter.include.get("role"), filter.exclude.get("role"));
 
     if (filter.fromMs !== undefined) {
       const p = params.push(filter.fromMs);
-      where.push(`started_at_ms >= $${p}::bigint`);
+      where.push(`lr.started_at_ms >= $${p}::bigint`);
     }
     if (filter.toMs !== undefined) {
       const p = params.push(filter.toMs);
-      where.push(`started_at_ms <= $${p}::bigint`);
+      where.push(`lr.started_at_ms <= $${p}::bigint`);
     }
     if (qOpts.cursor) {
       if (sort === "duration" && typeof qOpts.cursor.durationMs === "number") {
         const pDur = params.push(qOpts.cursor.durationMs);
         where.push(
-          qOpts.order === "asc" ? `duration_ms >= $${pDur}::int` : `duration_ms <= $${pDur}::int`,
+          qOpts.order === "asc"
+            ? `lr.duration_ms >= $${pDur}::int`
+            : `lr.duration_ms <= $${pDur}::int`,
         );
       } else if (
         sort === "time" &&
@@ -1378,26 +1339,26 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
         const pId = params.push(curReqId);
         if (qOpts.order === "asc") {
           where.push(
-            `(started_at_ms > $${pAt}::bigint OR (started_at_ms = $${pAt}::bigint AND (retry_attempt > $${pSeq}::int OR (retry_attempt = $${pSeq}::int AND request_id > $${pId}))))`,
+            `(lr.started_at_ms > $${pAt}::bigint OR (lr.started_at_ms = $${pAt}::bigint AND (lr.retry_attempt > $${pSeq}::int OR (lr.retry_attempt = $${pSeq}::int AND lr.request_id > $${pId}))))`,
           );
         } else {
           where.push(
-            `(started_at_ms < $${pAt}::bigint OR (started_at_ms = $${pAt}::bigint AND (retry_attempt < $${pSeq}::int OR (retry_attempt = $${pSeq}::int AND request_id < $${pId}))))`,
+            `(lr.started_at_ms < $${pAt}::bigint OR (lr.started_at_ms = $${pAt}::bigint AND (lr.retry_attempt < $${pSeq}::int OR (lr.retry_attempt = $${pSeq}::int AND lr.request_id < $${pId}))))`,
           );
         }
       } else {
         const p = params.push(qOpts.cursor.atMs);
         where.push(
           qOpts.order === "asc"
-            ? `started_at_ms >= $${p}::bigint`
-            : `started_at_ms <= $${p}::bigint`,
+            ? `lr.started_at_ms >= $${p}::bigint`
+            : `lr.started_at_ms <= $${p}::bigint`,
         );
       }
     }
     for (const t of filter.terms) {
       const p = params.push(`%${escapeLike(t)}%`);
       where.push(
-        `CONCAT_WS(' ', role, model_id, provider_id, COALESCE('HTTP ' || http_status::text, 'ERR'), request_id, session_id, stop_reason, error_message) ILIKE $${p} ESCAPE '\\'`,
+        `CONCAT_WS(' ', lr.role, lr.model_id, lr.provider_id, COALESCE('HTTP ' || lr.http_status::text, 'ERR'), lr.request_id, lr.session_id, lr.stop_reason, lr.error_message) ILIKE $${p} ESCAPE '\\'`,
       );
     }
 
@@ -1405,21 +1366,18 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
     const orderSql =
       sort === "duration"
         ? qOpts.order === "asc"
-          ? "duration_ms ASC NULLS LAST, started_at_ms ASC, request_id ASC"
-          : "duration_ms DESC NULLS LAST, started_at_ms DESC, request_id DESC"
+          ? "lr.duration_ms ASC NULLS LAST, lr.started_at_ms ASC, lr.request_id ASC"
+          : "lr.duration_ms DESC NULLS LAST, lr.started_at_ms DESC, lr.request_id DESC"
         : qOpts.order === "asc"
-          ? "started_at_ms ASC, request_id ASC"
-          : "started_at_ms DESC, request_id DESC";
+          ? "lr.started_at_ms ASC, lr.request_id ASC"
+          : "lr.started_at_ms DESC, lr.request_id DESC";
     const fetchCap = Math.min(50_000, Math.max(qOpts.limit * 4, 250));
     const pLim = params.push(fetchCap);
-    const selectCols =
-      qOpts.includeContentPreview === true && qOpts.allowPreview === true
-        ? `${LLM_SUMMARY_COLUMNS}, request_body, response_body`
-        : LLM_SUMMARY_COLUMNS;
 
+    // Strictly metadata + precomputed `content_preview` (0 TOAST fetches on populated rows).
     const rows = await qSql<LlmRow>(
       sql,
-      `SELECT ${selectCols} FROM thermite_llm_requests ${whereSql} ORDER BY ${orderSql} LIMIT $${pLim}`,
+      `SELECT ${LLM_SUMMARY_COLUMNS} ${LLM_FROM_JOIN_SQL} ${whereSql} ORDER BY ${orderSql} LIMIT $${pLim}`,
       params,
     );
 
@@ -1701,7 +1659,53 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
     combined.sort((a, b) => compareEntries(a, b, sort, order));
 
     const hasMore = combined.length > limit;
-    const page = hasMore ? combined.slice(0, limit) : combined;
+    let page = hasMore ? combined.slice(0, limit) : combined;
+
+    // PK-only fallback for unbackfilled rows (`content_preview IS NULL`) strictly on the final page.
+    if (includeContentPreview && allowPreview) {
+      const missingIds: string[] = [];
+      for (const e of page) {
+        if (
+          e.source === "llm_request" &&
+          e.requestId &&
+          (e.contentPreview === null || e.contentPreview === undefined) &&
+          (e.meta as Record<string, unknown> | undefined)?.payloadMode !== "metadata_only"
+        ) {
+          missingIds.push(e.requestId);
+        }
+      }
+      if (missingIds.length > 0) {
+        const bodyRows = await qSql<{
+          request_id: string;
+          request_body: unknown;
+          response_body: unknown;
+        }>(
+          sql,
+          `SELECT request_id, request_body, response_body
+             FROM thermite_llm_requests
+            WHERE request_id = ANY($1::text[])
+              AND content_preview IS NULL
+              AND payload_mode <> 'metadata_only'
+              AND (request_body IS NOT NULL OR response_body IS NOT NULL)`,
+          [missingIds],
+        );
+        if (bodyRows.length > 0) {
+          const previewById = new Map<string, string | null>();
+          for (const br of bodyRows) {
+            previewById.set(
+              br.request_id,
+              extractLlmContentPreview(br.request_body, br.response_body),
+            );
+          }
+          page = page.map((e) => {
+            if (e.source === "llm_request" && e.requestId && previewById.has(e.requestId)) {
+              return { ...e, contentPreview: previewById.get(e.requestId) ?? null };
+            }
+            return e;
+          });
+        }
+      }
+    }
     const last = page[page.length - 1];
     const nextCursor =
       hasMore && last
@@ -1798,65 +1802,583 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
 
     const hasTextFilter = filter.terms.length > 0 || filter.excludedTerms.length > 0;
 
-    // 1. Chunk-backed sources: fast metadata-only scan when no text filter; line-filtered when text filter active.
-    const chunkTask = (async () => {
-      if (!hasTextFilter) {
-        const cw = buildChunkWhere(filter, scopeCtx, { textMode: "none" });
-        if (!cw.active) return;
-        const rows = await qSql<{
-          source: string;
-          stream: string;
-          level: string;
-          run_id: string | null;
-          attempt_id: string | null;
-          step_id: string | null;
-          machine_id: string | null;
-          outcome: string | null;
-          start_ms: string | number;
-          end_ms: string | number;
-          line_count: string | number;
-        }>(
-          sql,
-          `SELECT c.source, c.stream, c.level, c.run_id, c.attempt_id, c.step_id, c.machine_id,
-                  s.outcome, c.start_ms, c.end_ms, c.line_count
-           FROM thermite_log_chunks c
-           JOIN thermite_log_streams s ON s.id = c.stream_id
-           WHERE ${cw.whereSql}`,
-          cw.params,
-        );
-        for (const r of rows) {
-          const weight = Math.max(1, num(r.line_count));
-          const midMs = Math.round((num(r.start_ms) + num(r.end_ms)) / 2);
-          const atMs = Math.min(filter.toMs ?? midMs, Math.max(filter.fromMs ?? midMs, midMs));
-          totalMatched += weight;
-          incMap(maps.source, r.source, weight);
-          incMap(maps.stream, r.stream, weight);
-          incMap(maps.level, r.level, weight);
-          incMap(maps.runId, r.run_id, weight);
-          incMap(maps.attemptId, r.attempt_id, weight);
-          incMap(maps.stepId, r.step_id, weight);
-          incMap(maps.machineId, r.machine_id, weight);
-          incMap(maps.outcome, r.outcome, weight);
-          histPoints.push({
-            atMs,
-            level: r.level as LogLevel,
-            stream: r.stream as LogStream,
-            count: weight,
-          });
+    if (!hasTextFilter) {
+      const dimCap = Math.max(topN * 4, 100);
+      const nowMs = now();
+
+      // Build per-table SQL filters for exact server-side GROUP BY + integer-bucket histograms.
+      const chunkWhere = buildChunkWhere(filter, scopeCtx, { textMode: "none" });
+
+      const buildLlmWhere = (): { whereSql: string; params: unknown[]; active: boolean } => {
+        if (!filter.sources.has("llm_request")) return { whereSql: "", params: [], active: false };
+        if (!matchesDim("llm", filter.streams ?? undefined, filter.exclude.get("stream"))) {
+          return { whereSql: "", params: [], active: false };
         }
+        for (const chunkOnlyKey of ["jobId", "stepId", "machineId"]) {
+          const inc = filter.include.get(chunkOnlyKey);
+          if (inc && inc.size > 0) return { whereSql: "", params: [], active: false };
+        }
+        const where: string[] = [];
+        const params: unknown[] = [];
+        if (!pushScopeClause(where, params, scopeCtx, "lr.run_id", "lr.campaign_id", false)) {
+          return { whereSql: "", params: [], active: false };
+        }
+        pushDimSql(
+          where,
+          params,
+          LLM_LEVEL_SQL_EXPR,
+          filter.levels ?? undefined,
+          filter.exclude.get("level"),
+        );
+        pushDimSql(
+          where,
+          params,
+          "lr.run_id",
+          filter.include.get("runId"),
+          filter.exclude.get("runId"),
+        );
+        pushDimSql(
+          where,
+          params,
+          "lr.campaign_id",
+          filter.include.get("campaignId"),
+          filter.exclude.get("campaignId"),
+        );
+        pushDimSql(
+          where,
+          params,
+          "lr.attempt_id",
+          filter.include.get("attemptId"),
+          filter.exclude.get("attemptId"),
+        );
+        pushDimSql(
+          where,
+          params,
+          "lr.lane_id",
+          filter.include.get("laneId"),
+          filter.exclude.get("laneId"),
+        );
+        pushDimSql(
+          where,
+          params,
+          "lr.model_id",
+          filter.include.get("modelId"),
+          filter.exclude.get("modelId"),
+        );
+        pushDimSql(
+          where,
+          params,
+          "lr.provider_id",
+          filter.include.get("providerId"),
+          filter.exclude.get("providerId"),
+        );
+        pushDimSql(
+          where,
+          params,
+          "lr.request_id",
+          filter.include.get("requestId"),
+          filter.exclude.get("requestId"),
+        );
+        pushDimSql(
+          where,
+          params,
+          "lr.role",
+          filter.include.get("role"),
+          filter.exclude.get("role"),
+        );
+        pushDimSql(
+          where,
+          params,
+          LLM_OUTCOME_SQL_EXPR,
+          filter.include.get("outcome"),
+          filter.exclude.get("outcome"),
+        );
+        pushDimSql(
+          where,
+          params,
+          LLM_STATUS_SQL_EXPR,
+          filter.include.get("status"),
+          filter.exclude.get("status"),
+        );
+        if (filter.fromMs !== undefined) {
+          where.push(`lr.started_at_ms >= $${params.push(filter.fromMs)}::bigint`);
+        }
+        if (filter.toMs !== undefined) {
+          where.push(`lr.started_at_ms <= $${params.push(filter.toMs)}::bigint`);
+        }
+        return {
+          whereSql: where.length > 0 ? where.join(" AND ") : "TRUE",
+          params,
+          active: true,
+        };
+      };
+
+      const buildEventWhere = (): { whereSql: string; params: unknown[]; active: boolean } => {
+        if (!filter.sources.has("domain_event")) return { whereSql: "", params: [], active: false };
+        if (!matchesDim("event", filter.streams ?? undefined, filter.exclude.get("stream"))) {
+          return { whereSql: "", params: [], active: false };
+        }
+        for (const llmOnlyKey of ["requestId", "role", "status"]) {
+          const inc = filter.include.get(llmOnlyKey);
+          if (inc && inc.size > 0) return { whereSql: "", params: [], active: false };
+        }
+        const where: string[] = [];
+        const params: unknown[] = [];
+        const campExpr = "COALESCE(r.data->>'campaignId', e.payload->>'campaignId')";
+        if (!pushScopeClause(where, params, scopeCtx, "e.run_id", campExpr, true)) {
+          return { whereSql: "", params: [], active: false };
+        }
+        pushDimSql(
+          where,
+          params,
+          EVENT_LEVEL_SQL_EXPR,
+          filter.levels ?? undefined,
+          filter.exclude.get("level"),
+        );
+        pushDimSql(
+          where,
+          params,
+          "e.run_id",
+          filter.include.get("runId"),
+          filter.exclude.get("runId"),
+        );
+        pushDimSql(
+          where,
+          params,
+          campExpr,
+          filter.include.get("campaignId"),
+          filter.exclude.get("campaignId"),
+        );
+        pushDimSql(
+          where,
+          params,
+          "NULLIF(e.payload->>'attemptId', '')",
+          filter.include.get("attemptId"),
+          filter.exclude.get("attemptId"),
+        );
+        pushDimSql(
+          where,
+          params,
+          "NULLIF(e.payload->>'jobId', '')",
+          filter.include.get("jobId"),
+          filter.exclude.get("jobId"),
+        );
+        pushDimSql(
+          where,
+          params,
+          "NULLIF(e.payload->>'stepId', '')",
+          filter.include.get("stepId"),
+          filter.exclude.get("stepId"),
+        );
+        pushDimSql(
+          where,
+          params,
+          "COALESCE(e.machine_id, NULLIF(e.payload->>'machineId', ''))",
+          filter.include.get("machineId"),
+          filter.exclude.get("machineId"),
+        );
+        pushDimSql(
+          where,
+          params,
+          "NULLIF(e.payload->>'laneId', '')",
+          filter.include.get("laneId"),
+          filter.exclude.get("laneId"),
+        );
+        pushDimSql(
+          where,
+          params,
+          "NULLIF(e.payload->>'modelId', '')",
+          filter.include.get("modelId"),
+          filter.exclude.get("modelId"),
+        );
+        pushDimSql(
+          where,
+          params,
+          "NULLIF(e.payload->>'providerId', '')",
+          filter.include.get("providerId"),
+          filter.exclude.get("providerId"),
+        );
+        pushDimSql(
+          where,
+          params,
+          EVENT_OUTCOME_SQL_EXPR,
+          filter.include.get("outcome"),
+          filter.exclude.get("outcome"),
+        );
+        if (filter.fromMs !== undefined) {
+          where.push(`e.at >= $${params.push(filter.fromMs)}::bigint`);
+        }
+        if (filter.toMs !== undefined) {
+          where.push(`e.at <= $${params.push(filter.toMs)}::bigint`);
+        }
+        return {
+          whereSql: where.length > 0 ? where.join(" AND ") : "TRUE",
+          params,
+          active: true,
+        };
+      };
+
+      const buildAuditWhere = (): { whereSql: string; params: unknown[]; active: boolean } => {
+        if (!scopeCtx.unrestricted || !scopeCtx.allowAudit) {
+          return { whereSql: "", params: [], active: false };
+        }
+        if (!filter.sources.has("system_log")) return { whereSql: "", params: [], active: false };
+        if (!matchesDim("audit", filter.streams ?? undefined, filter.exclude.get("stream"))) {
+          return { whereSql: "", params: [], active: false };
+        }
+        for (const nonAuditKey of [
+          "runId",
+          "campaignId",
+          "attemptId",
+          "jobId",
+          "stepId",
+          "machineId",
+          "laneId",
+          "modelId",
+          "providerId",
+          "requestId",
+          "role",
+          "status",
+        ]) {
+          const inc = filter.include.get(nonAuditKey);
+          if (inc && inc.size > 0) return { whereSql: "", params: [], active: false };
+        }
+        const where: string[] = [];
+        const params: unknown[] = [];
+        pushDimSql(
+          where,
+          params,
+          AUDIT_LEVEL_SQL_EXPR,
+          filter.levels ?? undefined,
+          filter.exclude.get("level"),
+        );
+        pushDimSql(
+          where,
+          params,
+          AUDIT_OUTCOME_SQL_EXPR,
+          filter.include.get("outcome"),
+          filter.exclude.get("outcome"),
+        );
+        if (filter.fromMs !== undefined) {
+          where.push(`at >= $${params.push(new Date(filter.fromMs).toISOString())}::timestamptz`);
+        }
+        if (filter.toMs !== undefined) {
+          where.push(`at <= $${params.push(new Date(filter.toMs).toISOString())}::timestamptz`);
+        }
+        return {
+          whereSql: where.length > 0 ? where.join(" AND ") : "TRUE",
+          params,
+          active: true,
+        };
+      };
+
+      const llmWhere = buildLlmWhere();
+      const eventWhere = buildEventWhere();
+      const auditWhere = buildAuditWhere();
+
+      let effFrom: number;
+      let effTo: number;
+      if (filter.fromMs !== undefined && filter.toMs !== undefined) {
+        effFrom = Math.floor(filter.fromMs);
+        effTo = Math.floor(filter.toMs);
       } else {
-        const chunkRows = await fetchChunkRows(filter, scopeCtx, {
-          order: "desc",
-          chunkLimit: 2_000,
-          cursor: null,
-        });
-        for (const chunk of chunkRows) {
-          for (const entry of explodeChunkLines(chunk)) {
-            if (filter.fromMs !== undefined && entry.atMs < filter.fromMs) continue;
-            if (filter.toMs !== undefined && entry.atMs > filter.toMs) continue;
-            if (!matchesText(entry.message, filter.lowerTerms, filter.excludedTerms)) continue;
-            recordEntry(entry, 1);
+        type MinMaxRow = { min_ms: string | number | null; max_ms: string | number | null };
+        const chunkAtExpr =
+          filter.fromMs !== undefined || filter.toMs !== undefined
+            ? `LEAST(COALESCE(${filter.toMs !== undefined ? Math.floor(filter.toMs) : "NULL"}::BIGINT, ROUND((c.start_ms + c.end_ms) / 2.0)::BIGINT), GREATEST(COALESCE(${filter.fromMs !== undefined ? Math.floor(filter.fromMs) : "NULL"}::BIGINT, ROUND((c.start_ms + c.end_ms) / 2.0)::BIGINT), ROUND((c.start_ms + c.end_ms) / 2.0)::BIGINT))`
+            : "ROUND((c.start_ms + c.end_ms) / 2.0)::BIGINT";
+        const bounds = await Promise.all([
+          chunkWhere.active
+            ? qSql<MinMaxRow>(
+                sql,
+                `SELECT MIN(${chunkAtExpr})::BIGINT AS min_ms, MAX(${chunkAtExpr})::BIGINT AS max_ms
+                   FROM thermite_log_chunks c
+                   JOIN thermite_log_streams s ON s.id = c.stream_id
+                  WHERE ${chunkWhere.whereSql}`,
+                chunkWhere.params,
+              )
+            : Promise.resolve<MinMaxRow[]>([]),
+          llmWhere.active
+            ? qSql<MinMaxRow>(
+                sql,
+                `SELECT MIN(lr.started_at_ms)::BIGINT AS min_ms, MAX(lr.started_at_ms)::BIGINT AS max_ms
+                   FROM thermite_llm_requests lr
+                  WHERE ${llmWhere.whereSql}`,
+                llmWhere.params,
+              )
+            : Promise.resolve<MinMaxRow[]>([]),
+          eventWhere.active
+            ? qSql<MinMaxRow>(
+                sql,
+                `SELECT MIN(e.at)::BIGINT AS min_ms, MAX(e.at)::BIGINT AS max_ms
+                   FROM thermite_events e
+                   LEFT JOIN thermite_projections r ON r.table_name = 'runs' AND r.id = e.run_id
+                  WHERE ${eventWhere.whereSql}`,
+                eventWhere.params,
+              )
+            : Promise.resolve<MinMaxRow[]>([]),
+          auditWhere.active
+            ? qSql<MinMaxRow>(
+                sql,
+                `SELECT MIN(${AUDIT_AT_MS_SQL_EXPR})::BIGINT AS min_ms, MAX(${AUDIT_AT_MS_SQL_EXPR})::BIGINT AS max_ms
+                   FROM thermite_audit
+                  WHERE ${auditWhere.whereSql}`,
+                auditWhere.params,
+              )
+            : Promise.resolve<MinMaxRow[]>([]),
+        ]);
+        let minAt = Number.POSITIVE_INFINITY;
+        let maxAt = Number.NEGATIVE_INFINITY;
+        for (const arr of bounds) {
+          const r = arr[0];
+          if (!r) continue;
+          const lo = nullableNum(r.min_ms);
+          const hi = nullableNum(r.max_ms);
+          if (lo !== null && lo < minAt) minAt = lo;
+          if (hi !== null && hi > maxAt) maxAt = hi;
+        }
+        const hasPts = Number.isFinite(minAt) && Number.isFinite(maxAt);
+        effTo = filter.toMs !== undefined ? Math.floor(filter.toMs) : hasPts ? maxAt : nowMs;
+        effFrom =
+          filter.fromMs !== undefined
+            ? Math.floor(filter.fromMs)
+            : hasPts
+              ? minAt
+              : Math.max(0, effTo - 3_600_000);
+      }
+
+      const histTo = effTo > effFrom ? effTo : effFrom + buckets;
+      const histSpan = histTo - effFrom;
+      const histogram = buildLogHistogramBuckets([], { fromMs: effFrom, toMs: effTo, buckets }).map(
+        (b) => ({ ...b }),
+      );
+
+      type FacetAggRow = { dim: string; val: string | null; cnt: string | number };
+
+      const bucketIdxSql = (atExpr: string, pFrom: number, pTo: number) =>
+        `(CASE WHEN (${atExpr}) >= $${pTo}::BIGINT THEN ${buckets - 1} ELSE LEAST(${buckets - 1}, GREATEST(0, FLOOR((((${atExpr}) - $${pFrom}::BIGINT)::DOUBLE PRECISION * ${buckets}) / ${histSpan}::DOUBLE PRECISION)::INT)) END)`;
+
+      const applyAggRows = (
+        rows: readonly FacetAggRow[],
+        fixedSource?: string,
+        fixedStream?: string,
+      ) => {
+        for (const r of rows) {
+          const w = num(r.cnt);
+          if (w <= 0) continue;
+          if (r.dim === "total") {
+            totalMatched += w;
+            if (fixedSource) incMap(maps.source, fixedSource, w);
+            if (fixedStream) incMap(maps.stream, fixedStream, w);
+          } else if (r.dim === "hist" && r.val) {
+            const colon = r.val.indexOf(":");
+            if (colon > 0) {
+              const idx = Number(r.val.slice(0, colon));
+              const sev = r.val.slice(colon + 1);
+              const b = histogram[idx];
+              if (b) {
+                b.total += w;
+                if (sev === "error") b.error += w;
+                else if (sev === "warn") b.warn += w;
+                else b.normal += w;
+              }
+            }
+          } else if (r.val && r.dim in maps) {
+            incMap(maps[r.dim as keyof typeof maps], r.val, w);
           }
+        }
+      };
+
+      const chunkAggTask = async (): Promise<void> => {
+        if (!chunkWhere.active) return;
+        const p = [...chunkWhere.params];
+        const pEffFrom = p.push(effFrom);
+        const pHistTo = p.push(histTo);
+        const pCap = p.push(dimCap);
+        const pFiltFrom = filter.fromMs !== undefined ? p.push(Math.floor(filter.fromMs)) : null;
+        const pFiltTo = filter.toMs !== undefined ? p.push(Math.floor(filter.toMs)) : null;
+        let atExpr = "ROUND((c.start_ms + c.end_ms) / 2.0)::BIGINT";
+        if (pFiltFrom !== null) atExpr = `GREATEST($${pFiltFrom}::BIGINT, ${atExpr})`;
+        if (pFiltTo !== null) atExpr = `LEAST($${pFiltTo}::BIGINT, ${atExpr})`;
+        const bktExpr = bucketIdxSql("at_ms", pEffFrom, pHistTo);
+        const sevExpr =
+          "(CASE WHEN level = 'error' OR stream = 'stderr' THEN 'error' WHEN level = 'warn' THEN 'warn' ELSE 'normal' END)";
+        const rows = await qSql<FacetAggRow>(
+          sql,
+          `WITH base AS MATERIALIZED (
+             SELECT c.source, c.stream, c.level, c.run_id, c.attempt_id, c.step_id, c.machine_id,
+                    s.outcome, GREATEST(c.line_count, 1)::BIGINT AS w, ${atExpr} AS at_ms
+               FROM thermite_log_chunks c
+               JOIN thermite_log_streams s ON s.id = c.stream_id
+              WHERE ${chunkWhere.whereSql}
+           )
+           SELECT 'total'::TEXT AS dim, ''::TEXT AS val, COALESCE(SUM(w), 0)::BIGINT AS cnt FROM base
+           UNION ALL (SELECT 'source', source, SUM(w)::BIGINT FROM base WHERE source IS NOT NULL GROUP BY source ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'stream', stream, SUM(w)::BIGINT FROM base WHERE stream IS NOT NULL GROUP BY stream ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'level', level, SUM(w)::BIGINT FROM base WHERE level IS NOT NULL GROUP BY level ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'runId', run_id, SUM(w)::BIGINT FROM base WHERE run_id IS NOT NULL GROUP BY run_id ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'attemptId', attempt_id, SUM(w)::BIGINT FROM base WHERE attempt_id IS NOT NULL GROUP BY attempt_id ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'stepId', step_id, SUM(w)::BIGINT FROM base WHERE step_id IS NOT NULL GROUP BY step_id ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'machineId', machine_id, SUM(w)::BIGINT FROM base WHERE machine_id IS NOT NULL GROUP BY machine_id ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'outcome', outcome, SUM(w)::BIGINT FROM base WHERE outcome IS NOT NULL GROUP BY outcome ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (
+             SELECT 'hist', (${bktExpr})::TEXT || ':' || ${sevExpr}, SUM(w)::BIGINT
+               FROM base
+              WHERE at_ms >= $${pEffFrom}::BIGINT AND at_ms <= $${pHistTo}::BIGINT
+              GROUP BY 1, 2
+           )`,
+          p,
+        );
+        applyAggRows(rows);
+      };
+
+      const llmAggTask = async (): Promise<void> => {
+        if (!llmWhere.active) return;
+        const p = [...llmWhere.params];
+        const pEffFrom = p.push(effFrom);
+        const pHistTo = p.push(histTo);
+        const pCap = p.push(dimCap);
+        const bktExpr = bucketIdxSql("at_ms", pEffFrom, pHistTo);
+        const sevExpr =
+          "(CASE WHEN level = 'error' THEN 'error' WHEN level = 'warn' THEN 'warn' ELSE 'normal' END)";
+        const rows = await qSql<FacetAggRow>(
+          sql,
+          `WITH base AS MATERIALIZED (
+             SELECT ${LLM_LEVEL_SQL_EXPR} AS level,
+                    lr.run_id, lr.attempt_id, lr.model_id, lr.provider_id,
+                    ${LLM_OUTCOME_SQL_EXPR} AS outcome,
+                    lr.started_at_ms AS at_ms
+               FROM thermite_llm_requests lr
+              WHERE ${llmWhere.whereSql}
+           )
+           SELECT 'total'::TEXT AS dim, ''::TEXT AS val, COUNT(*)::BIGINT AS cnt FROM base
+           UNION ALL (SELECT 'level', level, COUNT(*)::BIGINT FROM base WHERE level IS NOT NULL GROUP BY level ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'runId', run_id, COUNT(*)::BIGINT FROM base WHERE run_id IS NOT NULL GROUP BY run_id ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'attemptId', attempt_id, COUNT(*)::BIGINT FROM base WHERE attempt_id IS NOT NULL GROUP BY attempt_id ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'modelId', model_id, COUNT(*)::BIGINT FROM base WHERE model_id IS NOT NULL GROUP BY model_id ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'providerId', provider_id, COUNT(*)::BIGINT FROM base WHERE provider_id IS NOT NULL GROUP BY provider_id ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'outcome', outcome, COUNT(*)::BIGINT FROM base WHERE outcome IS NOT NULL GROUP BY outcome ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (
+             SELECT 'hist', (${bktExpr})::TEXT || ':' || ${sevExpr}, COUNT(*)::BIGINT
+               FROM base
+              WHERE at_ms >= $${pEffFrom}::BIGINT AND at_ms <= $${pHistTo}::BIGINT
+              GROUP BY 1, 2
+           )`,
+          p,
+        );
+        applyAggRows(rows, "llm_request", "llm");
+      };
+
+      const eventAggTask = async (): Promise<void> => {
+        if (!eventWhere.active) return;
+        const p = [...eventWhere.params];
+        const pEffFrom = p.push(effFrom);
+        const pHistTo = p.push(histTo);
+        const pCap = p.push(dimCap);
+        const bktExpr = bucketIdxSql("at_ms", pEffFrom, pHistTo);
+        const sevExpr =
+          "(CASE WHEN level = 'error' THEN 'error' WHEN level = 'warn' THEN 'warn' ELSE 'normal' END)";
+        const rows = await qSql<FacetAggRow>(
+          sql,
+          `WITH base AS MATERIALIZED (
+             SELECT ${EVENT_LEVEL_SQL_EXPR} AS level,
+                    e.run_id,
+                    NULLIF(e.payload->>'attemptId', '') AS attempt_id,
+                    NULLIF(e.payload->>'modelId', '') AS model_id,
+                    NULLIF(e.payload->>'providerId', '') AS provider_id,
+                    NULLIF(e.payload->>'stepId', '') AS step_id,
+                    COALESCE(e.machine_id, NULLIF(e.payload->>'machineId', '')) AS machine_id,
+                    ${EVENT_OUTCOME_SQL_EXPR} AS outcome,
+                    e.at AS at_ms
+               FROM thermite_events e
+               LEFT JOIN thermite_projections r ON r.table_name = 'runs' AND r.id = e.run_id
+              WHERE ${eventWhere.whereSql}
+           )
+           SELECT 'total'::TEXT AS dim, ''::TEXT AS val, COUNT(*)::BIGINT AS cnt FROM base
+           UNION ALL (SELECT 'level', level, COUNT(*)::BIGINT FROM base WHERE level IS NOT NULL GROUP BY level ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'runId', run_id, COUNT(*)::BIGINT FROM base WHERE run_id IS NOT NULL GROUP BY run_id ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'attemptId', attempt_id, COUNT(*)::BIGINT FROM base WHERE attempt_id IS NOT NULL GROUP BY attempt_id ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'modelId', model_id, COUNT(*)::BIGINT FROM base WHERE model_id IS NOT NULL GROUP BY model_id ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'providerId', provider_id, COUNT(*)::BIGINT FROM base WHERE provider_id IS NOT NULL GROUP BY provider_id ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'stepId', step_id, COUNT(*)::BIGINT FROM base WHERE step_id IS NOT NULL GROUP BY step_id ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'machineId', machine_id, COUNT(*)::BIGINT FROM base WHERE machine_id IS NOT NULL GROUP BY machine_id ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'outcome', outcome, COUNT(*)::BIGINT FROM base WHERE outcome IS NOT NULL GROUP BY outcome ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (
+             SELECT 'hist', (${bktExpr})::TEXT || ':' || ${sevExpr}, COUNT(*)::BIGINT
+               FROM base
+              WHERE at_ms >= $${pEffFrom}::BIGINT AND at_ms <= $${pHistTo}::BIGINT
+              GROUP BY 1, 2
+           )`,
+          p,
+        );
+        applyAggRows(rows, "domain_event", "event");
+      };
+
+      const auditAggTask = async (): Promise<void> => {
+        if (!auditWhere.active) return;
+        const p = [...auditWhere.params];
+        const pEffFrom = p.push(effFrom);
+        const pHistTo = p.push(histTo);
+        const pCap = p.push(dimCap);
+        const bktExpr = bucketIdxSql("at_ms", pEffFrom, pHistTo);
+        const sevExpr =
+          "(CASE WHEN level = 'error' THEN 'error' WHEN level = 'warn' THEN 'warn' ELSE 'normal' END)";
+        const rows = await qSql<FacetAggRow>(
+          sql,
+          `WITH base AS MATERIALIZED (
+             SELECT ${AUDIT_LEVEL_SQL_EXPR} AS level,
+                    ${AUDIT_OUTCOME_SQL_EXPR} AS outcome,
+                    ${AUDIT_AT_MS_SQL_EXPR} AS at_ms
+               FROM thermite_audit
+              WHERE ${auditWhere.whereSql}
+           )
+           SELECT 'total'::TEXT AS dim, ''::TEXT AS val, COUNT(*)::BIGINT AS cnt FROM base
+           UNION ALL (SELECT 'level', level, COUNT(*)::BIGINT FROM base WHERE level IS NOT NULL GROUP BY level ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (SELECT 'outcome', outcome, COUNT(*)::BIGINT FROM base WHERE outcome IS NOT NULL GROUP BY outcome ORDER BY 3 DESC, 2 ASC LIMIT $${pCap}::INT)
+           UNION ALL (
+             SELECT 'hist', (${bktExpr})::TEXT || ':' || ${sevExpr}, COUNT(*)::BIGINT
+               FROM base
+              WHERE at_ms >= $${pEffFrom}::BIGINT AND at_ms <= $${pHistTo}::BIGINT
+              GROUP BY 1, 2
+           )`,
+          p,
+        );
+        applyAggRows(rows, "system_log", "audit");
+      };
+
+      await Promise.all([chunkAggTask(), llmAggTask(), eventAggTask(), auditAggTask()]);
+
+      return {
+        totalMatched,
+        facets: {
+          source: topFacetBuckets(maps.source, topN),
+          stream: topFacetBuckets(maps.stream, topN),
+          level: topFacetBuckets(maps.level, topN),
+          runId: topFacetBuckets(maps.runId, topN),
+          attemptId: topFacetBuckets(maps.attemptId, topN),
+          modelId: topFacetBuckets(maps.modelId, topN),
+          providerId: topFacetBuckets(maps.providerId, topN),
+          stepId: topFacetBuckets(maps.stepId, topN),
+          machineId: topFacetBuckets(maps.machineId, topN),
+          outcome: topFacetBuckets(maps.outcome, topN),
+        },
+        histogram,
+      };
+    }
+
+    // Text-search active: line-filtered scan across sources.
+    const chunkTask = (async () => {
+      const chunkRows = await fetchChunkRows(filter, scopeCtx, {
+        order: "desc",
+        chunkLimit: 2_000,
+        cursor: null,
+      });
+      for (const chunk of chunkRows) {
+        for (const entry of explodeChunkLines(chunk)) {
+          if (filter.fromMs !== undefined && entry.atMs < filter.fromMs) continue;
+          if (filter.toMs !== undefined && entry.atMs > filter.toMs) continue;
+          if (!matchesText(entry.message, filter.lowerTerms, filter.excludedTerms)) continue;
+          recordEntry(entry, 1);
         }
       }
     })();
@@ -2054,7 +2576,7 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
       const requestId = llmMatch[1];
       const rows = await qSql<LlmRow>(
         sql,
-        `SELECT ${LLM_SUMMARY_COLUMNS}, retained_until_ms FROM thermite_llm_requests WHERE request_id = $1`,
+        `SELECT ${LLM_SUMMARY_COLUMNS}, lr.retained_until_ms ${LLM_FROM_JOIN_SQL} WHERE lr.request_id = $1`,
         [requestId],
       );
       const target = rows[0];
@@ -2074,10 +2596,10 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
         before > 0
           ? qSql<LlmRow>(
               sql,
-              `SELECT ${LLM_SUMMARY_COLUMNS} FROM thermite_llm_requests
-               WHERE run_id = $1
-                 AND (started_at_ms < $2::bigint OR (started_at_ms = $2::bigint AND request_id < $3))
-               ORDER BY started_at_ms DESC, request_id DESC
+              `SELECT ${LLM_SUMMARY_COLUMNS} ${LLM_FROM_JOIN_SQL}
+               WHERE lr.run_id = $1
+                 AND (lr.started_at_ms < $2::bigint OR (lr.started_at_ms = $2::bigint AND lr.request_id < $3))
+               ORDER BY lr.started_at_ms DESC, lr.request_id DESC
                LIMIT $4`,
               [target.run_id, targetAt, target.request_id, before],
             ).then((r) => r.reverse())
@@ -2085,10 +2607,10 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
         after > 0
           ? qSql<LlmRow>(
               sql,
-              `SELECT ${LLM_SUMMARY_COLUMNS} FROM thermite_llm_requests
-               WHERE run_id = $1
-                 AND (started_at_ms > $2::bigint OR (started_at_ms = $2::bigint AND request_id > $3))
-               ORDER BY started_at_ms ASC, request_id ASC
+              `SELECT ${LLM_SUMMARY_COLUMNS} ${LLM_FROM_JOIN_SQL}
+               WHERE lr.run_id = $1
+                 AND (lr.started_at_ms > $2::bigint OR (lr.started_at_ms = $2::bigint AND lr.request_id > $3))
+               ORDER BY lr.started_at_ms ASC, lr.request_id ASC
                LIMIT $4`,
               [target.run_id, targetAt, target.request_id, after],
             )
@@ -2352,32 +2874,34 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
 
     const where: string[] = [];
     const params: unknown[] = [];
-    pushScopeClause(where, params, scopeCtx, "run_id", "campaign_id", false);
+    pushScopeClause(where, params, scopeCtx, "lr.run_id", "lr.campaign_id", false);
 
-    if (input.runId) where.push(`run_id = $${params.push(input.runId)}`);
-    if (input.campaignId) where.push(`campaign_id = $${params.push(input.campaignId)}`);
-    if (input.attemptId) where.push(`attempt_id = $${params.push(input.attemptId)}`);
-    if (input.laneId) where.push(`lane_id = $${params.push(input.laneId)}`);
-    if (input.role) where.push(`role = $${params.push(input.role)}`);
-    if (input.providerId) where.push(`provider_id = $${params.push(input.providerId)}`);
-    if (input.modelId) where.push(`model_id = $${params.push(input.modelId)}`);
+    if (input.runId) where.push(`lr.run_id = $${params.push(input.runId)}`);
+    if (input.campaignId) where.push(`lr.campaign_id = $${params.push(input.campaignId)}`);
+    if (input.attemptId) where.push(`lr.attempt_id = $${params.push(input.attemptId)}`);
+    if (input.laneId) where.push(`lr.lane_id = $${params.push(input.laneId)}`);
+    if (input.role) where.push(`lr.role = $${params.push(input.role)}`);
+    if (input.providerId) where.push(`lr.provider_id = $${params.push(input.providerId)}`);
+    if (input.modelId) where.push(`lr.model_id = $${params.push(input.modelId)}`);
     if (input.httpStatus !== undefined) {
-      where.push(`http_status = $${params.push(input.httpStatus)}::int`);
+      where.push(`lr.http_status = $${params.push(input.httpStatus)}::int`);
     }
     if (input.errorsOnly) {
-      where.push(`(http_status IS NULL OR http_status >= 400 OR error_message IS NOT NULL)`);
+      where.push(
+        `(lr.http_status IS NULL OR lr.http_status >= 400 OR lr.error_message IS NOT NULL)`,
+      );
     }
     if (input.fromMs !== undefined) {
-      where.push(`started_at_ms >= $${params.push(input.fromMs)}::bigint`);
+      where.push(`lr.started_at_ms >= $${params.push(input.fromMs)}::bigint`);
     }
     if (input.toMs !== undefined) {
-      where.push(`started_at_ms <= $${params.push(input.toMs)}::bigint`);
+      where.push(`lr.started_at_ms <= $${params.push(input.toMs)}::bigint`);
     }
     if (cursor) {
       const pAt = params.push(cursor.startedAtMs);
       const pId = params.push(cursor.requestId);
       where.push(
-        `(started_at_ms < $${pAt}::bigint OR (started_at_ms = $${pAt}::bigint AND request_id < $${pId}))`,
+        `(lr.started_at_ms < $${pAt}::bigint OR (lr.started_at_ms = $${pAt}::bigint AND lr.request_id < $${pId}))`,
       );
     }
 
@@ -2388,9 +2912,9 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
     const rows = await qSql<LlmRow>(
       sql,
       `SELECT ${LLM_SUMMARY_COLUMNS}
-       FROM thermite_llm_requests
+       ${LLM_FROM_JOIN_SQL}
        ${whereSql}
-       ORDER BY started_at_ms DESC, request_id DESC
+       ORDER BY lr.started_at_ms DESC, lr.request_id DESC
        LIMIT $${pLim}`,
       params,
     );
@@ -2419,9 +2943,9 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
   ): Promise<ScopedLookupResult<LlmRequestsGetOutput>> {
     const rows = await qSql<LlmRow>(
       sql,
-      `SELECT ${LLM_SUMMARY_COLUMNS}, request_body, response_body, retained_until_ms
-       FROM thermite_llm_requests
-       WHERE request_id = $1`,
+      `SELECT ${LLM_SUMMARY_COLUMNS}, lr.request_body, lr.response_body, lr.retained_until_ms
+       ${LLM_FROM_JOIN_SQL}
+       WHERE lr.request_id = $1`,
       [requestId],
     );
     const row = rows[0];

@@ -13,7 +13,11 @@ type G1 = { label: S; principalKind: P.PrincipalKind; profile?: P.PolicyProfileN
 type G2 = { capabilities?: readonly S[]; scope?: P.PolicyScope; expiresAt?: S };
 export type CreateGrantTokenInput = R<G1 & G2>;
 export type JoinTokenSummary = R<{ tokenId: S; label: S; expiresAt: S }>;
-export type AuthenticateOptions = R<{ noAuthLoopback?: boolean; nowMs?: number }>;
+export type AuthenticateOptions = R<{
+  noAuthLoopback?: boolean;
+  nowMs?: number;
+  bypassCache?: boolean;
+}>;
 export type LoginOptions = R<{ secure?: boolean; ttlMs?: number; nowMs?: number }>;
 export type OwnerProfile = R<{
   ownerId: S;
@@ -29,7 +33,142 @@ export type UpdateOwnerProfileInput = R<{
   avatarUrl?: S | null;
 }>;
 type Sock = R<{ remoteAddress?: S }> | null;
-export type RequestLike = Pick<IncomingMessage, "headers"> & { readonly socket?: Sock };
+export type RequestLike = Pick<IncomingMessage, "headers"> & {
+  readonly socket?: Sock;
+  readonly url?: S;
+  readonly method?: S;
+};
+const AUTH_CACHE_TTL_MS = 10_000;
+const AUTH_CACHE_MAX_ENTRIES = 512;
+type CachedGrantEntry = R<{
+  kind: "grant";
+  principalId: S;
+  grant: P.PolicyGrant;
+  grantId: S;
+  cachedAtMs: number;
+  cachedWallMs: number;
+}>;
+type CachedSessionEntry = R<{
+  kind: "session";
+  principalId: S;
+  grant: P.PolicyGrant;
+  ownerId: S;
+  expiresAtMs: number;
+  cachedAtMs: number;
+  cachedWallMs: number;
+}>;
+type AuthCacheEntry = CachedGrantEntry | CachedSessionEntry;
+const authCacheBySql = new WeakMap<Q, Map<S, AuthCacheEntry>>();
+
+function getAuthCache(q: Q): Map<S, AuthCacheEntry> {
+  let cache = authCacheBySql.get(q);
+  if (!cache) {
+    cache = new Map<S, AuthCacheEntry>();
+    authCacheBySql.set(q, cache);
+  }
+  return cache;
+}
+
+function setAuthCacheEntry(q: Q, key: S, entry: AuthCacheEntry): void {
+  const cache = getAuthCache(q);
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, entry);
+  while (cache.size > AUTH_CACHE_MAX_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+function getFreshAuthCacheEntry(q: Q, key: S, nowMs: number): AuthCacheEntry | null {
+  const cache = authCacheBySql.get(q);
+  if (!cache) return null;
+  const entry = cache.get(key);
+  if (!entry) return null;
+  const wallNow = Date.now();
+  if (
+    nowMs < entry.cachedAtMs ||
+    nowMs - entry.cachedAtMs >= AUTH_CACHE_TTL_MS ||
+    wallNow - entry.cachedWallMs >= AUTH_CACHE_TTL_MS
+  ) {
+    cache.delete(key);
+    return null;
+  }
+  // Refresh LRU recency on hit
+  cache.delete(key);
+  cache.set(key, entry);
+  return entry;
+}
+
+export function invalidateAuthCache(q: Q): void {
+  authCacheBySql.get(q)?.clear();
+}
+
+export function invalidateAuthTokenHash(q: Q, tokenHash: S): void {
+  const cache = authCacheBySql.get(q);
+  if (!cache) return;
+  cache.delete(`s:${tokenHash}`);
+  cache.delete(`g:${tokenHash}`);
+}
+
+export function invalidateAuthOwner(q: Q, ownerId: S, keepTokenHash?: S): void {
+  const cache = authCacheBySql.get(q);
+  if (!cache) return;
+  const keepKey = keepTokenHash ? `s:${keepTokenHash}` : undefined;
+  for (const [k, v] of cache.entries()) {
+    if (v.kind === "session" && v.ownerId === ownerId && k !== keepKey) {
+      cache.delete(k);
+    }
+  }
+}
+
+export function invalidateAuthGrantId(q: Q, grantId: S): void {
+  const cache = authCacheBySql.get(q);
+  if (!cache) return;
+  for (const [k, v] of cache.entries()) {
+    if (v.kind === "grant" && v.grantId === grantId) {
+      cache.delete(k);
+    }
+  }
+}
+
+/**
+ * Interactive owner-session credential routes must always hit PostgreSQL synchronously
+ * and bypass the 10s auth token-hash cache.
+ */
+export function isOwnerCredentialRoute(req: RequestLike): boolean {
+  const rawUrl = req.url;
+  if (!rawUrl) return false;
+  const qIdx = rawUrl.indexOf("?");
+  const rawPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+  const path = rawPath.length > 1 && rawPath.endsWith("/") ? rawPath.slice(0, -1) : rawPath;
+  const method = (req.method ?? "GET").toUpperCase();
+  if (path === "/v1/auth/profile" || path === "/v1/auth/password" || path === "/v1/auth/logout") {
+    return true;
+  }
+  if (path === "/v1/git/credentials" || path.startsWith("/v1/git/credentials/")) {
+    return true;
+  }
+  if (path === "/v1/providers/signin" || path.startsWith("/v1/providers/signin/")) {
+    return true;
+  }
+  if (path === "/v1/providers/test") {
+    return true;
+  }
+  if (path === "/v1/providers" && method !== "GET") {
+    return true;
+  }
+  if (
+    path.startsWith("/v1/providers/") &&
+    (method === "DELETE" || path.endsWith("/credentials") || path.endsWith("/endpoint"))
+  ) {
+    return true;
+  }
+  if (path === "/v1/plugins" && method === "POST") {
+    return true;
+  }
+  return false;
+}
 const TTL = 7 * 86_400_000;
 const USERNAME_RE = /^[A-Za-z0-9._-]+$/;
 const AVATAR_URL_RE = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
@@ -89,7 +228,10 @@ export async function loginOwner(q: Q, user: S, pw: S, o?: LoginOptions) {
   return { sessionId, ownerId, username, token, cookie: ck(token, o?.secure === true), expiresAt };
 }
 export async function logoutOwner(q: Q, token: S): Promise<void> {
-  if (token) await q`DELETE FROM thermite_sessions WHERE token_hash=${sha256Hex(token)}`;
+  if (!token) return;
+  const h = sha256Hex(token);
+  invalidateAuthTokenHash(q, h);
+  await q`DELETE FROM thermite_sessions WHERE token_hash=${h}`;
 }
 const toIso = (v: unknown): S => {
   if (v instanceof Date) return v.toISOString();
@@ -184,7 +326,9 @@ export async function updateOwnerProfile(
       throw e;
     }
   };
-  return q.begin ? q.begin(run) : run(q);
+  const updated = await (q.begin ? q.begin(run) : run(q));
+  invalidateAuthOwner(q, ownerId);
+  return updated;
 }
 export async function changeOwnerPassword(
   q: Q,
@@ -212,6 +356,7 @@ export async function changeOwnerPassword(
     }
   };
   await (q.begin ? q.begin(run) : run(q));
+  invalidateAuthOwner(q, ownerId, keepSessionToken ? sha256Hex(keepSessionToken) : undefined);
   return { ok: true };
 }
 const parseGrant = (r: Row): P.PolicyGrant => {
@@ -240,6 +385,7 @@ export async function listGrants(q: Q, incRev = false): Promise<P.PolicyGrant[]>
 export async function revokeGrant(q: Q, grantId: S) {
   const r =
     await q`UPDATE thermite_grants SET revoked_at=COALESCE(revoked_at,NOW()) WHERE id=${grantId} RETURNING id`;
+  invalidateAuthGrantId(q, grantId);
   if (!r.length) throw err("NOT_FOUND", `Grant "${grantId}" not found.`);
   return { grantId, revoked: true as const };
 }
@@ -289,24 +435,79 @@ export async function authenticateRequest(req: RequestLike, q: Q, o?: Authentica
     ...(wp ? { viaWebPairing: true } : {}),
   });
   assertNotInternalCaller(req);
+  const bypassCache = o?.bypassCache === true || isOwnerCredentialRoute(req);
   const auth = hdr(req, "authorization")?.trim();
   if (auth) {
     const tok = /^Bearer\s+(.+)$/i.exec(auth)?.[1]?.trim();
     if (!tok) throw err("UNAUTHORIZED", "Expected Bearer token.");
+    const tokenHash = sha256Hex(tok);
+    const cacheKey = `g:${tokenHash}`;
+    if (!bypassCache) {
+      const hit = getFreshAuthCacheEntry(q, cacheKey, nowMs);
+      if (hit && hit.kind === "grant") {
+        const act = P.isGrantActive(hit.grant, nowMs);
+        if (!act.ok) {
+          invalidateAuthTokenHash(q, tokenHash);
+          throw err("UNAUTHORIZED", act.reason);
+        }
+        return ret(hit.principalId, act.grant);
+      }
+    }
     const [r] =
-      await q`SELECT id,grant_json,revoked_at FROM thermite_grants WHERE token_hash=${sha256Hex(tok)}`;
+      await q`SELECT id,grant_json,revoked_at FROM thermite_grants WHERE token_hash=${tokenHash}`;
     const act = P.isGrantActive(r ? parseGrant(r) : null, nowMs);
     if (!act.ok) throw err("UNAUTHORIZED", act.reason);
-    return ret(`token:${act.grant.id}`, act.grant);
+    const principalId = `token:${act.grant.id}`;
+    if (!bypassCache) {
+      setAuthCacheEntry(q, cacheKey, {
+        kind: "grant",
+        principalId,
+        grant: act.grant,
+        grantId: act.grant.id,
+        cachedAtMs: nowMs,
+        cachedWallMs: Date.now(),
+      });
+    }
+    return ret(principalId, act.grant);
   }
   const sess = parseCookies(hdr(req, "cookie"))[SESSION_COOKIE_NAME];
   if (sess) {
+    const tokenHash = sha256Hex(sess);
+    const cacheKey = `s:${tokenHash}`;
+    if (!bypassCache) {
+      const hit = getFreshAuthCacheEntry(q, cacheKey, nowMs);
+      if (hit && hit.kind === "session") {
+        if (hit.expiresAtMs <= nowMs) {
+          invalidateAuthTokenHash(q, tokenHash);
+          throw err("UNAUTHORIZED", "Invalid session.");
+        }
+        const act = P.isGrantActive(hit.grant, nowMs);
+        if (!act.ok) {
+          invalidateAuthTokenHash(q, tokenHash);
+          throw err("UNAUTHORIZED", act.reason);
+        }
+        return ret(hit.principalId, act.grant);
+      }
+    }
     const [r] =
-      await q`SELECT s.id,s.owner_id,o.username,s.expires_at FROM thermite_sessions s JOIN thermite_owners o ON o.id=s.owner_id WHERE s.token_hash=${sha256Hex(sess)}`;
+      await q`SELECT s.id,s.owner_id,o.username,s.expires_at FROM thermite_sessions s JOIN thermite_owners o ON o.id=s.owner_id WHERE s.token_hash=${tokenHash}`;
     const exp = r ? Date.parse(String(r.expires_at)) : Number.NaN;
     if (!r || !Number.isFinite(exp) || exp <= nowMs) throw err("UNAUTHORIZED", "Invalid session.");
     const [u, expIso] = [String(r.username), new Date(exp).toISOString()];
-    return ret(`owner:${u}`, own(`session:${r.id}`, `owner:${u}`, String(r.owner_id), expIso));
+    const grant = own(`session:${r.id}`, `owner:${u}`, String(r.owner_id), expIso);
+    const principalId = `owner:${u}`;
+    if (!bypassCache) {
+      setAuthCacheEntry(q, cacheKey, {
+        kind: "session",
+        principalId,
+        grant,
+        ownerId: String(r.owner_id),
+        expiresAtMs: exp,
+        cachedAtMs: nowMs,
+        cachedWallMs: Date.now(),
+      });
+    }
+    return ret(principalId, grant);
   }
   if (o?.noAuthLoopback && isLoopbackAddress(req.socket?.remoteAddress))
     return ret("owner:loopback", own("loopback-dev", "loopback-dev", "loopback"));

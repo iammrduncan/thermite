@@ -1,7 +1,11 @@
 import { CheckIcon, CopyIcon } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { memo, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualList } from "../hooks/use-virtual-list.ts";
 import { cn } from "../lib/utils.ts";
 import { copyText } from "./copy-id.tsx";
+
+const DIFF_VIRTUALIZE_THRESHOLD = 150;
+const DIFF_LINE_HEIGHT_PX = 20;
 
 type DiffLineKind = "meta" | "hunk" | "add" | "del" | "ctx";
 
@@ -90,7 +94,7 @@ function parseUnifiedDiff(diff: string): ParsedDiff {
  * Sharp bordered monospace unified diff viewer with sticky header, old/new line gutters,
  * semantic diff highlight tokens, and a built-in copy-patch control.
  */
-export function DiffView({
+export const DiffView = memo(function DiffView({
   title,
   stats,
   diff,
@@ -113,13 +117,27 @@ export function DiffView({
 }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => () => clearTimeout(timerRef.current), []);
 
   const hasDiff = diff.trim().length > 0;
   const parsed = useMemo(() => (hasDiff ? parseUnifiedDiff(diff) : null), [diff, hasDiff]);
+  const lines = parsed?.lines ?? [];
+  const shouldVirtualize = lines.length > DIFF_VIRTUALIZE_THRESHOLD;
+  const virtual = useVirtualList(scrollRef, {
+    count: lines.length,
+    estimateSize: DIFF_LINE_HEIGHT_PX,
+    overscan: 20,
+    enabled: shouldVirtualize,
+  });
+
   const headerTitle = title ?? parsed?.inferredTitle;
-  const maxHeightClass = maxHeight?.startsWith("max-h-") ? maxHeight : undefined;
-  const maxHeightStyle = maxHeight && !maxHeightClass ? { maxHeight } : undefined;
+  const maxHeightClass = maxHeight?.startsWith("max-h-")
+    ? maxHeight
+    : shouldVirtualize && !maxHeight
+      ? "max-h-[70vh]"
+      : undefined;
+  const maxHeightStyle = maxHeight && !maxHeight.startsWith("max-h-") ? { maxHeight } : undefined;
 
   const handleCopy = () => {
     void copyText(diff).then((ok) => {
@@ -136,11 +154,27 @@ export function DiffView({
     Boolean(actions) ||
     (hasDiff && (copyable || (parsed && (parsed.added > 0 || parsed.removed > 0))));
 
+  const visibleSlice = useMemo(() => {
+    if (!parsed || lines.length === 0) return [];
+    if (!virtual.virtualized) return lines.map((line, idx) => ({ line, idx }));
+    const out: Array<{ line: ParsedDiffLine; idx: number }> = [];
+    for (let idx = virtual.startIndex; idx <= virtual.endIndex && idx < lines.length; idx += 1) {
+      const line = lines[idx];
+      if (line) out.push({ line, idx });
+    }
+    return out;
+  }, [parsed, lines, virtual.virtualized, virtual.startIndex, virtual.endIndex]);
+
   return (
     <div
       className={cn("overflow-hidden rounded-md border bg-sidebar font-mono text-xs", className)}
     >
-      <div className={cn("overflow-auto", maxHeightClass)} style={maxHeightStyle}>
+      <div
+        ref={scrollRef}
+        onScroll={virtual.onScroll}
+        className={cn("overflow-auto", maxHeightClass)}
+        style={maxHeightStyle}
+      >
         {showHeader && (
           <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b bg-surface-header px-3 py-1.5 text-[11.5px] text-quiet">
             <span className="min-w-0 truncate text-foreground">{headerTitle ?? "patch"}</span>
@@ -187,7 +221,10 @@ export function DiffView({
           <div className="px-3 py-5 text-center font-sans text-xs text-quiet">{emptyText}</div>
         ) : (
           <div className="leading-5">
-            {parsed.lines.map((line, idx) => {
+            {virtual.virtualized && virtual.offsetTop > 0 && (
+              <div aria-hidden="true" style={{ height: `${virtual.offsetTop}px` }} />
+            )}
+            {visibleSlice.map(({ line, idx }) => {
               const rowLooks =
                 line.kind === "add"
                   ? "bg-diff-add-bg text-diff-add-ink"
@@ -199,11 +236,7 @@ export function DiffView({
                         ? "bg-sidebar text-quiet"
                         : "text-foreground";
               return (
-                <div
-                  // biome-ignore lint/suspicious/noArrayIndexKey: unified diff lines are immutable ordered source rows
-                  key={idx}
-                  className={cn("flex px-2.5", rowLooks)}
-                >
+                <div key={idx} className={cn("flex px-2.5", rowLooks)}>
                   <span
                     aria-hidden="true"
                     className="w-8 flex-none pr-2 text-right text-[11px] text-quiet/80 tabular-nums select-none"
@@ -222,9 +255,12 @@ export function DiffView({
                 </div>
               );
             })}
+            {virtual.virtualized && virtual.offsetBottom > 0 && (
+              <div aria-hidden="true" style={{ height: `${virtual.offsetBottom}px` }} />
+            )}
           </div>
         )}
       </div>
     </div>
   );
-}
+});

@@ -346,8 +346,10 @@ describe("ui-feedback-20261220 Batch 2 ui-views: Appearance, Avatar Studio, Floa
       /data-testid="explorer-inspector-tabs"[\s\S]{0,120}overflow-y-hidden/,
     );
     assert.match(explorerSrc, /className="@container flex min-w-0 flex-1 flex-col/);
-    assert.match(explorerSrc, /className="hidden @\[580px\]:block"/);
-    assert.match(explorerSrc, /className="divide-y @\[580px\]:hidden"/);
+    // M3 single-layout rendering: desktop table OR mobile cards (never both in DOM simultaneously)
+    assert.match(explorerSrc, /data-testid="explorer-stream-table"/);
+    assert.match(explorerSrc, /isWide \? \(/);
+    assert.doesNotMatch(explorerSrc, /className="hidden @\[580px\]:block"/);
     // P1: zero size-4 / size-5 icon buttons in ExplorerView
     assert.doesNotMatch(explorerSrc, /inline-flex size-[45]\b/);
   });

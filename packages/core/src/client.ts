@@ -9,10 +9,12 @@ export type ThermiteClientOptions = {
   readonly token?: string;
   readonly headers?: Readonly<Record<string, string>>;
   readonly fetch?: typeof globalThis.fetch;
+  readonly timeoutMs?: number;
 };
 export type CallOptions = {
   readonly signal?: AbortSignal;
   readonly headers?: Readonly<Record<string, string>>;
+  readonly timeoutMs?: number;
 };
 export type PluginHttpMethod = "GET" | "POST" | "PATCH" | "DELETE";
 export type AttemptArtifactBinaryResult = Readonly<{
@@ -76,9 +78,30 @@ function mapHttpError(status: number, action: string, body: unknown): E.Thermite
   return new E.ThermiteError(code, msg, err.details);
 }
 
+function composeCallSignal(
+  callerSignal: AbortSignal | undefined,
+  timeoutMs: number | undefined,
+): AbortSignal | undefined {
+  const validTimeout =
+    typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.trunc(timeoutMs)
+      : undefined;
+  const timeoutSignal =
+    validTimeout !== undefined && typeof AbortSignal.timeout === "function"
+      ? AbortSignal.timeout(validTimeout)
+      : undefined;
+  if (callerSignal && timeoutSignal) {
+    return typeof AbortSignal.any === "function"
+      ? AbortSignal.any([callerSignal, timeoutSignal])
+      : callerSignal;
+  }
+  return callerSignal ?? timeoutSignal;
+}
+
 export function createThermiteClient(options: ThermiteClientOptions): ThermiteClient {
   const baseUrl = options.baseUrl.replace(/\/+$/, "");
   const fetchImpl = options.fetch ?? globalThis.fetch;
+  const defaultTimeoutMs = options.timeoutMs;
 
   async function invoke<T>(def: A.AnyActionDef, input: unknown, opts?: CallOptions): Promise<T> {
     const pIn = def.input.safeParse(input);
@@ -103,11 +126,12 @@ export function createThermiteClient(options: ThermiteClientOptions): ThermiteCl
       ...opts?.headers,
       ...(!isQuery ? { "content-type": "application/json" } : {}),
     };
+    const signal = composeCallSignal(opts?.signal, opts?.timeoutMs ?? defaultTimeoutMs);
     const res = await fetchImpl(`${baseUrl}${path}${isQuery ? buildQuery(rem) : ""}`, {
       method: def.http.method,
       headers,
       ...(!isQuery ? { body: JSON.stringify(rem) } : {}),
-      ...(opts?.signal ? { signal: opts.signal } : {}),
+      ...(signal ? { signal } : {}),
     });
     const text = await res.text();
     let payload: unknown;
@@ -157,12 +181,13 @@ export function createThermiteClient(options: ThermiteClientOptions): ThermiteCl
       ...opts?.headers,
       ...(!isQuery ? { "content-type": "application/json" } : {}),
     };
+    const signal = composeCallSignal(opts?.signal, opts?.timeoutMs ?? defaultTimeoutMs);
     const res = await fetchImpl(`${baseUrl}${path}${qs}`, {
       method,
       headers,
       ...(!options.token ? { credentials: "same-origin" } : {}),
       ...(!isQuery ? { body: JSON.stringify(rem) } : {}),
-      ...(opts?.signal ? { signal: opts.signal } : {}),
+      ...(signal ? { signal } : {}),
     });
     const text = await res.text();
     let payload: unknown;
@@ -192,11 +217,12 @@ export function createThermiteClient(options: ThermiteClientOptions): ThermiteCl
       ...(options.token ? { authorization: `Bearer ${options.token}` } : {}),
       ...opts?.headers,
     };
+    const signal = composeCallSignal(opts?.signal, opts?.timeoutMs ?? defaultTimeoutMs);
     const res = await fetchImpl(`${baseUrl}${path}`, {
       method: "GET",
       headers,
       ...(!options.token ? { credentials: "same-origin" } : {}),
-      ...(opts?.signal ? { signal: opts.signal } : {}),
+      ...(signal ? { signal } : {}),
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");

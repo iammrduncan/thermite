@@ -54,13 +54,13 @@ function makeAuth(
   };
 }
 
-test("migration 018_campaign_drafts is idempotent and registers CONTROL_TABLES (31) + both indexes", async () => {
+test("migration 018_campaign_drafts is idempotent and registers CONTROL_TABLES (32) + both indexes", async () => {
   const sql = await createTestPgSql();
   try {
     await migrateControlDb(sql);
     await migrateControlDb(sql);
 
-    assert.equal(CONTROL_TABLES.length, 31);
+    assert.equal(CONTROL_TABLES.length, 32);
     assert.equal(CONTROL_TABLES.includes("thermite_campaign_drafts"), true);
 
     const idxs = await sql<{ indexname: string }>`

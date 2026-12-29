@@ -658,8 +658,281 @@ function useIsDesktop(rt) {
   return desktop;
 }
 
+const ANALYTICS_MAX_MEASURES = 6;
+const TIME_RANGE_DEBOUNCE_MS = 150;
+const LABEL_MAPS_TTL_MS = 60_000;
+const labelMapsSessionCache = new WeakMap();
+
+function isAbortError(err) {
+  if (!err || typeof err !== "object") return false;
+  return err.name === "AbortError" || err.code === "ABORT_ERR";
+}
+
+function makeAbortError() {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function isCoalescableStatSpec(spec, maxMeasures = ANALYTICS_MAX_MEASURES) {
+  if (!spec || typeof spec !== "object") return false;
+  if (!Array.isArray(spec.measures) || spec.measures.length === 0) return false;
+  if (spec.measures.length > maxMeasures) return false;
+  if (Array.isArray(spec.groupBy) && spec.groupBy.length > 0) return false;
+  if (spec.timeBucketSec !== undefined) return false;
+  if (Array.isArray(spec.orderBy) && spec.orderBy.length > 0) return false;
+  return true;
+}
+
+/**
+ * Coalesces identical-dataset `groupBy: []` stat queries submitted in the same render/microtask
+ * tick into a single `analytics.query` call (up to `maxMeasures`, default 6) and projects each
+ * caller's requested measure aliases back from the shared response.
+ */
+export function createStatQueryBatcher(client, opts) {
+  const maxMeasures = Math.max(1, Number(opts?.maxMeasures) || ANALYTICS_MAX_MEASURES);
+  let pending = [];
+  let flushScheduled = false;
+
+  function flush() {
+    flushScheduled = false;
+    const wave = pending;
+    pending = [];
+    if (wave.length === 0) return;
+
+    const groups = new Map();
+    for (const entry of wave) {
+      if (entry.aborted || entry.signal?.aborted) {
+        entry.cleanupAbort?.();
+        entry.reject(makeAbortError());
+        continue;
+      }
+      const key = JSON.stringify({
+        dataset: entry.spec.dataset,
+        timeRange: entry.spec.timeRange ?? "",
+        filters: entry.spec.filters ?? [],
+      });
+      let list = groups.get(key);
+      if (!list) {
+        list = [];
+        groups.set(key, list);
+      }
+      list.push(entry);
+    }
+
+    for (const entries of groups.values()) {
+      // Pack entries into chunks whose deduplicated measure count stays <= maxMeasures.
+      const chunks = [];
+      for (const entry of entries) {
+        let placed = false;
+        for (const chunk of chunks) {
+          const nextSigs = new Set(chunk.measureSigs);
+          for (const m of entry.spec.measures) {
+            nextSigs.add(`${m.agg}:${m.field ?? ""}`);
+          }
+          if (nextSigs.size <= maxMeasures) {
+            chunk.entries.push(entry);
+            chunk.measureSigs = nextSigs;
+            placed = true;
+            break;
+          }
+        }
+        if (!placed) {
+          const sigs = new Set();
+          for (const m of entry.spec.measures) {
+            sigs.add(`${m.agg}:${m.field ?? ""}`);
+          }
+          chunks.push({ entries: [entry], measureSigs: sigs });
+        }
+      }
+
+      for (const chunk of chunks) {
+        const mergedMeasures = [];
+        const sigToAlias = new Map();
+        const usedAliases = new Set();
+        const entryAliasMaps = new Map();
+
+        let synthIdx = 0;
+        const nextSyntheticAlias = () => {
+          while (usedAliases.has(`m_${synthIdx}`)) synthIdx += 1;
+          const alias = `m_${synthIdx}`;
+          synthIdx += 1;
+          return alias;
+        };
+
+        for (const entry of chunk.entries) {
+          const map = [];
+          for (const m of entry.spec.measures) {
+            const sig = `${m.agg}:${m.field ?? ""}`;
+            let resolvedAlias = sigToAlias.get(sig);
+            if (!resolvedAlias) {
+              resolvedAlias = m.alias && !usedAliases.has(m.alias) ? m.alias : nextSyntheticAlias();
+              usedAliases.add(resolvedAlias);
+              sigToAlias.set(sig, resolvedAlias);
+              mergedMeasures.push({
+                agg: m.agg,
+                ...(m.field !== undefined ? { field: m.field } : {}),
+                alias: resolvedAlias,
+              });
+            }
+            map.push({ requested: m.alias, resolved: resolvedAlias });
+          }
+          entryAliasMaps.set(entry, map);
+        }
+
+        const firstSpec = chunk.entries[0].spec;
+        const mergedSpec = {
+          dataset: firstSpec.dataset,
+          measures: mergedMeasures,
+          groupBy: [],
+          filters: firstSpec.filters || [],
+          orderBy: [],
+          limit: firstSpec.limit ?? 1,
+          ...(firstSpec.timeRange !== undefined ? { timeRange: firstSpec.timeRange } : {}),
+          ...(firstSpec.fromMs !== undefined ? { fromMs: firstSpec.fromMs } : {}),
+          ...(firstSpec.toMs !== undefined ? { toMs: firstSpec.toMs } : {}),
+        };
+
+        const batchAc = typeof AbortController === "function" ? new AbortController() : null;
+        const chunkState = { activeCount: chunk.entries.length, ac: batchAc };
+        for (const entry of chunk.entries) {
+          entry.chunkState = chunkState;
+        }
+
+        const callOpts = batchAc ? { signal: batchAc.signal } : undefined;
+        Promise.resolve(client.call("analytics.query", mergedSpec, callOpts))
+          .then((res) => {
+            const sharedRows = Array.isArray(res?.rows) ? res.rows : [];
+            for (const entry of chunk.entries) {
+              if (entry.aborted || entry.signal?.aborted) continue;
+              entry.cleanupAbort?.();
+              const aliasMap = entryAliasMaps.get(entry) || [];
+              const projectedRows = sharedRows.map((row) => {
+                const nextRow = {};
+                for (const { requested, resolved } of aliasMap) {
+                  if (row && Object.hasOwn(row, resolved)) {
+                    nextRow[requested] = row[resolved];
+                  }
+                }
+                return nextRow;
+              });
+              entry.resolve({ ...res, rows: projectedRows });
+            }
+          })
+          .catch((err) => {
+            for (const entry of chunk.entries) {
+              if (entry.aborted || entry.signal?.aborted) continue;
+              entry.cleanupAbort?.();
+              entry.reject(err);
+            }
+          });
+      }
+    }
+  }
+
+  return {
+    query(spec, callOpts) {
+      const signal = callOpts?.signal;
+      if (!isCoalescableStatSpec(spec, maxMeasures)) {
+        return client.call("analytics.query", spec, signal ? { signal } : undefined);
+      }
+      if (signal?.aborted) {
+        return Promise.reject(makeAbortError());
+      }
+      return new Promise((resolve, reject) => {
+        const entry = {
+          spec,
+          signal,
+          resolve,
+          reject,
+          aborted: false,
+          chunkState: null,
+          cleanupAbort: null,
+        };
+        if (signal && typeof signal.addEventListener === "function") {
+          const onAbort = () => {
+            if (entry.aborted) return;
+            entry.aborted = true;
+            entry.cleanupAbort?.();
+            if (entry.chunkState) {
+              entry.chunkState.activeCount -= 1;
+              if (entry.chunkState.activeCount <= 0) {
+                entry.chunkState.ac?.abort();
+              }
+            }
+            reject(makeAbortError());
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+          entry.cleanupAbort = () => {
+            signal.removeEventListener("abort", onAbort);
+            entry.cleanupAbort = null;
+          };
+        }
+        pending.push(entry);
+        if (!flushScheduled) {
+          flushScheduled = true;
+          queueMicrotask(flush);
+        }
+      });
+    },
+  };
+}
+
+/**
+ * Loads and session-caches run/campaign/machine/provider label lookup maps using lightweight
+ * `runs.list({ limit: 200, includeCost: false })` and `campaigns.list({ includeYaml: false })`.
+ */
+export function loadDashboardLabelMaps(client, opts) {
+  const force = Boolean(opts?.force);
+  const nowMs = typeof opts?.nowMs === "number" ? opts.nowMs : Date.now();
+  const ttlMs = typeof opts?.ttlMs === "number" ? opts.ttlMs : LABEL_MAPS_TTL_MS;
+  const canCache = Boolean(client && typeof client === "object");
+  const existing = canCache ? labelMapsSessionCache.get(client) : undefined;
+
+  if (existing && !force) {
+    if (existing.maps && nowMs - existing.fetchedAtMs < ttlMs) {
+      return Promise.resolve(existing.maps);
+    }
+    if (existing.promise) {
+      return existing.promise;
+    }
+  }
+
+  const req = Promise.allSettled([
+    client.call("machines.list", {}),
+    client.call("runs.list", { limit: 200, includeCost: false }),
+    client.call("campaigns.list", { includeYaml: false }),
+    client.call("providers.list", {}),
+  ]).then(([machinesRes, runsRes, campaignsRes, providersRes]) => {
+    const maps = buildDashboardLabelMaps({
+      machines: machinesRes.status === "fulfilled" ? machinesRes.value?.machines : undefined,
+      runs: runsRes.status === "fulfilled" ? runsRes.value?.runs : undefined,
+      campaigns: campaignsRes.status === "fulfilled" ? campaignsRes.value?.campaigns : undefined,
+      providers: providersRes.status === "fulfilled" ? providersRes.value?.providers : undefined,
+    });
+    if (canCache) {
+      labelMapsSessionCache.set(client, {
+        maps,
+        fetchedAtMs: typeof opts?.nowMs === "number" ? opts.nowMs : Date.now(),
+        promise: null,
+      });
+    }
+    return maps;
+  });
+
+  if (canCache) {
+    labelMapsSessionCache.set(client, {
+      maps: existing?.maps ?? null,
+      fetchedAtMs: existing?.fetchedAtMs ?? 0,
+      promise: req,
+    });
+  }
+  return req;
+}
+
 function makeDashboardsWorkbench(rt) {
   const { createElement: h, useState, useEffect, useMemo, useCallback, useRef } = rt.React;
+  const memo = typeof rt.React?.memo === "function" ? rt.React.memo : (c) => c;
   const P = rt.magnesium.primitives;
   const M = rt.magnesium.parts;
   const icons = makeIcons(rt);
@@ -819,16 +1092,19 @@ function makeDashboardsWorkbench(rt) {
     };
   }
 
-  function WidgetBody({
+  const WidgetBody = memo(function WidgetBody({
     widget,
     client,
     timeRange,
+    rangeSeq = 0,
     refreshKey,
     interactive,
     onDrillDown,
     chartsState,
     savedViews,
     labelMaps,
+    statBatcher,
+    rangeAbortRef,
   }) {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState("");
@@ -836,42 +1112,79 @@ function makeDashboardsWorkbench(rt) {
     const [logsRes, setLogsRes] = useState(null);
 
     const widgetKey = useMemo(() => JSON.stringify(widget), [widget]);
+    const needsSavedView =
+      widget.type === "table" && widget.tableMode === "query" && Boolean(widget.savedViewId);
+    const matchedSavedView = useMemo(
+      () =>
+        needsSavedView
+          ? ((savedViews || []).find((v) => v.id === widget.savedViewId) ?? null)
+          : null,
+      [needsSavedView, savedViews, widget.savedViewId],
+    );
+    const matchedSavedViewKey = useMemo(
+      () => (matchedSavedView ? JSON.stringify(matchedSavedView.querySpec ?? null) : ""),
+      [matchedSavedView],
+    );
+    const chartSpec = useMemo(
+      () =>
+        widget.type !== "stat" && widget.type !== "table"
+          ? buildChartPropsForAnalytics(widget, analyticsRes, timeRange, labelMaps)
+          : null,
+      [widget, analyticsRes, timeRange, labelMaps],
+    );
 
     useEffect(() => {
       let cancelled = false;
+      const ac = typeof AbortController === "function" ? new AbortController() : null;
+      const parentSignal = rangeAbortRef?.current?.signal;
+      const onParentAbort = () => {
+        cancelled = true;
+        ac?.abort();
+      };
+      if (parentSignal) {
+        if (parentSignal.aborted) {
+          onParentAbort();
+        } else if (typeof parentSignal.addEventListener === "function") {
+          parentSignal.addEventListener("abort", onParentAbort, { once: true });
+        }
+      }
       setLoading(true);
       setError("");
 
       const nowMs = Date.now();
       const spanMs = TIME_RANGE_MS[timeRange] ?? TIME_RANGE_MS["24h"];
       const fromMs = Math.max(0, nowMs - spanMs);
+      const callOpts = ac ? { signal: ac.signal } : undefined;
 
       const run = async () => {
+        if (cancelled || ac?.signal?.aborted) return;
         if (widget.type === "table" && widget.tableMode === "query") {
-          const matchedView = widget.savedViewId
-            ? savedViews.find((v) => v.id === widget.savedViewId)
-            : null;
-          const q = (widget.explorerQuery || "").trim() || matchedView?.querySpec?.q || undefined;
+          const q =
+            (widget.explorerQuery || "").trim() || matchedSavedView?.querySpec?.q || undefined;
           const sources =
             widget.sources && widget.sources.length > 0
               ? widget.sources
-              : matchedView?.querySpec?.sources;
+              : matchedSavedView?.querySpec?.sources;
           const sort = widget.rowSort === "slowest" ? "duration" : "time";
           const order = widget.rowSort === "oldest" ? "asc" : "desc";
           const includeContentPreview =
             widget.includeContentPreview ?? Boolean(widget.columns?.includes("content"));
 
-          const data = await client.call("logs.query", {
-            ...(q ? { q } : {}),
-            ...(sources && sources.length > 0 ? { sources } : {}),
-            limit: widget.rowLimit ?? 20,
-            sort,
-            order,
-            includeContentPreview,
-            fromMs,
-            toMs: nowMs,
-          });
-          if (!cancelled) {
+          const data = await client.call(
+            "logs.query",
+            {
+              ...(q ? { q } : {}),
+              ...(sources && sources.length > 0 ? { sources } : {}),
+              limit: widget.rowLimit ?? 20,
+              sort,
+              order,
+              includeContentPreview,
+              fromMs,
+              toMs: nowMs,
+            },
+            callOpts,
+          );
+          if (!cancelled && !ac?.signal?.aborted) {
             setLogsRes(data);
             setAnalyticsRes(null);
             setLoading(false);
@@ -896,8 +1209,11 @@ function makeDashboardsWorkbench(rt) {
           fromMs,
           toMs: nowMs,
         };
-        const data = await client.call("analytics.query", spec);
-        if (!cancelled) {
+        const data =
+          widget.type === "stat" && statBatcher
+            ? await statBatcher.query(spec, callOpts)
+            : await client.call("analytics.query", spec, callOpts);
+        if (!cancelled && !ac?.signal?.aborted) {
           setAnalyticsRes(data);
           setLogsRes(null);
           setLoading(false);
@@ -905,16 +1221,19 @@ function makeDashboardsWorkbench(rt) {
       };
 
       run().catch((e) => {
-        if (!cancelled) {
-          setError(errMsg(e));
-          setLoading(false);
-        }
+        if (cancelled || ac?.signal?.aborted || isAbortError(e)) return;
+        setError(errMsg(e));
+        setLoading(false);
       });
 
       return () => {
         cancelled = true;
+        if (parentSignal && typeof parentSignal.removeEventListener === "function") {
+          parentSignal.removeEventListener("abort", onParentAbort);
+        }
+        ac?.abort();
       };
-    }, [widgetKey, client, timeRange, refreshKey, savedViews]);
+    }, [widgetKey, client, timeRange, rangeSeq, refreshKey, matchedSavedViewKey, statBatcher]);
 
     if (loading) {
       return h(
@@ -1228,8 +1547,9 @@ function makeDashboardsWorkbench(rt) {
     }
 
     // 4. Bar, Stacked Bar, Line via lazy @iammrduncan/magnesium/charts <Chart />
-    const chartSpec = buildChartPropsForAnalytics(widget, analyticsRes, timeRange, labelMaps);
-    const hasPoints = chartSpec.labels.length > 0 && chartSpec.datasets.length > 0;
+    const hasPoints = Boolean(
+      chartSpec && chartSpec.labels.length > 0 && chartSpec.datasets.length > 0,
+    );
 
     if (!hasPoints) {
       return h(
@@ -1339,7 +1659,7 @@ function makeDashboardsWorkbench(rt) {
           : h("div", { key: `${idx}-${lbl}` }, barInner);
       }),
     );
-  }
+  });
 
   function WidgetBuilderDialog({
     open,
@@ -2372,7 +2692,37 @@ function makeDashboardsWorkbench(rt) {
 
     const [activeId, setActiveId] = useState(() => readDashboardQueryParam(ctx?.query));
     const [timeRange, setTimeRange] = useState("24h");
+    const [appliedRange, setAppliedRange] = useState(() => ({ value: "24h", seq: 0 }));
     const [refreshKey, setRefreshKey] = useState(0);
+    const rangeAbortRef = useRef(
+      typeof AbortController === "function" ? new AbortController() : null,
+    );
+    const timeRangeDebounceRef = useRef(null);
+    const statBatcher = useMemo(() => createStatQueryBatcher(client), [client]);
+
+    const handleTimeRangeChange = useCallback((nextRange) => {
+      setTimeRange(nextRange);
+      rangeAbortRef.current?.abort();
+      rangeAbortRef.current = typeof AbortController === "function" ? new AbortController() : null;
+      if (timeRangeDebounceRef.current) {
+        clearTimeout(timeRangeDebounceRef.current);
+      }
+      timeRangeDebounceRef.current = setTimeout(() => {
+        timeRangeDebounceRef.current = null;
+        setAppliedRange((prev) => ({ value: nextRange, seq: prev.seq + 1 }));
+      }, TIME_RANGE_DEBOUNCE_MS);
+    }, []);
+
+    useEffect(
+      () => () => {
+        if (timeRangeDebounceRef.current) {
+          clearTimeout(timeRangeDebounceRef.current);
+          timeRangeDebounceRef.current = null;
+        }
+        rangeAbortRef.current?.abort();
+      },
+      [],
+    );
 
     const [isEditing, setIsEditing] = useState(false);
     const [draftName, setDraftName] = useState("");
@@ -2388,12 +2738,15 @@ function makeDashboardsWorkbench(rt) {
     const [pendingDelete, setPendingDelete] = useState(null);
     const [statusNotice, setStatusNotice] = useState("");
 
-    const [labelMaps, setLabelMaps] = useState({
-      machineNameById: {},
-      runNameById: {},
-      campaignNameById: {},
-      providerNameById: {},
-    });
+    const [labelMaps, setLabelMaps] = useState(
+      () =>
+        labelMapsSessionCache.get(client)?.maps ?? {
+          machineNameById: {},
+          runNameById: {},
+          campaignNameById: {},
+          providerNameById: {},
+        },
+    );
 
     const initialDeepLinkRef = useRef(readDashboardQueryParam(ctx?.query));
 
@@ -2417,37 +2770,30 @@ function makeDashboardsWorkbench(rt) {
       }
     }, [client]);
 
-    const refreshLabelMaps = useCallback(() => {
-      void Promise.allSettled([
-        client.call("machines.list", {}),
-        client.call("runs.list", { limit: 200 }),
-        client.call("campaigns.list", {}),
-        client.call("providers.list", {}),
-      ]).then(([machinesRes, runsRes, campaignsRes, providersRes]) => {
-        setLabelMaps(
-          buildDashboardLabelMaps({
-            machines: machinesRes.status === "fulfilled" ? machinesRes.value?.machines : undefined,
-            runs: runsRes.status === "fulfilled" ? runsRes.value?.runs : undefined,
-            campaigns:
-              campaignsRes.status === "fulfilled" ? campaignsRes.value?.campaigns : undefined,
-            providers:
-              providersRes.status === "fulfilled" ? providersRes.value?.providers : undefined,
-          }),
-        );
-      });
-    }, [client]);
+    const refreshLabelMaps = useCallback(
+      (opts) => {
+        void loadDashboardLabelMaps(client, opts).then((maps) => {
+          setLabelMaps(maps);
+        });
+      },
+      [client],
+    );
 
     useEffect(() => {
+      let alive = true;
       void fetchDashboards();
       client
         .call("explorer.views_list", {})
         .then((res) => {
-          if (Array.isArray(res?.views)) setSavedViews(res.views);
+          if (alive && Array.isArray(res?.views)) setSavedViews(res.views);
         })
         .catch(() => {
           // Saved views are optional convenience presets inside WidgetBuilderDialog.
         });
       refreshLabelMaps();
+      return () => {
+        alive = false;
+      };
     }, [fetchDashboards, client, refreshLabelMaps]);
 
     useEffect(() => {
@@ -2492,11 +2838,14 @@ function makeDashboardsWorkbench(rt) {
       }
     };
 
-    const goExplorer = (key, value, extraSource) => {
-      const hash = buildExplorerDrillHash(key, value, extraSource);
-      if (typeof navigate === "function") navigate(hash);
-      else if (typeof window !== "undefined") window.location.hash = hash;
-    };
+    const goExplorer = useCallback(
+      (key, value, extraSource) => {
+        const hash = buildExplorerDrillHash(key, value, extraSource);
+        if (typeof navigate === "function") navigate(hash);
+        else if (typeof window !== "undefined") window.location.hash = hash;
+      },
+      [navigate],
+    );
 
     const persistDashboard = async (payload) => {
       setSaving(true);
@@ -2705,7 +3054,7 @@ function makeDashboardsWorkbench(rt) {
               "data-testid": "dashboard-time-range",
               size: "sm",
               value: timeRange,
-              onChange: (e) => setTimeRange(e.target.value),
+              onChange: (e) => handleTimeRangeChange(e.target.value),
               className: "w-28 [&_select]:text-base md:[&_select]:text-xs",
             },
             ...TIME_RANGE_OPTIONS.map((opt) =>
@@ -3304,13 +3653,16 @@ function makeDashboardsWorkbench(rt) {
                               h(WidgetBody, {
                                 widget: w,
                                 client,
-                                timeRange,
+                                timeRange: appliedRange.value,
+                                rangeSeq: appliedRange.seq,
                                 refreshKey,
                                 interactive: !isEditing,
                                 onDrillDown: goExplorer,
                                 chartsState,
                                 savedViews,
                                 labelMaps,
+                                statBatcher,
+                                rangeAbortRef,
                               }),
                             );
                           }),

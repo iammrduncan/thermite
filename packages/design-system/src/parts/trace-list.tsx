@@ -1,5 +1,5 @@
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
-import { Children, type ReactNode, useState } from "react";
+import { Children, memo, type ReactNode, useState } from "react";
 import { cn } from "../lib/utils.ts";
 import { Dot } from "./chip.tsx";
 import type { Tone } from "./tone.ts";
@@ -48,7 +48,7 @@ export interface TraceItemProps {
 }
 
 /** One collapsible live trace row with chevron, status dot, actor, summary, optional action, meta, and monospace body. */
-export function TraceItem({
+export const TraceItem = memo(function TraceItem({
   who,
   title,
   meta,
@@ -152,4 +152,4 @@ export function TraceItem({
       )}
     </div>
   );
-}
+});

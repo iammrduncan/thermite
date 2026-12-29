@@ -45,7 +45,10 @@ export interface ThermyApiClient {
   status(): Promise<unknown>;
   briefingGet(): Promise<unknown>;
   sessionsList(params?: Record<string, unknown>): Promise<unknown>;
-  sessionGet(sessionId: string): Promise<unknown>;
+  sessionGet(
+    sessionId: string,
+    params?: { limit?: number; beforeTurnId?: string },
+  ): Promise<unknown>;
   send(input: Record<string, unknown>): Promise<unknown>;
   stop(input?: Record<string, unknown>): Promise<unknown>;
   newSession(input?: Record<string, unknown>): Promise<unknown>;
@@ -90,14 +93,22 @@ export interface ThermyStore {
   getState(): Record<string, unknown>;
   subscribe(listener: () => void): () => void;
   update(patch: unknown): void;
+  bootLight(): Promise<void>;
+  ensureActive(opts?: { sessionId?: string }): Promise<void>;
+  ensureSurface(
+    surface: "home" | "inbox" | "workbench" | "corner" | "setup" | "guided" | string,
+  ): Promise<void>;
   bootstrap(): Promise<void>;
   refreshStatus(): Promise<unknown>;
   refreshBriefing(): Promise<unknown>;
   refreshSessions(): Promise<unknown[]>;
-  loadSession(sessionId: string): Promise<unknown>;
+  loadSession(
+    sessionId: string,
+    opts?: { limit?: number; beforeTurnId?: string },
+  ): Promise<unknown>;
   refreshPermissions(): Promise<void>;
   loadProviderModels(providerId: string, opts?: { force?: boolean }): Promise<string[]>;
-  refreshConfig(): Promise<void>;
+  refreshConfig(opts?: { loadModels?: boolean }): Promise<void>;
   refreshInbox(params?: Record<string, unknown>): Promise<unknown[]>;
   refreshMemories(query?: string): Promise<void>;
   refreshLibrary(): Promise<void>;
@@ -169,7 +180,12 @@ export declare function extractClipboardFiles(clipboardData: unknown): {
 export declare function extractProviderModelIds(provider: unknown): string[];
 export declare function computeIsNoModel(
   status: { ready?: boolean; model?: string; degradedReason?: string } | null | undefined,
-  opts?: { enabledProviders?: number; homeLoading?: boolean; homeError?: boolean },
+  opts?: {
+    enabledProviders?: number;
+    homeLoading?: boolean;
+    homeError?: boolean;
+    providersError?: boolean;
+  },
 ): boolean;
 export declare function lookupThermyToolLabel(name: unknown): ThermyToolLabelSpec | undefined;
 export declare function normalizeTraceStep(step: unknown, idx?: number): ThermyTraceStep | null;
@@ -242,4 +258,7 @@ export declare function buildPredefinedBlankModeBriefing(
 ): string;
 export declare function createThermyApi(runtime: unknown): ThermyApiClient;
 export declare function createThermyStore(runtime: unknown): ThermyStore;
-export declare function registerThermyUi(runtime?: unknown): () => void;
+export declare function registerThermyUi(
+  runtime?: unknown,
+  opts?: Readonly<{ eagerBootstrap?: boolean }>,
+): () => void;

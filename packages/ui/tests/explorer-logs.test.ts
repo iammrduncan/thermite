@@ -321,9 +321,9 @@ describe("Explorer all-logs & Attempt Inspector Logs UI contracts (REQ-088)", ()
     assert.match(tableHtml, /Message/);
     assert.match(tableHtml, /attempt·stderr/);
     assert.match(tableHtml, /llm·200/);
-    // Strictly 1 selected row in desktop table + 1 in mobile cards = 2 left-border markers total (never on unselected rows)
+    // Strictly 1 selected left-border marker in single-layout stream table (never both desktop and mobile simultaneously, never on unselected rows)
     const leftBorders = tableHtml.match(/shadow-\[inset_2px_0_0_var\(--brand-accent\)\]/g);
-    assert.equal(leftBorders?.length, 2);
+    assert.equal(leftBorders?.length, 1);
 
     const llmDetail: ApiMod.LlmRequestDetail = {
       requestId: "req_1",

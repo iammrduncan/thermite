@@ -3,13 +3,13 @@ import type { ThermiteClient } from "@thermite/core/client";
 import { addUsage, type UsageTotals } from "@thermite/core/machine";
 import { MessageSquareIcon, PlusIcon } from "lucide-react";
 import { Fragment, useMemo, useState } from "react";
-import * as Api from "./api.ts";
 import {
   PluginErrorBoundary,
   type PluginHomeSlotContext,
   usePluginSlots,
 } from "./plugin-bridge.ts";
 import { computeBlockedRunIds } from "./run-breakers.ts";
+import * as Api from "./shell-api.ts";
 import {
   eventTone,
   formatCostUsd,
@@ -74,13 +74,16 @@ export function HomeView({
   const [actErr, setActErr] = useState("");
   const [busyId, setBusyId] = useState("");
 
-  const view = useAsync(async () => {
+  const view = useAsync(async (signal) => {
     const [n, r, m, p, ev] = await Promise.all([
-      Api.listNeeds(client, { status: "open" }),
-      Api.listRuns(client),
-      client.call("machines.list", {}),
-      Api.listProviders().catch(() => ({ providers: [] })),
-      Api.listEvents({ limit: 12 }).catch(() => ({ events: [] })),
+      Api.listNeeds(client, { status: "open" }, { signal }),
+      Api.listRuns(client, { archived: false }, { signal }),
+      Api.listMachines(client, {}, { signal }),
+      Api.listProviders({ signal }, client).then(
+        (res) => ({ providers: res.providers, error: false }),
+        () => ({ providers: [] as Api.ProviderRecord[], error: true }),
+      ),
+      Api.listEvents({ limit: 12 }, client, { signal }).catch(() => ({ events: [] })),
     ]);
     const onlineMachines = m.machines.filter((item) => item.status === "online").length;
     onNeedsCount?.(n.needs.length);
@@ -90,6 +93,7 @@ export function HomeView({
       runs: r.runs,
       machines: m.machines,
       providers: p.providers,
+      providersError: p.error,
       events: ev.events,
     };
   });
@@ -126,7 +130,9 @@ export function HomeView({
 
   const missing = d
     ? [
-        ...(!d.providers.length ? [["Connect a model provider", "#/setup"] as const] : []),
+        ...(!d.providersError && !d.providers.length
+          ? [["Connect a model provider", "#/setup"] as const]
+          : []),
         ...(!d.machines.length ? [["Enroll a compute machine", "#/compute"] as const] : []),
         ...(!d.runs.length ? [["Start your first campaign", "#/campaigns/new"] as const] : []),
       ]
@@ -493,6 +499,7 @@ export function HomeView({
     shownRuns,
     machines: d?.machines ?? [],
     providers: d?.providers ?? [],
+    providersError: d?.providersError ?? false,
     events: d?.events ?? [],
     runNames,
     waitingRunIds,

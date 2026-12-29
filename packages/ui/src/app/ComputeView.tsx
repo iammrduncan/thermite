@@ -1166,18 +1166,23 @@ export function ComputeView({
     [],
   );
 
-  const view = useAsync(async () => {
-    const [m, localHost, allRuns, systemUpdates] = await Promise.all([
-      client.call("machines.list", {}),
+  const view = useAsync(async (signal) => {
+    const [m, localHost, allRuns] = await Promise.all([
+      Api.listMachines(client, {}, { signal }),
       Api.getLocalHost().catch(() => null),
-      client.call("runs.list", {}).catch(() => ({ runs: [] })),
-      Api.getSystemUpdates(client).catch(() => null),
+      Api.listRuns(client, { archived: false, includeCost: false }, { signal }).catch(() => ({
+        runs: [] as Api.RunSummary[],
+      })),
     ]);
-    return { machines: m.machines, localHost, runs: allRuns.runs, systemUpdates };
+    return { machines: m.machines, localHost, runs: allRuns.runs };
   });
+  const updatesView = useAsync(
+    (signal) => Api.getSystemUpdates(client, {}, { signal }).catch(() => null),
+    "compute-system-updates",
+  );
   const machines = view.data?.machines ?? [];
   const localHost = view.data?.localHost ?? null;
-  const systemUpdates = view.data?.systemUpdates ?? null;
+  const systemUpdates = updatesView.data ?? null;
   const runnerById = useMemo(
     () => new Map((systemUpdates?.runners ?? []).map((r) => [r.machineId, r])),
     [systemUpdates?.runners],

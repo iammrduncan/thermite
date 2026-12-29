@@ -1,6 +1,7 @@
-import { capabilityMatches, type PolicyGrant } from "@thermite/core/policy";
 import type * as Api from "./api.ts";
 import { isAllEditablePaths, parseEditablePathsInput } from "./campaign-draft.ts";
+
+export { canGrantEditJudge, canGrantEditRun } from "./grant-helpers.ts";
 
 export type ConfigErrorKind = "editable_paths" | "build_loop" | "invalid_yaml" | "epoch_baseline";
 export type ConfigFocusSection =
@@ -276,34 +277,6 @@ export function detectConfigError(
   }
 
   return null;
-}
-
-function grantInScope(grant: PolicyGrant, runId?: string, campaignId?: string): boolean {
-  const { runIds, campaignIds } = grant.scope ?? {};
-  const hasRun = runIds !== undefined && runId !== undefined && runIds.includes(runId);
-  if (campaignIds && campaignId !== undefined && !campaignIds.includes(campaignId)) return false;
-  if (runIds && (runId === undefined || !hasRun)) return false;
-  return true;
-}
-
-export function canGrantEditRun(
-  grant: PolicyGrant | null | undefined,
-  runId?: string,
-  campaignId?: string,
-): boolean {
-  if (!grant || grant.revoked) return false;
-  if (!grantInScope(grant, runId, campaignId)) return false;
-  return grant.capabilities.some((c) => capabilityMatches(c, "runs:write"));
-}
-
-export function canGrantEditJudge(
-  grant: PolicyGrant | null | undefined,
-  runId?: string,
-  campaignId?: string,
-): boolean {
-  if (!grant || grant.revoked) return false;
-  if (!grantInScope(grant, runId, campaignId)) return false;
-  return grant.capabilities.some((c) => capabilityMatches(c, "runs:edit_judge"));
 }
 
 export function buildCloneCampaignPayload(

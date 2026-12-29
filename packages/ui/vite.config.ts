@@ -13,6 +13,13 @@ const control = process.env.THERMITE_CONTROL_URL ?? "http://127.0.0.1:8800";
 const VIRTUAL_PORTAL_DOCS_ID = "virtual:thermite-portal-docs";
 const RESOLVED_VIRTUAL_PORTAL_DOCS_ID = `\0${VIRTUAL_PORTAL_DOCS_ID}`;
 const REPO_ROOT = resolve(fileURLToPath(new URL("../..", import.meta.url)));
+const UI_PKG_VERSION = String(
+  (
+    JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")) as {
+      version?: string;
+    }
+  ).version ?? "1.0.0-alpha.3",
+);
 const MANIFEST_PATH = resolve(REPO_ROOT, "docs/manifest.json");
 const SECTION_RANK = new Map<string, number>(
   DOCS_MANIFEST_SECTIONS.map((section, idx) => [section, idx]),
@@ -110,6 +117,9 @@ function thermitePortalDocs(): Plugin {
 
 export default defineConfig({
   base: "./",
+  define: {
+    __THERMITE_UI_VERSION__: JSON.stringify(UI_PKG_VERSION),
+  },
   plugins: [thermitePortalDocs(), react(), tailwindcss(), lucideIcons()],
   optimizeDeps: {
     exclude: ["lucide-react"],
@@ -125,10 +135,32 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
-    rollupOptions: {
+    rolldownOptions: {
       input: {
         index: fileURLToPath(new URL("./index.html", import.meta.url)),
         docs: fileURLToPath(new URL("./docs.html", import.meta.url)),
+      },
+      output: {
+        codeSplitting: {
+          includeDependenciesRecursively: false,
+          groups: [
+            {
+              name: "react-vendor",
+              priority: 40,
+              test: /\/node_modules\/(?:react|react-dom|scheduler)\//,
+            },
+            {
+              name: "markdown-vendor",
+              priority: 25,
+              test: /\/node_modules\/(?:streamdown|@streamdown|remark|rehype|micromark|mdast|hast|unist|unified)/,
+            },
+            {
+              name: "core-vendor",
+              priority: 20,
+              test: /\/node_modules\/zod\//,
+            },
+          ],
+        },
       },
     },
   },
