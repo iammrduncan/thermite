@@ -94,6 +94,7 @@ type Cur = { readonly s: S; p: number; readonly ln: number };
 
 const NUM_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 const SAFE_PLAIN_RE = /^[A-Za-z0-9._/@+-]+$/;
+const SAFE_GIT_BASE_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$/;
 const BLOCK_SCALAR_RE = /^([|>])(?:([+-])([1-9])?|([1-9])([+-])?)?$/;
 const PINNED_DIGEST_RE = /@sha256:[a-f0-9]{64}$/;
 const MODES = new Set<RunMode>(["hill_climb", "goal", "research"]);
@@ -630,8 +631,46 @@ const DEF_SC = {
   deterministic: false,
   minEffect: 0.03,
 };
+export function isValidGitBaseRef(ref: string): boolean {
+  if (typeof ref !== "string" || ref.length < 1 || ref.length > 256) return false;
+  for (let i = 0; i < ref.length; i += 1) {
+    const code = ref.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  if (
+    ref.startsWith("-") ||
+    ref.endsWith("/") ||
+    ref.endsWith(".") ||
+    ref.endsWith(".lock") ||
+    ref.includes("..") ||
+    ref.includes("//") ||
+    ref.includes("/.") ||
+    ref.includes("@{") ||
+    /[\s\\*?[\]]/.test(ref)
+  ) {
+    return false;
+  }
+  return SAFE_GIT_BASE_REF_RE.test(ref);
+}
+
+const BaseRefS = z
+  .string()
+  .min(1)
+  .max(256)
+  .refine(
+    isValidGitBaseRef,
+    "Invalid base_ref. Use a valid Git branch, tag, or commit SHA (1-256 chars; no leading '-', whitespace, control chars, '..', '@{', or glob chars).",
+  )
+  .optional();
 const MODE = en(["hill_climb", "goal", "research"]).default("hill_climb");
-const M1 = { name: ne, mode: MODE, repo: opt, kit: opt, device: ne.default("cpu") };
+const M1 = {
+  name: ne,
+  mode: MODE,
+  repo: opt,
+  kit: opt,
+  baseRef: BaseRefS,
+  device: ne.default("cpu"),
+};
 const M2 = { editable_paths: arr(ne).default(["**"]), live: b.default(false) };
 const M3 = {
   runtime: CampaignRuntimeSchema.optional(),
@@ -1032,6 +1071,7 @@ const normManifest = (i: unknown) => {
   const o1 = al(
     i,
     "device:target",
+    "baseRef:base_ref",
     "editable_paths:editablePaths",
     "reviewPanel:review_panel",
     "maxRounds:max_rounds",
@@ -1047,6 +1087,7 @@ const normManifest = (i: unknown) => {
     "teacherIntervalMs:teacher_interval_ms",
     "requireRemotePush:require_remote_push",
   );
+  delete o1.base_ref;
   delete o1.goal_validation;
   delete o1.global_trigger_paths;
   delete o1.build_watch_paths;
@@ -1327,17 +1368,29 @@ export function normalizeManifestResearchQuestions(
   return out;
 }
 
+export function explainTeacherBootstrap(
+  manifest: Pick<CampaignManifest, "mode" | "objective" | "run" | "goals" | "runtime">,
+  plugin?: Pick<CampaignPlugin, "runtimeRequirements"> | null,
+): { willBootstrap: boolean; reasons: string[] } {
+  const modeReqs = resolveModeRuntimeRequirements(manifest.mode, plugin);
+  const reasons: string[] = [];
+  if (manifest.runtime?.bootstrap === true && modeReqs.supportsBootstrapRuntime) {
+    reasons.push("runtime.bootstrap: true is set");
+  }
+  if (manifest.mode === "hill_climb" && manifest.objective?.trim() && !manifest.run?.trim()) {
+    reasons.push('Hill-Climb campaign has an objective but no "run" command defined');
+  }
+  if (manifest.mode === "goal" && manifest.objective?.trim() && !manifest.goals?.length) {
+    reasons.push('Goal campaign has an objective but no "goals" milestones defined');
+  }
+  return { willBootstrap: reasons.length > 0, reasons };
+}
+
 export function needsTeacherBootstrap(
   manifest: Pick<CampaignManifest, "mode" | "objective" | "run" | "goals" | "runtime">,
   plugin?: Pick<CampaignPlugin, "runtimeRequirements"> | null,
 ): boolean {
-  const modeReqs = resolveModeRuntimeRequirements(manifest.mode, plugin);
-  if (manifest.runtime?.bootstrap === true && modeReqs.supportsBootstrapRuntime) return true;
-  if (manifest.mode === "hill_climb")
-    return Boolean(manifest.objective?.trim()) && !manifest.run?.trim();
-  if (manifest.mode === "goal")
-    return Boolean(manifest.objective?.trim()) && !manifest.goals?.length;
-  return false;
+  return explainTeacherBootstrap(manifest, plugin).willBootstrap;
 }
 
 export function parseCampaignYaml(yaml: S, opts?: R<{ strict?: boolean }>): ParsedCampaignResult {

@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { isPathBlockedByRuntime } from "@thermite/core/campaign";
+import { isPathBlockedByRuntime, isValidGitBaseRef } from "@thermite/core/campaign";
 import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import { parseGitRemoteUrl, validateGitRef, validateSafeRepoUrl } from "@thermite/core/git";
 import type { CampaignRuntimeSpec, RunGitMode } from "@thermite/core/machine";
@@ -88,6 +88,8 @@ export type InitManagedRunRepoOptions = R<{
 export type EnsureRunMirrorOptions = R<
   EnsureBareMirrorOptions & {
     branch?: string;
+    baseRef?: string;
+    forceUpdateHead?: boolean;
     campaignId?: string;
   }
 >;
@@ -98,6 +100,8 @@ export type EnsureRunRepoOptions = R<{
   campaignYaml?: string;
   readme?: string;
   branch?: string;
+  baseRef?: string;
+  forceUpdateHead?: boolean;
   campaignId?: string;
   gitCredentialId?: string | null;
   allowLoopback?: boolean;
@@ -384,6 +388,57 @@ const bareInspectText = async (cacheDir: string, args: readonly string[], timeou
       throw new ThermiteError("INTERNAL", `git ${args[0] ?? ""} failed: ${scrubGitOutput(raw)}`);
     })
   ).stdout;
+
+export async function resolveBareRef(
+  cacheDir: string,
+  requestedRef: string | undefined,
+  timeoutMs = INSPECT_REPO_TIMEOUT_MS,
+): Promise<R<{ resolvedBranch?: string; commitSha: string }> | null> {
+  const cleanRef = requestedRef?.trim();
+  if (cleanRef && !isValidGitBaseRef(cleanRef)) {
+    throw valE(`Invalid base_ref "${cleanRef}". Use a valid Git branch, tag, or commit SHA.`);
+  }
+  const rev = async (spec: string) =>
+    (
+      await bareInspectText(cacheDir, ["rev-parse", "--verify", spec], timeoutMs).catch(() => "")
+    ).trim();
+  if (cleanRef && cleanRef !== "HEAD") {
+    for (const [spec, branch] of [
+      [`refs/heads/${cleanRef}^{commit}`, cleanRef],
+      [`refs/remotes/origin/${cleanRef}^{commit}`, cleanRef],
+      [`refs/tags/${cleanRef}^{commit}`, undefined],
+      [`${cleanRef}^{commit}`, cleanRef.startsWith("refs/heads/") ? cleanRef.slice(11) : undefined],
+    ] as const) {
+      const sha = await rev(spec);
+      if (sha) return { ...(branch ? { resolvedBranch: branch } : {}), commitSha: sha };
+    }
+    return null;
+  }
+  const sym = (
+    await bareInspectText(cacheDir, ["symbolic-ref", "HEAD"], timeoutMs).catch(() => "")
+  ).trim();
+  if (sym.startsWith("refs/heads/")) {
+    const sha = await rev(`${sym}^{commit}`);
+    if (sha) return { resolvedBranch: sym.slice(11), commitSha: sha };
+  }
+  for (const b of ["main", "master"]) {
+    const sha = await rev(`refs/heads/${b}^{commit}`);
+    if (sha) return { resolvedBranch: b, commitSha: sha };
+  }
+  const first = (
+    await bareInspectText(
+      cacheDir,
+      ["for-each-ref", "--count=1", "--format=%(refname) %(objectname)", "refs/heads/"],
+      timeoutMs,
+    ).catch(() => "")
+  ).trim();
+  const sp = first.indexOf(" ");
+  if (sp > 0 && first.startsWith("refs/heads/")) {
+    return { resolvedBranch: first.slice(11, sp), commitSha: first.slice(sp + 1).trim() };
+  }
+  const detached = await rev("HEAD^{commit}");
+  return detached ? { commitSha: detached } : null;
+}
 
 function readBareBlob(
   cacheDir: string,
@@ -1724,56 +1779,6 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
     });
   };
 
-  const resolveInspectCommit = async (
-    cacheDir: string,
-    requestedRef: string | undefined,
-    timeoutMs: number,
-  ): Promise<R<{ resolvedBranch?: string; commitSha: string }> | null> => {
-    const rev = async (spec: string) =>
-      (
-        await bareInspectText(cacheDir, ["rev-parse", "--verify", spec], timeoutMs).catch(() => "")
-      ).trim();
-    if (requestedRef && requestedRef !== "HEAD") {
-      for (const [spec, branch] of [
-        [`refs/heads/${requestedRef}^{commit}`, requestedRef],
-        [`refs/remotes/origin/${requestedRef}^{commit}`, requestedRef],
-        [`refs/tags/${requestedRef}^{commit}`, undefined],
-        [
-          `${requestedRef}^{commit}`,
-          requestedRef.startsWith("refs/heads/") ? requestedRef.slice(11) : undefined,
-        ],
-      ] as const) {
-        const sha = await rev(spec);
-        if (sha) return { ...(branch ? { resolvedBranch: branch } : {}), commitSha: sha };
-      }
-      return null;
-    }
-    const sym = (
-      await bareInspectText(cacheDir, ["symbolic-ref", "HEAD"], timeoutMs).catch(() => "")
-    ).trim();
-    if (sym.startsWith("refs/heads/")) {
-      const sha = await rev(`${sym}^{commit}`);
-      if (sha) return { resolvedBranch: sym.slice(11), commitSha: sha };
-    }
-    for (const b of ["main", "master"]) {
-      const sha = await rev(`refs/heads/${b}^{commit}`);
-      if (sha) return { resolvedBranch: b, commitSha: sha };
-    }
-    const first = (
-      await bareInspectText(
-        cacheDir,
-        ["for-each-ref", "--count=1", "--format=%(refname) %(objectname)", "refs/heads/"],
-        timeoutMs,
-      ).catch(() => "")
-    ).trim();
-    const sp = first.indexOf(" ");
-    if (sp > 0 && first.startsWith("refs/heads/")) {
-      return { resolvedBranch: first.slice(11, sp), commitSha: first.slice(sp + 1).trim() };
-    }
-    const detached = await rev("HEAD^{commit}");
-    return detached ? { commitSha: detached } : null;
-  };
-
   const inspectRepositoryTreeAndFiles = async (
     req: InspectRepositoryRequest,
   ): Promise<InspectRepositoryResult> => {
@@ -1831,7 +1836,7 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       };
     }
 
-    const resolvedCommit = await resolveInspectCommit(cacheDir, cleanRef, timeoutMs);
+    const resolvedCommit = await resolveBareRef(cacheDir, cleanRef, timeoutMs);
     if (!resolvedCommit) {
       return {
         ok: false,
@@ -1931,18 +1936,51 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
     src: string,
     mirrorOpts?: EnsureRunMirrorOptions,
   ): Promise<RunBareRepoResult> => {
+    const baseRef = mirrorOpts?.baseRef;
+    if (baseRef !== undefined && !isValidGitBaseRef(baseRef)) {
+      throw valE(`Invalid base_ref "${baseRef}". Use a valid Git branch, tag, or commit SHA.`);
+    }
     const runRepoDir = resolveRunBareRepoPath(mDir, runId);
     const { cacheDir, mirrorKey } = await syncUpstreamCache(src, mirrorOpts);
-    const { branch, sha } = await resolveCacheHead(cacheDir, mirrorOpts?.branch);
-
-    // Pin keep-ref in the cache BEFORE wiring alternates so git gc --prune=now cannot collect objects.
-    const keepRef = runAlternatesKeepRefName(runId);
-    await gDir(cacheDir, "update-ref", keepRef, sha);
+    let branch: string;
+    let sha: string;
+    if (baseRef !== undefined) {
+      const resolved = await resolveBareRef(
+        cacheDir,
+        baseRef,
+        mirrorOpts?.timeoutMs ?? INSPECT_REPO_TIMEOUT_MS,
+      );
+      if (!resolved) {
+        throw valE(
+          `Base ref "${baseRef}" was not found in repository "${src}". Verify the branch, tag, or commit SHA exists in upstream.`,
+        );
+      }
+      sha = resolved.commitSha;
+      const fallbackBranch =
+        resolved.resolvedBranch ??
+        mirrorOpts?.branch ??
+        (await resolveCacheHead(cacheDir).catch(() => null))?.branch ??
+        "main";
+      branch = checkBranchName(fallbackBranch);
+    } else {
+      const head = await resolveCacheHead(cacheDir, mirrorOpts?.branch);
+      branch = head.branch;
+      sha = head.sha;
+    }
 
     await fs.mkdir(runsRoot, { recursive: true });
     const alreadyExists = Boolean(
       (await fs.stat(path.join(runRepoDir, "HEAD")).catch(() => null))?.isFile(),
     );
+    const keepRef = runAlternatesKeepRefName(runId);
+    const pinSha =
+      alreadyExists && mirrorOpts?.forceUpdateHead !== true
+        ? (
+            await gDir(runRepoDir, "rev-parse", "--verify", "HEAD^{commit}").catch(() => "")
+          ).trim() || sha
+        : sha;
+    // Pin keep-ref in the cache BEFORE wiring alternates so git gc --prune=now cannot collect objects.
+    await gDir(cacheDir, "update-ref", keepRef, pinSha);
     if (!alreadyExists) {
       await git(["init", "--bare", "--quiet", "--", runRepoDir]);
     }
@@ -1955,7 +1993,7 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       "utf8",
     );
 
-    if (!alreadyExists) {
+    if (!alreadyExists || mirrorOpts?.forceUpdateHead === true) {
       await gDir(runRepoDir, "update-ref", `refs/heads/${branch}`, sha);
       await gDir(runRepoDir, "symbolic-ref", "HEAD", `refs/heads/${branch}`);
     }
@@ -2114,6 +2152,8 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       }
       return ensureAlternatesRunRepo(req.mode, req.runId, remoteUrl, {
         branch: req.branch,
+        baseRef: req.baseRef,
+        forceUpdateHead: req.forceUpdateHead,
         campaignId: req.campaignId,
         gitCredentialId: req.gitCredentialId,
         allowLoopback: req.allowLoopback,

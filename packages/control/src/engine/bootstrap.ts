@@ -291,6 +291,7 @@ export function renderBootstrappedCampaignYaml(
   lines.push(`name: ${yamlScalar(orig.name)}`);
   lines.push(`mode: ${yamlScalar(orig.mode)}`);
   if (orig.repo) lines.push(`repo: ${yamlScalar(orig.repo)}`);
+  if (orig.baseRef) lines.push(`base_ref: ${yamlScalar(orig.baseRef)}`);
   if (orig.kit) lines.push(`kit: ${yamlScalar(orig.kit)}`);
   const effectiveDevice =
     orig.device && orig.device !== "cpu" ? orig.device : (proposed.device ?? orig.device);
@@ -1038,6 +1039,7 @@ type BootstrapPromptContext = R<{
   allowBootstrapRuntime: boolean;
   matchedMachines: readonly M.MachineState[];
   deviceHints: readonly R<{ pluginId: string; hints: P.DeviceRuntimeHints }>[];
+  checkedOutCommit?: string;
 }>;
 
 function buildBootstrapPrompt(
@@ -1051,6 +1053,13 @@ function buildBootstrapPrompt(
     `Objective: ${manifest.objective ?? run.bootstrap?.objective ?? "(none specified)"}`,
   ];
   if (manifest.repo) lines.push(`Repository: ${manifest.repo}`);
+  if (manifest.baseRef) {
+    lines.push(
+      ctx.checkedOutCommit
+        ? `Base ref: ${manifest.baseRef} (checked out commit: ${ctx.checkedOutCommit})`
+        : `Base ref: ${manifest.baseRef}`,
+    );
+  }
   if (manifest.build) lines.push(`User-supplied build command: ${manifest.build}`);
   if (manifest.run) lines.push(`User-supplied run command: ${manifest.run}`);
   if (manifest.check) lines.push(`User-supplied check command: ${manifest.check}`);
@@ -1315,6 +1324,7 @@ export async function runTeacherBootstrap(
       repoSource = {
         repoId: `boot_${sanitizeId(run.campaignId, "cmp")}_${hash}`,
         src,
+        ...(manifest.baseRef ? { ref: manifest.baseRef } : {}),
         ...(campaign.gitCredentialId ? { gitCredentialId: campaign.gitCredentialId } : {}),
       };
     }
@@ -1325,10 +1335,21 @@ export async function runTeacherBootstrap(
     }
 
     const trialId = `boot_${sanitizeId(runId, "run")}_${attempt}_${randomBytes(3).toString("hex")}`;
+    let checkoutRef = repoSource.ref ?? manifest.baseRef;
+    if (checkoutRef) {
+      const resolved = await deps.worktrees.resolveCommitSha(repoSource.repoId, checkoutRef);
+      if (!resolved) {
+        throw new ThermiteError(
+          "VALIDATION_ERROR",
+          `Base ref "${checkoutRef}" was not found in repository "${repoSource.repoId}".`,
+        );
+      }
+      checkoutRef = resolved;
+    }
     wt = await deps.worktrees.createTrialWorktree({
       repoId: repoSource.repoId,
       trialId,
-      ref: repoSource.ref,
+      ref: checkoutRef,
     });
     const scratchDir = path.join(deps.scratchRoot, `bootstrap-${trialId}`);
     zone = await deps.wall.createZone({
@@ -1470,6 +1491,7 @@ export async function runTeacherBootstrap(
       allowBootstrapRuntime,
       matchedMachines,
       deviceHints,
+      checkedOutCommit: wt.baseCommit,
     });
     const prompt = appendExtensionPrompt(basePrompt, resolvedExt.promptMarkdown);
 

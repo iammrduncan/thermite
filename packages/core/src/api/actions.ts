@@ -2305,6 +2305,12 @@ const d1 = {
 const dO = o({
   ...d1,
   errors: oss.describe("Blocking preflight errors preventing run launch."),
+  willBootstrap: ob.describe(
+    "True when launching this manifest will enter Teacher bootstrap before running attempts.",
+  ),
+  bootstrapReasons: oss.describe(
+    "Plain-English reasons why this manifest triggers Teacher bootstrap.",
+  ),
   modelCheck: ModelCheck.optional().describe("Resolved model provider readiness check."),
   gitCheck: GitCheckSchema.optional().describe("Repository clone and push preflight check."),
   poolCheck: PoolCheckSchema.optional().describe(

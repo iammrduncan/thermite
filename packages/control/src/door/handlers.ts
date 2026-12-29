@@ -32,8 +32,10 @@ import {
   canonicalizeJudgeContract,
   classifyCampaignDiff,
   diffRuntimeMounts,
+  explainTeacherBootstrap,
   getCampaignFieldTiers,
   isUnpinnedRuntimeImage,
+  isValidGitBaseRef,
   manifestToRunConfig,
   needsTeacherBootstrap,
   normalizeManifestResearchQuestions,
@@ -198,7 +200,7 @@ import {
   type TelemetryQueryStore,
   type TelemetryScopeContext,
 } from "../telemetry/index.ts";
-import { createWorktreeManager } from "../walls/worktree.ts";
+import { computeMirrorCacheKey, createWorktreeManager, resolveBareRef } from "../walls/worktree.ts";
 import * as LH from "./local-host.ts";
 import { invalidateActiveThemeCache } from "./portal.ts";
 import * as RD from "./run-data.ts";
@@ -3432,8 +3434,37 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         resolveHost: deps.resolveGitHost,
       });
       const gitWarnings = [...(probe.warnings ?? [])];
-      const ok = probe.readable && !probe.blockedByRequireRemotePush;
+      let ok = probe.readable && !probe.blockedByRequireRemotePush;
       if (!ok && probe.error && !errors.includes(probe.error)) errors.push(probe.error);
+      let summary = probe.detail ?? "Local repository path (no credentials required).";
+      if (ok && manifest?.baseRef) {
+        const localGitDir =
+          existsSync(join(parsed.repoPath, "HEAD")) && existsSync(join(parsed.repoPath, "objects"))
+            ? parsed.repoPath
+            : existsSync(join(parsed.repoPath, ".git", "HEAD"))
+              ? join(parsed.repoPath, ".git")
+              : null;
+        const cacheDir = localGitDir
+          ? null
+          : inspectWorktreeManager.resolveCacheMirrorPath(
+              computeMirrorCacheKey(effectiveRepoUrl, null),
+            );
+        const verifyDir =
+          localGitDir ?? (cacheDir && existsSync(join(cacheDir, "HEAD")) ? cacheDir : null);
+        if (verifyDir) {
+          const resolved = await resolveBareRef(verifyDir, manifest.baseRef, 5_000);
+          if (resolved) {
+            summary = `${summary} Verified base_ref "${manifest.baseRef}" (${resolved.commitSha.slice(0, 12)}).`;
+          } else {
+            ok = false;
+            const msg = `Base ref "${manifest.baseRef}" was not found in local repository "${effectiveRepoUrl}".`;
+            summary = msg;
+            if (!errors.includes(msg)) errors.push(msg);
+          }
+        } else {
+          summary = `${summary} base_ref "${manifest.baseRef}" will be verified on mirror sync at launch.`;
+        }
+      }
       for (const w of gitWarnings) if (!warnings.includes(w)) warnings.push(w);
       return {
         ok,
@@ -3444,7 +3475,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         resolvedGitMode: probe.resolvedGitMode,
         ...(probe.pushCheckMethod ? { pushCheckMethod: probe.pushCheckMethod } : {}),
         clonePath: "/git/runs/<runId>.git",
-        summary: probe.detail ?? "Local repository path (no credentials required).",
+        summary,
         ...(gitWarnings.length ? { warnings: gitWarnings } : {}),
       };
     }
@@ -3547,11 +3578,10 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     for (const w of probe.warnings ?? []) {
       if (!gitWarnings.includes(w)) gitWarnings.push(w);
     }
-    const ok = probe.readable && !probe.blockedByRequireRemotePush;
+    let ok = probe.readable && !probe.blockedByRequireRemotePush;
     if (!ok && probe.error && !errors.includes(probe.error)) {
       errors.push(probe.error);
     }
-    for (const w of gitWarnings) if (!warnings.includes(w)) warnings.push(w);
     const matchedCredential = match.matched
       ? {
           id: match.matched.id,
@@ -3572,6 +3602,37 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       : parsed.transport === "ssh"
         ? `No SSH credential matched for ${parsed.host}.`
         : `No Git credential matched for ${parsed.host} (public access only).`;
+    let summary = ok ? baseSummary : (probe.error ?? probe.detail ?? baseSummary);
+    if (ok && manifest?.baseRef) {
+      const credCandidates = [
+        match.matched?.id ?? gitCredentialId ?? null,
+        ...(gitCredentialId ? [] : [null]),
+      ];
+      let cachedDir: S | null = null;
+      for (const credId of new Set(credCandidates)) {
+        const candidate = inspectWorktreeManager.resolveCacheMirrorPath(
+          computeMirrorCacheKey(effectiveRepoUrl, credId),
+        );
+        if (existsSync(join(candidate, "HEAD"))) {
+          cachedDir = candidate;
+          break;
+        }
+      }
+      if (cachedDir) {
+        const resolved = await resolveBareRef(cachedDir, manifest.baseRef, 5_000);
+        if (resolved) {
+          summary = `${summary} Verified base_ref "${manifest.baseRef}" in cache (${resolved.commitSha.slice(0, 12)}).`;
+        } else {
+          ok = false;
+          const msg = `Base ref "${manifest.baseRef}" was not found in cached mirror for "${effectiveRepoUrl}".`;
+          summary = msg;
+          if (!errors.includes(msg)) errors.push(msg);
+        }
+      } else {
+        summary = `${summary} base_ref "${manifest.baseRef}" will be verified on mirror sync at launch.`;
+      }
+    }
+    for (const w of gitWarnings) if (!warnings.includes(w)) warnings.push(w);
     return {
       ok,
       repoUrl: effectiveRepoUrl,
@@ -3582,7 +3643,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       ...(probe.pushCheckMethod ? { pushCheckMethod: probe.pushCheckMethod } : {}),
       clonePath: "/git/runs/<runId>.git",
       ...(matchedCredential ? { matchedCredential } : {}),
-      summary: ok ? baseSummary : (probe.error ?? probe.detail ?? baseSummary),
+      summary,
       ...(gitWarnings.length ? { warnings: gitWarnings } : {}),
     };
   };
@@ -3813,10 +3874,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         errors,
       );
       const hwPart = hwSummary ? `; ${hwSummary}` : "";
-      const bootPart =
-        p.valid && p.manifest && needsTeacherBootstrap(p.manifest, modePlugin)
-          ? " — Teacher bootstrap from objective"
-          : "";
+      const boot =
+        p.valid && p.manifest
+          ? explainTeacherBootstrap(p.manifest, modePlugin)
+          : { willBootstrap: false, reasons: [] };
+      const bootPart = boot.willBootstrap ? " — Teacher bootstrap from objective" : "";
       const planSummary = `${p.mode} on ${dev}${bootPart} (${matchedMachines.length} machines${hwPart}; limits: ${effectiveMemMb} MiB / ${Math.round(lim.timeoutMs / 1000)}s)`;
       const valid = p.valid && errors.length === 0;
       return {
@@ -3825,6 +3887,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         matchedMachines,
         planSummary,
         warnings,
+        willBootstrap: boot.willBootstrap,
+        ...(boot.reasons.length ? { bootstrapReasons: boot.reasons } : {}),
         ...(errors.length > 0 ? { errors } : {}),
         ...(modelCheck ? { modelCheck } : {}),
         ...(gitCheck ? { gitCheck } : {}),
@@ -4513,6 +4577,16 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         initialRaw = parseSimpleYaml(initialYaml);
       } catch {
         initialRaw = {};
+      }
+      if (Object.hasOwn(initialRaw, "baseRef") || Object.hasOwn(initialRaw, "base_ref")) {
+        const rawBaseRef = Object.hasOwn(initialRaw, "baseRef")
+          ? initialRaw.baseRef
+          : initialRaw.base_ref;
+        check(
+          typeof rawBaseRef === "string" && isValidGitBaseRef(rawBaseRef),
+          "VALIDATION_ERROR",
+          `Invalid base_ref ${JSON.stringify(rawBaseRef)}. Use a valid Git branch, tag, or commit SHA.`,
+        );
       }
       const ov = configOverrides as Partial<M.RunConfig> | undefined;
       const ovRes = sanitizeResources(ov?.resources);

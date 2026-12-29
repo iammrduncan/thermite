@@ -124,6 +124,7 @@ export function canonicalizeJudgeContract(
   rawExtra?: Obj,
   modePlugin?: Pick<CampaignPlugin, "runtimeRequirements"> | null,
 ): string {
+  const baseRef = manifest.baseRef ?? rawField(manifest, rawExtra, "base_ref");
   const judgeFiles = rawField(manifest, rawExtra, "judge_files");
   const envVal = rawField(manifest, rawExtra, "env");
   const modeReqs = resolveModeRuntimeRequirements(manifest.mode, modePlugin);
@@ -138,6 +139,7 @@ export function canonicalizeJudgeContract(
   };
   return stableJson({
     mode: manifest.mode,
+    ...(baseRef !== null ? { base_ref: baseRef } : {}),
     build: manifest.build ?? null,
     run: manifest.run ?? null,
     check: manifest.check ?? null,
@@ -208,7 +210,7 @@ const RULES: readonly FieldRule[] = [
   [
     "base_ref",
     (_, anyAtt) => (anyAtt ? "immutable" : "judge"),
-    (m, r) => rawField(m, r, "base_ref"),
+    (m, r) => m.baseRef ?? rawField(m, r, "base_ref"),
     "Changes evaluation baseline ref (immutable once attempts exist).",
   ],
   // Tier 3 — judge / evaluation contract

@@ -320,6 +320,7 @@ import {
   createWallOsPlugin,
   createWallToolsPlugin,
   createWorktreeManager,
+  resolveBareRef,
   selectWallPlugin,
 } from "./walls/index.ts";
 
@@ -435,6 +436,7 @@ type CachedRepo = {
   bareRepoPath: string;
   remoteUrl: string | null;
   gitCredentialId?: string | null;
+  baseCommit?: string;
 };
 type CampaignRow = {
   campaign_id: string;
@@ -4005,12 +4007,16 @@ export async function bootControlRuntime(
         if (run) {
           const effMode: RunGitMode =
             run.gitMode === "remote_push" ? "remote_push" : "internal_mirror";
+          const hasRunAttempts = Object.values(recordRef?.getState().attempts ?? {}).some(
+            (a) => a.runId === run.runId,
+          );
           const ensured = await worktrees.ensureRunRepo({
             mode: effMode,
             runId: run.runId,
             remoteUrl,
             campaignId: run.campaignId,
             gitCredentialId,
+            ...(m.baseRef ? { baseRef: m.baseRef, forceUpdateHead: !hasRunAttempts } : {}),
             ...(opts.allowLoopbackGit !== undefined
               ? { allowLoopback: opts.allowLoopbackGit }
               : {}),
@@ -4020,6 +4026,7 @@ export async function bootControlRuntime(
             bareRepoPath: ensured.bareRepoPath,
             remoteUrl,
             gitCredentialId,
+            baseCommit: ensured.baseCommit,
           };
           runRepoIds.set(run.runId, ensured.repoId);
           if (c) campaignRepos.set(c.campaign_id, entry);
@@ -4082,6 +4089,27 @@ export async function bootControlRuntime(
         return entry;
       }
       return null;
+    };
+
+    const resolveBaseCommitForRepo = async (
+      repo: CachedRepo,
+      manifest: CampaignManifest,
+      pinnedCommitRef?: string,
+    ): Promise<string> => {
+      if (pinnedCommitRef && pinnedCommitRef !== "HEAD") return pinnedCommitRef;
+      if (manifest.baseRef) {
+        if (repo.baseCommit) return repo.baseCommit;
+        const resolved = await resolveBareRef(repo.bareRepoPath, manifest.baseRef);
+        if (!resolved) {
+          throw new ThermiteError(
+            "VALIDATION_ERROR",
+            `Base ref "${manifest.baseRef}" was not found in repository "${repo.repoId}".`,
+          );
+        }
+        return resolved.commitSha;
+      }
+      if (repo.baseCommit) return repo.baseCommit;
+      return (await worktrees.resolveCommitSha(repo.repoId, "HEAD").catch(() => null)) || "HEAD";
     };
 
     const commitFilesToRunRepo = async (
@@ -5015,6 +5043,7 @@ export async function bootControlRuntime(
               : null;
           },
           resolveRepoSource: async (campaignId, manifest, repoUrl, gitCredentialId) => {
+            const liveRun = rec.getState().runs[runId] ?? initialRun;
             const cached = await resolveRepo(
               {
                 campaign_id: campaignId,
@@ -5025,10 +5054,18 @@ export async function bootControlRuntime(
                 git_credential_id: gitCredentialId ?? null,
               },
               manifest,
+              liveRun.repoId,
+              liveRun,
             );
-            return cached
-              ? { repoId: cached.repoId, gitCredentialId: cached.gitCredentialId ?? null }
-              : null;
+            if (!cached) return null;
+            const ref =
+              cached.baseCommit ??
+              (manifest.baseRef ? await resolveBaseCommitForRepo(cached, manifest) : undefined);
+            return {
+              repoId: cached.repoId,
+              ...(ref ? { ref } : {}),
+              gitCredentialId: cached.gitCredentialId ?? null,
+            };
           },
           publishLive,
           logBuffer: bootstrapLogBuffer,
@@ -6030,6 +6067,11 @@ export async function bootControlRuntime(
         return;
       }
 
+      const startupBaseRef = await resolveBaseCommitForRepo(
+        repo,
+        epochManifest,
+        initialRun.epochBaseCommitRef,
+      );
       const matmulJudge =
         repo.repoId === "matmul-cpu" ||
         initialRun.repoId === "matmul-cpu" ||
@@ -6037,7 +6079,7 @@ export async function bootControlRuntime(
       const snapshot = await createJudgeSnapshot(epochManifest, {
         snapshotRoot: snapshotsDir,
         repoBarePath: repo.bareRepoPath,
-        repoRef: initialRun.epochBaseCommitRef ?? "HEAD",
+        repoRef: startupBaseRef,
         ...(matmulJudge ? { judgeFiles: MATMUL_CPU_JUDGE_FILES } : {}),
         forbiddenRoots: [worktreesDir],
       });
@@ -6881,10 +6923,13 @@ export async function bootControlRuntime(
               })
               .catch(() => {});
 
+            const pendingSyncBaseRef = rec.getState().runs[runId]?.epochBaseline?.baseCommitRef;
             const syncCommitRef =
-              rec.getState().runs[runId]?.epochBaseline?.baseCommitRef ||
+              (pendingSyncBaseRef && pendingSyncBaseRef !== "HEAD"
+                ? pendingSyncBaseRef
+                : undefined) ||
               initialRun.epochBaseCommitRef ||
-              "HEAD";
+              startupBaseRef;
             const basePrepareTimeoutMs =
               epochManifest.runtime?.prepareTimeoutMs ??
               rec.getState().runs[runId]?.config.defaultJobTimeoutMs ??
@@ -7108,10 +7153,11 @@ export async function bootControlRuntime(
             `Running Epoch ${coordinatorEpoch} baseline on ${baselineMachine.machineId}.`,
           );
           const resolvedHeadSha =
-            pendingBaseline?.baseCommitRef ||
+            (pendingBaseline?.baseCommitRef && pendingBaseline.baseCommitRef !== "HEAD"
+              ? pendingBaseline.baseCommitRef
+              : undefined) ||
             initialRun.epochBaseCommitRef ||
-            (await worktrees.resolveCommitSha(repo.repoId, "HEAD").catch(() => null)) ||
-            "HEAD";
+            startupBaseRef;
           const baseCommitRef = resolvedHeadSha;
           const baseResources = rec.getState().runs[runId]?.config.resources;
           const baseSlice =
@@ -8454,7 +8500,7 @@ export async function bootControlRuntime(
                 ...(claimedIdea ? { idea: claimedIdea } : {}),
                 judgeEpoch: coordinatorEpoch,
               });
-              baseRef = resolved.baseCommitRef;
+              baseRef = resolved.baseCommitRef === "HEAD" ? startupBaseRef : resolved.baseCommitRef;
               parentId = resolved.baseAttemptId;
               goalBaseSource = resolved.source;
             } else {
@@ -8466,7 +8512,7 @@ export async function bootControlRuntime(
                 baseRef =
                   (champId ? curStateSnap.attempts[champId]?.commitRef : undefined) ??
                   liveRunForIdea.epochBaseCommitRef ??
-                  "HEAD";
+                  startupBaseRef;
                 parentId = champId ?? liveRunForIdea.epochBaseAttemptId;
               }
             }
@@ -8514,7 +8560,7 @@ export async function bootControlRuntime(
             const epochBaseRef =
               liveRunForIdea.epochBaseCommitRef ??
               liveRunForIdea.epochBaseline?.baseCommitRef ??
-              "HEAD";
+              startupBaseRef;
             const cumulativeDiffStat =
               epochManifest.mode === "goal" && baseRef !== epochBaseRef
                 ? await worktrees.diffStat(repo.repoId, epochBaseRef, baseRef).catch(() => null)
@@ -10250,10 +10296,15 @@ export async function bootControlRuntime(
           repo.repoId === "matmul-cpu" ||
           run.repoId === "matmul-cpu" ||
           (!run.repoId && manifest.name === "matmul-cpu");
+        const rejudgeRepoRef = await resolveBaseCommitForRepo(
+          repo,
+          manifest,
+          run.epochBaseCommitRef,
+        );
         snapshot = await createJudgeSnapshot(manifest, {
           snapshotRoot: snapshotsDir,
           repoBarePath: repo.bareRepoPath,
-          repoRef: run.epochBaseCommitRef ?? "HEAD",
+          repoRef: rejudgeRepoRef,
           ...(matmulJudge ? { judgeFiles: MATMUL_CPU_JUDGE_FILES } : {}),
           forbiddenRoots: [worktreesDir],
         });
@@ -10863,10 +10914,15 @@ export async function bootControlRuntime(
             repo.repoId === "matmul-cpu" ||
             liveRun.repoId === "matmul-cpu" ||
             (!liveRun.repoId && parsedMf.name === "matmul-cpu");
+          const reattachRepoRef = await resolveBaseCommitForRepo(
+            repo,
+            parsedMf,
+            liveRun.epochBaseCommitRef,
+          );
           snapshot = await createJudgeSnapshot(parsedMf, {
             snapshotRoot: snapshotsDir,
             repoBarePath: repo.bareRepoPath,
-            repoRef: liveRun.epochBaseCommitRef ?? "HEAD",
+            repoRef: reattachRepoRef,
             ...(matmulJudge ? { judgeFiles: MATMUL_CPU_JUDGE_FILES } : {}),
             forbiddenRoots: [worktreesDir],
           });
