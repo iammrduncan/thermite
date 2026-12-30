@@ -113,6 +113,7 @@ export interface ThermyStore {
   refreshMemories(query?: string): Promise<void>;
   refreshLibrary(): Promise<void>;
   refreshBotPlugins(): Promise<void>;
+  connectStream(sessionId?: string): void;
   selectSession(sessionId: string): Promise<void>;
   syncOverlayScope(
     scopeInput: unknown,

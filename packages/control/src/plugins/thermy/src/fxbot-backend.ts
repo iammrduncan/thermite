@@ -1270,6 +1270,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
   >();
   const pendingSessions = new Map<string, PendingSessionRecord>();
   const pendingSessionHandoffs = new Map<string, string>();
+  const activeGeneralSessionByOwner = new Map<string, string>();
   const pendingUploads = new Map<string, StoredPendingUpload>();
   const activePumps = new Map<string, ActiveStreamPump>();
   const activeScopedTurns = new Set<string>();
@@ -1650,10 +1651,36 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
     return spent >= capUsd;
   };
 
+  const isPluginBackedGeneralSession = async (
+    fx: Fxbot,
+    profileId: string,
+    profileSessionId: string | null | undefined,
+    sessionId: string | undefined,
+    pendingMeta?: PendingSessionRecord,
+    storedMeta?: FxbotSessionMetaRecord | null,
+  ): Promise<boolean> => {
+    if (!sessionId || sessionId === profileSessionId) return false;
+    if (pendingMeta) return Boolean(pendingMeta.isFxPluginSession);
+    const fxSess =
+      typeof fx.profiles.session === "function"
+        ? await fx.profiles.session(profileId, sessionId).catch(() => null)
+        : null;
+    if (fxSess) return fxSess.kind !== "own";
+    if (!storedMeta || !bridgeHandle?.chats?.end) return false;
+    try {
+      await bridgeHandle.chats.end(profileId, sessionId);
+      return true;
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      return status === 409;
+    }
+  };
+
   const rolloverScopedSession = async (params: {
     ownerPrincipalId: string;
     scopeKind: ThermyScopeKind;
     scopeId: string;
+    sessionId?: string;
     reason: "manual_compact" | "idle_compact" | "fresh" | "clear" | "provider_switch";
     customFocus?: string;
     title?: string;
@@ -1661,18 +1688,27 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
     inboxItemId?: string | null;
   }): Promise<{ fromSessionId: string; toSessionId: string; handoff?: string }> => {
     const { fx, profileId } = await ensureProfile(params.ownerPrincipalId);
-    const active = opts.sessionStore
-      ? await opts.sessionStore.getActiveScopedSession(
-          params.ownerPrincipalId,
-          params.scopeKind,
-          params.scopeId,
-        )
-      : null;
-    const oldSessionId = active?.sessionId ?? "";
+    const active = params.sessionId
+      ? opts.sessionStore
+        ? await opts.sessionStore.getSessionMeta(params.sessionId).catch(() => null)
+        : null
+      : opts.sessionStore
+        ? await opts.sessionStore.getActiveScopedSession(
+            params.ownerPrincipalId,
+            params.scopeKind,
+            params.scopeId,
+          )
+        : null;
+    const pendingOld = params.sessionId ? pendingSessions.get(params.sessionId) : undefined;
+    const oldSessionId = params.sessionId ?? active?.sessionId ?? "";
+    const isGeneralScope = params.scopeKind === "general";
     const label = (
       params.title ||
-      active?.title ||
-      defaultScopedSessionLabel(params.scopeKind, params.scopeId)
+      (isGeneralScope && (params.reason === "fresh" || params.reason === "clear")
+        ? "New conversation"
+        : active?.title ||
+          pendingOld?.title ||
+          defaultScopedSessionLabel(params.scopeKind, params.scopeId))
     ).slice(0, 80);
 
     if (oldSessionId) {
@@ -1702,7 +1738,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
     if (
       params.reason === "manual_compact" &&
       turns.length === 0 &&
-      (active?.approxTextBytes ?? 0) === 0
+      (active?.approxTextBytes ?? pendingOld?.approxTextBytes ?? 0) === 0
     ) {
       throw new ThermiteError("VALIDATION_ERROR", "There's nothing to compact yet.");
     }
@@ -1780,7 +1816,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       params.reason === "provider_switch";
 
     if (opts.sessionStore) {
-      if (oldSessionId) {
+      if (oldSessionId && !isGeneralScope) {
         await opts.sessionStore.supersedeSession(oldSessionId, params.ownerPrincipalId);
       }
       await opts.sessionStore.upsertSessionMeta({
@@ -1793,8 +1829,11 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         runId: nextRunId,
         compactedFrom: isCompactionRollover && oldSessionId ? oldSessionId : null,
         handoff: handoff ?? null,
-        supersedeExistingActive: true,
+        supersedeExistingActive: !isGeneralScope,
       });
+    }
+    if (isGeneralScope) {
+      activeGeneralSessionByOwner.set(params.ownerPrincipalId, newSessionId);
     }
 
     pendingSessions.set(newSessionId, {
@@ -2383,10 +2422,12 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
             description: String(item.description ?? "").trim(),
           }))
           .filter((c) => c.name.length > 0);
+        const activeSessionId =
+          activeGeneralSessionByOwner.get(ownerPrincipalId) ?? profile.sessionId ?? undefined;
         return {
           backend: "fxbot",
           ready: true,
-          ...(profile.sessionId ? { activeSessionId: profile.sessionId } : {}),
+          ...(activeSessionId ? { activeSessionId } : {}),
           ...(commands.length > 0 ? { commands } : {}),
         };
       } catch (err) {
@@ -2588,6 +2629,18 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       }
 
       out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      const explicitActiveGeneral = activeGeneralSessionByOwner.get(ownerPrincipalId);
+      const hasExplicitActive =
+        Boolean(explicitActiveGeneral) &&
+        out.some((s) => s.scopeKind === "general" && s.id === explicitActiveGeneral);
+      const fallbackActiveGeneral =
+        out.find((s) => s.scopeKind === "general")?.id ?? profile.sessionId ?? undefined;
+      const activeGeneralId = hasExplicitActive ? explicitActiveGeneral : fallbackActiveGeneral;
+      for (const item of out) {
+        if (item.scopeKind === "general") {
+          item.current = Boolean(activeGeneralId && item.id === activeGeneralId);
+        }
+      }
       const limit = Math.max(1, Math.min(100, q?.limit ?? 30));
       return {
         sessions: out.slice(0, limit),
@@ -2660,11 +2713,12 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
             .catch(() => undefined);
         }
         const paged = paginateThermyTurns(allTurns, q);
+        const activeGeneralId = activeGeneralSessionByOwner.get(ownerPrincipalId);
         return {
           id: sessionId,
           title: resolvedTitle,
           updatedAt: storedMeta?.updatedAt || pending?.updatedAt || iso(),
-          current: true,
+          current: !activeGeneralId || activeGeneralId === sessionId,
           ...(storedMeta?.inboxItemId || pending?.inboxItemId
             ? { inboxItemId: (storedMeta?.inboxItemId ?? pending?.inboxItemId) as string }
             : {}),
@@ -2674,8 +2728,21 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         };
       }
 
-      const sess = await fx.profiles.session(profileId, sessionId).catch(() => null);
-      const isPluginSession = isIsolatedOverlayScope(scopeFields.scopeKind);
+      const sess =
+        typeof fx.profiles.session === "function"
+          ? await fx.profiles.session(profileId, sessionId).catch(() => null)
+          : null;
+      const isPluginSession =
+        isIsolatedOverlayScope(scopeFields.scopeKind) ||
+        (scopeFields.scopeKind === "general" &&
+          (await isPluginBackedGeneralSession(
+            fx,
+            profileId,
+            profile.sessionId,
+            sessionId,
+            pending,
+            storedMeta,
+          )));
       if (!sess && !isPluginSession) {
         if (pending || storedMeta) {
           const paged = paginateThermyTurns([], q);
@@ -2742,12 +2809,21 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           .catch(() => undefined);
       }
       const paged = paginateThermyTurns(mappedTurns, q);
+      const activeGeneralId = activeGeneralSessionByOwner.get(ownerPrincipalId);
+      const isCurrent =
+        scopeFields.scopeKind === "general"
+          ? activeGeneralId
+            ? activeGeneralId === (sess?.id ?? sessionId)
+            : isPluginSession && !storedMeta?.supersededAt
+          : isPluginSession
+            ? !storedMeta?.supersededAt
+            : false;
       return {
         id: sess?.id ?? sessionId,
         title: resolvedTitle,
         updatedAt:
           sess?.last || sess?.started || storedMeta?.updatedAt || pending?.updatedAt || iso(),
-        current: isPluginSession ? !storedMeta?.supersededAt : false,
+        current: isCurrent,
         ...(storedMeta?.inboxItemId || pending?.inboxItemId
           ? { inboxItemId: (storedMeta?.inboxItemId ?? pending?.inboxItemId) as string }
           : {}),
@@ -2792,33 +2868,39 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
             }
           }
         } else if (profile.provider) {
-          previousSessionId = profile.sessionId ?? undefined;
-          // Prefer native own-chat /fresh for top-level + New chat so steering works and fxbot does not inject pastNotes.plugin.
-          try {
-            const res = await fx.send(profileId, {
-              text: "/fresh",
-              messageId: `msg_${randomUUID().slice(0, 12)}`,
-            });
-            if ("sessionId" in res && typeof res.sessionId === "string" && res.sessionId) {
-              sessionId = res.sessionId;
+          // Use instant plugin-backed chats.newSession (< 2ms, zero LLM calls) instead of fx.send('/fresh'),
+          // which triggers a synchronous blocking LLM summarize() over the previous thread (5–60s).
+          if (bridgeHandle?.chats?.newSession) {
+            try {
+              sessionId = await bridgeHandle.chats.newSession(profileId, {
+                label: title.slice(0, 80),
+              });
               isFxPluginSession = true;
+            } catch (err) {
+              log(`newSession general chats.newSession fallback: ${String(err)}`);
             }
-          } catch (err) {
-            log(`newSession /fresh fallback: ${String(err)}`);
-            if (bridgeHandle?.chats?.newSession) {
-              try {
-                sessionId = await bridgeHandle.chats.newSession(profileId, {
-                  label: title.slice(0, 80),
-                });
+          }
+          if (!sessionId) {
+            previousSessionId = profile.sessionId ?? undefined;
+            try {
+              const res = await fx.send(profileId, {
+                text: "/fresh",
+                messageId: `msg_${randomUUID().slice(0, 12)}`,
+              });
+              if ("sessionId" in res && typeof res.sessionId === "string" && res.sessionId) {
+                sessionId = res.sessionId;
                 isFxPluginSession = true;
-              } catch {
-                // Fall through to local pending placeholder.
               }
+            } catch (err) {
+              log(`newSession /fresh fallback: ${String(err)}`);
             }
           }
         }
         if (!sessionId) {
           sessionId = `sess_${randomUUID().slice(0, 12)}`;
+        }
+        if (scopeKind === "general") {
+          activeGeneralSessionByOwner.set(ownerPrincipalId, sessionId);
         }
         const normalizedHandoff = input?.handoff?.trim() || null;
         if (normalizedHandoff) {
@@ -2948,9 +3030,26 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       );
       const enabledSkillSlugs = BUNDLED_THERMY_SKILL_SLUGS.filter((s) => !disabledSlugs.has(s));
 
-      // --- Scoped campaign / page / inbox overlay sessions via fx.chats ---
-      if (isIsolatedOverlayScope(scopeKind)) {
-        const lockKey = `${input.ownerPrincipalId}:${scopeKind}:${scopeId}`;
+      // --- Scoped campaign / page / inbox overlay sessions AND plugin-backed general sessions via fx.chats ---
+      const isIsolatedScope = isIsolatedOverlayScope(scopeKind);
+      const profileForRoute =
+        !isIsolatedScope && input.sessionId
+          ? await fx.profiles.get(profileId).catch(() => null)
+          : null;
+      const usePluginChatsForGeneral =
+        !isIsolatedScope &&
+        (await isPluginBackedGeneralSession(
+          fx,
+          profileId,
+          profileForRoute?.sessionId,
+          input.sessionId,
+          pendingMeta,
+          existingStoredMeta,
+        ));
+      if (isIsolatedScope || usePluginChatsForGeneral) {
+        const lockKey = isIsolatedScope
+          ? `${input.ownerPrincipalId}:${scopeKind}:${scopeId}`
+          : `${input.ownerPrincipalId}:general:${input.sessionId}`;
         const scopeRouteTitle =
           scopeKind === "campaign"
             ? input.routeContext?.campaignName
@@ -2970,6 +3069,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
               ownerPrincipalId: input.ownerPrincipalId,
               scopeKind,
               scopeId,
+              ...(isIsolatedScope ? {} : { sessionId: input.sessionId }),
               reason: "manual_compact",
               customFocus: slash.keep,
               ...(scopeRouteTitle ? { title: scopeRouteTitle } : {}),
@@ -2993,6 +3093,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
               ownerPrincipalId: input.ownerPrincipalId,
               scopeKind,
               scopeId,
+              ...(isIsolatedScope ? {} : { sessionId: input.sessionId }),
               reason: slash.kind === "clear" ? "clear" : "fresh",
               ...(slash.kind === "fresh" && slash.next ? { customFocus: slash.next } : {}),
               ...(scopeRouteTitle ? { title: scopeRouteTitle } : {}),
@@ -3074,9 +3175,12 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
                     runId: runId ?? targetMeta?.runId ?? null,
                     compactedFrom: targetMeta?.compactedFrom ?? null,
                     handoff: carryHandoff ?? null,
-                    supersedeExistingActive: true,
+                    supersedeExistingActive: isIsolatedScope,
                   })
                   .catch(() => undefined);
+              }
+              if (!isIsolatedScope) {
+                activeGeneralSessionByOwner.set(input.ownerPrincipalId, freshId);
               }
               pendingSessions.delete(staleId);
               pendingSessions.set(freshId, {
@@ -3236,6 +3340,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
                 ownerPrincipalId: input.ownerPrincipalId,
                 scopeKind,
                 scopeId,
+                ...(isIsolatedScope ? {} : { sessionId: targetSessionId }),
                 reason: "provider_switch",
                 ...(runId ? { runId } : {}),
               });
@@ -3278,6 +3383,9 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
             typeof sendRes.sessionId === "string" && sendRes.sessionId
               ? sendRes.sessionId
               : targetSessionId;
+          if (!isIsolatedScope) {
+            activeGeneralSessionByOwner.set(input.ownerPrincipalId, resolvedSessionId);
+          }
           if (sendRes.handled) {
             activeScopedTurns.delete(resolvedSessionId);
             opts.doorBridge.clearTurnGrant({
@@ -3287,23 +3395,67 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
             });
           } else {
             const addedBytes = Buffer.byteLength(effectiveUserText, "utf8");
-            if (opts.sessionStore) {
-              await opts.sessionStore
-                .recordTurnStats(resolvedSessionId, addedBytes)
-                .catch(() => undefined);
-            }
+            const displayForTitle = input.shown ?? effectiveUserText;
             const pm = pendingSessions.get(resolvedSessionId);
-            if (pm) {
-              pendingSessions.set(resolvedSessionId, {
-                ...pm,
-                approxTextBytes: pm.approxTextBytes + addedBytes,
-                updatedAt: iso(),
-              });
+            if (!isIsolatedScope) {
+              const curMeta =
+                resolvedSessionId === input.sessionId
+                  ? existingStoredMeta
+                  : opts.sessionStore
+                    ? await opts.sessionStore.getSessionMeta(resolvedSessionId).catch(() => null)
+                    : null;
+              const existingTitle = curMeta?.title ?? pm?.title;
+              const promptTitle = formatThermySessionTitleSnippet(displayForTitle, 64);
+              const nextGeneralTitle =
+                existingTitle && !isPlaceholderThermyTitle(existingTitle)
+                  ? existingTitle.trim()
+                  : promptTitle || "Current conversation";
+              if (pm) {
+                pendingSessions.set(resolvedSessionId, {
+                  ...pm,
+                  ...(!isPlaceholderThermyTitle(nextGeneralTitle)
+                    ? { title: nextGeneralTitle }
+                    : {}),
+                  approxTextBytes: pm.approxTextBytes + addedBytes,
+                  updatedAt: iso(),
+                });
+              }
+              if (opts.sessionStore) {
+                await opts.sessionStore
+                  .upsertSessionMeta({
+                    sessionId: resolvedSessionId,
+                    ownerPrincipalId: input.ownerPrincipalId,
+                    title: nextGeneralTitle,
+                    inboxItemId: null,
+                    scopeKind: "general",
+                    scopeId: "",
+                    runId: null,
+                    compactedFrom: curMeta?.compactedFrom ?? null,
+                    supersedeExistingActive: false,
+                  })
+                  .catch(() => undefined);
+                await opts.sessionStore
+                  .recordTurnStats(resolvedSessionId, addedBytes)
+                  .catch(() => undefined);
+              }
+            } else {
+              if (opts.sessionStore) {
+                await opts.sessionStore
+                  .recordTurnStats(resolvedSessionId, addedBytes)
+                  .catch(() => undefined);
+              }
+              if (pm) {
+                pendingSessions.set(resolvedSessionId, {
+                  ...pm,
+                  approxTextBytes: pm.approxTextBytes + addedBytes,
+                  updatedAt: iso(),
+                });
+              }
             }
 
             const turn: ThermyChatTurn = {
               id: messageId,
-              userText: input.shown ?? effectiveUserText,
+              userText: displayForTitle,
               ...(input.files?.length ? { files: input.files.map((f) => f.name) } : {}),
               steps: [],
               reply: "",
@@ -3434,6 +3586,9 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         "sessionId" in res && typeof res.sessionId === "string"
           ? res.sessionId
           : (preBindSession ?? messageId);
+      if (!fxTargetSession) {
+        activeGeneralSessionByOwner.set(input.ownerPrincipalId, sessionId);
+      }
 
       opts.doorBridge.bindTurnGrant({ sessionId, messageId, botId: profileId }, input.callerGrant);
       if (clientId) {
@@ -3565,30 +3720,43 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
     async stop(ownerPrincipalId, sessionId) {
       const { fx, profileId } = await ensureProfile(ownerPrincipalId);
       const profile = await fx.profiles.get(profileId);
-      const targetId = sessionId || profile.sessionId || undefined;
+      const targetId =
+        sessionId ||
+        activeGeneralSessionByOwner.get(ownerPrincipalId) ||
+        profile.sessionId ||
+        undefined;
       if (targetId) {
         await dismissSessionBackgroundCards(fx, ownerPrincipalId, profileId, targetId);
       }
       const meta =
-        sessionId && opts.sessionStore
-          ? await opts.sessionStore.getSessionMeta(sessionId).catch(() => null)
+        targetId && opts.sessionStore
+          ? await opts.sessionStore.getSessionMeta(targetId).catch(() => null)
           : null;
+      const pendingTarget = targetId ? pendingSessions.get(targetId) : undefined;
       const isPluginScoped =
-        Boolean(sessionId) &&
-        sessionId !== profile.sessionId &&
+        Boolean(targetId) &&
+        targetId !== profile.sessionId &&
         (isIsolatedOverlayScope(meta?.scopeKind) ||
-          isIsolatedOverlayScope(pendingSessions.get(sessionId as string)?.scopeKind));
+          isIsolatedOverlayScope(pendingTarget?.scopeKind) ||
+          (await isPluginBackedGeneralSession(
+            fx,
+            profileId,
+            profile.sessionId,
+            targetId,
+            pendingTarget,
+            meta,
+          )));
 
-      if (isPluginScoped && sessionId && bridgeHandle?.chats?.cancel) {
-        await bridgeHandle.chats.cancel(profileId, sessionId).catch(async () => {
-          await fx.profiles.stop(profileId, sessionId);
+      if (isPluginScoped && targetId && bridgeHandle?.chats?.cancel) {
+        await bridgeHandle.chats.cancel(profileId, targetId).catch(async () => {
+          await fx.profiles.stop(profileId, targetId);
         });
-        activeScopedTurns.delete(sessionId);
+        activeScopedTurns.delete(targetId);
       } else {
-        const pastTarget = sessionId && sessionId !== profile.sessionId ? sessionId : undefined;
+        const pastTarget = targetId && targetId !== profile.sessionId ? targetId : undefined;
         await fx.profiles.stop(profileId, pastTarget);
       }
-      return { stopped: true, ...(sessionId ? { sessionId } : {}) };
+      return { stopped: true, ...(targetId ? { sessionId: targetId } : {}) };
     },
 
     async getPermissions(ownerPrincipalId) {

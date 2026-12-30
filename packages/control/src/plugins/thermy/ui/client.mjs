@@ -2047,6 +2047,8 @@ export function createThermyStore(rt) {
     }
   }
 
+  const isPendingSessionId = (id) => typeof id === "string" && id.startsWith("__");
+
   function refreshSessions() {
     return dedupeInFlight("sessions", async () => {
       try {
@@ -2062,7 +2064,9 @@ export function createThermyStore(rt) {
             sessions[0];
           const keepPrev =
             Boolean(prev.activeSessionId) &&
-            (sessions.some((s) => s.id === prev.activeSessionId) ||
+            (isPendingSessionId(prev.activeSessionId) ||
+              prev.streamingSessionId === prev.activeSessionId ||
+              sessions.some((s) => s.id === prev.activeSessionId) ||
               movedTargetSessionIds.has(prev.activeSessionId) ||
               Boolean(prev.compactedSessionIds?.[prev.activeSessionId]));
           const nextActive = keepPrev
@@ -2189,7 +2193,7 @@ export function createThermyStore(rt) {
   }
 
   function loadSession(sessionId, opts) {
-    if (!sessionId) return Promise.resolve(null);
+    if (!sessionId || isPendingSessionId(sessionId)) return Promise.resolve(null);
     const key = opts?.beforeTurnId
       ? `session:${sessionId}:${opts.beforeTurnId}`
       : `session:${sessionId}`;
@@ -3091,7 +3095,7 @@ export function createThermyStore(rt) {
       flushPendingDeltas();
       const sid = payload.sessionId ?? state.activeSessionId;
       const turn = payload.turn ?? payload;
-      if (!sid || !turn?.id) return;
+      if (!sid || isPendingSessionId(sid) || !turn?.id) return;
       update((prev) => {
         const cur = prev.sessionDetails[sid] ?? {
           id: sid,
@@ -3129,7 +3133,7 @@ export function createThermyStore(rt) {
       const sid = payload.sessionId ?? state.activeSessionId;
       const turnId = payload.turnId ?? payload.messageId ?? "";
       const chunk = typeof payload.delta === "string" ? payload.delta : (payload.text ?? "");
-      if (!sid || !chunk) return;
+      if (!sid || isPendingSessionId(sid) || !chunk) return;
       const key = `${sid}\0${turnId || "__last__"}`;
       const prev = pendingDeltas.get(key);
       if (prev) {
@@ -3145,7 +3149,7 @@ export function createThermyStore(rt) {
       const sid = payload.sessionId ?? state.activeSessionId;
       const turnId = payload.turnId ?? payload.messageId;
       const step = payload.step ?? payload;
-      if (!sid || !step) return;
+      if (!sid || isPendingSessionId(sid) || !step) return;
       update((prev) => {
         const cur = prev.sessionDetails[sid];
         if (!cur) return prev;
@@ -3171,7 +3175,7 @@ export function createThermyStore(rt) {
       const turnId = payload.turnId ?? payload.messageId;
       const errText =
         eventName === "error" && typeof payload.error === "string" ? payload.error : "";
-      if (!sid) return;
+      if (!sid || isPendingSessionId(sid)) return;
       update((prev) => {
         const cur = prev.sessionDetails[sid];
         if (!cur) {
@@ -3205,7 +3209,7 @@ export function createThermyStore(rt) {
     if (disposed || typeof EventSource === "undefined") return;
     sseActivated = true;
     ensureVisibilityHandler();
-    const target = sessionId || "";
+    const target = sessionId && !isPendingSessionId(sessionId) ? sessionId : "";
     lastDesiredStreamSessionId = target;
     if (typeof document !== "undefined" && document.hidden === true && pausedForHidden) return;
     if (streamSource && streamSessionId === target) return;
@@ -3405,6 +3409,7 @@ export function createThermyStore(rt) {
       const res = await api.newSession(reqBody);
       const sid = res?.sessionId;
       if (sid) {
+        movedTargetSessionIds.add(sid);
         update((prev) => ({
           ...prev,
           ...(isOverlay
@@ -3454,14 +3459,26 @@ export function createThermyStore(rt) {
 
     const isOverlay = opts?.target === "overlay" || opts?.routeContext?.surface === "corner";
     const isGuided = opts?.target === "guided" || opts?.routeContext?.surface === "campaign_setup";
+    const isSlashFresh = /^\/fresh(?:\s|$)/i.test(text);
+    const isSlashCompact = /^\/compact(?:\s|$)/i.test(text);
+    const isSlashClear = /^\/(?:clear|new)(?:\s|$)/i.test(text);
+    const isSlashStop = /^\/stop(?:\s|$)/i.test(text);
+    const isSlashContextCmd = isSlashFresh || isSlashCompact || isSlashClear || isSlashStop;
+    const shouldStartFresh =
+      Boolean(opts?.startFresh) && !isOverlay && !isGuided && !isSlashContextCmd;
+    const previousActiveSessionId = isPendingSessionId(state.activeSessionId)
+      ? ""
+      : state.activeSessionId;
+
     update({ sendingError: "" });
     const overlayCurrentScopeKey = `${state.overlayScopeKind}:${state.overlayScopeId}`;
     const overlayRequestedScopeKey =
       opts?.scopeKind !== undefined
         ? `${opts.scopeKind}:${opts.scopeId ?? ""}`
         : overlayCurrentScopeKey;
-    const targetSessionId =
-      opts?.sessionId !== undefined
+    const rawTargetSessionId = shouldStartFresh
+      ? ""
+      : opts?.sessionId !== undefined
         ? opts.sessionId
         : isGuided
           ? state.guidedSessionId
@@ -3470,14 +3487,17 @@ export function createThermyStore(rt) {
               ? state.overlaySessionId
               : ""
             : state.activeSessionId;
+    const targetSessionId = isPendingSessionId(rawTargetSessionId) ? "" : rawTargetSessionId;
     const optimisticKey =
-      targetSessionId || (isGuided ? "__guided_pending__" : isOverlay ? "__overlay_pending__" : "");
+      targetSessionId ||
+      (isGuided
+        ? "__guided_pending__"
+        : isOverlay
+          ? "__overlay_pending__"
+          : shouldStartFresh
+            ? "__workbench_pending__"
+            : "");
     const optimisticId = nextOptimisticId();
-    const isSlashFresh = /^\/fresh(?:\s|$)/i.test(text);
-    const isSlashCompact = /^\/compact(?:\s|$)/i.test(text);
-    const isSlashClear = /^\/(?:clear|new)(?:\s|$)/i.test(text);
-    const isSlashStop = /^\/stop(?:\s|$)/i.test(text);
-    const isSlashContextCmd = isSlashFresh || isSlashCompact || isSlashClear || isSlashStop;
 
     const existingSessionMeta = targetSessionId
       ? (state.sessions.find((s) => s.id === targetSessionId) ??
@@ -3513,15 +3533,25 @@ export function createThermyStore(rt) {
 
     if (optimisticKey && !isSlashContextCmd) {
       update((prev) => {
-        const cur = prev.sessionDetails[optimisticKey] ?? {
-          id: targetSessionId || "",
-          title: isOverlay ? prev.overlayScopeLabel || "Current chat" : "Current chat",
-          updatedAt: new Date().toISOString(),
-          current: true,
-          turns: [],
-        };
+        const cur = shouldStartFresh
+          ? {
+              id: "",
+              title: "New conversation",
+              updatedAt: new Date().toISOString(),
+              current: true,
+              scopeKind: "general",
+              turns: [],
+            }
+          : (prev.sessionDetails[optimisticKey] ?? {
+              id: targetSessionId || "",
+              title: isOverlay ? prev.overlayScopeLabel || "Current chat" : "Current chat",
+              updatedAt: new Date().toISOString(),
+              current: true,
+              turns: [],
+            });
         return {
           ...prev,
+          ...(shouldStartFresh ? { activeSessionId: "__workbench_pending__" } : {}),
           streamingSessionId: optimisticKey,
           sessionDetails: {
             ...prev.sessionDetails,
@@ -3537,6 +3567,15 @@ export function createThermyStore(rt) {
     }
 
     try {
+      let resolvedTargetSessionId = targetSessionId;
+      if (shouldStartFresh) {
+        const created = await api.newSession({});
+        if (created?.sessionId) {
+          resolvedTargetSessionId = created.sessionId;
+          movedTargetSessionIds.add(resolvedTargetSessionId);
+          connectStream(resolvedTargetSessionId);
+        }
+      }
       const liveView = typeof rt?.getUiView === "function" ? rt.getUiView() : undefined;
       const captured = opts?.routeContext ? captureActiveScreenSnapshot() : null;
       const rawLabel = opts?.routeContext?.label?.trim();
@@ -3580,14 +3619,14 @@ export function createThermyStore(rt) {
         : undefined;
       const res = await api.send({
         text: text || `Attached ${fileNames.join(", ")}`,
-        ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+        ...(resolvedTargetSessionId ? { sessionId: resolvedTargetSessionId } : {}),
         ...(resolvedScopeKind ? { scopeKind: resolvedScopeKind } : {}),
         ...(resolvedScopeId ? { scopeId: String(resolvedScopeId).slice(0, 160) } : {}),
         ...(clientId ? { clientId: String(clientId).slice(0, 128) } : {}),
         ...(files.length > 0 ? { files } : {}),
         ...(routeCtx ? { routeContext: routeCtx } : {}),
       });
-      const sid = res?.sessionId ?? targetSessionId;
+      const sid = res?.sessionId ?? resolvedTargetSessionId;
       const movedFrom = res?.movedFromSessionId;
       const wasHandled = Boolean(res?.handled);
       const sentMsgId = typeof res?.messageId === "string" ? res.messageId : "";
@@ -3599,6 +3638,9 @@ export function createThermyStore(rt) {
           }
           if (nextDetails.__guided_pending__) {
             delete nextDetails.__guided_pending__;
+          }
+          if (nextDetails.__workbench_pending__) {
+            delete nextDetails.__workbench_pending__;
           }
           reconcileOptimisticTurn(nextDetails, {
             optimisticKey,
@@ -3624,7 +3666,11 @@ export function createThermyStore(rt) {
                     guidedSessionId: sid,
                     ...(resolvedScopeId ? { guidedScopeId: resolvedScopeId } : {}),
                   }
-                : { activeSessionId: sid }),
+                : shouldStartFresh
+                  ? prev.activeSessionId === "__workbench_pending__" || !prev.activeSessionId
+                    ? { activeSessionId: sid }
+                    : {}
+                  : { activeSessionId: sid }),
             ...(movedFrom && movedFrom !== sid && isSlashCompact
               ? {
                   compactedSessionIds: {
@@ -3636,7 +3682,8 @@ export function createThermyStore(rt) {
             streamingSessionId: wasHandled
               ? prev.streamingSessionId === sid ||
                 prev.streamingSessionId === "__overlay_pending__" ||
-                prev.streamingSessionId === "__guided_pending__"
+                prev.streamingSessionId === "__guided_pending__" ||
+                prev.streamingSessionId === "__workbench_pending__"
                 ? ""
                 : prev.streamingSessionId
               : sid,
@@ -3686,7 +3733,8 @@ export function createThermyStore(rt) {
               ? sid
               : prev.streamingSessionId === sid ||
                   prev.streamingSessionId === "__overlay_pending__" ||
-                  prev.streamingSessionId === "__guided_pending__"
+                  prev.streamingSessionId === "__guided_pending__" ||
+                  prev.streamingSessionId === "__workbench_pending__"
                 ? ""
                 : prev.streamingSessionId,
             sessionDetails: nextDetails,
@@ -3697,6 +3745,7 @@ export function createThermyStore(rt) {
           const nextDetails = { ...prev.sessionDetails };
           if (nextDetails.__overlay_pending__) delete nextDetails.__overlay_pending__;
           if (nextDetails.__guided_pending__) delete nextDetails.__guided_pending__;
+          if (nextDetails.__workbench_pending__) delete nextDetails.__workbench_pending__;
           if (!isSlashContextCmd && targetSessionId && nextDetails[targetSessionId]) {
             const cur = nextDetails[targetSessionId];
             nextDetails[targetSessionId] = {
@@ -3706,9 +3755,13 @@ export function createThermyStore(rt) {
           }
           return {
             ...prev,
+            ...(prev.activeSessionId === "__workbench_pending__"
+              ? { activeSessionId: previousActiveSessionId || prev.sessions[0]?.id || "" }
+              : {}),
             streamingSessionId:
               prev.streamingSessionId === "__overlay_pending__" ||
               prev.streamingSessionId === "__guided_pending__" ||
+              prev.streamingSessionId === "__workbench_pending__" ||
               prev.streamingSessionId === targetSessionId
                 ? ""
                 : prev.streamingSessionId,
@@ -3723,6 +3776,7 @@ export function createThermyStore(rt) {
         const nextDetails = { ...prev.sessionDetails };
         if (nextDetails.__overlay_pending__) delete nextDetails.__overlay_pending__;
         if (nextDetails.__guided_pending__) delete nextDetails.__guided_pending__;
+        if (nextDetails.__workbench_pending__) delete nextDetails.__workbench_pending__;
         if (!isSlashContextCmd && targetSessionId && nextDetails[targetSessionId]) {
           const cur = nextDetails[targetSessionId];
           nextDetails[targetSessionId] = {
@@ -3734,6 +3788,9 @@ export function createThermyStore(rt) {
         }
         return {
           ...prev,
+          ...(prev.activeSessionId === "__workbench_pending__"
+            ? { activeSessionId: previousActiveSessionId || prev.sessions[0]?.id || "" }
+            : {}),
           sendingError: errorText,
           streamingSessionId: "",
           sessionDetails: nextDetails,
@@ -3744,7 +3801,8 @@ export function createThermyStore(rt) {
   }
 
   async function stopTurn(sessionId) {
-    const sid = sessionId !== undefined ? sessionId : state.activeSessionId;
+    const rawSid = sessionId !== undefined ? sessionId : state.activeSessionId;
+    const sid = rawSid && !isPendingSessionId(rawSid) ? rawSid : "";
     try {
       await api.stop(sid ? { sessionId: sid } : {});
     } catch {
@@ -3763,7 +3821,7 @@ export function createThermyStore(rt) {
             state.overlaySessionId,
             state.guidedSessionId,
             targetAsk?.sessionId,
-          ].filter((id) => typeof id === "string" && id.length > 0),
+          ].filter((id) => typeof id === "string" && id.length > 0 && !isPendingSessionId(id)),
         ),
       ];
       await api.permissionsResolve(askId, answer, note);
@@ -6195,11 +6253,19 @@ function makeSharedUi(rt, store) {
     const viewportRef = useRef(null);
     const isOverlay = sessionMode === "overlay";
 
+    const isWorkbenchPending = !isOverlay && state.activeSessionId === "__workbench_pending__";
     const activeMeta = isOverlay
       ? state.overlaySessionId
         ? (state.sessions.find((s) => s.id === state.overlaySessionId) ?? null)
         : null
-      : (state.sessions.find((s) => s.id === state.activeSessionId) ?? state.sessions[0] ?? null);
+      : isWorkbenchPending
+        ? null
+        : (state.sessions.find((s) => s.id === state.activeSessionId) ??
+          (state.activeSessionId && state.sessionDetails[state.activeSessionId]
+            ? state.sessionDetails[state.activeSessionId]
+            : null) ??
+          state.sessions[0] ??
+          null);
     const activeDetail = isOverlay
       ? state.overlaySessionId
         ? (state.sessionDetails[state.overlaySessionId] ??
@@ -6217,9 +6283,16 @@ function makeSharedUi(rt, store) {
             current: true,
             turns: [],
           })
-      : activeMeta
-        ? (state.sessionDetails[activeMeta.id] ?? { ...activeMeta, turns: [] })
-        : { id: "", title: "Current chat", current: true, turns: [] };
+      : isWorkbenchPending
+        ? (state.sessionDetails.__workbench_pending__ ?? {
+            id: "",
+            title: "New conversation",
+            current: true,
+            turns: [],
+          })
+        : activeMeta
+          ? (state.sessionDetails[activeMeta.id] ?? { ...activeMeta, turns: [] })
+          : { id: "", title: "Current chat", current: true, turns: [] };
 
     const viewingPast = !isOverlay && Boolean(activeMeta && !activeMeta.current);
     const isNoModel = computeIsNoModel(state.status);
@@ -6238,7 +6311,8 @@ function makeSharedUi(rt, store) {
     const isStreaming = Boolean(
       state.streamingSessionId &&
         (state.streamingSessionId === activeDetail.id ||
-          (isOverlay && !activeDetail.id && state.streamingSessionId === "__overlay_pending__")),
+          (isOverlay && !activeDetail.id && state.streamingSessionId === "__overlay_pending__") ||
+          (isWorkbenchPending && state.streamingSessionId === "__workbench_pending__")),
     );
 
     useEffect(() => {
@@ -6664,19 +6738,23 @@ function makeHomeSurface(rt, store, ui) {
       ? `Written by Thermy · Updated ${updatedRel === "Just now" ? "just now" : updatedRel}`
       : "Written by Thermy";
 
-    const liftToThermyWithPrompt = async (text, files) => {
+    const liftToThermyWithPrompt = (text, files) => {
       const trimmed = String(text ?? "").trim();
+      const hasFiles = Array.isArray(files) && files.length > 0;
+      if (!trimmed && !hasFiles) return;
       const isContextCommand = /^\/(?:compact|fresh|clear|new|stop)(?:\s|$)/i.test(trimmed);
-      const sid = isContextCommand ? state.activeSessionId || "" : await store.startFreshThread();
       const screenSummary = [headlineText, narrativeText]
         .filter(Boolean)
         .join("\n\n")
         .slice(0, 4000);
-      if (slotCtx.navigate) slotCtx.navigate("#/plugins/thermy");
-      else window.location.hash = "#/plugins/thermy";
+      // Seed optimistic pending Workbench thread synchronously before navigating so #/plugins/thermy
+      // renders immediately with the user's question & Thinking… while newSession + send run async.
       void store.sendMessage(text, {
+        target: "workbench",
         files,
-        sessionId: sid || undefined,
+        ...(isContextCommand
+          ? { sessionId: state.activeSessionId || undefined }
+          : { startFresh: true }),
         routeContext: {
           hash: "#/home",
           label: "Home · Morning Desk",
@@ -6684,6 +6762,8 @@ function makeHomeSurface(rt, store, ui) {
           ...(screenSummary ? { screenSummary } : {}),
         },
       });
+      if (slotCtx.navigate) slotCtx.navigate("#/plugins/thermy");
+      else window.location.hash = "#/plugins/thermy";
     };
 
     const liftToThermySession = (sessionId) => {

@@ -467,7 +467,9 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       itemId: string,
       rawBody: Record<string, unknown> | undefined,
     ) => Record<string, unknown> | Promise<Record<string, unknown>>;
-    newSessionHandler?: (rawBody: Record<string, unknown> | undefined) => Record<string, unknown>;
+    newSessionHandler?: (
+      rawBody: Record<string, unknown> | undefined,
+    ) => Record<string, unknown> | Promise<Record<string, unknown>>;
     getUiView?: () => PluginBridgeMod.UiViewSnapshot;
     subscribeUiView?: (listener: () => void) => () => void;
     dispatchUiNavigation?: (
@@ -3205,6 +3207,199 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
     } finally {
       store.dispose();
       dispose();
+    }
+  });
+
+  it("navigates from Morning Desk immediately with optimistic __workbench_pending__ thread before newSession resolves and resists refreshSessions races", async () => {
+    const openedEventSourceUrls: string[] = [];
+    class MockPendingEventSource {
+      listeners = new Map<string, Array<(ev: { data: string }) => void>>();
+      url: string;
+      onerror: (() => void) | null = null;
+      constructor(url: string) {
+        this.url = url;
+        openedEventSourceUrls.push(url);
+      }
+      addEventListener(type: string, fn: (ev: { data: string }) => void) {
+        this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);
+      }
+      close() {}
+    }
+
+    let resolveNewSession!: (res: Record<string, unknown>) => void;
+    let rejectNewSession!: (err: Error) => void;
+    let newSessionCount = 0;
+    const sendWaiters: Array<{
+      body: Record<string, unknown> | undefined;
+      resolve: (res: Record<string, unknown>) => void;
+    }> = [];
+    const sessionGetIds: string[] = [];
+
+    const { rt, tabs } = makeMockRuntime({
+      newSessionHandler: () => {
+        newSessionCount += 1;
+        return new Promise<Record<string, unknown>>((resolve, reject) => {
+          resolveNewSession = resolve;
+          rejectNewSession = reject;
+        });
+      },
+      sendHandler: (rawBody) =>
+        new Promise<Record<string, unknown>>((resolve) => {
+          sendWaiters.push({ body: rawBody, resolve });
+        }),
+      sessionGetHandler: (sid) => {
+        sessionGetIds.push(sid);
+        return {
+          id: sid,
+          title: sid === "sess_fresh_99" ? "Check P100 status" : "Morning check",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          current: true,
+          turns:
+            sid === "sess_fresh_99"
+              ? [{ id: "msg_fresh_99", userText: "Check P100 status", reply: "", done: false }]
+              : [
+                  {
+                    id: "turn_old_1",
+                    userText: "Old thread prompt",
+                    reply: "Old reply",
+                    done: true,
+                  },
+                ],
+        };
+      },
+    });
+
+    const prevES = (globalThis as { EventSource?: unknown }).EventSource;
+    Object.defineProperty(globalThis, "EventSource", {
+      value: MockPendingEventSource,
+      configurable: true,
+      writable: true,
+    });
+
+    const dispose = ThermyUiClient.registerThermyUi(rt, { eagerBootstrap: false });
+    const store = ThermyUiClient.createThermyStore(rt);
+    try {
+      await store.bootstrap();
+      assert.equal(store.getState().activeSessionId, "sess_1");
+      sessionGetIds.length = 0;
+      openedEventSourceUrls.length = 0;
+
+      // 1. Trigger Morning Desk fresh send — must become optimistic IMMEDIATELY before newSession resolves
+      const sendP = store.sendMessage("Check P100 status", {
+        target: "workbench",
+        startFresh: true,
+        routeContext: {
+          hash: "#/home",
+          label: "Home · Morning Desk",
+          surface: "home",
+        },
+      });
+
+      assert.equal(
+        store.getState().activeSessionId,
+        "__workbench_pending__",
+        "startFresh must switch activeSessionId to __workbench_pending__ synchronously",
+      );
+      assert.equal(store.getState().streamingSessionId, "__workbench_pending__");
+      const pendingDetail = (
+        store.getState().sessionDetails as Record<
+          string,
+          { turns?: Array<{ userText?: string; done?: boolean }> }
+        >
+      ).__workbench_pending__;
+      assert.equal(pendingDetail?.turns?.length, 1);
+      assert.equal(pendingDetail?.turns?.[0]?.userText, "Check P100 status");
+      assert.equal(newSessionCount, 1);
+      assert.equal(sendWaiters.length, 0, "thermy.send waits for newSession id");
+
+      // 2. Concurrent refreshSessions() & loadSession() while newSession is in flight must NOT clobber __workbench_pending__
+      await store.refreshSessions();
+      assert.equal(
+        store.getState().activeSessionId,
+        "__workbench_pending__",
+        "refreshSessions must preserve __workbench_pending__ while newSession is in flight",
+      );
+      const nullLoaded = await store.loadSession("__workbench_pending__");
+      assert.equal(nullLoaded, null);
+      assert.equal(
+        sessionGetIds.includes("__workbench_pending__"),
+        false,
+        "loadSession must never request sentinel sessionId from Control",
+      );
+      store.connectStream("__workbench_pending__");
+      assert.equal(
+        openedEventSourceUrls.some((u) => u.includes("__workbench_pending__")),
+        false,
+        "connectStream must never subscribe SSE to sentinel sessionId",
+      );
+
+      // 3. Resolve newSession -> thermy.send receives fresh sessionId -> resolves cleanly to real session
+      resolveNewSession({ sessionId: "sess_fresh_99", title: "New conversation" });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(sendWaiters.length, 1);
+      assert.equal(sendWaiters[0]?.body?.sessionId, "sess_fresh_99");
+      sendWaiters[0]?.resolve({ sessionId: "sess_fresh_99", messageId: "msg_fresh_99" });
+      await sendP;
+
+      assert.equal(store.getState().activeSessionId, "sess_fresh_99");
+      assert.equal(
+        (store.getState().sessionDetails as Record<string, unknown>).__workbench_pending__,
+        undefined,
+      );
+      const realTurns = (
+        store.getState().sessionDetails as Record<
+          string,
+          { turns?: Array<{ id?: string; userText?: string }> }
+        >
+      ).sess_fresh_99?.turns;
+      assert.equal(realTurns?.length, 1);
+      assert.equal(realTurns?.[0]?.id, "msg_fresh_99");
+      assert.equal(realTurns?.[0]?.userText, "Check P100 status");
+
+      // 4. Failure path: if newSession rejects, clean up __workbench_pending__, restore activeSessionId & surface error
+      const failP = store.sendMessage("Will fail", {
+        target: "workbench",
+        startFresh: true,
+        routeContext: { hash: "#/home", surface: "home" },
+      });
+      assert.equal(store.getState().activeSessionId, "__workbench_pending__");
+      rejectNewSession(new Error("Control restarting"));
+      await failP;
+      assert.equal(store.getState().activeSessionId, "sess_fresh_99");
+      assert.equal(store.getState().streamingSessionId, "");
+      assert.match(String(store.getState().sendingError), /Control restarting/);
+      assert.equal(
+        (store.getState().sessionDetails as Record<string, unknown>).__workbench_pending__,
+        undefined,
+      );
+
+      // 5. Verify liftToThermyWithPrompt in client.mjs navigates immediately without awaiting startFreshThread()
+      const clientSrc = readFileSync(
+        resolve(import.meta.dirname, "../../control/src/plugins/thermy/ui/client.mjs"),
+        "utf8",
+      );
+      const liftStart = clientSrc.indexOf("const liftToThermyWithPrompt =");
+      assert.ok(liftStart > 0);
+      const liftBlock = clientSrc.slice(liftStart, liftStart + 900);
+      assert.equal(
+        liftBlock.includes("await store.startFreshThread"),
+        false,
+        "liftToThermyWithPrompt must NOT block navigation on await store.startFreshThread()",
+      );
+      assert.match(liftBlock, /startFresh:\s*true/);
+      assert.ok(tabs.has("thermy"));
+    } finally {
+      store.dispose();
+      dispose();
+      if (prevES === undefined) {
+        delete (globalThis as { EventSource?: unknown }).EventSource;
+      } else {
+        Object.defineProperty(globalThis, "EventSource", {
+          value: prevES,
+          configurable: true,
+          writable: true,
+        });
+      }
     }
   });
 });

@@ -2024,7 +2024,7 @@ describe("Thermy Context Review Hardening: nullable schemas, screen_read scope, 
             const items = scopedTurnsBySession.get(sid) ?? [];
             const lines = items
               .flatMap((t) => [
-                JSON.stringify({ type: "turn_start", messageId: t.messageId, text: t.text }),
+                JSON.stringify({ type: "turn_start", messageId: t.messageId, input: t.text }),
                 JSON.stringify({ type: "text_delta", messageId: t.messageId, delta: t.reply }),
                 JSON.stringify({ type: "turn_end", messageId: t.messageId }),
               ])
@@ -2924,6 +2924,454 @@ describe("Thermy Context Review Hardening: nullable schemas, screen_read scope, 
       await host.unload("thermy");
     } finally {
       await baseSql.end();
+    }
+  });
+
+  it("creates general sessions via instant chats.newSession without blocking /fresh LLM summarization, and routes send/get/list/stop/compact cleanly", async () => {
+    let nowMs = 1_700_010_000_000;
+    const encodeUlidAt = (ms: number, seq: number): string => {
+      const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+      let value = Math.max(0, Math.floor(ms));
+      let out = "";
+      for (let i = 0; i < 10; i += 1) {
+        out = alphabet[value % 32] + out;
+        value = Math.floor(value / 32);
+      }
+      return `wrun_${out}${String(seq).padStart(16, "0")}`;
+    };
+
+    const mainProvider: ProviderRecord = {
+      id: "prov-main",
+      name: "OpenAI",
+      kind: "openai",
+      apiShape: "openai_chat",
+      authKind: "api_key",
+      baseUrl: "https://api.openai.com/v1",
+      headers: {},
+      config: { defaultModel: "gpt-4o-mini", modelIds: ["gpt-4o-mini"] },
+      enabled: true,
+      hasSecret: true,
+      createdAt: "2026-12-30T00:00:00Z",
+      updatedAt: "2026-12-30T00:00:00Z",
+    };
+    const providerStore = {
+      listProviders: async () => [mainProvider],
+      getProvider: async (id: string) => (id === mainProvider.id ? mainProvider : null),
+      resolveCredentials: async () => ({ apiKey: "sk-test" }),
+    } as unknown as ProviderStore;
+    const secrets = {
+      seal: (s: string) => s,
+      open: (s: string) => s,
+      deriveSubkey: () => Buffer.alloc(32, 3),
+    } as unknown as SecretsStore;
+    const door = createDoorExecutor({ actions: CORE_ACTIONS, handlers: {} });
+    const doorBridge = createThermyDoorBridge({ door });
+
+    const persistedSessions = new Map<string, FxbotSessionMetaRecord>([
+      [
+        "sess_old_own",
+        {
+          sessionId: "sess_old_own",
+          ownerPrincipalId: "owner",
+          title: "Old main thread",
+          scopeKind: "general",
+          scopeId: "",
+          approxTextBytes: 1200,
+          createdAt: "2026-12-30T00:00:00Z",
+          updatedAt: "2026-12-30T00:01:00Z",
+        },
+      ],
+    ]);
+    const sessionStore = {
+      getActiveScopedSession: async (
+        ownerPrincipalId: string,
+        scopeKind: ThermyScopeKind,
+        scopeId: string,
+      ) =>
+        [...persistedSessions.values()].find(
+          (r) =>
+            r.ownerPrincipalId === ownerPrincipalId &&
+            r.scopeKind === scopeKind &&
+            r.scopeId === scopeId &&
+            !r.supersededAt,
+        ) ?? null,
+      getSessionMeta: async (sessionId: string) => persistedSessions.get(sessionId) ?? null,
+      listSessionMetas: async (ownerPrincipalId: string, q?: { includeSuperseded?: boolean }) =>
+        [...persistedSessions.values()].filter(
+          (r) =>
+            r.ownerPrincipalId === ownerPrincipalId && (q?.includeSuperseded || !r.supersededAt),
+        ),
+      upsertSessionMeta: async (meta: {
+        sessionId: string;
+        ownerPrincipalId: string;
+        title: string;
+        inboxItemId?: string | null;
+        scopeKind: ThermyScopeKind;
+        scopeId: string;
+        runId?: string | null;
+        compactedFrom?: string | null;
+        handoff?: string | null;
+        supersedeExistingActive?: boolean;
+      }) => {
+        if (meta.supersedeExistingActive) {
+          for (const [id, r] of persistedSessions) {
+            if (
+              id !== meta.sessionId &&
+              r.ownerPrincipalId === meta.ownerPrincipalId &&
+              r.scopeKind === meta.scopeKind &&
+              r.scopeId === meta.scopeId &&
+              !r.supersededAt
+            ) {
+              persistedSessions.set(id, { ...r, supersededAt: new Date(nowMs).toISOString() });
+            }
+          }
+        }
+        const prev = persistedSessions.get(meta.sessionId);
+        persistedSessions.set(meta.sessionId, {
+          sessionId: meta.sessionId,
+          ownerPrincipalId: meta.ownerPrincipalId,
+          title: meta.title,
+          inboxItemId: meta.inboxItemId ?? null,
+          scopeKind: meta.scopeKind,
+          scopeId: meta.scopeId,
+          runId: meta.runId ?? null,
+          compactedFrom: meta.compactedFrom ?? null,
+          handoff: meta.handoff ?? null,
+          approxTextBytes: prev?.approxTextBytes ?? 0,
+          createdAt: prev?.createdAt ?? new Date(nowMs).toISOString(),
+          updatedAt: new Date(nowMs).toISOString(),
+        });
+      },
+      recordTurnStats: async (sessionId: string, bytes: number) => {
+        const prev = persistedSessions.get(sessionId);
+        if (prev) {
+          persistedSessions.set(sessionId, {
+            ...prev,
+            approxTextBytes: prev.approxTextBytes + bytes,
+            updatedAt: new Date(nowMs).toISOString(),
+          });
+        }
+      },
+      supersedeSession: async (sessionId: string) => {
+        const prev = persistedSessions.get(sessionId);
+        if (prev) {
+          persistedSessions.set(sessionId, {
+            ...prev,
+            supersededAt: new Date(nowMs).toISOString(),
+          });
+        }
+      },
+      listIdleCampaignSessions: async () => [],
+      clearSessionHandoff: async (sessionId: string) => {
+        const prev = persistedSessions.get(sessionId);
+        if (prev) persistedSessions.set(sessionId, { ...prev, handoff: null });
+      },
+    };
+
+    let ownSessionId = "sess_old_own";
+    let seq = 1;
+    const ownFxSends: Array<{ text: string; session?: string }> = [];
+    const pluginNewSessions: Array<{ label?: string }> = [];
+    const pluginSends: Array<{
+      session: string;
+      text: string;
+      shown?: string;
+      steer?: boolean;
+      messageId?: string;
+    }> = [];
+    const pluginCancelled: string[] = [];
+    const pluginTurns = new Map<
+      string,
+      Array<{ messageId: string; text: string; reply: string }>
+    >();
+    const pluginIds = new Set<string>();
+
+    const BRIDGE_SYMBOL = Symbol.for("thermite.thermy.bridge");
+    const makeFakeFxbot = () => async () => {
+      const handoff = (globalThis as Record<PropertyKey, unknown>)[BRIDGE_SYMBOL] as {
+        onAttached?: (h: Record<string, unknown>) => void;
+        onTurnEnd?: (ev: {
+          bot: string;
+          session?: string;
+          messageId?: string;
+          reply?: string;
+        }) => void;
+      };
+      handoff?.onAttached?.({
+        ensurePermissionsListener: () => undefined,
+        getPermissionsApi: () => null,
+        skills: { set: () => undefined },
+        compaction: async () => ({
+          idleMinutes: 30,
+          minTokens: 1_000,
+          provider: "",
+          model: "",
+        }),
+        models: {
+          ask: async () => "Compacted general summary",
+        },
+        chats: {
+          newSession: async (_bot: string, opts?: { label?: string }) => {
+            seq += 1;
+            const id = encodeUlidAt(nowMs, seq);
+            pluginNewSessions.push(opts ?? {});
+            pluginIds.add(id);
+            return id;
+          },
+          send: async (
+            bot: string,
+            opts: {
+              session: string;
+              text: string;
+              shown?: string;
+              steer?: boolean;
+              messageId?: string;
+            },
+          ) => {
+            pluginSends.push(opts);
+            const arr = pluginTurns.get(opts.session) ?? [];
+            arr.push({
+              messageId: opts.messageId ?? `m_${arr.length}`,
+              text: opts.shown ?? opts.text,
+              reply: "Fast plugin-backed reply",
+            });
+            pluginTurns.set(opts.session, arr);
+            handoff?.onTurnEnd?.({
+              bot,
+              session: opts.session,
+              ...(opts.messageId ? { messageId: opts.messageId } : {}),
+              reply: "Fast plugin-backed reply",
+            });
+            return { sessionId: opts.session, handled: false };
+          },
+          end: async (_bot: string, sid: string) => {
+            if (!pluginIds.has(sid)) {
+              const err = new Error("session not found") as Error & { status?: number };
+              err.status = 404;
+              throw err;
+            }
+            return pluginTurns.get(sid)?.length ?? 0;
+          },
+          stream: async (_bot: string, sid: string) => {
+            const items = pluginTurns.get(sid) ?? [];
+            const lines = items
+              .flatMap((t) => [
+                JSON.stringify({ type: "turn_start", messageId: t.messageId, input: t.text }),
+                JSON.stringify({ type: "text_delta", messageId: t.messageId, delta: t.reply }),
+                JSON.stringify({ type: "turn_end", messageId: t.messageId }),
+              ])
+              .join("\n");
+            return new ReadableStream<Uint8Array>({
+              start(controller) {
+                if (lines) controller.enqueue(new TextEncoder().encode(`${lines}\n`));
+                controller.close();
+              },
+            });
+          },
+          cancel: async (_bot: string, sid: string) => {
+            pluginCancelled.push(sid);
+          },
+        },
+      });
+
+      return {
+        settings: { get: async () => ({}), update: async () => ({}) },
+        providers: {
+          list: async () => [{ id: "fxp_1", name: "OpenAI", baseUrl: "" }],
+          add: async () => ({ id: "fxp_1" }),
+          update: async () => ({}),
+          models: async () => [{ id: "gpt-4o-mini", contextWindow: 128_000 }],
+        },
+        plugins: { list: async () => [], preview: async () => ({}), add: async () => ({}) },
+        profiles: {
+          list: async () => [
+            {
+              id: "prof_1",
+              name: "Thermy",
+              isDefault: true,
+              provider: "fxp_1",
+              model: "gpt-4o-mini",
+              effort: "medium",
+              instructions: "",
+              sessionId: ownSessionId,
+            },
+          ],
+          get: async () => ({
+            id: "prof_1",
+            name: "Thermy",
+            isDefault: true,
+            provider: "fxp_1",
+            model: "gpt-4o-mini",
+            effort: "medium",
+            instructions: "",
+            sessionId: ownSessionId,
+          }),
+          create: async () => ({ id: "prof_1", name: "Thermy", sessionId: ownSessionId }),
+          update: async () => ({ id: "prof_1", name: "Thermy", sessionId: ownSessionId }),
+          stop: async () => undefined,
+          sessions: async () => ({
+            sessions: [...pluginIds]
+              .filter((id) => (pluginTurns.get(id)?.length ?? 0) > 0)
+              .map((id) => ({
+                id,
+                kind: "thermite",
+                title: pluginTurns.get(id)?.[0]?.text ?? "Untitled",
+                titled: false,
+                started: new Date(nowMs).toISOString(),
+                last: new Date(nowMs).toISOString(),
+                said: pluginTurns.get(id)?.length ?? 0,
+              })),
+            next: null,
+          }),
+          session: async (_bot: string, sid: string) => {
+            if (pluginIds.has(sid) && (pluginTurns.get(sid)?.length ?? 0) > 0) {
+              return {
+                id: sid,
+                kind: "thermite",
+                title: pluginTurns.get(sid)?.[0]?.text ?? "Untitled",
+                titled: false,
+                started: new Date(nowMs).toISOString(),
+                last: new Date(nowMs).toISOString(),
+                said: pluginTurns.get(sid)?.length ?? 0,
+              };
+            }
+            return null;
+          },
+          earlier: async () => [],
+        },
+        send: async (
+          _id: string,
+          payload: { text: string; messageId?: string },
+          sendOpts?: { session?: string },
+        ) => {
+          ownFxSends.push({
+            text: payload.text,
+            ...(sendOpts?.session ? { session: sendOpts.session } : {}),
+          });
+          if (/^\/fresh\b/.test(payload.text)) {
+            ownSessionId = `sess_own_fresh_${++seq}`;
+            return { sessionId: ownSessionId, handled: true };
+          }
+          return { sessionId: sendOpts?.session ?? ownSessionId, handled: false };
+        },
+        stream: async () =>
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.close();
+            },
+          }),
+        streamEnd: async () => 0,
+        sessionStream: async () =>
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.close();
+            },
+          }),
+        sessionEnd: async () => 0,
+        close: async () => undefined,
+      } as unknown as Awaited<
+        ReturnType<NonNullable<Parameters<typeof createFxbotInProcessBackend>[0]["fxbotFactory"]>>
+      >;
+    };
+
+    const backend = createFxbotInProcessBackend({
+      databaseUrl: "postgres://unused",
+      secrets,
+      llmBridge: { providerStore },
+      doorBridge,
+      sessionStore,
+      fxbotFactory: makeFakeFxbot(),
+      now: () => nowMs,
+    });
+
+    try {
+      // 1. newSession("owner") MUST use instant chats.newSession and NEVER call blocking fx.send("/fresh")
+      nowMs += 10_000;
+      const created = await backend.newSession("owner");
+      assert.equal(
+        ownFxSends.length,
+        0,
+        "newSession(general) must NEVER call blocking fx.send('/fresh')",
+      );
+      assert.equal(pluginNewSessions.length, 1);
+      assert.ok(pluginIds.has(created.sessionId));
+
+      // status() and listSessions() mark the new thread as current: true (old thread becomes current: false)
+      const st = await backend.status("owner");
+      assert.equal(st.activeSessionId, created.sessionId);
+      const list1 = await backend.listSessions("owner");
+      const newSummary = list1.sessions.find((s) => s.id === created.sessionId);
+      const oldSummary = list1.sessions.find((s) => s.id === "sess_old_own");
+      assert.equal(newSummary?.current, true, "brand-new general session must have current: true");
+      assert.equal(oldSummary?.current, false, "older general session must have current: false");
+
+      // 2. Sending a question routes through bridgeHandle.chats.send (with steer: true + clean shown)
+      //    and upgrades placeholder "New conversation" title immediately
+      nowMs += 5_000;
+      const sent = await backend.send({
+        ownerPrincipalId: "owner",
+        callerGrant: makeGrant(),
+        sessionId: created.sessionId,
+        text: "Why did P100 pause?",
+        routeContext: { path: "#/home", surface: "home" },
+      });
+      assert.equal(sent.sessionId, created.sessionId);
+      assert.equal(
+        ownFxSends.length,
+        0,
+        "plugin-backed general session must NOT route through fx.send(..., { session })",
+      );
+      assert.equal(pluginSends.length, 1);
+      assert.equal(pluginSends[0]?.session, created.sessionId);
+      assert.equal(pluginSends[0]?.steer, true);
+      assert.equal(pluginSends[0]?.shown, "Why did P100 pause?");
+      assert.equal(persistedSessions.get(created.sessionId)?.title, "Why did P100 pause?");
+
+      // 3. getSession reads turns via chats.stream and reports current: true
+      const detail = await backend.getSession("owner", created.sessionId);
+      assert.equal(detail.current, true);
+      assert.equal(detail.turns.length, 1);
+      assert.equal(detail.turns[0]?.userText, "Why did P100 pause?");
+      assert.equal(detail.turns[0]?.reply, "Fast plugin-backed reply");
+
+      // 4. stop() cancels via bridgeHandle.chats.cancel
+      await backend.stop("owner", created.sessionId);
+      assert.deepEqual(pluginCancelled, [created.sessionId]);
+
+      // 5. /compact on plugin-backed general session rolls over cleanly without superseding sibling general sessions
+      nowMs += 5_000;
+      const compacted = await backend.send({
+        ownerPrincipalId: "owner",
+        callerGrant: makeGrant(),
+        sessionId: created.sessionId,
+        text: "/compact keep P100 findings",
+      });
+      assert.equal(compacted.handled, true);
+      assert.equal(compacted.movedFromSessionId, created.sessionId);
+      assert.equal(persistedSessions.get(compacted.sessionId)?.compactedFrom, created.sessionId);
+      assert.equal(
+        persistedSessions.get("sess_old_own")?.supersededAt,
+        undefined,
+        "compacting a general thread must not supersede sibling general threads",
+      );
+      assert.equal(
+        persistedSessions.get(created.sessionId)?.supersededAt,
+        undefined,
+        "old general thread stays visible in history",
+      );
+
+      // 6. Explicit /fresh sent on native own-chat still uses fx.send("/fresh") as before
+      const nativeFresh = await backend.send({
+        ownerPrincipalId: "owner",
+        callerGrant: makeGrant(),
+        sessionId: "sess_old_own",
+        text: "/fresh",
+      });
+      assert.equal(nativeFresh.handled, true);
+      assert.equal(ownFxSends.length, 1);
+      assert.equal(ownFxSends[0]?.text, "/fresh");
+    } finally {
+      await backend.close();
     }
   });
 });
