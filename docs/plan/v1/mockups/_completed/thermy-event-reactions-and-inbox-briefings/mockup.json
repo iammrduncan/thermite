@@ -2,7 +2,7 @@
   "id": "thermy-event-reactions-and-inbox-briefings",
   "title": "Morning Desk Summary, Event Reactors & STE Inbox Briefings",
   "summary": "Repeatable Core event reactors powering (1) a cleaned-up Morning Desk Home with Thermy's written ASD-STE100 lab overview (replacing raw underlined link walls with zero duplicate cards), (2) autonomous read-only STE Inbox briefings with collapsed raw alerts and Turn-2 thread continuity, and (3) unified Setup › Thermy › Event reactions controls.",
-  "phaseDoc": "docs/plan/v1/phases/thermy-event-reactions-and-inbox-briefings.md",
+  "phaseDoc": "docs/plan/v1/phases/_completed/thermy-event-reactions-and-inbox-briefings.md",
   "baseCommit": "2679f2a67c9735306aca2126aa08c454ae80df6b",
   "defaultScenario": "active-lab",
   "tabs": [

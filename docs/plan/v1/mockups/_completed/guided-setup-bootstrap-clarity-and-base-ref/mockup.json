@@ -2,7 +2,7 @@
   "id": "guided-setup-bootstrap-clarity-and-base-ref",
   "title": "Guided Setup Clarity, base_ref Pinning & Setup Recovery",
   "summary": "When a guided assistant (Thermy) is available, Thermy IS the setup builder: zero confusing 'Build setup with Teacher' copy on #/campaigns/new, launch is blocked on 0-goal/no-run/runtime.bootstrap drafts with 1-click push-back to Thermy, and failed setup runs promote 'Fix setup with Thermy' as the primary CTA handing off starting YAML + failure output straight into Guided Studio. When no guided assistant is installed (--no-thermy), full legacy Teacher Bootstrap flow is preserved (with honest raw-YAML detection, visible M.Wrong error, Switch model, fixed libfx tool traces, and seeded fallback YAML). Honors base_ref end-to-end and threads parentRunId/parentHandoffRef lineage.",
-  "phaseDoc": "docs/plan/v1/phases/guided-setup-bootstrap-clarity-and-base-ref.md",
+  "phaseDoc": "docs/plan/v1/phases/_completed/guided-setup-bootstrap-clarity-and-base-ref.md",
   "baseCommit": "f908c27452341bb967e28142fe4af57352275a66",
   "defaultScenario": "active-lab",
   "tabs": [

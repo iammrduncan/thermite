@@ -1,8 +1,8 @@
 # UI Responsiveness, Fresh-Load Hydration & Scale Performance (`ui-responsiveness`)
 
 **Track:** `Phase / Architecture` *(End-to-end latency, PostgreSQL 18 indexing & zero-regex cost queries, HTTP/SSE transport hardening, atomic zero-flicker fresh-load shell hydration, React UI progressive loading, render isolation & virtualization, and bundled plugin UI performance)*  
-**Status:** `Implemented — Awaiting Owner Human Checks` *(Gate 5 approved `2026-12-29` with decisions `1A, 2B, 3A, 4A`; M1–M4 built & verified `2026-12-29`)*  
-**Intake (Gate 1):** Owner live-deployment performance incident (`2026-12-28`) + owner fresh-load sidebar & shadow-state report (`2026-12-29`) · Proposes provisional **`REQ-177`–`REQ-182`** in [`requirements.md`](../requirements.md) *(next free IDs after `REQ-176`)* · Wave / Goal **`v1.0.0-alpha.4` Production Responsiveness, Fresh-Load Stability & Scale Hardening**  
+**Status:** `Completed (Archived — Gate 6 Closed)` *(Gate 5 approved `2026-12-29` with decisions `1A, 2B, 3A, 4A`; M1–M4 built & verified `2026-12-29`; archived `2026-12-30`)*
+**Intake (Gate 1):** Owner live-deployment performance incident (`2026-12-28`) + owner fresh-load sidebar & shadow-state report (`2026-12-29`) · Proposes provisional **`REQ-177`–`REQ-182`** in [`requirements.md`](../../requirements.md) *(next free IDs after `REQ-176`)* · Wave / Goal **`v1.0.0-alpha.4` Production Responsiveness, Fresh-Load Stability & Scale Hardening**  
 **UX Mockup (Gate 4):** `N/A — atomic shell boot gate, latency, caching, progressive-hydration, and virtualization plumbing preserving existing Magnesium layout` *(zero new nav slots, views, tabs, cards, or settings; existing Magnesium `<Skeleton>` primitives replace the 20s blocking spinner and contradictory placeholder text — see §3.3 & Gate 5 Decision #4)*  
 **Verified `v1/alpha.4` Baseline (`HEAD` `e6dd3ca3`):** `CORE_ACTIONS = 95` *(includes `runs.wrap_up` from `1eaa16b3`)* · `CONTROL_TABLES = 31` (`018_campaign_drafts`) · `PLUGIN_UI_SLOTS = 14` · `BUNDLED_PLUGINS = 6` (`dashboards`, `git-sync`, `nats`, `notebooks`, `thermy`, `web`) · **LOC bound:** `<= 2,400` prod LOC (`M1 SQL/PG/Cost/Caching <= 750`, `M2 Transport/Compression/SSE/LiveBuffer/Client <= 500`, `M3 Atomic Shell Boot/Core UI/Memo/Virtualization/Code-Splitting <= 750`, `M4 Bundled Plugin UIs & Backends <= 400`) + `<= 1,200` test & benchmark LOC · **Deployment impact:** **Control + UI + bundled plugins** (`+1` Core SQL migration `019_perf_indexes_and_cost_columns`, `CONTROL_TABLES` `31 → 32` [`thermite_schema_migrations` only — `0` extra rollup tables], plus `+1` plugin-scoped migration `plugin_notebooks` `002_cell_count.sql`; `0` new `CORE_ACTIONS` [`95 → 95`, strictly additive backward-compatible optional fields]; `0` new `PLUGIN_UI_SLOTS` [`14 → 14`]; `0` new containers; `0` new runtime npm deps (Decision #2B: zero-dep `useVirtualList`); `plugin-breaks.json: []`; `0` Runner changes required).
 
@@ -20,7 +20,7 @@
 
 ## 0. Core or plugin (Gate 3)
 
-**Placement:** **Core (`packages/core`, `packages/control`, `packages/ui`, `packages/design-system`) + self-contained fixes inside the 6 bundled Control plugins (`packages/control/src/plugins/{dashboards,thermy,notebooks,nats,web,git-sync}/`)** — following [`README.md`](../README.md) §1, [`decisions.md`](../decisions.md) §1, and `AGENTS.md` Tenets #1–#6.
+**Placement:** **Core (`packages/core`, `packages/control`, `packages/ui`, `packages/design-system`) + self-contained fixes inside the 6 bundled Control plugins (`packages/control/src/plugins/{dashboards,thermy,notebooks,nats,web,git-sync}/`)** — following [`README.md`](../../README.md) §1, [`decisions.md`](../../decisions.md) §1, and `AGENTS.md` Tenets #1–#6.
 
 ### 0.1 Core vs. Plugin Boundary Matrix
 
@@ -336,7 +336,7 @@ CREATE INDEX IF NOT EXISTS idx_projections_table_updated
 2. **Clutter & subtraction:**
    - **Removed:** Premature `<M.Frame>` shadow mount (`splash → "Connecting..." → incomplete frame`), archived/closed run flash in left sidebar, 3–4× sidebar nav pop-in, `Home → Inbox` badge teleportation, Core-Home → Morning Desk swap, false `"No UI plugin tab"` empty error on plugin refresh, `#/campaigns/new` manual-modal snap, 3-stage contradictory Morning Desk copy, full-screen blocking `<M.Loading what="Loading run <id>" />` stall on non-essential metadata, duplicate mobile+desktop DOM tables in `ExplorerStreamTable`, and unbounded all-attempts table dumps on `hill_climb` Summary (capped at `20` recent rows with existing `"View all N"` jump to Attempts tab).
    - **Added (minimal Magnesium-native loading feedback):** Inline Magnesium `<Skeleton>` placeholders inside Morning Desk briefing header while loading, Run Summary cards, Attempts table, and lazy-loaded Route `<Suspense>` fallbacks (masked on fast switches by `React.startTransition`). Zero new banners, zero colored/thick left borders (Tenet #6), zero modal popups, zero raw Tailwind palette colors or raw HTML inputs.
-3. **One home, one word:** All labels, tabs, and statuses remain identical to [`design-plan.md`](../design-plan.md) (`Attempt`, `Verdict`, `Needs you`, `machine › device`, `Inspector`).
+3. **One home, one word:** All labels, tabs, and statuses remain identical to [`design-plan.md`](../../design-plan.md) (`Attempt`, `Verdict`, `Needs you`, `machine › device`, `Inspector`).
 4. **Empty, dense, slow-network, and error states:**
    - **`fresh-install` / onboarding:** Transitions directly from calm splash to `<Onboarding />` (`0` `<M.Frame>` flash); `0` wasted requests for `ideas` or `library`/`memories`.
    - **Dense (`1,000` attempts / `2,000` logs / `100` turns / `500` sources):** Smooth 60 FPS virtualized scrolling on Explorer, Attempts, and Diff views with exact total counts preserved (`attempts.list` `total`, SQL-exact `logs.facets`).
@@ -405,11 +405,11 @@ CREATE INDEX IF NOT EXISTS idx_projections_table_updated
 
 | Surface | Impact |
 | --- | --- |
-| **Canonical Guides (`docs/`)** | Update [`docs/how-to/backup-update-and-operate.md`](../../../how-to/backup-update-and-operate.md) with HTTP/2 reverse-proxy guidance, upgrade backfill behavior for `019_perf_indexes_and_cost_columns`, and `thermite_audit` retention defaults. |
+| **Canonical Guides (`docs/`)** | Update [`docs/how-to/backup-update-and-operate.md`](../../../../how-to/backup-update-and-operate.md) with HTTP/2 reverse-proxy guidance, upgrade backfill behavior for `019_perf_indexes_and_cost_columns`, and `thermite_audit` retention defaults. |
 | **Package & Plugin `README.md`s** | Update `packages/control/README.md` (compression, `019` migration, benchmark command) and `packages/ui/README.md` (atomic shell bootstrap, route splitting & SWR cache) if architecture notes change; `None` for external `plugins/*`. |
 | **Portal & Thermy Manifest (`docs/manifest.json`)** | `None` (no new pages or slugs; updated existing How-to page propagates automatically). |
 | **Screenshots (`docs/assets/screenshots/`)** | `None` (existing Magnesium visual layout is unchanged; verify visually in M3/M4). |
-| **Registries, Credits & API Docs** | Regenerate [`docs/reference/api-mcp-cli.md`](../../../reference/api-mcp-cli.md) via `npm run docs:generate` for additive optional fields on existing `CORE_ACTIONS` + `thermy.session_get` + `notebooks.list`; credit `@tanstack/react-virtual` in [`CREDITS.md`](../../../../CREDITS.md) if Decision #2A is chosen; `0` changes to `examples/registry.json`, `plugins/registry.json`, `releases.json`, or `_headers`. |
+| **Registries, Credits & API Docs** | Regenerate [`docs/reference/api-mcp-cli.md`](../../../../reference/api-mcp-cli.md) via `npm run docs:generate` for additive optional fields on existing `CORE_ACTIONS` + `thermy.session_get` + `notebooks.list`; credit `@tanstack/react-virtual` in [`CREDITS.md`](../../../../../CREDITS.md) if Decision #2A is chosen; `0` changes to `examples/registry.json`, `plugins/registry.json`, `releases.json`, or `_headers`. |
 
 ---
 

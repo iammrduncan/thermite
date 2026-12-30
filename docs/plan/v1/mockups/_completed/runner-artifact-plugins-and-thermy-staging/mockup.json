@@ -2,7 +2,7 @@
   "id": "runner-artifact-plugins-and-thermy-staging",
   "title": "Zero-SSH Runner Artifact Plugins & Staging UX",
   "summary": "Enables live per-machine artifact provider management via machines.set_artifact_plugins (PATCH /v1/machines/:machineId/artifact-plugins) with zero SSH or runner restart. Adds compact inline Artifact providers toggles inside Compute › Machine Detail Section 3 (0 extra DOM when no artifact plugins exist), replaces machinelearning-models's misleading 'No ML models cached yet' empty state with an honest 'Enable on <machine>' callout when the runner lacks the provider, and updates Compute fleet summary rows to show 'Provider off' cleanly.",
-  "phaseDoc": "docs/plan/v1/phases/runner-artifact-plugins-and-thermy-staging.md",
+  "phaseDoc": "docs/plan/v1/phases/_completed/runner-artifact-plugins-and-thermy-staging.md",
   "baseCommit": "4a1a113c7490b7f0afe13b80b241c20f90ff22ef",
   "defaultScenario": "active-lab",
   "tabs": [
