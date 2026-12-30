@@ -1,0 +1,151 @@
+{
+  "id": "runner-artifact-plugins-and-thermy-staging",
+  "title": "Zero-SSH Runner Artifact Plugins & Staging UX",
+  "summary": "Enables live per-machine artifact provider management via machines.set_artifact_plugins (PATCH /v1/machines/:machineId/artifact-plugins) with zero SSH or runner restart. Adds compact inline Artifact providers toggles inside Compute › Machine Detail Section 3 (0 extra DOM when no artifact plugins exist), replaces machinelearning-models's misleading 'No ML models cached yet' empty state with an honest 'Enable on <machine>' callout when the runner lacks the provider, and updates Compute fleet summary rows to show 'Provider off' cleanly.",
+  "phaseDoc": "docs/plan/v1/phases/runner-artifact-plugins-and-thermy-staging.md",
+  "baseCommit": "4a1a113c7490b7f0afe13b80b241c20f90ff22ef",
+  "defaultScenario": "active-lab",
+  "tabs": [
+    {
+      "id": "machine-detail",
+      "label": "1. Machine Detail",
+      "hash": "#/compute/m_cpu_01"
+    },
+    {
+      "id": "compute-fleet",
+      "label": "2. Compute Fleet",
+      "hash": "#/compute"
+    }
+  ],
+  "toggles": [
+    {
+      "id": "providerState",
+      "label": "Runner provider",
+      "options": [
+        {
+          "value": "off",
+          "label": "Off"
+        },
+        {
+          "value": "enabled",
+          "label": "Enabled"
+        },
+        {
+          "value": "active_jobs",
+          "label": "Busy (409)"
+        },
+        {
+          "value": "locked",
+          "label": "Locked (403)"
+        },
+        {
+          "value": "upgrade",
+          "label": "Old runner"
+        }
+      ],
+      "defaultValue": "off"
+    }
+  ],
+  "notes": [
+    {
+      "tabId": "machine-detail",
+      "when": {
+        "providerState": "off"
+      },
+      "title": "Provider Installed on Runner, Currently Off (Zero-SSH 1-Click Enable)",
+      "req": "REQ-193",
+      "surface": "packages/ui/src/app/MachineDetailView.tsx · plugins/machinelearning-models/ui/client.mjs",
+      "slots": [
+        "compute.machine.detail"
+      ],
+      "whatChanges": "Section 3 (Runtime Storage & Caches) adds a compact 'Artifact providers' hairline list showing installed runner plugins with a live Magnesium Switch (zero restart). Below, the ML Models & Cache slot detects that cpu-runner-01 lacks the runner provider and replaces the misleading 'No ML models cached yet' empty message with a flat-hairline callout and 1-click 'Enable on cpu-runner-01' button (both controls call machines.set_artifact_plugins live).",
+      "why": "Eliminates SSH edits to runner.json and makes runner readiness transparent before campaign dry-runs fail.",
+      "checks": [
+        "Click either the Section 3 'machinelearning-models' switch or 'Enable on cpu-runner-01' in ML Models & Cache to confirm both sections update live together.",
+        "Confirm zero colored left borders on callouts or provider rows at 1440px and 390px in Light and Dark."
+      ]
+    },
+    {
+      "tabId": "machine-detail",
+      "when": {
+        "providerState": "enabled"
+      },
+      "title": "Provider Enabled Live — Active Mounts & Inventory",
+      "req": "REQ-193",
+      "surface": "packages/ui/src/app/MachineDetailView.tsx · plugins/machinelearning-models/ui/client.mjs",
+      "slots": [
+        "compute.machine.detail"
+      ],
+      "whatChanges": "Once enabled, Section 3 displays 'Active · stages :ro mounts' with the Switch on, and ML Models & Cache hides the warning callout and enables Rescan, Prune unused, and cached artifact inventory.",
+      "why": "Keeps the healthy enabled state calm with zero lingering banners.",
+      "checks": [
+        "Toggle the switch OFF to confirm live disable updates both Section 3 and ML Models & Cache."
+      ]
+    },
+    {
+      "tabId": "machine-detail",
+      "when": {
+        "providerState": "active_jobs"
+      },
+      "title": "Active Jobs Conflict (409) — Safe Guardrail",
+      "req": "REQ-193",
+      "surface": "packages/ui/src/app/MachineDetailView.tsx",
+      "slots": [
+        "compute.machine.detail"
+      ],
+      "whatChanges": "When active jobs hold mounts on the runner, toggling an artifact provider surfaces an inline flat-hairline 409 conflict callout without mutating runner.json.",
+      "why": "Prevents tearing down or swapping mounted artifact volumes while a trial or judge job is running.",
+      "checks": [
+        "Click the provider toggle to verify the inline 409 'Active jobs hold artifact mounts' callout appears cleanly."
+      ]
+    },
+    {
+      "tabId": "machine-detail",
+      "when": {
+        "providerState": "locked"
+      },
+      "title": "Host-Locked Policy (403) — Honest Runner Lock",
+      "req": "REQ-193",
+      "surface": "packages/ui/src/app/MachineDetailView.tsx",
+      "slots": [
+        "compute.machine.detail"
+      ],
+      "whatChanges": "When the runner host sets runtimePolicy.lockArtifactPlugins: true, Section 3 shows a quiet 'Locked by host' badge and disables the provider switches (mirroring artifactStorageLocked).",
+      "why": "Respects host administrator boundaries cleanly in both UI and runner daemon.",
+      "checks": [
+        "Verify 'Locked by host' appears and toggles are disabled."
+      ]
+    },
+    {
+      "tabId": "machine-detail",
+      "when": {
+        "providerState": "upgrade"
+      },
+      "title": "Older Pre-alpha.4 Runner — Actionable Upgrade Hint",
+      "req": "REQ-193",
+      "surface": "packages/ui/src/app/MachineDetailView.tsx · plugins/machinelearning-models/ui/client.mjs",
+      "slots": [
+        "compute.machine.detail"
+      ],
+      "whatChanges": "On an older runner that does not yet implement artifact_op 'set_artifact_plugins', clicking Enable returns a 409 with a copyable 'join.sh --upgrade' command instead of a generic 500.",
+      "why": "Gives operators a clear 1-step upgrade path for existing enrolled runners.",
+      "checks": [
+        "Click Enable on cpu-runner-01 (or toggle the switch) to verify the 409 'Runner upgrade required' callout displays a copyable upgrade command."
+      ]
+    },
+    {
+      "tabId": "compute-fleet",
+      "title": "Compute Fleet Summary — Honest 'Provider off' Status",
+      "req": "REQ-193",
+      "surface": "plugins/machinelearning-models/ui/client.mjs",
+      "slots": [
+        "compute.machine.summary"
+      ],
+      "whatChanges": "On #/compute, machines without the runner-side provider enabled show 'Provider off' in the ML Models summary slot rather than misleadingly reporting '0 ML models'.",
+      "why": "Makes it immediately obvious across a multi-machine fleet which runners can stage artifacts.",
+      "checks": [
+        "Compare cpu-runner-01 ('Provider off') against gpu-node-a ('1 ML model · 15.5 GiB / 200 GiB')."
+      ]
+    }
+  ]
+}

@@ -1,0 +1,279 @@
+diff --git a/packages/ui/src/app/MachineDetailView.tsx b/packages/ui/src/app/MachineDetailView.tsx
+index bd66c82..44e1f3a 100644
+--- a/packages/ui/src/app/MachineDetailView.tsx
++++ b/packages/ui/src/app/MachineDetailView.tsx
+@@ -304,6 +304,11 @@ export function MachineDetailView({
+     message: string;
+   } | null>(null);
+   const [storageBusy, setStorageBusy] = useState(false);
++  const [providerBusySlug, setProviderBusySlug] = useState<string | null>(null);
++  const [providerErr, setProviderErr] = useState<{
++    kind: "conflict" | "forbidden" | "upgrade" | "not_found" | "error";
++    message: string;
++  } | null>(null);
+   const [pruneBusy, setPruneBusy] = useState(false);
+   const [reverifyBusy, setReverifyBusy] = useState(false);
+   const [actionBusy, setActionBusy] = useState(false);
+@@ -325,13 +330,13 @@ export function MachineDetailView({
+       Api.listMachines(client, {}, { signal }).catch(() => ({
+         machines: [] as Api.MachineSummary[],
+       })),
+-      client.call("machines.get", { machineId }, { signal }).catch(() => null),
++      Api.getMachineWithArtifactProviders(machineId, client, { signal }).catch(() => null),
+       Api.listRuns(client, { archived: false, includeCost: false }, { signal }).catch(() => ({
+         runs: [] as Api.RunSummary[],
+       })),
+     ]);
+     const fromList = listRes.machines.find((m) => m.machineId === machineId) ?? null;
+-    const machine = (detailRes as Api.MachineSummary | null) ?? fromList;
++    const machine = (detailRes as Api.MachineSummaryWithArtifactProviders | null) ?? fromList;
+     return {
+       machine,
+       machines: listRes.machines,
+@@ -397,6 +402,39 @@ export function MachineDetailView({
+     }
+   };
+ 
++  const handleToggleArtifactProvider = async (slug: string, enable: boolean) => {
++    if (!machine || providerBusySlug) return;
++    const current = machine.runtimeCapabilities?.artifactProviders ?? [];
++    const next = enable
++      ? [...new Set([...current, slug])]
++      : current.filter((item) => item !== slug);
++    setProviderBusySlug(slug);
++    setProviderErr(null);
++    setNotice("");
++    try {
++      await Api.setMachineArtifactPlugins(machine.machineId, next, client);
++      setNotice(
++        enable
++          ? `Artifact provider "${slug}" enabled on ${machine.name}.`
++          : `Artifact provider "${slug}" disabled on ${machine.name}.`,
++      );
++      await view.refresh();
++    } catch (e) {
++      if (isThermiteError(e) && e.code === "FORBIDDEN") {
++        setProviderErr({ kind: "forbidden", message: e.message });
++      } else if (isThermiteError(e) && e.code === "NOT_FOUND") {
++        setProviderErr({ kind: "not_found", message: e.message });
++      } else if (isThermiteError(e) && e.code === "CONFLICT") {
++        const needsUpgrade = /upgrade|older version|join\.sh --upgrade/i.test(e.message);
++        setProviderErr({ kind: needsUpgrade ? "upgrade" : "conflict", message: e.message });
++      } else {
++        setProviderErr({ kind: "error", message: Api.errMsg(e) });
++      }
++    } finally {
++      setProviderBusySlug(null);
++    }
++  };
++
+   const handlePruneOci = async () => {
+     if (!machine || pruneBusy) return;
+     setPruneBusy(true);
+@@ -552,7 +590,21 @@ export function MachineDetailView({
+     caps.artifactCacheLimitBytes > 0
+       ? caps.artifactCacheLimitBytes
+       : 0;
++  const capsExt = caps as
++    | (NonNullable<typeof caps> & {
++        availableArtifactProviders?: readonly string[];
++        artifactPluginsLocked?: boolean;
++      })
++    | undefined;
+   const artifactProviders = caps?.artifactProviders ?? [];
++  const availableArtifactProviders = capsExt?.availableArtifactProviders ?? [];
++  const artifactPluginsLocked = Boolean(capsExt?.artifactPluginsLocked);
++  const artifactProviderSlugs = [...new Set([...availableArtifactProviders, ...artifactProviders])].sort();
++  const providersDisabled =
++    Boolean(providerBusySlug) ||
++    artifactPluginsLocked ||
++    machine.status === "offline" ||
++    machine.status === "retired";
+   const artifacts = machine.artifacts ?? [];
+   const availableArtifactsCount = artifacts.filter((a) => a.available).length;
+ 
+@@ -1048,7 +1100,7 @@ export function MachineDetailView({
+             )}
+ 
+             <M.HairlineList>
+-              <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs">
++              <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
+                 <div className="flex flex-wrap items-center gap-3">
+                   <span className="font-semibold text-foreground">OCI container image cache</span>
+                   <M.UtilBar
+@@ -1075,7 +1127,7 @@ export function MachineDetailView({
+                 </P.Button>
+               </div>
+ 
+-              <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs">
++              <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
+                 <div className="flex flex-wrap items-center gap-3">
+                   <span className="font-semibold text-foreground">Artifact cache &amp; mounts</span>
+                   {artifactCacheLimit > 0 ? (
+@@ -1101,7 +1153,91 @@ export function MachineDetailView({
+                     : "SHA-256 verified · :ro mounts"}
+                 </span>
+               </div>
++
++              {artifactProviderSlugs.length > 0 && (
++                <div
++                  data-testid="machine-artifact-providers"
++                  className="flex flex-col divide-y divide-border/50 px-3.5 text-xs"
++                >
++                  <div className="flex flex-wrap items-center justify-between gap-2 py-2">
++                    <span className="font-semibold text-foreground">Artifact providers</span>
++                    {artifactPluginsLocked ? (
++                      <span
++                        data-testid="artifact-providers-locked-badge"
++                        className="inline-flex items-center gap-1 font-mono text-[11px] font-medium text-needs"
++                      >
++                        <LockIcon className="size-3" aria-hidden="true" />
++                        Locked by host
++                      </span>
++                    ) : (
++                      <span className="font-mono text-[11px] text-quiet">
++                        Live runner config · no restart
++                      </span>
++                    )}
++                  </div>
++                  {artifactProviderSlugs.map((slug) => {
++                    const enabled = artifactProviders.includes(slug);
++                    const busy = providerBusySlug === slug;
++                    return (
++                      <div
++                        key={slug}
++                        data-testid={`artifact-provider-row-${slug}`}
++                        className="flex min-w-0 flex-wrap items-center justify-between gap-2 py-2.5"
++                      >
++                        <div className="flex min-w-0 flex-wrap items-baseline gap-2">
++                          <span className="font-mono text-xs font-medium text-foreground">
++                            {slug}
++                          </span>
++                          <span className="text-[11.5px] text-quiet">
++                            {busy
++                              ? "Updating runner…"
++                              : enabled
++                                ? "Active · stages :ro mounts"
++                                : "Installed on runner · off"}
++                          </span>
++                        </div>
++                        <P.Switch
++                          checked={enabled}
++                          disabled={providersDisabled}
++                          aria-label={`Enable artifact provider ${slug}`}
++                          data-testid={`artifact-provider-toggle-${slug}`}
++                          onCheckedChange={(checked) =>
++                            void handleToggleArtifactProvider(slug, checked)
++                          }
++                        />
++                      </div>
++                    );
++                  })}
++                </div>
++              )}
+             </M.HairlineList>
++
++            {providerErr && (
++              <M.Callout
++                tone={providerErr.kind === "error" || providerErr.kind === "not_found" ? "wrong" : "needs"}
++                eyebrow={
++                  providerErr.kind === "conflict"
++                    ? "Active jobs hold artifact mounts (409)"
++                    : providerErr.kind === "upgrade"
++                      ? "Runner upgrade required (409)"
++                      : providerErr.kind === "forbidden"
++                        ? "Artifact providers locked on host (403)"
++                        : providerErr.kind === "not_found"
++                          ? "Plugin not installed on runner (404)"
++                          : "Could not update artifact providers"
++                }
++                data-testid="artifact-providers-error"
++              >
++                <div className="flex flex-col gap-2 text-xs">
++                  <span>{providerErr.message}</span>
++                  {providerErr.kind === "upgrade" && runnerUpdate?.upgradeCommand && (
++                    <div className="rounded-sm border bg-background px-2.5 py-1.5">
++                      <M.CopyId id={runnerUpdate.upgradeCommand} label="runner upgrade command" />
++                    </div>
++                  )}
++                </div>
++              </M.Callout>
++            )}
+           </section>
+ 
+           {/* Section 4: compute.machine.detail plugin slots (seamless editorial siblings; 0 DOM nodes when empty) */}
+diff --git a/packages/ui/src/app/api.ts b/packages/ui/src/app/api.ts
+index 748fca2..ac0bbab 100644
+--- a/packages/ui/src/app/api.ts
++++ b/packages/ui/src/app/api.ts
+@@ -389,6 +389,17 @@ export type PruneRuntimeCacheInput = InputOf<"machines.prune_runtime_cache">;
+ export type PruneRuntimeCacheResult = OutputOf<"machines.prune_runtime_cache">;
+ export type SetArtifactStorageInput = InputOf<"machines.set_artifact_storage">;
+ export type SetArtifactStorageResult = OutputOf<"machines.set_artifact_storage">;
++export type SetArtifactPluginsInput = Readonly<{
++  machineId: S;
++  artifactPlugins: readonly S[];
++}>;
++export type SetArtifactPluginsResult = Readonly<{
++  machineId: S;
++  artifactPlugins: readonly S[];
++  previousArtifactPlugins?: readonly S[];
++  availableArtifactProviders?: readonly S[];
++  updatedAt: S;
++}>;
+ export type KbCollection = OutputOf<"kb.collections_list">["collections"][number];
+ export type KbCollectionKind = KbCollection["kind"];
+ export type ListKbCollectionsInput = InputOf<"kb.collections_list">;
+@@ -888,6 +899,52 @@ export const setMachineArtifactStorage = (
+   artifactStorage: SetArtifactStorageInput["artifactStorage"],
+ ): Promise<SetArtifactStorageResult> =>
+   createAppClient().call("machines.set_artifact_storage", { machineId, artifactStorage });
++const passthroughSchema = {
++  safeParse: (v: unknown) => ({ success: true as const, data: v }),
++};
++const SET_ARTIFACT_PLUGINS_DEF = {
++  name: "machines.set_artifact_plugins",
++  summary: "Configure enabled runner-side artifact provider plugins on a machine.",
++  capability: "compute:manage",
++  idempotent: true,
++  http: { method: "PATCH" as const, path: "/v1/machines/:machineId/artifact-plugins" },
++  input: passthroughSchema,
++  output: passthroughSchema,
++};
++const GET_MACHINE_EXT_DEF = {
++  name: "machines.get",
++  summary: "Get machine details including additive artifact-provider capabilities.",
++  capability: "compute:read",
++  idempotent: true,
++  http: { method: "GET" as const, path: "/v1/machines/:machineId" },
++  input: passthroughSchema,
++  output: passthroughSchema,
++};
++export type MachineSummaryWithArtifactProviders = MachineSummary & {
++  runtimeCapabilities?: NonNullable<MachineSummary["runtimeCapabilities"]> & {
++    availableArtifactProviders?: readonly S[];
++    artifactPluginsLocked?: B;
++  };
++};
++export const getMachineWithArtifactProviders = (
++  machineId: S,
++  client: ThermiteClient = createAppClient(),
++  opts?: CallOptions,
++): Promise<MachineSummaryWithArtifactProviders | null> =>
++  // biome-ignore lint/suspicious/noExplicitAny: Gate 4 mockup bridge before MachineRuntimeCapabilitiesSchema adds availableArtifactProviders/artifactPluginsLocked at Gate 6
++  client.callAction(GET_MACHINE_EXT_DEF as any, { machineId }, opts) as Promise<
++    MachineSummaryWithArtifactProviders | null
++  >;
++export const setMachineArtifactPlugins = (
++  machineId: S,
++  artifactPlugins: readonly S[],
++  client: ThermiteClient = createAppClient(),
++): Promise<SetArtifactPluginsResult> =>
++  // biome-ignore lint/suspicious/noExplicitAny: Gate 4 mockup bridge before CORE_ACTIONS adds machines.set_artifact_plugins at Gate 6
++  client.callAction(SET_ARTIFACT_PLUGINS_DEF as any, {
++    machineId,
++    artifactPlugins: [...artifactPlugins],
++  }) as Promise<SetArtifactPluginsResult>;
+ export const listCampaigns = (
+   input: InputOf<"campaigns.list"> = {},
+   client: ThermiteClient = createAppClient(),
