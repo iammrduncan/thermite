@@ -39,7 +39,7 @@ These Apache-2.0 plugins ship with Thermite Control on the same plugin contract 
 
 ## Optional community plugins (Apache-2.0 / MIT)
 
-Install optional plugins from **Setup › Plugins** or `thermite plugins install --source <slug>`, or enable runner-side device plugins via `thermite join --device-plugin <slug>`.
+Install optional plugins from **Setup › Plugins** or `thermite plugins install --source <slug>`, or enable runner-side device plugins via `thermite join --device-plugin <slug>`. Runner-side artifact provider plugins (such as `machinelearning-models`) auto-enable on fresh joins via `machines.enroll` `recommendedArtifactPlugins` when staged on disk (override with `--artifact-plugin <slug>` or `--no-artifact-plugins`) and toggle live on enrolled machines in **Compute › Machine Detail** or `thermite machines set-artifact-plugins` ([Configure runtimes and artifacts](../docs/how-to/configure-runtimes-and-artifacts.md)).
 
 ### Networking
 
@@ -109,4 +109,4 @@ Commercial self-hosted plugins are listed in [`plugins/commercial.json`](./comme
 
 - **Isolated PostgreSQL schemas:** Stateful plugins receive a confined `plugin_<name>` PostgreSQL schema (`search_path` restricted) and never modify Core tables.
 - **Automatic secret sealing:** Manifest settings marked `secret: true` are encrypted with AES-256-GCM into Control's sealed secrets store and stripped from plaintext plugin settings automatically.
-- **Unified `PolicyGrant` & default-deny endpoints:** Plugin actions appear automatically across REST, policy-filtered MCP, and `thermite plugin` (see the [API, MCP & CLI reference](../docs/reference/api-mcp-cli.md)), every plugin HTTP route and WebSocket requires an explicit auth policy, and internal `run_worker`/`run_advisor` agents are structurally denied (`403 FORBIDDEN`).
+- **Unified `PolicyGrant`, Thermy opt-in, & default-deny endpoints:** Plugin actions appear automatically across REST, policy-filtered MCP, and `thermite plugin` (see the [API, MCP & CLI reference](../docs/reference/api-mcp-cli.md)). Interactive Thermy sessions auto-expose optional plugin read-only actions (`mcp.readOnly: true`, unless `thermy.exposed: false`) and expose mutating plugin actions only on explicit `ActionDef.thermy.exposed: true` opt-in (default-deny), intersected with `callerGrant` and hot-synced live without restarting Control ([Plugin API reference](../docs/reference/plugin-api-and-slots.md#action-metadata-for-thermy-actiondefthermy)). Every plugin HTTP route and WebSocket requires an explicit auth policy, and internal `run_worker`/`run_advisor` agents are structurally denied (`403 FORBIDDEN`).

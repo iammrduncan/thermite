@@ -27,7 +27,7 @@ Validated by `PluginManifestSchema` (`packages/core/src/plugin/manifest.ts`).
 | `extensions["com.usethermite"].css` | `string` | No | Relative path to `theme.css` (required whenever `theme` is present). |
 | `extensions["com.usethermite"].theme` | `ThemeMeta` | No | `{ label, modes?: ("light" \| "dark")[], swatches?: { bg, fg, accent, card? }, author? }`. Hex colors only (`#RGB`, `#RRGGBB`, `#RRGGBBAA`). |
 | `extensions["com.usethermite"].migrations` | `string` | No | Relative directory for plugin SQL migrations (executed inside `plugin_<name>`). |
-| `extensions["com.usethermite"].provides` | `string[]` | No | Logical capability tags advertised to dependents and registries (max `64`). Include `"artifact_provider"` (together with `runner` and/or `category: "artifacts"`) to advertise a runner-capable artifact provider for `machines.enroll` `recommendedArtifactPlugins` and runner boot-time discovery. |
+| `extensions["com.usethermite"].provides` | `string[]` | No | Logical capability tags advertised to dependents and registries (max `64`). Include `"artifact_provider"` alongside a non-empty `runner` entry (or set `category: "artifacts"` with a non-empty `runner` entry) to advertise a runner-capable artifact provider for `machines.enroll` `recommendedArtifactPlugins` and runner boot-time discovery. |
 | `extensions["com.usethermite"].settings` | `SettingDef[]` | No | Array of `{ name, description, default?, secret? }`. |
 | `extensions["com.usethermite"].needs` | `Record<slug, string \| { optional?, range? }>` | No | Plugin dependencies by slug. |
 | `extensions["com.usethermite"].defaultEnabled` | `boolean` | No | Whether a bundled plugin is enabled by default. |

@@ -56,6 +56,7 @@ Verify detected devices on any runner host with `thermite detect-devices --json`
 Install **`machinelearning-models`** ([plugin guide](../../plugins/machinelearning-models/README.md)) to avoid re-downloading multi-gigabyte Hugging Face checkpoints on every run while keeping execution containers `--network=none`:
 
 - Adds a **Models** view (`nav.item`, configurable via `showNavItem`), **Setup › ML Models**, and machine-level cache telemetry (`compute.machine.summary` / `compute.machine.detail`).
+- Fresh runners auto-enable `machinelearning-models` on join via `recommendedArtifactPlugins` when staged on disk (override with `--artifact-plugin` or `--no-artifact-plugins`), while already-enrolled runners toggle it live with zero SSH or restarts in **Compute › Machine Detail** or `thermite machines set-artifact-plugins`. Once enabled on Control, Thermy immediately gains read-only `ml.models.{list,get,resolve}` and opted-in mutating `ml.models.{pin,unpin,prewarm,verify,prune,scan}` tools under `callerGrant ∩ thermyGrant` and your permission mode.
 - Downloads pinned Hugging Face revisions or HTTP(S) files during `prepare_runtime` (or discovers pre-staged local weights on runner disk), verifies SHA-256 digests, caches them in content-addressed runner storage (`container_volume` or `runner_host`), and mounts them read-only under `/models/...` via `runtime.mounts[]`.
 - See [Configure runtimes and artifacts](configure-runtimes-and-artifacts.md) for `runtime.mounts[]` YAML syntax.
 

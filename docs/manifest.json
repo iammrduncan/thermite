@@ -250,7 +250,7 @@
     {
       "slug": "troubleshoot",
       "title": "Troubleshoot Control, Runners, and Runs",
-      "description": "Diagnose and resolve runner join, NAT/Tailscale/CDI, wall.selfTest(), Disallowed editable path(s), build_loop, model_not_found, RUNNER_UPGRADE_REQUIRED, and Thermy offlineMode issues.",
+      "description": "Diagnose and resolve runner join, NAT/Tailscale/CDI, wall.selfTest(), Disallowed editable path(s), build_loop, model_not_found, RUNNER_UPGRADE_REQUIRED, runner artifact provider, and Thermy offlineMode issues.",
       "section": "How-to",
       "repoPath": "docs/how-to/troubleshoot.md",
       "format": "markdown",

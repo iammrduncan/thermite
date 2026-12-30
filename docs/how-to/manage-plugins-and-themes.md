@@ -18,6 +18,8 @@ Open **Setup › Plugins** (`#/setup/plugins`). The page separates **Installed p
 2. Click **Install**, then toggle the plugin **Enabled** once ready.
 3. To disable an active plugin with zero leftover runtime overhead, toggle it **Disabled** (or click **Uninstall** to remove its installation record).
 
+> Note: Enabling or disabling an optional plugin hot-syncs Thermy's live tool catalog immediately without restarting Control (read-only actions auto-expose; mutating actions require explicit `ActionDef.thermy.exposed: true` opt-in; see [Use Thermy and Pages](use-thermy-and-pages.md)). Enabling a runner artifact provider plugin automatically recommends it for newly joined runners while keeping existing machines explicit per-machine toggles in **Compute › Machine Detail** (`thermite machines set-artifact-plugins`; see [Configure runtimes and artifacts](configure-runtimes-and-artifacts.md)).
+
 You can inspect and manage plugins from the CLI:
 
 ```sh

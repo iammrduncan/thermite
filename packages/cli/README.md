@@ -68,7 +68,7 @@ thermite plugin web search --query "nvidia cdi podman" --json
 | `explorer export` | Stream scrubbed Explorer logs, LLM metadata, and events as JSONL or CSV (`POST /v1/explorer/export`). **Honest Open-Core bounds:** up to `1,000` rows (metadata only) in OSS; up to `50,000` rows / `100 MiB` and `--include-payloads` when the Pro `distill-sft` plugin is installed. |
 | `machine token` | Mint a one-time join token (`--label <name>`, `--ttl <seconds>`) and print the `thermite join` command. |
 | `detect-devices` | Probe local host hardware devices (`device-cpu`, `device-cuda` + CDI, `device-metal`) without enrolling. |
-| `join` | Enroll a compute runner directly (`join <url> --token <tok>`) or via P2P (`join --pair <tok>`). Flags: `--name`, `--config-dir`, `--wall container\|host`, `--skip-service`, `--pair`, `--via auto\|direct\|tailscale\|wireguard\|webrtc`, `--signal-url`, `--turn`, `--tailscale-auth-key-file`. |
+| `join` | Enroll a compute runner directly (`join <url> --token <tok>`) or via P2P (`join --pair <tok>`). Flags: `--name`, `--config-dir`, `--wall container\|host`, `--devices`, `--device-plugin`, `--artifact-plugin`, `--no-artifact-plugins`, `--skip-service`, `--pair`, `--via auto\|direct\|tailscale\|wireguard\|webrtc`, `--signal-url`, `--turn`, `--tailscale-auth-key-file`. |
 | `pair [<tok>]` | Alias for P2P pairing via `p2p-webrtc` using `--pair` or `THERMITE_PAIR_TOKEN` and the same transport flags as `join`. |
 | `runner` | Run the compute runner daemon until `SIGINT`/`SIGTERM` (`--config-dir`, `--work-dir`, `--wall container\|host`, `--heartbeat-ms`). |
 | `leave` | Remove local `runner.json` and `runner.nk` (`--config-dir`, `--machine-id`, `--retire`). |

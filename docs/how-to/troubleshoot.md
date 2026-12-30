@@ -1,6 +1,6 @@
 ---
 title: Troubleshoot Thermite Control, runners, and runs
-description: Diagnose and resolve runner join, NAT/Tailscale/CDI, wall.selfTest(), Disallowed editable path(s), build_loop, model_not_found, RUNNER_UPGRADE_REQUIRED, and Thermy offlineMode issues.
+description: Diagnose and resolve runner join, NAT/Tailscale/CDI, wall.selfTest(), Disallowed editable path(s), build_loop, model_not_found, RUNNER_UPGRADE_REQUIRED, runner artifact provider, and Thermy offlineMode issues.
 diataxis: how-to
 ---
 
@@ -138,7 +138,7 @@ Use this symptom-to-fix checklist when a runner fails to join or pass its wall s
 
 ## Artifact provider plugin errors on runners
 
-### Symptom: Campaign dry-run reports a missing artifact provider, or Machine Detail shows `"Provider off"` / `404` / `403` / `409`
+### Symptom: Campaign dry-run reports a missing artifact provider, Compute shows `"Provider off"`, or Machine Detail shows `"Provider off on runner"` / `404` / `403` / `409`
 
 - **Cause:** The artifact plugin (for example `machinelearning-models`) is enabled on Control, but the target runner has not enabled that provider locally, is busy running jobs holding mounts, has locked its policy on host, or is missing the plugin on disk.
 - **Fix:**
