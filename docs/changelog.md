@@ -4,7 +4,7 @@ description: Release highlights for Thermite v1 and earlier releases.
 diataxis: reference
 ---
 
-## v1.0.0-alpha.4 · Unreleased
+## v1.0.0-alpha.4 · 30 December 2026
 
 Faster Control reads and zero-flicker page loads, autonomous Thermy Inbox briefings and Morning Desk summaries, zero-SSH runner artifact plugin toggles, assistant-first campaign setup with fail-closed `base_ref` pinning, Research wrap-up (`runs.wrap_up`), and Goal multi-pool/restart hardening.
 

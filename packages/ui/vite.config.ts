@@ -18,7 +18,7 @@ const UI_PKG_VERSION = String(
     JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")) as {
       version?: string;
     }
-  ).version ?? "1.0.0-alpha.3",
+  ).version ?? "1.0.0-alpha.4",
 );
 const MANIFEST_PATH = resolve(REPO_ROOT, "docs/manifest.json");
 const SECTION_RANK = new Map<string, number>(
