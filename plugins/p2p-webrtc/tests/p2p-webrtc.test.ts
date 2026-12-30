@@ -1749,4 +1749,69 @@ describe("plugins/p2p-webrtc — Door authz, C1/C2/C3/H2/H3/H4/H6/H7 & LIVE node
       await sql.end();
     }
   });
+
+  test("REQ-193: pairRunner forwards artifactPluginSlugs, noArtifactPlugins, and pluginEnv to joinMachine", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-p2p-art-plugins-"));
+    try {
+      const ctrl = generateEd25519Identity();
+      const token = encodePairToken({
+        v: 1,
+        controlId: "ctrl_art",
+        controlPubKey: ctrl.publicKey,
+        directUrls: ["http://203.0.113.20:8800"],
+        signalUrl: "wss://signal.usethermite.com",
+        enrollToken: "thm_join_art_test",
+        expiresAt: Math.floor(Date.now() / 1000) + 900,
+      });
+
+      const received: Record<string, unknown>[] = [];
+      const env = { THERMITE_PLUGINS_DIR: join(dir, "plugins") };
+      const okFetch = (async () =>
+        new Response(JSON.stringify({ ok: true }), { status: 200 })) as typeof fetch;
+
+      await pairRunner({
+        pair: token,
+        via: "direct",
+        configDir: join(dir, "cfg-1"),
+        skipService: true,
+        artifactPluginSlugs: ["machinelearning-models", "artifact-s3"],
+        ctx: {
+          io: {
+            env,
+            fetch: okFetch,
+            joinMachine: async (o) => {
+              received.push(o);
+              return { machineId: "m_art_1" };
+            },
+          },
+        },
+      });
+      assert.deepEqual(received[0]?.artifactPluginSlugs, ["machinelearning-models", "artifact-s3"]);
+      assert.equal(received[0]?.noArtifactPlugins, undefined);
+      assert.equal(received[0]?.pluginEnv, env);
+
+      await pairRunner({
+        pair: token,
+        via: "direct",
+        configDir: join(dir, "cfg-2"),
+        skipService: true,
+        noArtifactPlugins: true,
+        ctx: {
+          io: {
+            env,
+            fetch: okFetch,
+            joinMachine: async (o) => {
+              received.push(o);
+              return { machineId: "m_art_2" };
+            },
+          },
+        },
+      });
+      assert.equal(received[1]?.artifactPluginSlugs, undefined);
+      assert.equal(received[1]?.noArtifactPlugins, true);
+      assert.equal(received[1]?.pluginEnv, env);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

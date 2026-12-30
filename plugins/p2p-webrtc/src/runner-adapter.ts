@@ -132,6 +132,8 @@ type PR2 = {
   wallMode?: "container" | "host";
   allowedDevices?: readonly S[];
   devicePluginSlugs?: readonly S[];
+  artifactPluginSlugs?: readonly S[];
+  noArtifactPlugins?: boolean;
   skipService: boolean;
 };
 type PR3 = {
@@ -1060,6 +1062,9 @@ export async function autoNegotiateAndJoin(opts: PairRunnerInput): Promise<R<{ d
     ...(opts.wallMode ? { wallMode: opts.wallMode } : {}),
     ...(opts.allowedDevices?.length ? { allowedDevices: opts.allowedDevices } : {}),
     ...(opts.devicePluginSlugs?.length ? { devicePluginSlugs: opts.devicePluginSlugs } : {}),
+    ...(opts.artifactPluginSlugs?.length ? { artifactPluginSlugs: opts.artifactPluginSlugs } : {}),
+    ...(opts.noArtifactPlugins ? { noArtifactPlugins: true } : {}),
+    pluginEnv: opts.ctx.io.env,
     fetchImpl: opts.ctx.io.fetch,
   };
   if (chosen.kind === "webrtc") {
