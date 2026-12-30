@@ -18,6 +18,8 @@ import {
 import { ThermiteError } from "@thermite/core/errors";
 import {
   type Capability,
+  CORE_BUNDLED_PLUGIN_PREFIX_SET,
+  CORE_CAPABILITY_PREFIXES,
   capabilityMatches,
   checkPolicyAccess,
   evaluatePolicy,
@@ -76,7 +78,58 @@ export const THERMY_BASE_CAPABILITIES: readonly Capability[] = [
 export const THERMY_ALWAYS_MANDATORY_HOLD_ACTIONS: ReadonlySet<string> = new Set([
   "machines.token_create",
   "machines.local_host_configure",
+  "machines.set_artifact_plugins",
 ]);
+
+// Temporary intersection until `core-runner` lands `ActionDef.thermy` in `@thermite/core/api`;
+// `lander` can drop this cast after merging `core-runner`.
+export type ThermyActionMetadata = Readonly<{
+  exposed?: boolean;
+  mandatoryHold?: boolean;
+}>;
+
+type ActionDefWithThermy = ActionDef & {
+  readonly thermy?: ThermyActionMetadata;
+};
+
+function getActionThermyMeta(action: ActionDef): ThermyActionMetadata | undefined {
+  return (action as ActionDefWithThermy).thermy;
+}
+
+const THERMY_BLOCKED_CAPABILITIES: ReadonlySet<string> = new Set([
+  "*",
+  "plugin:*",
+  "tokens:manage",
+  "settings:write",
+  "plugins:manage",
+  "terminal:input",
+]);
+
+function isStructurallyBlockedCapability(capability: Capability): boolean {
+  return THERMY_BLOCKED_CAPABILITIES.has(capability) || capability.startsWith("thermy:");
+}
+
+function parsePluginCapabilityPrefix(capability: Capability): string | null {
+  const [prefix, verb, extra] = capability.split(":");
+  if (!prefix || !verb || extra !== undefined || verb === "*") return null;
+  return prefix;
+}
+
+function isOptionalPluginCapability(
+  capability: Capability,
+  installedPluginPrefixes?: readonly string[],
+): boolean {
+  if (isStructurallyBlockedCapability(capability)) return false;
+  const prefix = parsePluginCapabilityPrefix(capability);
+  if (!prefix) return false;
+  if (CORE_CAPABILITY_PREFIXES.has(prefix) || CORE_BUNDLED_PLUGIN_PREFIX_SET.has(prefix)) {
+    return false;
+  }
+  if (!installedPluginPrefixes || installedPluginPrefixes.length === 0) {
+    return false;
+  }
+  return installedPluginPrefixes.includes(prefix);
+}
 
 const AUTONOMOUS_DOCS_TOOLS: ReadonlySet<string> = new Set([
   "thermite_docs_search",
@@ -441,8 +494,11 @@ export function intersectPolicyGrants(
   callerGrant: PolicyGrant,
   thermyGrant: PolicyGrant = createThermyBaseGrant(),
   installedPluginPrefixes?: readonly string[],
+  exposedPluginCapabilities?: readonly Capability[],
 ): PolicyGrant {
-  const revoked = Boolean(callerGrant.revoked || thermyGrant.revoked);
+  const revoked = Boolean(
+    callerGrant.revoked || thermyGrant.revoked || isInternalPrincipal(callerGrant.principalKind),
+  );
   const mOpts = installedPluginPrefixes ? { installedPluginPrefixes } : undefined;
 
   const mergedExcluded: Capability[] = [];
@@ -456,12 +512,25 @@ export function intersectPolicyGrants(
   }
 
   const intersectedCaps: Capability[] = [];
-  for (const cap of thermyGrant.capabilities) {
-    if (cap === "*" || cap === "plugin:*" || cap.startsWith("thermy:")) continue;
-    if (mergedExcluded.some((ex) => capabilityMatches(ex, cap, mOpts))) continue;
-    const callerAllows = callerGrant.capabilities.some((cc) => capabilityMatches(cc, cap, mOpts));
-    if (callerAllows) {
-      intersectedCaps.push(cap);
+  if (!isInternalPrincipal(callerGrant.principalKind)) {
+    const seenCaps = new Set<Capability>();
+    const pushIfCallerAllows = (cap: Capability) => {
+      if (seenCaps.has(cap) || isStructurallyBlockedCapability(cap)) return;
+      if (mergedExcluded.some((ex) => capabilityMatches(ex, cap, mOpts))) return;
+      const callerAllows = callerGrant.capabilities.some((cc) => capabilityMatches(cc, cap, mOpts));
+      if (callerAllows) {
+        seenCaps.add(cap);
+        intersectedCaps.push(cap);
+      }
+    };
+    for (const cap of thermyGrant.capabilities) {
+      pushIfCallerAllows(cap);
+    }
+    if (exposedPluginCapabilities?.length) {
+      for (const cap of exposedPluginCapabilities) {
+        if (!isOptionalPluginCapability(cap, installedPluginPrefixes)) continue;
+        pushIfCallerAllows(cap);
+      }
     }
   }
 
@@ -581,6 +650,8 @@ export type ThermyDoorBridge = Readonly<{
   resolveUiCommandResult(ownerPrincipalId: string, result: ThermyUiCommandResultInput): void;
   hasWebTools(): boolean;
   hasAction(actionName: string): boolean;
+  onToolsChanged(listener: () => void): () => void;
+  notifyToolsChanged(): void;
   getEffectiveGrant(callerGrant: PolicyGrant): PolicyGrant;
   getActionForTool(toolName: string): ActionDef | null;
   findMandatoryHoldMeta(query: {
@@ -1007,10 +1078,24 @@ function isActionExposedToThermy(
   installedPluginPrefixes?: readonly string[],
 ): boolean {
   if (action.name.startsWith("thermy.")) return false;
-  if (action.capability.startsWith("thermy:")) return false;
+  if (isStructurallyBlockedCapability(action.capability)) return false;
   if (THERMY_EXCLUDED_ACTIONS.has(action.name)) return false;
+  const thermyMeta = getActionThermyMeta(action);
+  if (thermyMeta?.exposed === false) return false;
+  if (!isGrantActive(baseGrant, nowMs).ok) return false;
   const mOpts = installedPluginPrefixes ? { installedPluginPrefixes } : undefined;
-  return checkPolicyAccess(baseGrant, action.capability, nowMs, mOpts).ok;
+  if (
+    baseGrant.excludedCapabilities?.some((ex) => capabilityMatches(ex, action.capability, mOpts))
+  ) {
+    return false;
+  }
+  if (checkPolicyAccess(baseGrant, action.capability, nowMs, mOpts).ok) {
+    return true;
+  }
+  if (isOptionalPluginCapability(action.capability, installedPluginPrefixes)) {
+    return action.mcp?.readOnly === true || thermyMeta?.exposed === true;
+  }
+  return false;
 }
 
 export const UNTRUSTED_ACTIONS: ReadonlySet<string> = new Set([
@@ -1464,12 +1549,36 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
     cleanupAbort?: () => void;
   };
   const pendingUiCommands = new Map<string, PendingUiCommand>();
+  const toolsChangedListeners = new Set<() => void>();
 
   const isExposed = (action: ActionDef): boolean =>
     isActionExposedToThermy(action, baseGrant, now(), opts.resolveInstalledPluginPrefixes?.());
 
-  const getEffectiveGrant = (callerGrant: PolicyGrant): PolicyGrant =>
-    intersectPolicyGrants(callerGrant, baseGrant, opts.resolveInstalledPluginPrefixes?.());
+  const getExposedOptionalPluginCapabilities = (nowMs: number): readonly Capability[] => {
+    const installedPluginPrefixes = opts.resolveInstalledPluginPrefixes?.();
+    if (!installedPluginPrefixes || installedPluginPrefixes.length === 0) return [];
+    const caps = new Set<Capability>();
+    for (const action of opts.door.listActions()) {
+      if (
+        isOptionalPluginCapability(action.capability, installedPluginPrefixes) &&
+        isActionExposedToThermy(action, baseGrant, nowMs, installedPluginPrefixes)
+      ) {
+        caps.add(action.capability);
+      }
+    }
+    return [...caps];
+  };
+
+  const getEffectiveGrant = (callerGrant: PolicyGrant): PolicyGrant => {
+    const installedPluginPrefixes = opts.resolveInstalledPluginPrefixes?.();
+    const exposedPluginCaps = getExposedOptionalPluginCapabilities(now());
+    return intersectPolicyGrants(
+      callerGrant,
+      baseGrant,
+      installedPluginPrefixes,
+      exposedPluginCaps,
+    );
+  };
 
   const resolveBoundGrant = (ctx: ThermyToolCallContext): PolicyGrant | undefined => {
     if (ctx.messageId && autonomousMessageIds.has(ctx.messageId)) {
@@ -1808,6 +1917,21 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
           "Configuring the local host runner or execution wall mode requires explicit per-call human approval.",
       };
     }
+    if (action.name === "machines.set_artifact_plugins") {
+      return {
+        mandatoryHold: true,
+        requiredCapability: "compute:manage",
+        reason:
+          "Changing runner-side artifact plugins modifies remote runner runtime capabilities and requires explicit per-call human approval.",
+      };
+    }
+    if (getActionThermyMeta(action)?.mandatoryHold === true) {
+      return {
+        mandatoryHold: true,
+        requiredCapability: action.capability,
+        reason: `Action "${action.name}" requires explicit per-call human approval.`,
+      };
+    }
     if (action.name === "runs.update_campaign") {
       return classifyUpdateCampaignMandatoryHold(parsedInput, effectiveGrant, nowMs);
     }
@@ -1853,6 +1977,24 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
         reason:
           params.cachedReason ??
           "Configuring the local host runner or execution wall mode requires explicit per-call human approval.",
+      };
+    }
+    if (action.name === "machines.set_artifact_plugins") {
+      return {
+        mandatoryHold: true,
+        requiredCapability: "compute:manage",
+        reason:
+          params.cachedReason ??
+          "Changing runner-side artifact plugins modifies remote runner runtime capabilities and requires explicit per-call human approval.",
+      };
+    }
+    if (getActionThermyMeta(action)?.mandatoryHold === true) {
+      return {
+        mandatoryHold: true,
+        requiredCapability: action.capability,
+        reason:
+          params.cachedReason ??
+          `Action "${action.name}" requires explicit per-call human approval.`,
       };
     }
     if (action.name === "runs.update_campaign") {
@@ -1921,6 +2063,12 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
       return {
         ok: false,
         block: `No active caller PolicyGrant bound for Thermy tool "${toolName}".`,
+      };
+    }
+    if (isInternalPrincipal(callerGrant.principalKind)) {
+      return {
+        ok: false,
+        block: "Run-internal principals (run_worker / run_advisor) are excluded from Thermy.",
       };
     }
     const installedPluginPrefixes = opts.resolveInstalledPluginPrefixes?.();
@@ -2048,6 +2196,12 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
     nowMs: number = now(),
     approveOpts?: { requiredCapability?: Capability },
   ): void => {
+    if (isInternalPrincipal(callerGrant.principalKind)) {
+      throw new ThermiteError(
+        "FORBIDDEN",
+        "Run-internal principals (run_worker / run_advisor) are excluded from Thermy.",
+      );
+    }
     const installedPluginPrefixes = opts.resolveInstalledPluginPrefixes?.();
     const mOpts = installedPluginPrefixes ? { installedPluginPrefixes } : undefined;
     const effectiveGrant = getEffectiveGrant(callerGrant);
@@ -2111,6 +2265,13 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
         "Web tools are unavailable while Offline Mode is enabled.",
       );
     }
+    const action = opts.door.getAction(actionName);
+    if (action && !isExposed(action)) {
+      throw new ThermiteError(
+        "FORBIDDEN",
+        `Thermy tool bridge cannot invoke non-delegable action "${actionName}".`,
+      );
+    }
     const callerGrant = isPolicyGrant(callerGrantOrCall)
       ? callerGrantOrCall
       : resolveBoundGrant(callerGrantOrCall);
@@ -2124,6 +2285,12 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
       throw new ThermiteError(
         "FORBIDDEN",
         `No active caller PolicyGrant bound for Thermy call "${label}".`,
+      );
+    }
+    if (isInternalPrincipal(callerGrant.principalKind)) {
+      throw new ThermiteError(
+        "FORBIDDEN",
+        "Run-internal principals (run_worker / run_advisor) are excluded from Thermy.",
       );
     }
     const effectiveGrant = getEffectiveGrant(callerGrant);
@@ -2748,7 +2915,22 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
         );
     },
     hasAction(actionName) {
-      return opts.door.listActions().some((a) => a.name === actionName);
+      return opts.door.listActions().some((a) => a.name === actionName && isExposed(a));
+    },
+    onToolsChanged(listener) {
+      toolsChangedListeners.add(listener);
+      return () => {
+        toolsChangedListeners.delete(listener);
+      };
+    },
+    notifyToolsChanged() {
+      for (const listener of [...toolsChangedListeners]) {
+        try {
+          listener();
+        } catch {
+          // Isolate individual bridge sync listener failures so other listeners still sync.
+        }
+      }
     },
     getEffectiveGrant,
     getActionForTool,

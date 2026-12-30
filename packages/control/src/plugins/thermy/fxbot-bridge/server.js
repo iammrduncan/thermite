@@ -41,36 +41,42 @@ export default async function setup(fx) {
     return () => undefined;
   }
 
-  const tools = handoff.doorBridge.buildTools();
   const seen = new Set();
-  for (const tool of tools) {
-    const suffix = String(tool.name ?? "").replace(/^thermite_/, "");
-    if (!suffix || seen.has(suffix)) continue;
-    seen.add(suffix);
-    const isWebTool = String(tool.actionName ?? "").startsWith("web.");
-    fx.tool({
-      name: suffix,
-      description: tool.description,
-      inputSchema: tool.inputSchema,
-      idempotent: Boolean(tool.idempotent),
-      safe: Boolean(tool.safe),
-      ...(isWebTool
-        ? {
-            offered: () =>
-              !handoff.isOfflineMode?.() &&
-              (typeof handoff.doorBridge.hasAction === "function"
-                ? handoff.doorBridge.hasAction(tool.actionName)
-                : true),
-          }
-        : {}),
-      execute: (input, call) =>
-        handoff.doorBridge.executeAction(tool.actionName, input, {
-          sessionId: call.session,
-          messageId: call.messageId,
-          botId: call.bot,
-        }),
-    });
-  }
+  let cleaned = false;
+
+  const syncDoorTools = () => {
+    if (cleaned) return 0;
+    const tools = handoff.doorBridge.buildTools();
+    let added = 0;
+    for (const tool of tools) {
+      const suffix = String(tool.name ?? "").replace(/^thermite_/, "");
+      if (!suffix || seen.has(suffix)) continue;
+      seen.add(suffix);
+      const isWebTool = String(tool.actionName ?? "").startsWith("web.");
+      fx.tool({
+        name: suffix,
+        description: tool.description,
+        inputSchema: tool.inputSchema,
+        idempotent: Boolean(tool.idempotent),
+        safe: Boolean(tool.safe),
+        offered: () =>
+          (isWebTool ? !handoff.isOfflineMode?.() : true) &&
+          (typeof handoff.doorBridge.hasAction === "function"
+            ? handoff.doorBridge.hasAction(tool.actionName)
+            : true),
+        execute: (input, call) =>
+          handoff.doorBridge.executeAction(tool.actionName, input, {
+            sessionId: call.session,
+            messageId: call.messageId,
+            botId: call.bot,
+          }),
+      });
+      added += 1;
+    }
+    return added;
+  };
+
+  syncDoorTools();
 
   if (!seen.has("docs_search")) {
     seen.add("docs_search");
@@ -557,7 +563,12 @@ export default async function setup(fx) {
   });
 
   let unsubPerms = null;
-  let cleaned = false;
+  let unsubToolsChanged =
+    typeof handoff.doorBridge.onToolsChanged === "function"
+      ? handoff.doorBridge.onToolsChanged(() => {
+          syncDoorTools();
+        })
+      : null;
 
   const ensurePermissionsListener = () => {
     if (cleaned || unsubPerms) return Boolean(unsubPerms);
@@ -576,6 +587,14 @@ export default async function setup(fx) {
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
+    if (typeof unsubToolsChanged === "function") {
+      try {
+        unsubToolsChanged();
+      } catch {
+        // Ignore teardown errors from doorBridge tool-sync listener.
+      }
+      unsubToolsChanged = null;
+    }
     if (typeof unsubPerms === "function") {
       try {
         unsubPerms();
@@ -598,6 +617,7 @@ export default async function setup(fx) {
   handoff.onAttached?.({
     getPermissionsApi: () => fx.need("permissions"),
     ensurePermissionsListener,
+    syncDoorTools,
     library: fx.library,
     chats: fx.chats,
     models: fx.models,

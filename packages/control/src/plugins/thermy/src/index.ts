@@ -103,6 +103,8 @@ export type ThermyPluginOptions = Readonly<{
   getState?: () => ControlState;
   getCampaignNames?: () => Promise<ReadonlyMap<string, string>>;
   getDoor?: () => DoorExecutor | null;
+  resolveInstalledPluginPrefixes?: () => readonly string[];
+  subscribePluginActionsChanged?: (listener: () => void) => () => void;
   providerStore?: ProviderStore;
   providerModelCache?: ProviderModelCache;
   authCoordinator?: ProviderAuthCoordinator;
@@ -124,6 +126,7 @@ export type ThermyProvidedApi = Readonly<{
   manifest: P.PluginManifest;
   backend: ThermyBackend;
   doorBridge: ThermyDoorBridge | null;
+  syncDoorTools: () => void;
   waitForBackgroundBriefings?: () => Promise<void>;
 }>;
 
@@ -776,9 +779,20 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       if (doorBridge) return doorBridge;
       const door = opts.getDoor?.();
       if (!door) return null;
-      doorBridge = createThermyDoorBridge({ door, now, isOfflineMode });
+      doorBridge = createThermyDoorBridge({
+        door,
+        now,
+        isOfflineMode,
+        ...(opts.resolveInstalledPluginPrefixes
+          ? { resolveInstalledPluginPrefixes: opts.resolveInstalledPluginPrefixes }
+          : {}),
+      });
       return doorBridge;
     };
+
+    const unsubPluginActionsChanged = opts.subscribePluginActionsChanged?.(() => {
+      ensureDoorBridge()?.notifyToolsChanged();
+    });
 
     const ownerContext = new AsyncLocalStorage<string>();
     const withOwnerContext = <T>(owner: string, fn: () => T): T => ownerContext.run(owner, fn);
@@ -960,6 +974,9 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
                 },
                 now,
                 isOfflineMode,
+                ...(opts.resolveInstalledPluginPrefixes
+                  ? { resolveInstalledPluginPrefixes: opts.resolveInstalledPluginPrefixes }
+                  : {}),
               }),
             profileOwners: {
               list: async () => {
@@ -3122,6 +3139,9 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       manifest: THERMY_PLUGIN_MANIFEST,
       backend,
       doorBridge: ensureDoorBridge(),
+      syncDoorTools: () => {
+        ensureDoorBridge()?.notifyToolsChanged();
+      },
       waitForBackgroundBriefings: async () => {
         await Promise.all([
           inboxBriefingController.waitForIdle(),
@@ -3132,6 +3152,11 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
     t.provide(provided);
 
     return async () => {
+      try {
+        unsubPluginActionsChanged?.();
+      } catch {
+        // Ignore unsubscribe errors during plugin teardown.
+      }
       await inboxBriefingController.dispose().catch((err) => {
         t.log(`thermy inbox briefing dispose warning: ${String(err)}`);
       });

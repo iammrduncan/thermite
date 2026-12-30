@@ -184,6 +184,23 @@ describe("Thermy Campaign Setup: RouteContext, Soul, Skills & Manifest", () => {
     assert.match(setupSkill.body, /parentRunId/);
     assert.match(setupSkill.body, /parentHandoffRef/);
     assert.match(setupSkill.body, /readyToLaunch:\s*false/);
+    // W2: Two-phase runtime.dockerfile_inline vs runtime.mounts[] + zero-SSH artifact provider guidance
+    assert.match(setupSkill.body, /allowDockerfileBuild:\s*true/);
+    assert.match(setupSkill.body, /runtime\.dockerfile_inline/);
+    assert.match(setupSkill.body, /runtime\.dockerfile/);
+    assert.match(setupSkill.body, /SHA-256/);
+    assert.match(setupSkill.body, /prepare_runtime/);
+    assert.match(setupSkill.body, /--network=none --read-only/);
+    assert.match(setupSkill.body, /runtime\.mounts\[\]/);
+    assert.match(setupSkill.body, /availableArtifactProviders/);
+    assert.match(setupSkill.body, /thermite_machines_set_artifact_plugins/);
+    assert.match(setupSkill.body, /join\.sh --upgrade/);
+    assert.doesNotMatch(setupSkill.body, /machinelearning-models/);
+
+    assert.match(DEFAULT_THERMY_SOUL, /runtime\.dockerfile_inline/);
+    assert.match(DEFAULT_THERMY_SOUL, /runtime\.mounts\[\]/);
+    assert.match(DEFAULT_THERMY_SOUL, /thermite_machines_set_artifact_plugins/);
+    assert.doesNotMatch(DEFAULT_THERMY_SOUL, /machinelearning-models/);
 
     for (const skill of [setupSkill, templateSkill]) {
       assert.match(skill.body, /thermite_campaigns_inspect_repo/);
