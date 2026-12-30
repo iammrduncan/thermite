@@ -63,6 +63,24 @@ Use this symptom-to-fix checklist when a runner fails to join or pass its wall s
 - **Cause:** The Linux host restricts unprivileged user namespaces (for example Ubuntu AppArmor userns restrictions or `kernel.unprivileged_userns_clone=0`).
 - **Fix:** Either allow unprivileged user namespaces for `bwrap`, or run Control with its default `wall-tools` app boundary (`THERMITE_WALL=tools`) or `wall-microsandbox` when `/dev/kvm` and `msb`/`krunvm` are available. See [Security and isolation](../explanation/security-and-isolation.md).
 
+## Campaign setup, `base_ref`, and bootstrap failures
+
+### Symptom: Campaign setup fails (`bootstrap.status === "failed"`) without proposing commands or goals
+
+- **Cause:** A headless CLI/MCP or `--no-thermy` Teacher bootstrap run exited without submitting a valid proposal (for example due to an ambiguous objective, missing toolchain details, or model/provider error).
+- **Fix:**
+  1. Open the run workspace to read the error summary, expanded output log, tool call trace, and seeded starting `thermite.yaml`.
+  2. **With Thermy enabled:** Click **Fix setup with Thermy** to open Guided Campaign Studio pre-loaded with the starting YAML and failure details so Thermy can author concrete `goals:` / `run:` and explicit runtime settings directly (or edit the YAML in place and click **Confirm & start run**).
+  3. **On `--no-thermy` deployments:** Click **Switch model** or **Ask Teacher to revise** with concrete instructions (`thermite runs retry-bootstrap <runId>`), or edit the seeded YAML in place and click **Confirm & start run** (`thermite runs confirm-bootstrap <runId>`).
+
+### Symptom: Launch fails with `VALIDATION_ERROR` on `base_ref` (or dry-run warns that `base_ref` is missing from mirror cache)
+
+- **Cause:** `base_ref` uses disallowed Git ref syntax (leading `-`, whitespace/control characters, `..`, `@{`, or glob characters) or refers to a commit SHA, tag, or branch that does not exist in the mirrored repository. Control fails closed at launch rather than silently checking out upstream `HEAD`.
+- **Fix:**
+  1. Verify the commit SHA, tag, or branch exists on the configured `repo` remote and is spelled cleanly (`git ls-remote <repo>`).
+  2. If `campaigns.dry_run` emits a non-blocking warning that `base_ref` is not yet in Control's local remote mirror cache, launching automatically fetches upstream refs/tags before resolving `base_ref` fail-closed.
+  3. To change `base_ref` on an existing run before any attempts have run, edit it in **`⋯ → Config`** (Tier 3); once attempts exist, `base_ref` is Tier 4 immutable — use **`⋯ → Clone as new run`**.
+
 ## Run blockers: `Disallowed editable path(s)` and `build_loop`
 
 ### Symptom: Run pauses or attempts fail with `Disallowed editable path(s): ...`

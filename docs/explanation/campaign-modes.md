@@ -17,7 +17,7 @@ Not every research problem looks like minimizing a single benchmark number. Opti
 | **Best fit** | Performance tuning, kernel/compiler optimization, model compression, algorithm speedups | Feature buildout, numerical accuracy targets, multi-requirement engineering specs | Literature reviews, architecture trade-off studies, evidence gathering before coding |
 | **Trade-off / cost** | Requires exclusive, low-noise measurement blocks (interleaved A/B + B/A) to avoid promoting noise | Binary pass/fail per goal gives less guidance on continuous trade-offs once a threshold is met | Relies on accessible primary sources; cannot substitute for empirical hardware measurement |
 
-In both `hill_climb` and `goal`, you can either supply the full evaluation contract up front or start **objective-first** (`objective` without `run`/`goals`, or `runtime.bootstrap: true`), letting Teacher inspect the mirrored repo inside a read-only wall and propose a draft manifest for owner confirmation before any worker lane starts.
+In both `hill_climb` and `goal`, you supply the full evaluation contract up front (in the Web UI with Thermy enabled, Guided Campaign Studio authors concrete `run:` / `goals:` and explicit runtime settings interactively and blocks launching incomplete or `runtime.bootstrap: true` drafts). For headless CLI/MCP workflows or `--no-thermy` deployments, you can also start **objective-first** (`objective` without `run`/`goals`, or `runtime.bootstrap: true`), letting Teacher inspect the mirrored repo inside a read-only wall and propose a draft manifest for owner confirmation before any worker lane starts.
 
 ## Why `goal` mode uses a single-build shared workspace
 

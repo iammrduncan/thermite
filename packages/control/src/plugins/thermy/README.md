@@ -32,7 +32,7 @@ Configure Thermy interactively in **Setup › Thermy** (`#/setup/thermy`) or via
 - **Inbox (`#/plugins/inbox`):** Gmail-style triage for open run escalations (`needs`) with explicit resolution actions, live-streamed inline replies (including image/file attachments), and button-aware decision guidance.
 - **Workbench (`#/plugins/thermy`):** Full chat workspace with clipboard image paste and drag-and-drop attachments across all chat surfaces, **Thermy Pages** (Markdown notes and sandboxed interactive HTML artifacts), persistent **Memories**, uploaded **Library** files, and a 1-click **Resume in Campaign Studio** header button on linked campaign setup threads.
 - **`⌘J` Contextual Overlay:** Route-aware side panel that keeps separate threads per campaign and per screen while reading the active screen snapshot.
-- **Campaign Setup Studio (`#/campaigns/new`):** Guided repository inspection and live `thermite.yaml` draft/dry-run authoring inside an isolated `campaign_setup` page session. Browsing creates zero database rows; once you edit or send a message, Control persists the draft (`thermite_campaign_drafts`) so you can leave and resume from Step 1 or Workbench.
+- **Campaign Setup Studio (`#/campaigns/new`):** Guided repository inspection and live `thermite.yaml` draft/dry-run authoring inside an isolated `campaign_setup` page session. When Thermy is enabled, it acts as the active setup builder — finishing incomplete drafts (**Ask Thermy to finish setup** / **Finish setup with Thermy**), rejecting `runtime.bootstrap: true`, forwarding optional `parentRunId`/`parentHandoffRef` lineage from parent runs, and serving as the primary **Fix setup with Thermy** recovery flow if a setup run fails. Browsing creates zero database rows; once you edit or send a message, Control persists the draft (`thermite_campaign_drafts`) so you can leave and resume from Step 1 or Workbench.
 
 See [Use Thermy and Pages](../../../../../docs/how-to/use-thermy-and-pages.md) for a complete walkthrough.
 
@@ -40,7 +40,7 @@ See [Use Thermy and Pages](../../../../../docs/how-to/use-thermy-and-pages.md) f
 
 Invoke playbooks directly in any Thermy composer using `$<slug>` or leading `/<slug>`:
 
-- `$campaign-setup` — inspect a repo read-only, author, dry-run validate, and patch `thermite.yaml`.
+- `$campaign-setup` — inspect a repo read-only (honoring `base_ref`), author concrete `run:` / `goals:` and explicit runtimes, dry-run validate, and repair incomplete or failed campaign setups.
 - `$inspect-run` — parallel read briefing for an active, paused, or completed run.
 - `$goal-diagnosis` — diagnose stalled or build-looping `goal` runs with steering or tiered edits.
 - `$experiment-review` — audit candidate diffs, A/A noise floors, guards, and promotion holds.

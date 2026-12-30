@@ -85,7 +85,7 @@ questions:
 | `repo` | `string` | *(optional)* | Git repository URL (`https://`, `ssh://`, or local path). |
 | `base_ref` (`baseRef`) | `string` (1–256 chars) | *(upstream `HEAD`)* | Git commit SHA, tag, or branch pinned as the starting commit for run worktrees, read-only Judge snapshots, baselines, and Teacher bootstrap. Fails closed at launch if the ref cannot be resolved in the mirrored repository. |
 | `device` (`target`) | `string` | `"cpu"` | Target runner hardware pool (e.g. `cpu`, `cuda`, `metal`, `rocm`, `vulkan-gpu`). Unused in `research` mode. |
-| `objective` | `string` | *(optional)* | Plain-English campaign objective (required for `research` if `topic` is omitted; triggers bootstrap when `run`/`goals` are omitted in code modes). |
+| `objective` | `string` | *(optional)* | Plain-English campaign objective (required for `research` if `topic` is omitted; triggers Teacher bootstrap in headless CLI/MCP and `--no-thermy` code runs when `run`/`goals` are omitted). |
 | `editable_paths` | `string[]` | `["**"]` | Repo-relative paths or globs workers may modify. Rejects `/`, `..`, `.git`, `.thermite`, and `runtime.dockerfile`. |
 | `build` | `string` | *(optional)* | Shell command to build candidate commits. |
 | `check` | `string` | *(optional)* | Correctness command run before measurement or goal checks. |
@@ -142,7 +142,7 @@ Rejected in `goal` mode: `cases`, `score` (explicit), `secondary_metrics`, and `
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `goals` | `Goal[]` | *(required unless bootstrapping)* | Ordered acceptance criteria evaluated inside a shared attempt workspace. |
+| `goals` | `Goal[]` | *(required; optional only during headless CLI/MCP or `--no-thermy` Teacher bootstrap)* | Ordered acceptance criteria evaluated inside a shared attempt workspace. |
 | `goal_validation` | `"affected" \| "all"` | *(unset)* | Whether to re-verify only watch-path-affected goals or all goals. |
 | `global_trigger_paths` | `string[]` (max `64`) | *(unset)* | Paths that trigger re-validation of every goal when modified. |
 | `review_panel` | `boolean` | *(unset)* | Enables Judge-side review panel gating. |

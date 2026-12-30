@@ -61,7 +61,7 @@
 
 | Surface | Impact (`None` if N/A) |
 | --- | --- |
-| **Canonical Guides (`docs/`)** | <Diátaxis pages to add/update, or `None`> |
+| **Canonical Guides (`docs/`)** | <Primary + secondary Diátaxis pages (`tutorials/`, `how-to/`, `reference/`, `explanation/`) that mention changed concepts, flags, or UI copy — or `None`> |
 | **Package & Plugin `README.md`s** | <Affected `packages/*/README.md`, `plugins/*/README.md`, or bundled plugin `README.md`s, or `None`> |
 | **Portal & Thermy Manifest (`docs/manifest.json`)** | <New/updated manifest entries, aliases, or `deploy/Dockerfile` copies, or `None`> |
 | **Screenshots (`docs/assets/screenshots/`)** | <`npm run docs:screenshots -- --filter <target-id>` targets if documented screens change, or `None`> |
@@ -83,6 +83,7 @@
 - [ ] Website build and link/registry checks pass (`npm run build:website`).
 - [ ] *(If visual and documented screens changed)* Affected screenshots regenerated (`npm run docs:screenshots -- --filter <target-id>`).
 - [ ] Canonical `docs/`, `docs/manifest.json`, and affected package/plugin `README.md` files updated in the same commit.
+- [ ] Fresh subagent docs review completed against the phase diff (auditing canonical `docs/`, `docs/manifest.json`, and `README.md`s for stale claims, changed UI labels/flags, and missed secondary pages) with findings resolved.
 - [ ] Every studied paper, system, library, or asset credited in `CREDITS.md` in the same commit.
 - [ ] Linked `REQ-NNN` status updated in [`requirements.md`](../requirements.md).
 

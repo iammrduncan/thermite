@@ -34,6 +34,8 @@ Open **Setup › Git & Sync** (`#/setup/git`). Under **Add Git credential**, cho
 
 Control mirrors your repository into a local bare repository under `/var/lib/thermite/data` and exposes it to runners strictly read-only at `/git/runs/<runId>.git` using short-lived, job-scoped `thm_git_*` bearer tokens and hardened Git flags (`core.hooksPath=/dev/null`, `protocol.ext.allow=never`). Compute runners never receive your SSH key or PAT.
 
+> **Pinning a starting commit (`base_ref` vs. `git.base`):** Set top-level `base_ref` in `thermite.yaml` to pin a specific Git commit SHA, tag, or branch as the starting point for worktrees, read-only Judge snapshots, baselines, and Teacher bootstrap (Control fails closed at launch if `base_ref` cannot be resolved in the mirrored repository). By contrast, `git.base` controls only the target branch for Pull Requests when `git.on_champion: pr`. See [Campaign YAML reference](../reference/campaign-yaml.md#top-level-fields).
+
 Set workspace defaults under **Setup › Git & Sync → Champion sync defaults**, or override per campaign in `thermite.yaml`:
 
 | `git.on_champion` (`onChampion`) | What the bundled `git-sync` plugin does on confirmed champion promotion |

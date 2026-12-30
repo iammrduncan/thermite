@@ -179,6 +179,8 @@ To disable Thermy on an existing installation:
 1. Set `THERMITE_DISABLE_THERMY=1` in `/opt/thermite/.env`.
 2. Restart Control with `sudo thermite down && sudo thermite up`.
 
+Running without Thermy restores the built-in Home readiness view, opens **Campaigns › New campaign** directly into Full Manual (skipping Step 1's guided picker), and enables the legacy Teacher bootstrap controls (**Let bootstrap choose runtime**, **Build setup with Teacher**, **Switch model**, and **Ask Teacher to revise**). See [Create a campaign](create-a-campaign.md).
+
 ## Uninstall Thermite
 
 ```sh

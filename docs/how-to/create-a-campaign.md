@@ -8,7 +8,7 @@ Create a campaign from the Control Web UI (**Campaigns › New campaign**) or fr
 
 ## Choose a setup path in the Web UI
 
-Open **Campaigns › New campaign** (`#/campaigns/new`). Step 1 (**Choose setup path**) offers three paths — you can switch between guided setup and the full manual editor at any time (**Edit manually** / **Change path**) without losing your draft:
+Open **Campaigns › New campaign** (`#/campaigns/new`). Step 1 (**Choose setup path**) offers three paths — you can switch between guided setup and the full manual editor at any time (**Edit manually** / **Change path**) without losing your draft *(when running with `--no-thermy`, `#/campaigns/new` opens directly into Full Manual)*:
 
 | Path | Card label | When to use it |
 | --- | --- | --- |
@@ -28,7 +28,7 @@ Open **Campaigns › New campaign** (`#/campaigns/new`). Step 1 (**Choose setup 
 1. Click **Start with Thermy** (or **Choose a template** under **Template + Thermy setup**).
 2. In the left chat pane, provide your repository URL (plus a Git credential from **Setup › Git & Sync** `#/setup/git` if the repository is private) and state what you want to optimize, build, or investigate.
 3. Thermy calls `campaigns.inspect_repo` (read-only file tree and bounded text snippets) and inspects your enrolled machines, then updates the right-hand **Live Draft** pane via `thermite_campaign_draft_update` without creating a campaign or starting a run (Campaign Studio auto-saves your draft in the background).
-4. Review the parsed fields, `editable_paths`, commands, compute allocation, and dry-run status on the right. Because Thermy is the setup builder whenever it is enabled, Campaign Studio blocks launching incomplete drafts (`0` goals in `goal` mode, missing `run:` in `hill_climb`, or `runtime.bootstrap: true`) and provides a 1-click **Ask Thermy to finish setup** button instead of falling through to legacy Teacher bootstrap. Click **Edit manually** if you want to adjust any field directly before launching.
+4. Review the parsed fields, `editable_paths`, commands, compute allocation, and dry-run status on the right. When you chain a follow-up campaign from a parent run via Thermy (for example turning a completed Research run into a `goal` or `hill_climb` campaign), Live Draft also displays a **Chained from run** metadata row and persists `parentRunId` and `parentHandoffRef` across draft auto-saves into `runs.start`. Because Thermy is the setup builder whenever it is enabled, Campaign Studio blocks launching incomplete drafts (`0` goals in `goal` mode, missing `run:` in `hill_climb`, or `runtime.bootstrap: true`) and provides a 1-click **Ask Thermy to finish setup** button instead of falling through to legacy Teacher bootstrap. Click **Edit manually** if you want to adjust any field directly before launching.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/campaign-new-v3-studio-dark.webp" />
@@ -41,7 +41,7 @@ Open **Campaigns › New campaign** (`#/campaigns/new`). Step 1 (**Choose setup 
 2. Fill in the campaign identity, mode (`hill_climb`, `goal`, or `research`), repository URL, and target `device` pool (`cpu`, `cuda`, `metal`, `rocm`, or `vulkan-gpu`).
 3. Set **`editable_paths`** to the exact files or globs agents are allowed to modify. Keep build/check/benchmark scripts and reference fixtures outside `editable_paths` so agents cannot alter their own grading harness.
 4. Configure **Commands & score** (or **Goals** for `goal` mode; **Topic & questions** for `research` mode).
-5. Expand **Runtime Environment** if your campaign needs a custom OCI image, repo `Dockerfile`, inline Dockerfile, or named `:ro` mounts. When Thermy is enabled, the legacy `runtime.bootstrap` toggle is hidden and incomplete drafts route back to Thermy; on `--no-thermy` deployments, Full Manual defaults to **`runtime.bootstrap: false`** with an optional Teacher bootstrap toggle. See [Configure runtimes and artifacts](configure-runtimes-and-artifacts.md) for details.
+5. Expand **Runtime Environment** if your campaign needs a custom OCI image, repo `Dockerfile`, inline Dockerfile, or named `:ro` mounts. When Thermy is enabled, the legacy `runtime.bootstrap` toggle is hidden and incomplete drafts show a **Finish setup with Thermy** action that routes straight back to Guided Studio; on `--no-thermy` deployments, Full Manual defaults to **`runtime.bootstrap: false`** with an optional Teacher bootstrap toggle. See [Configure runtimes and artifacts](configure-runtimes-and-artifacts.md) for details.
 6. Under **Compute allocation**, attach one or more online machines (`+ Add machine`) and assign CPU, RAM, and GPU slices (`resources.machines[]` or role-scoped `resources.pools[]`, including physical CPU core pinning via `--cpuset-cpus` — see [Allocate compute, pin CPUs and GPUs, and tune multi-lane pools](allocate-compute-and-gpu-pools.md)). Both the UI and Control block launch if an attached machine is offline, lacks the target device pool, allocates `0` GPUs for a GPU pool, or lacks remaining headroom. *(Research campaigns run on Control and skip runner pool checks.)*
 7. Optionally select per-run models under **Model** (see [Configure models and providers](configure-models-and-providers.md)) and attach readable KB collections or a briefing under **Knowledge & briefing** (see [Use Knowledge Base and web research](use-knowledge-and-web-research.md)).
 
@@ -133,7 +133,7 @@ device: cpu
 objective: "Minimize p99 latency on the benchmark suite without degrading numerical accuracy."
 ```
 
-When launched, the run enters `bootstrapping`: Teacher 1 inspects the mirrored repository (at `base_ref` when pinned) inside a read-only wall zone and streams progress to the Run Workspace (`GET /v1/runs/:runId/bootstrap/log`). When Teacher submits its proposal, the run enters `awaiting_confirmation` with an editable form and live YAML preview. Review or adjust the commands and runtime, then click **Confirm & start run** (`thermite runs confirm-bootstrap <runId>`) or **Ask Teacher to revise** (`thermite runs retry-bootstrap <runId>`). If setup fails, the workspace displays the error, output log, and seeded starting YAML so you can click **Fix setup with Thermy** (when Thermy is enabled), edit in place, or switch model / ask Teacher to revise (`--no-thermy`).
+When launched, the run enters `bootstrapping`: Teacher 1 inspects the mirrored repository (at `base_ref` when pinned) inside a read-only wall zone and streams progress to the Run Workspace (`GET /v1/runs/:runId/bootstrap/log`). When Teacher submits its proposal, the run enters `awaiting_confirmation` with an editable form and live YAML preview. Review or adjust the commands and runtime, then click **Confirm & start run** (`thermite runs confirm-bootstrap <runId>`), **Edit with Thermy** (when Thermy is enabled), or **Ask Teacher to revise** (`--no-thermy`, or `thermite runs retry-bootstrap <runId>` from CLI/MCP). If setup fails, the workspace displays the error, output log, and seeded starting YAML so you can click **Fix setup with Thermy** (when Thermy is enabled), edit in place, or switch model / ask Teacher to revise (`--no-thermy`).
 
 ## Dry-run validate before spending tokens
 
@@ -143,13 +143,13 @@ Always validate syntax, `editable_paths`, provider readiness, runtime artifact a
 thermite run thermite.yaml --dry-run
 ```
 
-In the Web UI, the **Dry-run** check runs the same `campaigns.dry_run` endpoint (`POST /v1/campaigns/dry-run`) and lists any blocking errors or warnings (for example offline machines, missing `:ro` artifacts, or machine-local `prv_*` IDs in a committed manifest).
+In the Web UI, **Dry-run check** calls the same `campaigns.dry_run` endpoint (`POST /v1/campaigns/dry-run`) and reports blocking errors or warnings (for example offline machines, missing `:ro` artifacts, or machine-local `prv_*` IDs in a committed manifest). `campaigns.dry_run` also returns `willBootstrap` and `bootstrapReasons` so callers can tell before launch whether a manifest would enter Teacher bootstrap, and checks `base_ref` in `gitCheck` (failing closed immediately for local repositories, or emitting a non-blocking warning if a remote mirror cache does not yet have a newly pushed ref — launch always fetches and verifies `base_ref` fail-closed).
 
 Fix any reported issues and repeat the dry run until it reports ready.
 
 ## Launch the campaign and retrieve champions
 
-In the Web UI, click **Create & Start Run** (or **Launch** from the Guided Studio). From the CLI:
+In the Web UI, click **Launch campaign** (on `--no-thermy` deployments, bootstrap manifests switch the button label to **Build setup with Teacher**). From the CLI:
 
 ```sh
 # Create the campaign and start a run

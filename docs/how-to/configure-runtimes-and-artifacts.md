@@ -42,9 +42,9 @@ goals:
 
 Defaults when omitted: `tmpfs_mb: 512` (`64`–`16384`), `tmpfs_exec: false`, `max_procs: 1024` (`64`–`8192`). Set `tmpfs_exec: true` only when a build tool must execute binaries out of `/tmp`.
 
-### Optional: Let Teacher propose the runtime (`runtime.bootstrap: true`)
+### Optional: Let Teacher propose the runtime (`runtime.bootstrap: true` — CLI, MCP, and `--no-thermy`)
 
-Full Manual setup in **Campaigns › New campaign** defaults to `runtime.bootstrap: false` so your declared `runtime:` (or the runner's default container) runs as written. To let Teacher inspect your repository and matched runner capabilities and propose an OCI image or Dockerfile during bootstrap instead, enable **Let bootstrap choose runtime** (`runtime.bootstrap: true`) with an optional `guidance` hint (up to `2,000` characters, for example `"CUDA 12.9 sm_70, Zig 0.14, Python 3.11"`). Review, switch modes, or edit the proposed Dockerfile on the **Bootstrap Confirmation** screen (`thermite runs confirm-bootstrap <runId> --runtime ...`) before any container image builds.
+When Thermy (or another `campaign.guided` assistant) is enabled in the Web UI, the **Let bootstrap choose runtime** toggle is hidden in Full Manual and `runtime.bootstrap: true` is rejected in Guided Studio — ask Thermy to configure an explicit `runtime.image`, `Dockerfile`, or `:ro` mount directly instead. On `--no-thermy` deployments (or headless CLI/MCP runs), Full Manual setup in **Campaigns › New campaign** defaults to `runtime.bootstrap: false` so your declared `runtime:` (or the runner's default container) runs as written; enable **Let bootstrap choose runtime** (`runtime.bootstrap: true`) with an optional `guidance` hint (up to `2,000` characters, for example `"CUDA 12.9 sm_70, Zig 0.14, Python 3.11"`) to let Teacher inspect your repository and matched runner capabilities and propose an OCI image or Dockerfile on the **Bootstrap Confirmation** screen (`thermite runs confirm-bootstrap <runId> --runtime ...`) before any container image builds.
 
 ## Run two-phase online prepare and offline execution
 

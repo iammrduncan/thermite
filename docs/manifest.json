@@ -41,7 +41,7 @@
       "slug": "create-a-campaign",
       "aliases": ["your-repository"],
       "title": "Create a Campaign",
-      "description": "Author, validate, and launch a campaign against your own repository using guided, template, or manual setup in the Web UI or via the CLI, including the metric-reporting contract, THERMITE_TOKEN bootstrap, and spend caps.",
+      "description": "Author, auto-save and resume drafts, validate, and launch a campaign against your own repository using guided, template, or manual setup in the Web UI or via the CLI, including the metric-reporting contract, THERMITE_TOKEN bootstrap, and spend caps.",
       "section": "How-to",
       "repoPath": "docs/how-to/create-a-campaign.md",
       "format": "markdown",

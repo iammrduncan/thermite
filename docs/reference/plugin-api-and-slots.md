@@ -52,7 +52,7 @@ Defined in `packages/core/src/plugin/manifest.ts`. Browser ESM modules register 
 | `compute.machine.summary` | `#/compute` machine row/card | Compact status badges on a machine summary entry. |
 | `compute.machine.detail` | `#/compute` Machine Detail view | Detailed per-machine panels (active notebook sessions, model caches, device plugins). |
 | `campaign.advanced.section` | New Campaign **Advanced** fold | Per-campaign plugin override panel (e.g. `web`, `skills-mcp`). |
-| `campaign.guided` | New Campaign guided picker | Guided campaign creation studio (`thermy`). |
+| `campaign.guided` | New Campaign guided picker | Guided campaign setup studio (`thermy`). Mounting a `campaign.guided` slot switches Core `CampaignsView` and `BootstrapView` into assistant-first mode, hiding legacy Teacher bootstrap toggles and routing incomplete or failed setups back to the slot via `initialPrompt`. |
 
 ## `PluginApi` surface (`setup(t)`)
 
