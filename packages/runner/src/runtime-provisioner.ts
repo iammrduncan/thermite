@@ -9,7 +9,7 @@ import {
 import type * as M from "@thermite/core/machine";
 import { DEFAULT_PREWARM_TIMEOUT_MS } from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
-import { isSafeBuildCacheVolumeName } from "@thermite/core/plugin";
+import { isSafeBuildCacheVolumeName, PLUGIN_NAME_RE } from "@thermite/core/plugin";
 import type { RunnerJobRuntimeSpec } from "./nats.ts";
 import { spawnInProcessGroup } from "./pgid.ts";
 import {
@@ -42,6 +42,7 @@ export type RunnerRuntimePolicy = R<{
   allowedHostEnv?: readonly string[];
   artifactStorage?: M.ArtifactStorageTarget;
   lockArtifactStorage?: boolean;
+  lockArtifactPlugins?: boolean;
   maxArtifactCacheGb?: number;
   minFreeDiskGb?: number;
   artifactPlugins?: readonly string[];
@@ -59,6 +60,11 @@ export type RuntimeProvisionerOptions = R<{
   defaultImage?: string;
   execRunner?: ContainerExecRunner;
   artifactProviders?: readonly P.RuntimeArtifactProvider[];
+  availableArtifactProviders?: readonly string[] | (() => readonly string[]);
+  loadArtifactProvider?: (
+    slug: string,
+    policy: RunnerRuntimePolicy,
+  ) => Promise<P.RuntimeArtifactProvider | undefined>;
   wallBoundary?: P.WallBoundary;
   controlUrl?: string;
   persistPolicy?: (nextPolicy: RunnerRuntimePolicy) => Promise<void>;
@@ -138,6 +144,9 @@ export type RunArtifactOpResult = R<{
   detail?: string;
   previousStorage?: M.ArtifactStorageTarget;
   artifactStorage?: M.ArtifactStorageTarget;
+  previousArtifactPlugins?: readonly string[];
+  artifactPlugins?: readonly string[];
+  availableArtifactProviders?: readonly string[];
   reclaimedBytes?: number;
   prunedRefs?: readonly string[];
   skippedActiveRefs?: readonly string[];
@@ -1044,15 +1053,27 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
   const machineLabel = opts.machineId ?? "runner";
   const cacheFile = path.join(opts.workRoot, "runtime-cache.json");
   const buildCacheFile = path.join(opts.workRoot, "build-cache.json");
-  const providers = opts.artifactProviders ?? [];
+  const providers: P.RuntimeArtifactProvider[] = [...(opts.artifactProviders ?? [])];
   const providersById = new Map<string, P.RuntimeArtifactProvider>();
   const extraMountPrefixes: string[] = [];
-  for (const p of providers) {
-    providersById.set(p.id, p);
-    for (const pfx of p.mountPrefixes ?? []) {
-      if (!extraMountPrefixes.includes(pfx)) extraMountPrefixes.push(pfx);
+  const rebuildProviderIndexes = () => {
+    providersById.clear();
+    extraMountPrefixes.length = 0;
+    for (const p of providers) {
+      providersById.set(p.id, p);
+      for (const pfx of p.mountPrefixes ?? []) {
+        if (!extraMountPrefixes.includes(pfx)) extraMountPrefixes.push(pfx);
+      }
     }
-  }
+  };
+  rebuildProviderIndexes();
+  const resolveAvailableArtifactProviders = (): string[] => {
+    const raw =
+      typeof opts.availableArtifactProviders === "function"
+        ? opts.availableArtifactProviders()
+        : (opts.availableArtifactProviders ?? []);
+    return [...new Set([...raw, ...providers.map((p) => p.id)])].sort();
+  };
   const activeRefs = new Map<string, number>();
   let buildCacheOpQueue: Promise<void> = Promise.resolve();
   let detectedEngine: ContainerEngine | null = null;
@@ -1847,6 +1868,8 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
       artifactCacheUsedBytes: artStats.usedBytes,
       artifactCacheLimitBytes: artStats.limitBytes,
       artifactProviders: providers.map((p) => p.id),
+      availableArtifactProviders: resolveAvailableArtifactProviders(),
+      artifactPluginsLocked: currentPolicy.lockArtifactPlugins === true,
       notebooksSupported: true,
       allowNotebookEgress: Boolean(currentPolicy.allowNotebookEgress),
     };
@@ -1925,6 +1948,117 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
         previousStorage,
         artifactStorage: rawTarget,
         data: { ok: true, previousStorage, artifactStorage: rawTarget },
+      };
+    }
+
+    if (input.op === "set_artifact_plugins") {
+      const rawSlugs = input.params?.artifactPlugins;
+      if (!Array.isArray(rawSlugs) || rawSlugs.length > 16) {
+        const detail = "Invalid artifactPlugins (expected array of up to 16 valid plugin slugs)";
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          detail,
+          data: { ok: false, code: "INVALID_INPUT", detail },
+        };
+      }
+      const requested: string[] = [];
+      for (const item of rawSlugs) {
+        if (typeof item !== "string" || !PLUGIN_NAME_RE.test(item.trim())) {
+          const detail = `Invalid artifact plugin slug "${String(item)}"`;
+          return {
+            ok: false,
+            code: "INVALID_INPUT",
+            detail,
+            data: { ok: false, code: "INVALID_INPUT", detail },
+          };
+        }
+        const clean = item.trim();
+        if (!requested.includes(clean)) requested.push(clean);
+      }
+      if (currentPolicy.lockArtifactPlugins === true) {
+        const detail =
+          "FORBIDDEN: artifactPlugins is locked by runner policy (lockArtifactPlugins: true)";
+        emit("stderr", `[artifact_op] op=set_artifact_plugins error=${detail}`);
+        return {
+          ok: false,
+          code: "FORBIDDEN",
+          detail,
+          data: { ok: false, code: "FORBIDDEN", detail },
+        };
+      }
+      if (activeRefs.size > 0) {
+        const detail = "CONFLICT: cannot change artifactPlugins while active jobs hold mounts";
+        emit("stderr", `[artifact_op] op=set_artifact_plugins error=${detail}`);
+        return {
+          ok: false,
+          code: "CONFLICT",
+          detail,
+          data: { ok: false, code: "CONFLICT", detail, activeRefCount: activeRefs.size },
+        };
+      }
+      const previousArtifactPlugins = providers.map((p) => p.id);
+      const nextProviders: P.RuntimeArtifactProvider[] = [];
+      const seenIds = new Set<string>();
+      const activeStorage = await resolveArtifactStorage(opts.wallBoundary);
+      for (const slug of requested) {
+        let provider = providersById.get(slug);
+        if (!provider) {
+          provider = await opts.loadArtifactProvider?.(slug, currentPolicy);
+          if (!provider) {
+            const detail = `Artifact plugin "${slug}" is not installed on ${machineLabel}.`;
+            emit("stderr", `[artifact_op] op=set_artifact_plugins error=${detail}`);
+            return {
+              ok: false,
+              code: "NOT_FOUND",
+              detail,
+              data: { ok: false, code: "NOT_FOUND", detail },
+            };
+          }
+          if (typeof provider.setStorageTarget === "function") {
+            await provider.setStorageTarget(activeStorage);
+          }
+        }
+        if (!seenIds.has(provider.id)) {
+          seenIds.add(provider.id);
+          nextProviders.push(provider);
+        }
+      }
+      const nextSlugs = nextProviders.map((p) => p.id);
+      const prevPolicy = currentPolicy;
+      const nextPolicy: RunnerRuntimePolicy = { ...currentPolicy, artifactPlugins: nextSlugs };
+      currentPolicy = nextPolicy;
+      try {
+        await opts.persistPolicy?.(nextPolicy);
+      } catch (err) {
+        currentPolicy = prevPolicy;
+        throw err;
+      }
+      providers.length = 0;
+      providers.push(...nextProviders);
+      rebuildProviderIndexes();
+      artifactListCache = null;
+      artifactStatsCache = null;
+      const artifacts = await refreshArtifacts(true).catch(
+        () => [] as readonly M.MachineArtifactInfo[],
+      );
+      const availableArtifactProviders = resolveAvailableArtifactProviders();
+      emit(
+        "stdout",
+        `[artifact_op] op=set_artifact_plugins previousArtifactPlugins=${previousArtifactPlugins.join(",") || "none"} artifactPlugins=${nextSlugs.join(",") || "none"}`,
+      );
+      return {
+        ok: true,
+        previousArtifactPlugins,
+        artifactPlugins: nextSlugs,
+        availableArtifactProviders,
+        artifacts,
+        data: {
+          ok: true,
+          previousArtifactPlugins,
+          artifactPlugins: nextSlugs,
+          availableArtifactProviders,
+        },
       };
     }
 

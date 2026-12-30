@@ -1,16 +1,17 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { type Dirent, existsSync, readdirSync, readFileSync } from "node:fs";
 import { chmod, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { fromSeed } from "@nats-io/nkeys";
 import type { ArtifactStorageTarget } from "@thermite/core/machine";
-import type {
-  DevicePlugin,
-  PluginApi,
-  RuntimeArtifactProvider,
-  WallBoundary,
-  WallPlugin,
+import {
+  type DevicePlugin,
+  PLUGIN_NAME_RE,
+  type PluginApi,
+  type RuntimeArtifactProvider,
+  type WallBoundary,
+  type WallPlugin,
 } from "@thermite/core/plugin";
 import { createBuiltinDevicePlugins, filterDevicePlugins } from "./devices/index.ts";
 import { type RunnerConfigFile, validateExplicitWsFallbackUrl } from "./join.ts";
@@ -84,6 +85,11 @@ export type RunnerDaemonOptions = Readonly<{
   wall?: WallPlugin;
   devicePlugins?: readonly RunnerDevicePlugin[];
   artifactProviders?: readonly RuntimeArtifactProvider[];
+  availableArtifactProviders?: readonly string[] | (() => readonly string[]);
+  loadArtifactProvider?: (
+    slug: string,
+    policy: RunnerRuntimePolicy,
+  ) => Promise<RuntimeArtifactProvider | undefined>;
   gitProbe?: GitProbeFn;
 }>;
 
@@ -124,13 +130,14 @@ function parsePluginSlugs(
   raw: unknown,
   field: string,
   configPath: string,
+  preserveEmpty = false,
 ): readonly string[] | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (!Array.isArray(raw) || raw.some((x) => typeof x !== "string" || !PLUGIN_RE.test(x.trim()))) {
     throw new Error(`Runner config at ${configPath} has invalid "${field}" field`);
   }
   const list = [...new Set(raw.map((x) => (x as string).trim()).filter(Boolean))];
-  return list.length > 0 ? list : undefined;
+  return preserveEmpty || list.length > 0 ? list : undefined;
 }
 
 function parsePluginSettings(
@@ -307,6 +314,7 @@ export function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
       rp.artifactPlugins,
       "runtimePolicy.artifactPlugins",
       path,
+      true,
     );
     const rpPluginSettings = parsePluginSettings(
       rp.pluginSettings,
@@ -349,10 +357,13 @@ export function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
       ...(typeof rp.lockArtifactStorage === "boolean"
         ? { lockArtifactStorage: rp.lockArtifactStorage }
         : {}),
+      ...(typeof rp.lockArtifactPlugins === "boolean"
+        ? { lockArtifactPlugins: rp.lockArtifactPlugins }
+        : {}),
       ...(maxArtifactCacheGb !== undefined ? { maxArtifactCacheGb } : {}),
       ...(maxBuildCacheGb !== undefined ? { maxBuildCacheGb } : {}),
       ...(minFreeDiskGb !== undefined ? { minFreeDiskGb } : {}),
-      ...(rpArtifactPlugins ? { artifactPlugins: rpArtifactPlugins } : {}),
+      ...(rpArtifactPlugins !== undefined ? { artifactPlugins: rpArtifactPlugins } : {}),
       ...(rpPluginSettings ? { pluginSettings: rpPluginSettings } : {}),
       ...(rpAllowNotebookEgress !== undefined
         ? { allowNotebookEgress: rpAllowNotebookEgress }
@@ -435,6 +446,55 @@ export function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
 }
 
 const PLUGIN_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+export function isArtifactProviderPluginManifest(raw: unknown): raw is { readonly name: string } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.name !== "string" || !PLUGIN_NAME_RE.test(obj.name)) return false;
+  const exts = obj.extensions;
+  if (!exts || typeof exts !== "object" || Array.isArray(exts)) return false;
+  const thermite = (exts as Record<string, unknown>)["com.usethermite"];
+  if (!thermite || typeof thermite !== "object" || Array.isArray(thermite)) return false;
+  const t = thermite as Record<string, unknown>;
+  if (typeof t.runner !== "string" || t.runner.trim().length === 0) return false;
+  const hasCategory = t.category === "artifacts";
+  const hasProvides =
+    Array.isArray(t.provides) && t.provides.some((p) => p === "artifact_provider");
+  return hasCategory || hasProvides;
+}
+
+export function discoverInstalledArtifactPlugins(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): readonly string[] {
+  const explicitDir = env.THERMITE_PLUGINS_DIR?.trim();
+  const pluginsDir = explicitDir
+    ? resolve(explicitDir)
+    : resolve(dirname(fileURLToPath(import.meta.url)), "../../../plugins");
+  if (!existsSync(pluginsDir)) return [];
+  let entries: readonly Dirent[];
+  try {
+    entries = readdirSync(pluginsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const found: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !PLUGIN_NAME_RE.test(entry.name)) continue;
+    const manifestPath = join(pluginsDir, entry.name, "plugin.json");
+    if (!existsSync(manifestPath)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as unknown;
+      if (isArtifactProviderPluginManifest(parsed) && parsed.name === entry.name) {
+        found.push(entry.name);
+      }
+    } catch {
+      // Skip malformed manifests without failing discovery.
+    }
+  }
+  found.sort();
+  return found;
+}
+
 export async function loadRunnerPluginModule(
   slug: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
@@ -709,65 +769,88 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
   };
 
   const controlUrl = active?.loopbackControlUrl ?? cfg.controlUrl;
+  let cachedEngine: ContainerEngine | null | undefined;
+  const detectEngineOnce = async (): Promise<ContainerEngine | null> => {
+    if (cachedEngine !== undefined) return cachedEngine;
+    if (wall.capabilities.boundary !== "container") {
+      cachedEngine = null;
+      return null;
+    }
+    for (const candidate of ["podman", "docker"] as const) {
+      const res = await spawnInProcessGroup([candidate, "--version"], { timeoutMs: 5_000 }).catch(
+        () => null,
+      );
+      if (res && res.exitCode === 0 && !res.timedOut && !res.cancelled) {
+        cachedEngine = candidate;
+        return candidate;
+      }
+    }
+    cachedEngine = null;
+    return null;
+  };
+  const listVolumes = async (
+    filterLabels?: Readonly<Record<string, string>>,
+  ): Promise<readonly ManagedOciVolumeInfo[]> => {
+    if (opts.runtimeProvisioner) {
+      return opts.runtimeProvisioner.listVolumes(filterLabels);
+    }
+    const eng = await detectEngineOnce();
+    if (!eng) return [];
+    return listManagedOciVolumes(eng, spawnInProcessGroup, filterLabels);
+  };
+  const buildArtifactProviderContext = (
+    artSlug: string,
+    policySnapshot: RunnerRuntimePolicy,
+  ): RunnerArtifactProviderContext => {
+    const mergedSettings: Record<string, Record<string, unknown>> = {
+      ...(cfg.pluginSettings ?? {}),
+      ...(policySnapshot.pluginSettings ?? {}),
+    };
+    const storageTarget: ArtifactStorageTarget =
+      policySnapshot.artifactStorage ??
+      (wall.capabilities.boundary === "container" ? "container_volume" : "runner_host");
+    return {
+      workRoot,
+      artifactCacheDir: join(workRoot, "artifacts", artSlug),
+      machineId: cfg.machineId,
+      controlUrl,
+      storageTarget,
+      wallBoundary: wall.capabilities.boundary,
+      maxArtifactCacheGb: policySnapshot.maxArtifactCacheGb ?? DEFAULT_MAX_ARTIFACT_CACHE_GB,
+      minFreeDiskGb: policySnapshot.minFreeDiskGb ?? DEFAULT_MIN_FREE_DISK_GB,
+      settings: mergedSettings[artSlug] ?? {},
+      policy: policySnapshot,
+      listVolumes,
+    };
+  };
+  const loadArtifactProvider =
+    opts.loadArtifactProvider ??
+    (async (
+      artSlug: string,
+      policySnapshot: RunnerRuntimePolicy,
+    ): Promise<RuntimeArtifactProvider | undefined> => {
+      const installed = discoverInstalledArtifactPlugins(process.env);
+      if (!installed.includes(artSlug)) return undefined;
+      return loadRunnerArtifactPlugin(
+        artSlug,
+        buildArtifactProviderContext(artSlug, policySnapshot),
+      );
+    });
   let artifactProviders: readonly RuntimeArtifactProvider[];
   if (opts.artifactProviders) {
     artifactProviders = opts.artifactProviders;
   } else {
-    const artSlugs = [
-      ...new Set([...(cfg.artifactPlugins ?? []), ...(effectivePolicy?.artifactPlugins ?? [])]),
-    ];
-    const mergedSettings: Record<string, Record<string, unknown>> = {
-      ...(cfg.pluginSettings ?? {}),
-      ...(effectivePolicy?.pluginSettings ?? {}),
-    };
-    const defaultStorage: ArtifactStorageTarget =
-      effectivePolicy?.artifactStorage ??
-      (wall.capabilities.boundary === "container" ? "container_volume" : "runner_host");
-    let cachedEngine: ContainerEngine | null | undefined;
-    const detectEngineOnce = async (): Promise<ContainerEngine | null> => {
-      if (cachedEngine !== undefined) return cachedEngine;
-      if (wall.capabilities.boundary !== "container") {
-        cachedEngine = null;
-        return null;
-      }
-      for (const candidate of ["podman", "docker"] as const) {
-        const res = await spawnInProcessGroup([candidate, "--version"], { timeoutMs: 5_000 }).catch(
-          () => null,
-        );
-        if (res && res.exitCode === 0 && !res.timedOut && !res.cancelled) {
-          cachedEngine = candidate;
-          return candidate;
-        }
-      }
-      cachedEngine = null;
-      return null;
-    };
-    const listVolumes = async (
-      filterLabels?: Readonly<Record<string, string>>,
-    ): Promise<readonly ManagedOciVolumeInfo[]> => {
-      if (opts.runtimeProvisioner) {
-        return opts.runtimeProvisioner.listVolumes(filterLabels);
-      }
-      const eng = await detectEngineOnce();
-      if (!eng) return [];
-      return listManagedOciVolumes(eng, spawnInProcessGroup, filterLabels);
-    };
+    const artSlugs =
+      effectivePolicy?.artifactPlugins !== undefined
+        ? [...effectivePolicy.artifactPlugins]
+        : [...(cfg.artifactPlugins ?? [])];
     const loadedArt: RuntimeArtifactProvider[] = [];
     const seenArtIds = new Set<string>();
     for (const artSlug of artSlugs) {
-      const provider = await loadRunnerArtifactPlugin(artSlug, {
-        workRoot,
-        artifactCacheDir: join(workRoot, "artifacts", artSlug),
-        machineId: cfg.machineId,
-        controlUrl,
-        storageTarget: defaultStorage,
-        wallBoundary: wall.capabilities.boundary,
-        maxArtifactCacheGb: effectivePolicy?.maxArtifactCacheGb ?? DEFAULT_MAX_ARTIFACT_CACHE_GB,
-        minFreeDiskGb: effectivePolicy?.minFreeDiskGb ?? DEFAULT_MIN_FREE_DISK_GB,
-        settings: mergedSettings[artSlug] ?? {},
-        policy: effectivePolicy ?? {},
-        listVolumes,
-      });
+      const provider = await loadRunnerArtifactPlugin(
+        artSlug,
+        buildArtifactProviderContext(artSlug, effectivePolicy ?? {}),
+      );
       if (!provider) {
         throw new Error(`Runner artifact plugin "${artSlug}" is not installed.`);
       }
@@ -778,11 +861,16 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
     }
     artifactProviders = loadedArt;
   }
+  const availableArtifactProviders =
+    opts.availableArtifactProviders ?? (() => discoverInstalledArtifactPlugins(process.env));
 
   const persistRuntimePolicy = async (nextPolicy: RunnerRuntimePolicy): Promise<void> => {
     const latestRaw = await readFile(configPath, "utf8");
     const latestObj = JSON.parse(latestRaw) as Record<string, unknown>;
-    const updated = { ...latestObj, runtimePolicy: nextPolicy };
+    const updated: Record<string, unknown> = { ...latestObj, runtimePolicy: nextPolicy };
+    if (nextPolicy.artifactPlugins !== undefined) {
+      delete updated.artifactPlugins;
+    }
     const tmpPath = `${configPath}.${randomBytes(4).toString("hex")}.tmp`;
     await writeFile(tmpPath, `${JSON.stringify(updated, null, 2)}\n`, {
       encoding: "utf8",
@@ -819,6 +907,8 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
     workRoot,
     devicePlugins,
     ...(artifactProviders.length ? { artifactProviders } : {}),
+    availableArtifactProviders,
+    loadArtifactProvider,
     ...(effectivePolicy ? { runtimePolicy: effectivePolicy } : {}),
     ...(opts.runtimeProvisioner ? { runtimeProvisioner: opts.runtimeProvisioner } : {}),
     persistRuntimePolicy,

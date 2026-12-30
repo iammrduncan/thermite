@@ -60,11 +60,11 @@ async function loadModules() {
 }
 
 describe("Website /api/ human-grade renderer, schema-validated examples & CLI/API docs generator", () => {
-  it("covers all 154 default-on actions (95 Core + 59 Bundled Plugins) and validates every generated example against Zod", async () => {
+  it("covers all 155 default-on actions (96 Core + 59 Bundled Plugins) and validates every generated example against Zod", async () => {
     const { buildMod } = await loadModules();
-    assert.equal(CORE_ACTIONS.length, 95);
+    assert.equal(CORE_ACTIONS.length, 96);
     assert.equal(BUNDLED_PLUGIN_ACTION_SPECS.length, 59);
-    assert.equal(buildMod.ALL_WEBSITE_API_ACTIONS.length, 154);
+    assert.equal(buildMod.ALL_WEBSITE_API_ACTIONS.length, 155);
 
     const defByName = new Map(buildMod.ALL_WEBSITE_API_ACTIONS.map((d) => [d.name, d]));
 
@@ -189,7 +189,7 @@ describe("Website /api/ human-grade renderer, schema-validated examples & CLI/AP
   it("includes concise field descriptions and all 59 bundled plugin actions in generateApiDocsMarkdown()", async () => {
     const { genDocsMod } = await loadModules();
     const md = genDocsMod.generateApiDocsMarkdown();
-    assert.ok(md.includes("## Core Actions (95)"));
+    assert.ok(md.includes("## Core Actions (96)"));
     assert.ok(md.includes("## Bundled Plugin Actions (59)"));
     for (const plugin of ["thermy", "notebooks", "nats", "web", "dashboards", "git-sync"]) {
       assert.ok(

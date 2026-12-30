@@ -540,6 +540,12 @@ export function createPluginHost(opts: PluginHostOptions) {
       isOfflineMode: async () => Boolean(await opts.isOfflineMode?.()),
       dispatchMachineArtifactOp: async (req) => {
         if (rec.controller.signal.aborted) throw err("FORBIDDEN", `Plugin "${name}" unloaded`);
+        if (req.op === "set_artifact_plugins") {
+          throw err(
+            "FORBIDDEN",
+            'Use "machines.set_artifact_plugins" through Door (compute:manage) to change runner artifact plugins.',
+          );
+        }
         if (!opts.dispatchMachineArtifactOp) {
           throw err("INTERNAL", "Machine artifact_op dispatch is not configured.");
         }
@@ -587,6 +593,7 @@ export function createPluginHost(opts: PluginHostOptions) {
     load,
     unload,
     getPlugin: (name: string) => loaded.get(name)?.manifest ?? null,
+    listPlugins: (): readonly PluginManifest[] => Array.from(loaded.values(), (r) => r.manifest),
     getProvidedApi: <U = Record<string, unknown>>(name: string) =>
       (loaded.get(name)?.api as U | null) ?? null,
     emitEvent: async (ev: DomainEvent) => {

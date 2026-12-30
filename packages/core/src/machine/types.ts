@@ -374,6 +374,8 @@ export type MachineRuntimeCapabilities = R<{
   artifactCacheUsedBytes?: number;
   artifactCacheLimitBytes?: number;
   artifactProviders?: Strs;
+  availableArtifactProviders?: Strs;
+  artifactPluginsLocked?: boolean;
   ctrlLane?: boolean;
   notebooksSupported?: boolean;
   allowNotebookEgress?: boolean;

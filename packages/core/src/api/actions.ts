@@ -1472,7 +1472,13 @@ export const MachineRuntimeCapabilitiesSchema = o({
   artifactStorageLocked: ob,
   artifactCacheUsedBytes: uInt,
   artifactCacheLimitBytes: uInt,
-  artifactProviders: oss,
+  artifactProviders: oss.describe("Enabled runner-side artifact provider plugin slugs."),
+  availableArtifactProviders: oss.describe(
+    "Runner-installed artifact provider plugin slugs available on disk for live enablement.",
+  ),
+  artifactPluginsLocked: ob.describe(
+    "True when runner host policy locks artifactPlugins against remote updates.",
+  ),
   ctrlLane: ob,
   notebooksSupported: ob,
   allowNotebookEgress: ob,
@@ -3473,6 +3479,9 @@ const enO = o({
   status: MachSt.default("online").describe("Initial enrolled machine status."),
   wsFallbackUrl: opt.describe("Optional Control WSS /nats fallback URL when TCP NATS is blocked."),
   busCaPem: opt.describe("Optional PEM-encoded CA certificate pinning the NATS TLS server."),
+  recommendedArtifactPlugins: oss.describe(
+    "Enabled Control artifact provider plugin slugs with runner extensions recommended for auto-enable during join.",
+  ),
 });
 const drO = o({
   machineId: s.describe("Draining machine identifier."),
@@ -4610,6 +4619,23 @@ const masO = o({
   ),
   updatedAt: s.describe("ISO-8601 update timestamp."),
 });
+const mapI = o({
+  machineId: id.describe("Enrolled compute machine ID to configure."),
+  artifactPlugins: arr(s.regex(PLUGIN_NAME_RE, "Invalid artifact plugin slug."))
+    .max(16)
+    .describe("Artifact provider plugin slugs to enable on the runner (replaces active list)."),
+});
+const mapO = o({
+  machineId: s.describe("Configured machine identifier."),
+  artifactPlugins: ss.describe("Active runner-side artifact provider plugin slugs."),
+  previousArtifactPlugins: oss.describe(
+    "Prior enabled runner-side artifact provider plugin slugs.",
+  ),
+  availableArtifactProviders: oss.describe(
+    "Runner-installed artifact provider plugin slugs available on disk.",
+  ),
+  updatedAt: s.describe("ISO-8601 update timestamp."),
+});
 const ProvCatEntry = z.looseObject({
   id: s,
   name: s,
@@ -5307,6 +5333,17 @@ export const CORE_ACTIONS = [
     `PATCH ${MP}/artifact-storage|compute:manage|Configure per-machine artifact storage target (container_volume or runner_host).`,
     masI,
     masO,
+  ),
+  mk({
+    idempotent: true,
+    http: { cacheControl: "no-store" },
+    cli: { path: "thermite machines set-artifact-plugins" },
+  })(
+    "machines.set_artifact_plugins",
+    `PATCH ${MP}/artifact-plugins|compute:manage|Configure enabled runner-side artifact provider plugins on a machine.`,
+    mapI,
+    mapO,
+    "Replaces the enabled runner-side artifact provider plugins live over NATS without restarting thermite-runner. Loads strictly from plugins already installed on the runner disk and persists to runner.json.",
   ),
   idem(
     "machines.drain",

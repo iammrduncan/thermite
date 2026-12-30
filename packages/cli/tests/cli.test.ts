@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -3947,4 +3948,154 @@ test("CLI nullable array flag (--devices null) sends explicit null instead of cr
   assert.equal(seenMethod, "POST");
   assert.ok(seenUrl.endsWith("/v1/machines/local-host/configure"));
   assert.deepEqual(seenBody, { devices: null });
+});
+
+test("CLI join/pair --artifact-plugin, --no-artifact-plugins, machines set-artifact-plugins, and join.sh --dry-run (REQ-193)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-cli-art-plugins-"));
+  const joinCalls: JoinOptions[] = [];
+  const mockJoin = async (opts: JoinOptions): Promise<JoinResult> => {
+    joinCalls.push(opts);
+    return {
+      machineId: "m-cli-art",
+      publicKey: "UDUMMYKEY",
+      nkeyPath: join(opts.configDir, "runner.nk"),
+      configPath: join(opts.configDir, "runner.json"),
+      config: {
+        machineId: "m-cli-art",
+        controlUrl: opts.controlUrl,
+        natsUrl: "nats://127.0.0.1:4222",
+        wallPlugin: "wall-host",
+        wallVersion: "1.0.0",
+      },
+      devices: [],
+      wallProof: {
+        passed: true,
+        proofDigest: "sha256:0000",
+        detail: "ok",
+        report: {
+          ok: true,
+          wallId: "wall-host",
+          boundary: "app",
+          probes: { isolation: "none" },
+          skipped: [],
+        },
+      },
+    };
+  };
+
+  try {
+    // 1. Direct join forwards repeatable --artifact-plugin (deduplicated)
+    const jAdd = await invokeCli(
+      [
+        "join",
+        "http://127.0.0.1:8800",
+        "--token",
+        "thm_tok_1",
+        "--artifact-plugin",
+        "artifact-alpha",
+        "--artifact-plugin",
+        "artifact-beta",
+        "--artifact-plugin",
+        "artifact-alpha",
+        "--skip-service",
+        "--json",
+      ],
+      { cwd: dir, env: {}, joinMachine: mockJoin },
+    );
+    assert.equal(jAdd.code, 0, jAdd.stderr);
+    assert.deepEqual(joinCalls.at(-1)?.artifactPluginSlugs, ["artifact-alpha", "artifact-beta"]);
+    assert.equal(joinCalls.at(-1)?.noArtifactPlugins, undefined);
+
+    // 2. Direct join forwards --no-artifact-plugins
+    const jNo = await invokeCli(
+      [
+        "join",
+        "http://127.0.0.1:8800",
+        "--token",
+        "thm_tok_2",
+        "--no-artifact-plugins",
+        "--skip-service",
+        "--json",
+      ],
+      { cwd: dir, env: {}, joinMachine: mockJoin },
+    );
+    assert.equal(jNo.code, 0, jNo.stderr);
+    assert.equal(joinCalls.at(-1)?.noArtifactPlugins, true);
+    assert.equal(joinCalls.at(-1)?.artifactPluginSlugs, undefined);
+
+    // 3. Pair flags parsing supports --artifact-plugin & --no-artifact-plugins and rejects conflict/bad slug
+    const parsedPair = await parseJoinFlags(
+      ["pair", "thm_pair_v1_demo", "--artifact-plugin", "artifact-alpha"],
+      { cwd: dir, env: {} },
+    );
+    assert.deepEqual(parsedPair.artifactPlugins, ["artifact-alpha"]);
+    const parsedPairNo = await parseJoinFlags(
+      ["pair", "thm_pair_v1_demo", "--no-artifact-plugins"],
+      { cwd: dir, env: {} },
+    );
+    assert.equal(parsedPairNo.noArtifactPlugins, true);
+
+    const badConflict = await invokeCli(
+      [
+        "join",
+        "http://127.0.0.1:8800",
+        "--token",
+        "thm_tok_3",
+        "--artifact-plugin",
+        "artifact-alpha",
+        "--no-artifact-plugins",
+      ],
+      { cwd: dir, env: {}, joinMachine: mockJoin },
+    );
+    assert.equal(badConflict.code, 2);
+    assert.match(badConflict.stderr, /Cannot combine/i);
+
+    const badSlug = await invokeCli(
+      ["join", "http://127.0.0.1:8800", "--token", "thm_tok_4", "--artifact-plugin", "../bad"],
+      { cwd: dir, env: {}, joinMachine: mockJoin },
+    );
+    assert.equal(badSlug.code, 2);
+    assert.match(badSlug.stderr, /Invalid artifact plugin/i);
+
+    // 4. Auto-generated CLI includes thermite machines set-artifact-plugins
+    const cmds = buildGeneratedCommands();
+    const setCmd = cmds.find((c) => c.def.name === "machines.set_artifact_plugins");
+    assert.ok(setCmd, "machines.set_artifact_plugins must exist in generated CLI");
+    assert.equal(canonicalCliCommandPath(setCmd.def), "thermite machines set-artifact-plugins");
+
+    // 5. join.sh --dry-run renders --artifact-plugin and --no-artifact-plugins
+    const repoRoot = join(new URL(".", import.meta.url).pathname, "../../..");
+    const joinSh = join(repoRoot, "join.sh");
+    const dryAdd = execFileSync(
+      "sh",
+      [
+        joinSh,
+        "http://127.0.0.1:8800",
+        "--token",
+        "thm_dry_1",
+        "--artifact-plugin",
+        "artifact-alpha",
+        "--artifact-plugin=artifact-beta",
+        "--dry-run",
+      ],
+      { encoding: "utf8" },
+    );
+    assert.match(dryAdd, /--artifact-plugin artifact-alpha --artifact-plugin artifact-beta/);
+
+    const dryNo = execFileSync(
+      "sh",
+      [
+        joinSh,
+        "http://127.0.0.1:8800",
+        "--token",
+        "thm_dry_2",
+        "--no-artifact-plugins",
+        "--dry-run",
+      ],
+      { encoding: "utf8" },
+    );
+    assert.match(dryNo, /--no-artifact-plugins/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

@@ -918,6 +918,7 @@ describe("Core Artifact Staging System (Control M1)", () => {
     const dispatchedJobs: Array<{ machineId: string; job: JobDispatchPayload }> = [];
 
     let storageOpMode: "ok" | "conflict" | "forbidden" = "ok";
+    let pluginOpMode: "ok" | "conflict" | "forbidden" | "not_found" | "upgrade" = "ok";
     let failNextPrep = false;
     const bus: typeof rawBus = {
       ...rawBus,
@@ -976,6 +977,74 @@ describe("Core Artifact Staging System (Control M1)", () => {
                   artifactStorage: target,
                   artifactProviders: ["artifact-s3"],
                 },
+              });
+            } else if (job.artifactOp?.op === "set_artifact_plugins") {
+              if (pluginOpMode === "upgrade") {
+                await port.publishJobResult({
+                  jobId: job.jobId,
+                  machineId,
+                  outcome: "invalid",
+                  error: 'Unsupported artifact_op "set_artifact_plugins"',
+                });
+                return;
+              }
+              if (pluginOpMode === "forbidden") {
+                await port.publishJobResult({
+                  jobId: job.jobId,
+                  machineId,
+                  outcome: "invalid",
+                  errorCode: "FORBIDDEN",
+                  error: "FORBIDDEN: artifactPlugins is locked by runner policy",
+                });
+                return;
+              }
+              if (pluginOpMode === "not_found") {
+                await port.publishJobResult({
+                  jobId: job.jobId,
+                  machineId,
+                  outcome: "invalid",
+                  errorCode: "NOT_FOUND",
+                  error: 'Artifact plugin "artifact-missing" is not installed on runner.',
+                });
+                return;
+              }
+              if (pluginOpMode === "conflict") {
+                await port.publishJobResult({
+                  jobId: job.jobId,
+                  machineId,
+                  outcome: "invalid",
+                  errorCode: "CONFLICT",
+                  error: "CONFLICT: cannot change artifactPlugins while active jobs hold mounts",
+                });
+                return;
+              }
+              const nextSlugs = (job.artifactOp.params.artifactPlugins as string[]) ?? [];
+              await port.publishJobResult({
+                jobId: job.jobId,
+                machineId,
+                outcome: "ok",
+                artifactOpData: {
+                  previousArtifactPlugins: ["artifact-s3"],
+                  artifactPlugins: nextSlugs,
+                  availableArtifactProviders: ["artifact-s3", "artifact-extra"],
+                },
+                runtimeCapabilities: {
+                  containerEngine: "podman",
+                  artifactStorage: "runner_host",
+                  artifactProviders: nextSlugs,
+                  availableArtifactProviders: ["artifact-s3", "artifact-extra"],
+                  artifactPluginsLocked: false,
+                },
+                artifacts: nextSlugs.length
+                  ? [
+                      {
+                        name: "extra/synced",
+                        kind: "dir",
+                        available: true,
+                        provider: nextSlugs[0],
+                      },
+                    ]
+                  : [],
               });
             } else {
               await port.publishJobResult({
@@ -1176,6 +1245,71 @@ describe("Core Artifact Staging System (Control M1)", () => {
         (e: unknown) => isThermiteError(e) && e.code === "FORBIDDEN" && e.status === 403,
       );
       storageOpMode = "ok";
+
+      // 2b. Test machines.set_artifact_plugins end-to-end through runtime.ts (ok + Record sync + upgrade 409 + 404/403/409)
+      const plugRes = await client.call("machines.set_artifact_plugins", {
+        machineId: enrolled.machineId,
+        artifactPlugins: ["artifact-s3", "artifact-extra"],
+      });
+      assert.deepEqual(plugRes.artifactPlugins, ["artifact-s3", "artifact-extra"]);
+      assert.deepEqual(plugRes.previousArtifactPlugins, ["artifact-s3"]);
+      assert.deepEqual(plugRes.availableArtifactProviders, ["artifact-s3", "artifact-extra"]);
+      const afterPlug = await client.call("machines.get", { machineId: enrolled.machineId });
+      assert.deepEqual(afterPlug.runtimeCapabilities?.artifactProviders, [
+        "artifact-s3",
+        "artifact-extra",
+      ]);
+      assert.deepEqual(afterPlug.runtimeCapabilities?.availableArtifactProviders, [
+        "artifact-s3",
+        "artifact-extra",
+      ]);
+      assert.equal(afterPlug.runtimeCapabilities?.artifactPluginsLocked, false);
+
+      pluginOpMode = "upgrade";
+      await assert.rejects(
+        () =>
+          client.call("machines.set_artifact_plugins", {
+            machineId: enrolled.machineId,
+            artifactPlugins: ["artifact-s3"],
+          }),
+        (e: unknown) =>
+          isThermiteError(e) &&
+          e.code === "CONFLICT" &&
+          e.status === 409 &&
+          /join\.sh --upgrade/i.test(e.message),
+      );
+      pluginOpMode = "not_found";
+      await assert.rejects(
+        () =>
+          client.call("machines.set_artifact_plugins", {
+            machineId: enrolled.machineId,
+            artifactPlugins: ["artifact-missing"],
+          }),
+        (e: unknown) => isThermiteError(e) && e.code === "NOT_FOUND" && e.status === 404,
+      );
+      pluginOpMode = "forbidden";
+      await assert.rejects(
+        () =>
+          client.call("machines.set_artifact_plugins", {
+            machineId: enrolled.machineId,
+            artifactPlugins: [],
+          }),
+        (e: unknown) => isThermiteError(e) && e.code === "FORBIDDEN" && e.status === 403,
+      );
+      pluginOpMode = "conflict";
+      await assert.rejects(
+        () =>
+          client.call("machines.set_artifact_plugins", {
+            machineId: enrolled.machineId,
+            artifactPlugins: [],
+          }),
+        (e: unknown) => isThermiteError(e) && e.code === "CONFLICT" && e.status === 409,
+      );
+      pluginOpMode = "ok";
+      await client.call("machines.set_artifact_plugins", {
+        machineId: enrolled.machineId,
+        artifactPlugins: ["artifact-s3"],
+      });
 
       // 3. Test Tier 3 mount edit triggers pre-baseline prepare_runtime BEFORE Epoch E+1 baseline!
       const yamlV1 = [
@@ -1667,6 +1801,152 @@ describe("Core Artifact Staging System (Control M1)", () => {
       await rt.close();
       await sql.end();
       await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("machines.set_artifact_plugins Door parity & machines.enroll recommendedArtifactPlugins (REQ-193)", async () => {
+    const env = await setupServerWithOwner();
+    try {
+      await env.pluginHost.load({
+        manifest: {
+          name: "artifact-cat",
+          version: "1.0.0",
+          description: "Category-based artifact plugin",
+          extensions: {
+            "com.usethermite": {
+              minThermite: "1.0.0",
+              runner: "./src/runner-adapter.ts",
+              category: "artifacts",
+            },
+          },
+        },
+        setup: () => {},
+      });
+      await env.pluginHost.load({
+        manifest: {
+          name: "artifact-prov",
+          version: "1.0.0",
+          description: "Provides-based artifact plugin",
+          extensions: {
+            "com.usethermite": {
+              minThermite: "1.0.0",
+              runner: "./src/runner-adapter.ts",
+              provides: ["artifact_provider"],
+            },
+          },
+        },
+        setup: () => {},
+      });
+      await env.pluginHost.load({
+        manifest: {
+          name: "non-artifact-runner",
+          version: "1.0.0",
+          description: "Non-artifact runner plugin",
+          extensions: {
+            "com.usethermite": {
+              minThermite: "1.0.0",
+              runner: "./src/runner-adapter.ts",
+              category: "device",
+            },
+          },
+        },
+        setup: () => {},
+      });
+
+      const tok = await env.ownerClient.call("machines.token_create", {
+        label: "enroll-rec",
+        ttlSeconds: 300,
+      });
+      const en = await env.ownerClient.call("machines.enroll", {
+        token: tok.token,
+        publicKey: createUser().getPublicKey(),
+        name: "enroll-rec",
+        wallPlugin: "wall-host",
+        wallVersion: "1.0.0",
+        devices: [{ id: "cpu-0", kind: "cpu", name: "CPU" }],
+      });
+      assert.deepEqual(en.recommendedArtifactPlugins, ["artifact-cat", "artifact-prov"]);
+
+      await env.ctl.record.dispatch({
+        type: "machine.heartbeat",
+        machineId: en.machineId,
+        devices: [],
+        activeJobs: [],
+        runtimeCapabilities: {
+          containerEngine: "podman",
+          artifactProviders: [],
+          availableArtifactProviders: ["artifact-cat", "artifact-prov"],
+          artifactPluginsLocked: false,
+        },
+      });
+      const got = await env.ownerClient.call("machines.get", { machineId: en.machineId });
+      assert.deepEqual(got.runtimeCapabilities?.availableArtifactProviders, [
+        "artifact-cat",
+        "artifact-prov",
+      ]);
+      assert.equal(got.runtimeCapabilities?.artifactPluginsLocked, false);
+
+      const updated = await env.ownerClient.call("machines.set_artifact_plugins", {
+        machineId: en.machineId,
+        artifactPlugins: ["artifact-cat"],
+      });
+      assert.deepEqual(updated.artifactPlugins, ["artifact-cat"]);
+      assert.deepEqual(updated.previousArtifactPlugins, []);
+      assert.deepEqual(updated.availableArtifactProviders, ["artifact-cat", "artifact-prov"]);
+
+      const auditRows = await env.sql<{ action: string; capability: string }>`
+        SELECT action, capability FROM thermite_audit WHERE action = 'machines.set_artifact_plugins'
+      `;
+      assert.equal(auditRows.length, 1);
+      assert.equal(auditRows[0]?.capability, "compute:manage");
+
+      await env.ctl.record.dispatch({
+        type: "machine.heartbeat",
+        machineId: en.machineId,
+        devices: [],
+        activeJobs: [],
+        runtimeCapabilities: {
+          containerEngine: "podman",
+          artifactProviders: ["artifact-cat"],
+          availableArtifactProviders: ["artifact-cat", "artifact-prov"],
+          artifactPluginsLocked: true,
+        },
+      });
+      await assert.rejects(
+        () =>
+          env.ownerClient.call("machines.set_artifact_plugins", {
+            machineId: en.machineId,
+            artifactPlugins: [],
+          }),
+        (e: unknown) => isThermiteError(e) && e.code === "FORBIDDEN" && e.status === 403,
+      );
+      await assert.rejects(
+        () =>
+          env.viewerClient.call("machines.set_artifact_plugins", {
+            machineId: en.machineId,
+            artifactPlugins: [],
+          }),
+        (e: unknown) => isThermiteError(e) && e.code === "FORBIDDEN" && e.status === 403,
+      );
+
+      // Unloading artifact plugins removes them from recommendedArtifactPlugins
+      await env.pluginHost.unload("artifact-cat");
+      await env.pluginHost.unload("artifact-prov");
+      const tok2 = await env.ownerClient.call("machines.token_create", {
+        label: "enroll-rec-2",
+        ttlSeconds: 300,
+      });
+      const en2 = await env.ownerClient.call("machines.enroll", {
+        token: tok2.token,
+        publicKey: createUser().getPublicKey(),
+        name: "enroll-rec-2",
+        wallPlugin: "wall-host",
+        wallVersion: "1.0.0",
+        devices: [{ id: "cpu-0", kind: "cpu", name: "CPU" }],
+      });
+      assert.equal(en2.recommendedArtifactPlugins, undefined);
+    } finally {
+      await env.close();
     }
   });
 });

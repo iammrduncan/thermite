@@ -28,6 +28,10 @@ export type ActionDef<N extends string = string, I extends Z = Z, O extends Z = 
     readonly readOnly?: boolean;
     readonly destructive?: boolean;
   };
+  readonly thermy?: Readonly<{
+    readonly exposed?: boolean;
+    readonly mandatoryHold?: boolean;
+  }>;
   readonly cli?: { readonly path?: string; readonly alias?: string };
   readonly input: I;
   readonly output: O;

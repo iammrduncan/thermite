@@ -88,6 +88,11 @@ type W2 = {
   runtimePolicy?: RunnerRuntimePolicy;
   runtimeProvisioner?: RuntimeProvisioner;
   artifactProviders?: readonly P.RuntimeArtifactProvider[];
+  availableArtifactProviders?: readonly string[] | (() => readonly string[]);
+  loadArtifactProvider?: (
+    slug: string,
+    policy: RunnerRuntimePolicy,
+  ) => Promise<P.RuntimeArtifactProvider | undefined>;
   persistRuntimePolicy?: (nextPolicy: RunnerRuntimePolicy) => Promise<void>;
 };
 type W3 = {
@@ -954,6 +959,10 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       policy: opts.runtimePolicy,
       ...(wallWithMeta.defaultImage ? { defaultImage: wallWithMeta.defaultImage } : {}),
       ...(opts.artifactProviders ? { artifactProviders: opts.artifactProviders } : {}),
+      ...(opts.availableArtifactProviders !== undefined
+        ? { availableArtifactProviders: opts.availableArtifactProviders }
+        : {}),
+      ...(opts.loadArtifactProvider ? { loadArtifactProvider: opts.loadArtifactProvider } : {}),
       wallBoundary: wall.capabilities.boundary,
       ...(opts.controlUrl ? { controlUrl: opts.controlUrl } : {}),
       ...(opts.persistRuntimePolicy ? { persistPolicy: opts.persistRuntimePolicy } : {}),
@@ -1344,6 +1353,11 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
             finishedAt: now(),
           };
         }
+        if (opSpec.op === "set_artifact_plugins") {
+          await emitHeartbeat().catch(onErr("hb"));
+        }
+        const resolvedArtifacts =
+          opSpec.op === "set_artifact_plugins" ? (opRes.artifacts ?? meta.artifacts) : undefined;
         return {
           jobId,
           runId,
@@ -1354,7 +1368,11 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
             : {}),
           ...(opRes.data ? { artifactOpData: opRes.data } : {}),
           runtimeCapabilities: meta.runtimeCapabilities,
-          ...(meta.artifacts.length ? { artifacts: meta.artifacts } : {}),
+          ...(resolvedArtifacts !== undefined
+            ? { artifacts: resolvedArtifacts }
+            : meta.artifacts.length
+              ? { artifacts: meta.artifacts }
+              : {}),
           finishedAt: now(),
         };
       }

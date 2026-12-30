@@ -680,3 +680,129 @@ test("joinMachine is unconstrained by default (omits allowedDevices) and applies
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("joinMachine intersects recommendedArtifactPlugins with disk plugins (Decision 1a), honors --artifact-plugin and --no-artifact-plugins", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-join-art-plugins-"));
+  let enrollCalls = 0;
+  let recommended: string[] | undefined = ["artifact-alpha", "artifact-uninstalled"];
+  const fakeFetch: typeof fetch = async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.endsWith("/v1/health")) {
+      return new Response(JSON.stringify({ ok: true, natsUrl: "nats://127.0.0.1:4222" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.endsWith("/v1/machines/preflight")) {
+      return new Response(JSON.stringify({ valid: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.endsWith("/v1/machines/enroll")) {
+      enrollCalls += 1;
+      return new Response(
+        JSON.stringify({
+          machineId: `m-art-${enrollCalls}`,
+          natsUrl: "nats://127.0.0.1:4222",
+          ...(recommended ? { recommendedArtifactPlugins: recommended } : {}),
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  };
+  const discoverArtifactPlugins = () => ["artifact-alpha", "artifact-local-only"];
+
+  try {
+    // 1. Default: intersects Control recommendedArtifactPlugins with locally installed plugins
+    const auto = await joinMachine({
+      controlUrl: "http://127.0.0.1:8800",
+      token: "thm_art_1",
+      configDir: join(dir, "auto"),
+      wall: createHostTestWallPlugin(),
+      devicePlugins: createBuiltinDevicePlugins(),
+      discoverArtifactPlugins,
+      fetchImpl: fakeFetch,
+      skipService: true,
+    });
+    assert.deepEqual(auto.config.artifactPlugins, ["artifact-alpha"]);
+
+    // 2. --no-artifact-plugins suppresses auto-enable
+    const suppressed = await joinMachine({
+      controlUrl: "http://127.0.0.1:8800",
+      token: "thm_art_2",
+      configDir: join(dir, "suppressed"),
+      wall: createHostTestWallPlugin(),
+      devicePlugins: createBuiltinDevicePlugins(),
+      noArtifactPlugins: true,
+      discoverArtifactPlugins,
+      fetchImpl: fakeFetch,
+      skipService: true,
+    });
+    assert.equal(suppressed.config.artifactPlugins, undefined);
+
+    // 3. Explicit artifactPluginSlugs overrides recommendation
+    const explicit = await joinMachine({
+      controlUrl: "http://127.0.0.1:8800",
+      token: "thm_art_3",
+      configDir: join(dir, "explicit"),
+      wall: createHostTestWallPlugin(),
+      devicePlugins: createBuiltinDevicePlugins(),
+      artifactPluginSlugs: ["artifact-local-only"],
+      discoverArtifactPlugins,
+      fetchImpl: fakeFetch,
+      skipService: true,
+    });
+    assert.deepEqual(explicit.config.artifactPlugins, ["artifact-local-only"]);
+
+    // 4. Empty/omitted recommendation -> 0 artifactPlugins persisted
+    recommended = undefined;
+    const noneRec = await joinMachine({
+      controlUrl: "http://127.0.0.1:8800",
+      token: "thm_art_4",
+      configDir: join(dir, "none"),
+      wall: createHostTestWallPlugin(),
+      devicePlugins: createBuiltinDevicePlugins(),
+      discoverArtifactPlugins,
+      fetchImpl: fakeFetch,
+      skipService: true,
+    });
+    assert.equal(noneRec.config.artifactPlugins, undefined);
+
+    // 5. Invalid slug or conflicting flags fail BEFORE enrolling (do not consume join token)
+    const callsBeforeErr = enrollCalls;
+    await assert.rejects(
+      () =>
+        joinMachine({
+          controlUrl: "http://127.0.0.1:8800",
+          token: "thm_art_bad",
+          configDir: join(dir, "bad"),
+          wall: createHostTestWallPlugin(),
+          devicePlugins: createBuiltinDevicePlugins(),
+          artifactPluginSlugs: ["../evil"],
+          fetchImpl: fakeFetch,
+          skipService: true,
+        }),
+      /Invalid runner artifact plugin/i,
+    );
+    await assert.rejects(
+      () =>
+        joinMachine({
+          controlUrl: "http://127.0.0.1:8800",
+          token: "thm_art_conflict",
+          configDir: join(dir, "conflict"),
+          wall: createHostTestWallPlugin(),
+          devicePlugins: createBuiltinDevicePlugins(),
+          artifactPluginSlugs: ["artifact-alpha"],
+          noArtifactPlugins: true,
+          fetchImpl: fakeFetch,
+          skipService: true,
+        }),
+      /Cannot combine/i,
+    );
+    assert.equal(enrollCalls, callsBeforeErr);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

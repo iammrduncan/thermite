@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { z } from "zod";
 import {
   ARTIFACT_DIGEST_RE,
   ARTIFACT_PROVIDER_ID_RE,
@@ -12,6 +13,7 @@ import {
   compileMcpTools,
   createDoorExecutor,
   type DoorAuditEntry,
+  definePluginAction,
   getCoreAction,
   isValidRuntimeMountTarget,
   isValidSafeVolumeName,
@@ -377,7 +379,7 @@ describe("Machine storage/capability schemas, prepare_artifacts & CORE_ACTIONS p
   });
 
   it("registers machines.set_artifact_storage in CORE_ACTIONS (84) with scope, MCP/CLI parity, and PolicyGrant enforcement", async () => {
-    assert.equal(CORE_ACTIONS.length, 95);
+    assert.equal(CORE_ACTIONS.length, 96);
     const def = getCoreAction("machines.set_artifact_storage");
     assert.equal(def.http.method, "PATCH");
     assert.equal(def.http.path, "/v1/machines/:machineId/artifact-storage");
@@ -880,6 +882,149 @@ describe("State machine: prepare_artifacts, pendingArtifactSync & JobKind artifa
     assert.equal(
       disp.effects.some((ef) => ef.kind === "dispatch_job" && ef.job.kind === "artifact_op"),
       true,
+    );
+  });
+
+  it("validates machines.set_artifact_plugins, availableArtifactProviders/artifactPluginsLocked, recommendedArtifactPlugins, ActionDef.thermy, and PluginHost guards (REQ-193, REQ-195)", async () => {
+    const caps = MachineRuntimeCapabilitiesSchema.parse({
+      artifactProviders: ["artifact-alpha"],
+      availableArtifactProviders: ["artifact-alpha", "artifact-beta"],
+      artifactPluginsLocked: true,
+    });
+    assert.deepEqual(caps.availableArtifactProviders, ["artifact-alpha", "artifact-beta"]);
+    assert.equal(caps.artifactPluginsLocked, true);
+
+    const enrollDef = getCoreAction("machines.enroll");
+    const enrollOut = enrollDef.output.parse({
+      machineId: "m-1",
+      natsUrl: "nats://127.0.0.1:4222",
+      status: "online",
+      recommendedArtifactPlugins: ["artifact-alpha"],
+    });
+    assert.deepEqual(enrollOut.recommendedArtifactPlugins, ["artifact-alpha"]);
+
+    const setDef = getCoreAction("machines.set_artifact_plugins");
+    assert.equal(setDef.http.method, "PATCH");
+    assert.equal(setDef.http.path, "/v1/machines/:machineId/artifact-plugins");
+    assert.equal(setDef.http.cacheControl, "no-store");
+    assert.equal(setDef.capability, "compute:manage");
+    assert.equal(setDef.idempotent, true);
+    assert.equal(mcpToolName(setDef), "machines_set_artifact_plugins");
+    assert.equal(cliCommandPath(setDef), "thermite machines set-artifact-plugins");
+    assert.equal(
+      setDef.input.safeParse({ machineId: "m-1", artifactPlugins: ["artifact-alpha"] }).success,
+      true,
+    );
+    assert.equal(
+      setDef.input.safeParse({ machineId: "m-1", artifactPlugins: ["../evil"] }).success,
+      false,
+    );
+    assert.equal(
+      setDef.input.safeParse({
+        machineId: "m-1",
+        artifactPlugins: Array.from({ length: 17 }, (_, i) => `art-${i}`),
+      }).success,
+      false,
+    );
+
+    const pluginBinding = definePluginAction(
+      {
+        name: "art.stage",
+        summary: "Stage artifact.",
+        capability: "artifact-demo:write",
+        http: { method: "POST", path: "/v1/plugins/artifact-demo/stage" },
+        thermy: { exposed: true, mandatoryHold: true },
+        input: z.object({}),
+        output: z.object({ ok: z.boolean() }),
+      },
+      () => ({ ok: true }),
+    );
+    assert.deepEqual(pluginBinding.def.thermy, { exposed: true, mandatoryHold: true });
+
+    const audits: DoorAuditEntry[] = [];
+    const owner = createGrantFromProfile({
+      id: "g-owner",
+      label: "Owner",
+      profile: "owner",
+      grantedBy: "owner",
+    });
+    const viewer = createGrantFromProfile({
+      id: "g-viewer",
+      label: "Viewer",
+      profile: "viewer",
+      grantedBy: "owner",
+    });
+    const setPlugHandlers: Partial<CoreActionHandlers> = {
+      "machines.set_artifact_plugins": (input) => ({
+        machineId: input.machineId,
+        artifactPlugins: [...input.artifactPlugins],
+        previousArtifactPlugins: [],
+        availableArtifactProviders: ["artifact-alpha"],
+        updatedAt: "2026-12-30T00:00:00Z",
+      }),
+    };
+    const door = createDoorExecutor({
+      handlers: setPlugHandlers as Parameters<typeof createDoorExecutor>[0]["handlers"],
+      onAudit: (e) => {
+        audits.push(e);
+      },
+    });
+    const res = await door.execute(
+      "machines.set_artifact_plugins",
+      { machineId: "m-9", artifactPlugins: ["artifact-alpha"] },
+      { principalId: "owner-1", grant: owner, nowMs: NOW },
+    );
+    assert.deepEqual(res.artifactPlugins, ["artifact-alpha"]);
+    assert.deepEqual(audits[0]?.scope, { machineId: "m-9" });
+    await assert.rejects(
+      () =>
+        door.execute(
+          "machines.set_artifact_plugins",
+          { machineId: "m-9", artifactPlugins: [] },
+          { principalId: "viewer-1", grant: viewer, nowMs: NOW },
+        ),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+    await assert.rejects(
+      () =>
+        door.execute(
+          "machines.set_artifact_plugins",
+          { machineId: "m-9", artifactPlugins: [] },
+          { principalId: "worker-1", grant: owner, callerKind: "run_worker", nowMs: NOW },
+        ),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+
+    const host = createPluginHost({
+      thermiteVersion: "1.0.0",
+      callAction: async () => {
+        throw new Error("unused");
+      },
+      dispatchMachineArtifactOp: async () => ({
+        jobId: "j-1",
+        machineId: "m-1",
+        queued: true,
+      }),
+    });
+    let api!: PluginApi;
+    await host.load({
+      manifest: makeManifest("artifact-demo"),
+      setup: (t) => {
+        api = t;
+      },
+    });
+    assert.deepEqual(
+      host.listPlugins().map((m) => m.name),
+      ["artifact-demo"],
+    );
+    await assert.rejects(
+      () =>
+        api.dispatchMachineArtifactOp({
+          machineId: "m-1",
+          op: "set_artifact_plugins",
+          params: { artifactPlugins: ["artifact-demo"] },
+        }),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
     );
   });
 });

@@ -61,6 +61,7 @@ import {
   type OnPruneMachineCache,
   type OnReverifyMachine,
   type OnRunCampaignUpdated,
+  type OnSetMachineArtifactPlugins,
   type OnSetMachineArtifactStorage,
   type OnTerminalInput,
   type ResolveProviderHost,
@@ -171,6 +172,7 @@ type O5 = {
   onReverifyMachine?: OnReverifyMachine;
   onPruneMachineCache?: OnPruneMachineCache;
   onSetMachineArtifactStorage?: OnSetMachineArtifactStorage;
+  onSetMachineArtifactPlugins?: OnSetMachineArtifactPlugins;
   onTerminalInput?: OnTerminalInput;
   getBootstrapLog?: GetBootstrapLog;
   getActiveCampaignRevision?: GetActiveCampaignRevision;
@@ -1318,6 +1320,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     onReverifyMachine: opts.onReverifyMachine,
     onPruneMachineCache: opts.onPruneMachineCache,
     onSetMachineArtifactStorage: opts.onSetMachineArtifactStorage,
+    onSetMachineArtifactPlugins: opts.onSetMachineArtifactPlugins,
     onTerminalInput: opts.onTerminalInput,
     getBootstrapLog: opts.getBootstrapLog,
     getActiveCampaignRevision: opts.getActiveCampaignRevision,

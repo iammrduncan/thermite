@@ -226,6 +226,16 @@ export type OnSetMachineArtifactStorage = (
   previousStorage?: M.ArtifactStorageTarget;
   updatedAt: S;
 }>;
+export type OnSetMachineArtifactPlugins = (
+  machineId: S,
+  artifactPlugins: readonly S[],
+) => Promise<{
+  machineId: S;
+  artifactPlugins: S[];
+  previousArtifactPlugins?: S[];
+  availableArtifactProviders?: S[];
+  updatedAt: S;
+}>;
 export type OnRunCampaignUpdated = (info: {
   runId: S;
   tier: M.CampaignEditTier;
@@ -307,6 +317,7 @@ type D3 = {
   onReverifyMachine?: OnReverifyMachine;
   onPruneMachineCache?: OnPruneMachineCache;
   onSetMachineArtifactStorage?: OnSetMachineArtifactStorage;
+  onSetMachineArtifactPlugins?: OnSetMachineArtifactPlugins;
   onTerminalInput?: OnTerminalInput;
   getBootstrapLog?: GetBootstrapLog;
   getActiveCampaignRevision?: GetActiveCampaignRevision;
@@ -1501,6 +1512,16 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
                 : {}),
               ...(l.runtimeCapabilities.artifactProviders !== undefined
                 ? { artifactProviders: [...l.runtimeCapabilities.artifactProviders] }
+                : {}),
+              ...(l.runtimeCapabilities.availableArtifactProviders !== undefined
+                ? {
+                    availableArtifactProviders: [
+                      ...l.runtimeCapabilities.availableArtifactProviders,
+                    ],
+                  }
+                : {}),
+              ...(l.runtimeCapabilities.artifactPluginsLocked !== undefined
+                ? { artifactPluginsLocked: l.runtimeCapabilities.artifactPluginsLocked }
                 : {}),
               ...(l.runtimeCapabilities.ctrlLane !== undefined
                 ? { ctrlLane: l.runtimeCapabilities.ctrlLane }
@@ -7076,12 +7097,26 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         wallVersion,
         ...(cleanRunnerVersion ? { runnerVersion: cleanRunnerVersion } : {}),
       });
+      const recommendedArtifactPlugins: S[] = [];
+      if (pluginHost) {
+        for (const manifest of pluginHost.listPlugins()) {
+          const ext = manifest.extensions?.["com.usethermite"];
+          if (
+            ext?.runner &&
+            (ext.category === "artifacts" || ext.provides?.includes("artifact_provider"))
+          ) {
+            recommendedArtifactPlugins.push(manifest.name);
+          }
+        }
+        recommendedArtifactPlugins.sort();
+      }
       return {
         machineId,
         natsUrl,
         status: "online",
         ...(deps.wsFallbackUrl ? { wsFallbackUrl: deps.wsFallbackUrl } : {}),
         ...(deps.busCaPem ? { busCaPem: deps.busCaPem } : {}),
+        ...(recommendedArtifactPlugins.length ? { recommendedArtifactPlugins } : {}),
       };
     },
     "machines.reverify": async ({ machineId }) => {
@@ -7203,6 +7238,76 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         machineId,
         artifactStorage,
         ...(previousStorage ? { previousStorage } : {}),
+        updatedAt: iso(nowMs),
+      };
+    },
+    "machines.set_artifact_plugins": async ({ machineId, artifactPlugins }, { nowMs }) => {
+      const nextPlugins = [...new Set(artifactPlugins)];
+      const live = st().machines[machineId];
+      let status: S | undefined = live?.status;
+      if (!status) {
+        const [row] = await q<{ status: S }>`
+          SELECT status FROM thermite_machines WHERE machine_id = ${machineId}
+        `;
+        status = str(must(row, `Machine "${machineId}" not found.`).status);
+      }
+      check(
+        status !== "retired" && status !== "offline",
+        "CONFLICT",
+        `Machine "${machineId}" is ${status} and cannot change artifact plugins.`,
+      );
+      check(
+        live?.runtimeCapabilities?.artifactPluginsLocked !== true,
+        "FORBIDDEN",
+        `Artifact provider plugins on machine "${machineId}" are locked by runner policy.`,
+      );
+      check(
+        !live || (live.activeJobs.length === 0 && (live.reportedActiveJobs?.length ?? 0) === 0),
+        "CONFLICT",
+        `Machine "${machineId}" has active jobs; wait for them to finish before changing artifact plugins.`,
+      );
+      if (deps.onSetMachineArtifactPlugins) {
+        return deps.onSetMachineArtifactPlugins(machineId, nextPlugins);
+      }
+      const previousArtifactPlugins = live?.runtimeCapabilities?.artifactProviders
+        ? [...live.runtimeCapabilities.artifactProviders]
+        : undefined;
+      const availableArtifactProviders = live?.runtimeCapabilities?.availableArtifactProviders
+        ? [...live.runtimeCapabilities.availableArtifactProviders]
+        : undefined;
+      if (bus) {
+        const jobId = `artifact_op:set_artifact_plugins:${machineId}:${randomBytes(4).toString("hex")}`;
+        await bus.dispatchJob(machineId, {
+          jobId,
+          runId: "system",
+          kind: "artifact_op",
+          deviceIds: [],
+          deadlineAt: nowMs + 30_000,
+          artifactOp: {
+            providerId: "core",
+            op: "set_artifact_plugins",
+            params: { artifactPlugins: nextPlugins },
+          },
+        });
+      }
+      if (live) {
+        await disp({
+          type: "machine.heartbeat",
+          machineId,
+          devices: live.telemetry,
+          activeJobs: [...new Set([...live.activeJobs, ...(live.reportedActiveJobs ?? [])])],
+          runtimeCapabilities: {
+            ...(live.runtimeCapabilities ?? {}),
+            artifactProviders: nextPlugins,
+          },
+          ...(live.artifacts ? { artifacts: live.artifacts } : {}),
+        });
+      }
+      return {
+        machineId,
+        artifactPlugins: nextPlugins,
+        ...(previousArtifactPlugins !== undefined ? { previousArtifactPlugins } : {}),
+        ...(availableArtifactProviders !== undefined ? { availableArtifactProviders } : {}),
         updatedAt: iso(nowMs),
       };
     },

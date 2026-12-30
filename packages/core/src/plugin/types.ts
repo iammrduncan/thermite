@@ -246,7 +246,8 @@ export type BootstrapExtension = R<{
     ctx?: BootstrapExtensionContext,
   ): P<CampaignRuntimeMount> | CampaignRuntimeMount;
 }>;
-export type MachineArtifactOpKind = "prewarm" | "verify" | "prune" | "scan" | "set_storage_target";
+export type MachineArtifactOpKind =
+  "prewarm" | "verify" | "prune" | "scan" | "set_storage_target" | "set_artifact_plugins";
 export type MachineArtifactOpSpec = R<{
   providerId: string;
   op: MachineArtifactOpKind;

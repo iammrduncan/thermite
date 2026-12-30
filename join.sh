@@ -12,6 +12,8 @@ RUNNER_NAME=""
 WALL_MODE=""
 CONFIG_DIR=""
 DEVICE_PLUGINS=""
+ARTIFACT_PLUGINS=""
+NO_ARTIFACT_PLUGINS=0
 REFRESH_CLI=0
 UPGRADE_MODE=0
 DRY_RUN=0
@@ -47,6 +49,8 @@ Options:
   --wall <mode>         Execution wall: container or host (default: container on Linux, host on macOS)
   --config-dir <dir>    Directory for runner.json and runner.nk (default: /var/lib/thermite/runner)
   --device-plugin <id>  Enable a runner device plugin (repeatable, e.g. device-rocm, device-vulkan)
+  --artifact-plugin <id> Enable a runner artifact plugin (repeatable; overrides Control auto-recommend)
+  --no-artifact-plugins Do not auto-enable recommended runner artifact plugins on join
   --refresh-cli         Re-install/refresh the runner CLI bundle instead of reusing an existing CLI
   --dry-run             Print preflight and join/upgrade plan without mutating disk or burning tokens
   -y, --yes             Auto-approve the join/upgrade plan without prompting (or THERMITE_YES=1)
@@ -157,6 +161,26 @@ while [ $# -gt 0 ]; do
       DEVICE_PLUGINS="${DEVICE_PLUGINS:+${DEVICE_PLUGINS} }${_dp}"
       shift
       ;;
+    --artifact-plugin)
+      [ $# -ge 2 ] || die "--artifact-plugin requires a plugin slug."
+      case "$2" in
+        ''|[!a-z]*|*[!a-z0-9-]*) die "Invalid --artifact-plugin '${2}'." ;;
+      esac
+      ARTIFACT_PLUGINS="${ARTIFACT_PLUGINS:+${ARTIFACT_PLUGINS} }$2"
+      shift 2
+      ;;
+    --artifact-plugin=*)
+      _ap="${1#*=}"
+      case "$_ap" in
+        ''|[!a-z]*|*[!a-z0-9-]*) die "Invalid --artifact-plugin '${_ap}'." ;;
+      esac
+      ARTIFACT_PLUGINS="${ARTIFACT_PLUGINS:+${ARTIFACT_PLUGINS} }${_ap}"
+      shift
+      ;;
+    --no-artifact-plugins)
+      NO_ARTIFACT_PLUGINS=1
+      shift
+      ;;
     --refresh-cli)
       REFRESH_CLI=1
       shift
@@ -181,6 +205,9 @@ done
 case "$VERSION" in
   ''|*[!A-Za-z0-9._+-]*) die "Invalid version '${VERSION}'." ;;
 esac
+if [ "$NO_ARTIFACT_PLUGINS" -eq 1 ] && [ -n "$ARTIFACT_PLUGINS" ]; then
+  die "--artifact-plugin cannot be combined with --no-artifact-plugins."
+fi
 if [ "$UPGRADE_MODE" -eq 1 ]; then
   if [ -n "$PAIR_TOKEN" ] || [ -n "$JOIN_TOKEN" ]; then
     die "--upgrade cannot be combined with --token or --pair (existing enrollment is preserved without a join token)."
@@ -1075,6 +1102,10 @@ if [ "$DRY_RUN" -eq 1 ]; then
   for _dp in $DEVICE_PLUGINS; do
     EXTRA="${EXTRA} --device-plugin ${_dp}"
   done
+  for _ap in $ARTIFACT_PLUGINS; do
+    EXTRA="${EXTRA} --artifact-plugin ${_ap}"
+  done
+  [ "$NO_ARTIFACT_PLUGINS" -eq 0 ] || EXTRA="${EXTRA} --no-artifact-plugins"
   DRY_CTL="${CONTROL_URL}"
   DRY_PRE="GET ${CONTROL_URL}/v1/health
                  POST ${CONTROL_URL}/v1/machines/preflight"
@@ -1314,6 +1345,12 @@ fi
 for _dp in $DEVICE_PLUGINS; do
   set -- "$@" --device-plugin "$_dp"
 done
+for _ap in $ARTIFACT_PLUGINS; do
+  set -- "$@" --artifact-plugin "$_ap"
+done
+if [ "$NO_ARTIFACT_PLUGINS" -eq 1 ]; then
+  set -- "$@" --no-artifact-plugins
+fi
 
 info "enrolling runner via ${THERMITE_BIN} join"
 "$THERMITE_BIN" "$@"

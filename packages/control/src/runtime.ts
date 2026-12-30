@@ -265,6 +265,7 @@ import {
   createThermyPlugin,
   isEnvTruthy,
   THERMY_PLUGIN_MANIFEST,
+  type ThermyPluginOptions,
 } from "./plugins/thermy/src/index.ts";
 import {
   createWebPlugin,
@@ -2386,6 +2387,29 @@ export async function bootControlRuntime(
   let logIngestRef: LogIngestWriter | null = null;
   let llmStoreRef: LlmExchangeStore | null = null;
   const loadedPluginOrder: string[] = [];
+  const registeredPluginActionSlugs = new Set<string>();
+  const pluginActionListeners = new Set<() => void>();
+  const subscribePluginActionsChanged = (listener: () => void): (() => void) => {
+    pluginActionListeners.add(listener);
+    return () => {
+      pluginActionListeners.delete(listener);
+    };
+  };
+  const notifyPluginActionsChanged = (): void => {
+    for (const listener of [...pluginActionListeners]) {
+      try {
+        listener();
+      } catch (err) {
+        log(`plugin actions change listener error: ${errMsg(err)}`);
+      }
+    }
+  };
+  const resolveInstalledPluginPrefixes = (): readonly string[] => {
+    const names = new Set<string>(loadedPluginOrder);
+    for (const slug of registeredPluginActionSlugs) names.add(slug);
+    for (const manifest of realPluginHost?.listPlugins() ?? []) names.add(manifest.name);
+    return [...names];
+  };
   const unloadAllPlugins = async () => {
     const host = realPluginHost;
     if (!host) return;
@@ -2395,6 +2419,8 @@ export async function bootControlRuntime(
       }
     }
     loadedPluginOrder.length = 0;
+    registeredPluginActionSlugs.clear();
+    pluginActionListeners.clear();
   };
 
   try {
@@ -3361,6 +3387,12 @@ export async function bootControlRuntime(
       if (closed) {
         throw new ThermiteError("CONFLICT", "Control runtime is shutting down.");
       }
+      if (req.op === "set_artifact_plugins") {
+        throw new ThermiteError(
+          "FORBIDDEN",
+          'Use "machines.set_artifact_plugins" through Door (compute:manage) to change runner artifact plugins.',
+        );
+      }
       const machineId = req.machineId;
       const live = recordRef?.getState().machines[machineId];
       let status: string | undefined = live?.status;
@@ -3430,49 +3462,42 @@ export async function bootControlRuntime(
       return { jobId, machineId, queued: true };
     };
 
-    const setMachineArtifactStorage = async (
+    const runCoreArtifactPolicyOp = async (
       machineId: string,
-      artifactStorage: ArtifactStorageTarget,
-    ): Promise<{
-      machineId: string;
-      artifactStorage: ArtifactStorageTarget;
-      previousStorage?: ArtifactStorageTarget;
-      updatedAt: string;
-    }> => {
-      if (closed) {
-        throw new ThermiteError("CONFLICT", "Control runtime is shutting down.");
-      }
+      op: "set_storage_target" | "set_artifact_plugins",
+      params: Readonly<Record<string, unknown>>,
+      noun: string,
+      locked: (live: MachineState | undefined) => boolean,
+    ) => {
+      if (closed) throw new ThermiteError("CONFLICT", "Control runtime is shutting down.");
       const live = recordRef?.getState().machines[machineId];
       let status: string | undefined = live?.status;
       if (!status) {
         const [row] = await sql<{ status: string }>`
           SELECT status FROM thermite_machines WHERE machine_id = ${machineId}
         `;
-        if (!row) {
-          throw new ThermiteError("NOT_FOUND", `Machine "${machineId}" not found.`);
-        }
+        if (!row) throw new ThermiteError("NOT_FOUND", `Machine "${machineId}" not found.`);
         status = String(row.status);
       }
       if (status === "retired" || status === "offline") {
         throw new ThermiteError(
           "CONFLICT",
-          `Machine "${machineId}" is ${status} and cannot change artifact storage.`,
+          `Machine "${machineId}" is ${status} and cannot change ${noun}.`,
         );
       }
-      if (live?.runtimeCapabilities?.artifactStorageLocked === true) {
+      if (locked(live)) {
         throw new ThermiteError(
           "FORBIDDEN",
-          `Artifact storage target on machine "${machineId}" is locked by runner policy.`,
+          `Machine "${machineId}" ${noun} is locked by runner policy.`,
         );
       }
       if (live && (live.activeJobs.length > 0 || (live.reportedActiveJobs?.length ?? 0) > 0)) {
         throw new ThermiteError(
           "CONFLICT",
-          `Machine "${machineId}" has active jobs; wait for them to finish before changing artifact storage.`,
+          `Machine "${machineId}" has active jobs; wait for them to finish before changing ${noun}.`,
         );
       }
-      const previousStorage = live?.runtimeCapabilities?.artifactStorage;
-      const jobId = `artifact_op:core:set_storage_target:${machineId}:${randomBytes(4).toString("hex")}`;
+      const jobId = `artifact_op:core:${op}:${machineId}:${randomBytes(4).toString("hex")}`;
       const ac = new AbortController();
       const waiter = waitForJobResult(jobId, machineId, 30_000, ac.signal);
       void waiter.catch(() => {});
@@ -3483,11 +3508,7 @@ export async function bootControlRuntime(
           kind: "artifact_op",
           deviceIds: [],
           deadlineAt: clock.now() + 30_000,
-          artifactOp: {
-            providerId: "core",
-            op: "set_storage_target",
-            params: { artifactStorage },
-          },
+          artifactOp: { providerId: "core", op, params },
         });
       } catch (err) {
         const p = pendingJobs.get(jobId);
@@ -3498,6 +3519,54 @@ export async function bootControlRuntime(
         throw err;
       }
       const res = await waiter;
+      return { live, res };
+    };
+
+    const syncMachineHeartbeatFromOp = async (
+      machineId: string,
+      res: JobResultMessage,
+      fallbackCaps: (cur: MachineState) => NonNullable<MachineState["runtimeCapabilities"]>,
+    ) => {
+      const curMachine = recordRef?.getState().machines[machineId];
+      if (!recordRef || !curMachine) return;
+      await recordRef
+        .dispatch({
+          type: "machine.heartbeat",
+          machineId,
+          ...(curMachine.bootId !== undefined ? { bootId: curMachine.bootId } : {}),
+          ...(curMachine.runnerVersion !== undefined
+            ? { runnerVersion: curMachine.runnerVersion }
+            : {}),
+          devices: curMachine.telemetry,
+          activeJobs: [
+            ...new Set([...curMachine.activeJobs, ...(curMachine.reportedActiveJobs ?? [])]),
+          ],
+          runtimeCapabilities: res.runtimeCapabilities ?? fallbackCaps(curMachine),
+          ...(res.artifacts !== undefined
+            ? { artifacts: res.artifacts }
+            : curMachine.artifacts !== undefined
+              ? { artifacts: curMachine.artifacts }
+              : {}),
+        })
+        .catch(() => {});
+    };
+
+    const setMachineArtifactStorage = async (
+      machineId: string,
+      artifactStorage: ArtifactStorageTarget,
+    ): Promise<{
+      machineId: string;
+      artifactStorage: ArtifactStorageTarget;
+      previousStorage?: ArtifactStorageTarget;
+      updatedAt: string;
+    }> => {
+      const { live, res } = await runCoreArtifactPolicyOp(
+        machineId,
+        "set_storage_target",
+        { artifactStorage },
+        "artifact storage",
+        (m) => m?.runtimeCapabilities?.artifactStorageLocked === true,
+      );
       if (res.outcome !== "ok") {
         const errText = sanitizeJobError(res.error);
         if (
@@ -3529,38 +3598,115 @@ export async function bootControlRuntime(
       const resolvedPrev =
         prevFromRunner === "container_volume" || prevFromRunner === "runner_host"
           ? prevFromRunner
-          : previousStorage;
-      const curMachine = recordRef?.getState().machines[machineId];
-      if (recordRef && curMachine) {
-        await recordRef
-          .dispatch({
-            type: "machine.heartbeat",
-            machineId,
-            ...(curMachine.bootId !== undefined ? { bootId: curMachine.bootId } : {}),
-            ...(curMachine.runnerVersion !== undefined
-              ? { runnerVersion: curMachine.runnerVersion }
-              : {}),
-            devices: curMachine.telemetry,
-            activeJobs: [
-              ...new Set([...curMachine.activeJobs, ...(curMachine.reportedActiveJobs ?? [])]),
-            ],
-            runtimeCapabilities: res.runtimeCapabilities ?? {
-              ...(curMachine.runtimeCapabilities ?? {}),
-              artifactStorage,
-            },
-            ...(res.artifacts !== undefined
-              ? { artifacts: res.artifacts }
-              : curMachine.artifacts !== undefined
-                ? { artifacts: curMachine.artifacts }
-                : {}),
-          })
-          .catch(() => {});
-      }
+          : live?.runtimeCapabilities?.artifactStorage;
+      await syncMachineHeartbeatFromOp(machineId, res, (cur) => ({
+        ...(cur.runtimeCapabilities ?? {}),
+        artifactStorage,
+      }));
       return {
         machineId,
         artifactStorage,
         ...(resolvedPrev ? { previousStorage: resolvedPrev } : {}),
-        updatedAt: new Date().toISOString(),
+        updatedAt: new Date(clock.now()).toISOString(),
+      };
+    };
+
+    const setMachineArtifactPlugins = async (
+      machineId: string,
+      artifactPlugins: readonly string[],
+    ): Promise<{
+      machineId: string;
+      artifactPlugins: string[];
+      previousArtifactPlugins?: string[];
+      availableArtifactProviders?: string[];
+      updatedAt: string;
+    }> => {
+      const requested = [...new Set(artifactPlugins)];
+      const { live, res } = await runCoreArtifactPolicyOp(
+        machineId,
+        "set_artifact_plugins",
+        { artifactPlugins: requested },
+        "artifact plugins",
+        (m) => m?.runtimeCapabilities?.artifactPluginsLocked === true,
+      );
+      if (res.outcome !== "ok") {
+        const errText = sanitizeJobError(res.error);
+        if (errText && /unsupported artifact_op|unknown artifact_op/i.test(errText)) {
+          throw new ThermiteError(
+            "CONFLICT",
+            `Runner "${machineId}" is running an older version that does not support live artifact plugin updates. Upgrade the runner with "join.sh --upgrade" and retry.`,
+          );
+        }
+        if (
+          res.errorCode === "FORBIDDEN" ||
+          (errText && /locked|lockArtifactPlugins|forbidden/i.test(errText))
+        ) {
+          throw new ThermiteError(
+            "FORBIDDEN",
+            errText ||
+              `Artifact provider plugins on machine "${machineId}" are locked by runner policy.`,
+          );
+        }
+        if (
+          res.errorCode === "NOT_FOUND" ||
+          (errText && /not installed|not found/i.test(errText))
+        ) {
+          throw new ThermiteError(
+            "NOT_FOUND",
+            errText ||
+              `One or more requested artifact plugins are not installed on machine "${machineId}".`,
+          );
+        }
+        if (
+          res.errorCode === "CONFLICT" ||
+          (errText && /active job|active ref|in use|busy|conflict/i.test(errText))
+        ) {
+          throw new ThermiteError(
+            "CONFLICT",
+            errText || `Machine "${machineId}" has active jobs; cannot update artifact plugins.`,
+          );
+        }
+        if (res.errorCode === "INVALID_INPUT") {
+          throw new ThermiteError(
+            "VALIDATION_ERROR",
+            errText || `Invalid artifactPlugins list for machine "${machineId}".`,
+          );
+        }
+        throw new ThermiteError(
+          "INTERNAL",
+          errText || `Runner "${machineId}" failed to update artifact plugins (${res.outcome}).`,
+        );
+      }
+      const toStrList = (v: unknown): string[] | undefined =>
+        Array.isArray(v) && v.every((x) => typeof x === "string") ? [...v] : undefined;
+      const resolvedPlugins =
+        toStrList(res.artifactOpData?.artifactPlugins) ??
+        (res.runtimeCapabilities?.artifactProviders
+          ? [...res.runtimeCapabilities.artifactProviders]
+          : requested);
+      const resolvedPrev =
+        toStrList(res.artifactOpData?.previousArtifactPlugins) ??
+        (live?.runtimeCapabilities?.artifactProviders
+          ? [...live.runtimeCapabilities.artifactProviders]
+          : undefined);
+      const resolvedAvail =
+        toStrList(res.artifactOpData?.availableArtifactProviders) ??
+        (res.runtimeCapabilities?.availableArtifactProviders
+          ? [...res.runtimeCapabilities.availableArtifactProviders]
+          : live?.runtimeCapabilities?.availableArtifactProviders
+            ? [...live.runtimeCapabilities.availableArtifactProviders]
+            : undefined);
+      await syncMachineHeartbeatFromOp(machineId, res, (cur) => ({
+        ...(cur.runtimeCapabilities ?? {}),
+        artifactProviders: resolvedPlugins,
+        ...(resolvedAvail !== undefined ? { availableArtifactProviders: resolvedAvail } : {}),
+      }));
+      return {
+        machineId,
+        artifactPlugins: resolvedPlugins,
+        ...(resolvedPrev !== undefined ? { previousArtifactPlugins: resolvedPrev } : {}),
+        ...(resolvedAvail !== undefined ? { availableArtifactProviders: resolvedAvail } : {}),
+        updatedAt: new Date(clock.now()).toISOString(),
       };
     };
 
@@ -11321,8 +11467,11 @@ export async function bootControlRuntime(
         manifest: THERMY_PLUGIN_MANIFEST,
         defaultEnabled: true,
         core: true,
-        create: () =>
-          createThermyPlugin({
+        create: () => {
+          const thermyOpts: ThermyPluginOptions & {
+            resolveInstalledPluginPrefixes?: () => readonly string[];
+            subscribePluginActionsChanged?: (listener: () => void) => () => void;
+          } = {
             getState: () => {
               if (!recordRef) {
                 throw new ThermiteError("INTERNAL", "Control record not initialized.");
@@ -11336,6 +11485,8 @@ export async function bootControlRuntime(
               return new Map(rows.map((r) => [r.campaign_id, r.name]));
             },
             getDoor: () => doorRef,
+            resolveInstalledPluginPrefixes,
+            subscribePluginActionsChanged,
             providerStore,
             providerModelCache,
             ...(server?.providerAuthCoordinator
@@ -11357,7 +11508,9 @@ export async function bootControlRuntime(
             ...(opts.fetch ? { fetch: opts.fetch } : {}),
             ...(opts.resolveHost ? { resolveHost: opts.resolveHost } : {}),
             now: () => clock.now(),
-          }),
+          };
+          return createThermyPlugin(thermyOpts);
+        },
       });
     }
     const corePluginSlugs = [...BUNDLED_PLUGINS.values()]
@@ -11670,6 +11823,7 @@ export async function bootControlRuntime(
       onReverifyMachine: reverifyMachineWall,
       onPruneMachineCache: pruneMachineRuntimeCache,
       onSetMachineArtifactStorage: setMachineArtifactStorage,
+      onSetMachineArtifactPlugins: setMachineArtifactPlugins,
       onTerminalInput: (input) => steeringRegistry.steer(input),
       getBootstrapLog: (runId: string) => bootstrapLogBuffer.getLog(runId),
       getActiveCampaignRevision: (runId: string) => activeRunRevisions.get(runId),
@@ -11930,8 +12084,14 @@ export async function bootControlRuntime(
           },
         }));
         doorRef?.registerPluginActions(p, wrapped);
+        registeredPluginActionSlugs.add(p);
+        notifyPluginActionsChanged();
       },
-      unregisterPluginActions: (p) => doorRef?.unregisterPluginActions(p),
+      unregisterPluginActions: (p) => {
+        doorRef?.unregisterPluginActions(p);
+        registeredPluginActionSlugs.delete(p);
+        notifyPluginActionsChanged();
+      },
       dispatchMachineArtifactOp,
     });
     const pluginHost: PluginHost = {

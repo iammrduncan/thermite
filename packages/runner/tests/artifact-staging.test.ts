@@ -18,7 +18,9 @@ import {
   createHostTestWallPlugin,
   createRunnerWorker,
   createRuntimeProvisioner,
+  discoverInstalledArtifactPlugins,
   loadRunnerArtifactPlugin,
+  parseRunnerConfig,
   type RunnerBus,
   type RunnerHeartbeat,
   type RunnerJobResult,
@@ -1223,6 +1225,344 @@ test("stageIntoVolume uses --ignore on podman volume create and tolerates alread
     assert.ok(createCalls[0]?.includes("--ignore"), "podman volume create must pass --ignore");
     assert.equal(runCalls, 1);
   } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("discoverInstalledArtifactPlugins, live set_artifact_plugins hot-load/unload/guards & restart persistence (REQ-193)", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-art-live-"));
+  const pluginsDir = path.join(dir, "plugins");
+  const configDir = path.join(dir, "cfg");
+  await fs.mkdir(configDir, { recursive: true });
+  const writePlugin = async (slug: string, ext: Record<string, unknown>, adapterBody?: string) => {
+    const pDir = path.join(pluginsDir, slug);
+    await fs.mkdir(path.join(pDir, "src"), { recursive: true });
+    await fs.writeFile(
+      path.join(pDir, "plugin.json"),
+      JSON.stringify({
+        name: slug,
+        version: "1.0.0",
+        description: `Plugin ${slug}`,
+        extensions: { "com.usethermite": { minThermite: "1.0.0", ...ext } },
+      }),
+      "utf8",
+    );
+    if (adapterBody) {
+      await fs.writeFile(path.join(pDir, "src", "runner-adapter.ts"), adapterBody, "utf8");
+    }
+  };
+
+  const prevPluginsDir = process.env.THERMITE_PLUGINS_DIR;
+  try {
+    await writePlugin(
+      "artifact-alpha",
+      { runner: "./src/runner-adapter.ts", category: "artifacts" },
+      `export function createRunnerArtifactProvider() {
+        return {
+          id: "artifact-alpha",
+          version: "1.0.0",
+          mountPrefixes: ["/alpha/"],
+          listArtifacts: async () => [{ name: "alpha/item", kind: "dir", available: true, provider: "artifact-alpha" }],
+          resolveArtifact: async () => null,
+        };
+      }\n`,
+    );
+    await writePlugin(
+      "artifact-beta",
+      { runner: "./src/runner-adapter.ts", provides: ["artifact_provider"] },
+      `export function createRunnerArtifactProvider() {
+        return {
+          id: "artifact-beta",
+          version: "1.0.0",
+          mountPrefixes: ["/beta/"],
+          listArtifacts: async () => [{ name: "beta/item", kind: "dir", available: true, provider: "artifact-beta" }],
+          resolveArtifact: async () => null,
+        };
+      }\n`,
+    );
+    await writePlugin(
+      "device-rocm",
+      { runner: "./src/runner-adapter.ts", category: "device" },
+      `throw new Error("discovery must never execute plugin code");\n`,
+    );
+    await writePlugin("control-only-art", { category: "artifacts", control: "./src/index.ts" });
+
+    assert.deepEqual(discoverInstalledArtifactPlugins({ THERMITE_PLUGINS_DIR: pluginsDir }), [
+      "artifact-alpha",
+      "artifact-beta",
+    ]);
+
+    // 1. Provisioner unit: hot-load, reuse unchanged instance, invalid/not_found/conflict/locked guards
+    let betaLoads = 0;
+    let alphaLoads = 0;
+    let persisted: RunnerRuntimePolicy | undefined;
+    const makeProv = (id: string, mountPrefix: string): RuntimeArtifactProvider => ({
+      id,
+      version: "1.0.0",
+      mountPrefixes: [mountPrefix],
+      listArtifacts: async () => [{ name: `${id}/a`, kind: "dir", available: true, provider: id }],
+      resolveArtifact: async () => null,
+      prepareArtifact: async () => ({
+        kind: "dir",
+        hostPath: dir,
+        release: async () => {},
+      }),
+    });
+    const alphaInst = makeProv("artifact-alpha", "/alpha/");
+    const prov = createRuntimeProvisioner({
+      workRoot: path.join(dir, "work-unit"),
+      machineId: "m-unit",
+      wallBoundary: "app",
+      artifactProviders: [alphaInst],
+      availableArtifactProviders: ["artifact-alpha", "artifact-beta"],
+      persistPolicy: async (next) => {
+        persisted = next;
+      },
+      loadArtifactProvider: async (slug) => {
+        if (slug === "artifact-alpha") {
+          alphaLoads += 1;
+          return makeProv("artifact-alpha", "/alpha/");
+        }
+        if (slug === "artifact-beta") {
+          betaLoads += 1;
+          return makeProv("artifact-beta", "/beta/");
+        }
+        return undefined;
+      },
+    });
+    const caps0 = await prov.getCapabilities({ wallBoundary: "app" });
+    assert.deepEqual(caps0.artifactProviders, ["artifact-alpha"]);
+    assert.deepEqual(caps0.availableArtifactProviders, ["artifact-alpha", "artifact-beta"]);
+    assert.equal(caps0.artifactPluginsLocked, false);
+
+    // Invalid slug -> INVALID_INPUT
+    const badSlug = await prov.runArtifactOp({
+      jobId: "op-bad",
+      op: "set_artifact_plugins",
+      params: { artifactPlugins: ["../evil"] },
+    });
+    assert.equal(badSlug.ok, false);
+    assert.equal(badSlug.code, "INVALID_INPUT");
+
+    // Uninstalled slug -> NOT_FOUND without mutating active providers
+    const missing = await prov.runArtifactOp({
+      jobId: "op-miss",
+      op: "set_artifact_plugins",
+      params: { artifactPlugins: ["artifact-alpha", "artifact-missing"] },
+    });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.code, "NOT_FOUND");
+    assert.deepEqual((await prov.getCapabilities({ wallBoundary: "app" })).artifactProviders, [
+      "artifact-alpha",
+    ]);
+
+    // Enable beta while keeping alpha -> loads beta once, reuses alpha (0 reloads)
+    const added = await prov.runArtifactOp({
+      jobId: "op-add",
+      op: "set_artifact_plugins",
+      params: { artifactPlugins: ["artifact-alpha", "artifact-beta"] },
+    });
+    assert.equal(added.ok, true);
+    assert.equal(alphaLoads, 0);
+    assert.equal(betaLoads, 1);
+    assert.deepEqual(added.artifactPlugins, ["artifact-alpha", "artifact-beta"]);
+    assert.deepEqual(added.previousArtifactPlugins, ["artifact-alpha"]);
+    assert.deepEqual(persisted?.artifactPlugins, ["artifact-alpha", "artifact-beta"]);
+    assert.equal(added.artifacts?.length, 2);
+
+    // Active mount -> 409 CONFLICT
+    const prepared = await prov.prepare({
+      jobId: "job-hold",
+      skipImage: true,
+      runtime: {
+        mounts: [
+          {
+            artifact: "artifact-beta/a",
+            target: "/beta/a",
+            provider: "artifact-beta",
+            source: "demo://a",
+          },
+        ],
+      },
+    });
+    try {
+      const busy = await prov.runArtifactOp({
+        jobId: "op-busy",
+        op: "set_artifact_plugins",
+        params: { artifactPlugins: [] },
+      });
+      assert.equal(busy.ok, false);
+      assert.equal(busy.code, "CONFLICT");
+    } finally {
+      await prepared.release();
+    }
+
+    // Locked policy -> 403 FORBIDDEN
+    const lockedProv = createRuntimeProvisioner({
+      workRoot: path.join(dir, "work-locked"),
+      machineId: "m-locked",
+      wallBoundary: "app",
+      policy: { lockArtifactPlugins: true },
+    });
+    assert.equal(
+      (await lockedProv.getCapabilities({ wallBoundary: "app" })).artifactPluginsLocked,
+      true,
+    );
+    const lockedRes = await lockedProv.runArtifactOp({
+      jobId: "op-lock",
+      op: "set_artifact_plugins",
+      params: { artifactPlugins: [] },
+    });
+    assert.equal(lockedRes.ok, false);
+    assert.equal(lockedRes.code, "FORBIDDEN");
+
+    // 2. Full bootRunnerDaemon + live swap + legacy top-level cleanup + restart persistence
+    process.env.THERMITE_PLUGINS_DIR = pluginsDir;
+    const kp = createUser();
+    await fs.writeFile(
+      path.join(configDir, "runner.nk"),
+      `${new TextDecoder().decode(kp.getSeed())}\n`,
+      { mode: 0o600 },
+    );
+    await fs.writeFile(
+      path.join(configDir, "runner.json"),
+      JSON.stringify(
+        {
+          machineId: "m-live-art",
+          controlUrl: "http://127.0.0.1:8800",
+          natsUrl: "nats://127.0.0.1:4222",
+          wallPlugin: "wall-host",
+          wallVersion: "1.0.0",
+          artifactPlugins: ["artifact-alpha"],
+          runtimePolicy: { artifactStorage: "runner_host" },
+        },
+        null,
+        2,
+      ),
+      { mode: 0o600 },
+    );
+
+    const makeQueueBus = () => {
+      const queue: Array<Awaited<ReturnType<RunnerBus["pullJob"]>>> = [];
+      const heartbeats: RunnerHeartbeat[] = [];
+      const results: RunnerJobResult[] = [];
+      const bus: RunnerBus = {
+        transport: "memory",
+        async pullJob() {
+          const next = queue.shift();
+          if (!next) {
+            await new Promise((r) => setTimeout(r, 15));
+            return null;
+          }
+          return next;
+        },
+        async publishJobResult(res) {
+          results.push(res);
+        },
+        async publishLive() {},
+        async publishHeartbeat(hb) {
+          heartbeats.push(hb);
+        },
+        async subscribeCancel() {
+          return () => {};
+        },
+        async close() {},
+      };
+      return { bus, queue, heartbeats, results };
+    };
+
+    const q1 = makeQueueBus();
+    const h1 = await bootRunnerDaemon({
+      configDir,
+      bus: q1.bus,
+      wall: createHostTestWallPlugin(),
+      devicePlugins: createBuiltinDevicePlugins(),
+      heartbeatIntervalMs: 60_000,
+      pollTimeoutMs: 25,
+    });
+    try {
+      assert.deepEqual(q1.heartbeats[0]?.runtimeCapabilities?.artifactProviders, [
+        "artifact-alpha",
+      ]);
+      assert.deepEqual(q1.heartbeats[0]?.runtimeCapabilities?.availableArtifactProviders, [
+        "artifact-alpha",
+        "artifact-beta",
+      ]);
+
+      // Disable all plugins live over artifact_op
+      q1.queue.push({
+        job: {
+          jobId: "op-disable-all",
+          runId: "system",
+          kind: "artifact_op",
+          deviceIds: [],
+          deadlineAt: Date.now() + 30_000,
+          artifactOp: {
+            providerId: "core",
+            op: "set_artifact_plugins",
+            params: { artifactPlugins: [] },
+          },
+        },
+        ack: async () => {},
+        nak: async () => {},
+        inProgress: async () => {},
+      } as never);
+
+      const deadline = Date.now() + 5_000;
+      while (q1.results.length === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(q1.results[0]?.outcome, "ok");
+      assert.deepEqual(q1.results[0]?.runtimeCapabilities?.artifactProviders, []);
+      assert.deepEqual(q1.results[0]?.artifacts, []);
+      assert.ok(q1.heartbeats.length >= 2, "must emit immediate heartbeat on set_artifact_plugins");
+      assert.deepEqual(q1.heartbeats.at(-1)?.runtimeCapabilities?.artifactProviders, []);
+
+      // Verify runner.json deleted legacy top-level artifactPlugins and persisted runtimePolicy.artifactPlugins: []
+      const rawCfg = await fs.readFile(path.join(configDir, "runner.json"), "utf8");
+      const rawObj = JSON.parse(rawCfg) as Record<string, unknown>;
+      assert.equal(Object.hasOwn(rawObj, "artifactPlugins"), false);
+      const parsedCfg = parseRunnerConfig(rawCfg, "runner.json");
+      assert.deepEqual(parsedCfg.runtimePolicy?.artifactPlugins, []);
+    } finally {
+      await h1.stop();
+    }
+
+    // Restart runner daemon: removed plugin MUST stay removed across restart!
+    const q2 = makeQueueBus();
+    const h2 = await bootRunnerDaemon({
+      configDir,
+      bus: q2.bus,
+      wall: createHostTestWallPlugin(),
+      devicePlugins: createBuiltinDevicePlugins(),
+      heartbeatIntervalMs: 60_000,
+      pollTimeoutMs: 25,
+    });
+    try {
+      assert.deepEqual(q2.heartbeats[0]?.runtimeCapabilities?.artifactProviders, []);
+      assert.deepEqual(q2.heartbeats[0]?.runtimeCapabilities?.availableArtifactProviders, [
+        "artifact-alpha",
+        "artifact-beta",
+      ]);
+    } finally {
+      await h2.stop();
+    }
+
+    // parseRunnerConfig preserves lockArtifactPlugins
+    const lockedCfg = parseRunnerConfig(
+      JSON.stringify({
+        machineId: "m-1",
+        controlUrl: "http://127.0.0.1:8800",
+        natsUrl: "nats://127.0.0.1:4222",
+        runtimePolicy: { lockArtifactPlugins: true, artifactPlugins: [] },
+      }),
+      "runner.json",
+    );
+    assert.equal(lockedCfg.runtimePolicy?.lockArtifactPlugins, true);
+    assert.deepEqual(lockedCfg.runtimePolicy?.artifactPlugins, []);
+  } finally {
+    if (prevPluginsDir === undefined) delete process.env.THERMITE_PLUGINS_DIR;
+    else process.env.THERMITE_PLUGINS_DIR = prevPluginsDir;
     await fs.rm(dir, { recursive: true, force: true });
   }
 });

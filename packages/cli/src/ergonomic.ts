@@ -603,6 +603,8 @@ type JF2 = {
   wallMode?: WallMode;
   allowedDevices?: readonly S[];
   devicePlugins?: readonly S[];
+  artifactPlugins?: readonly S[];
+  noArtifactPlugins?: boolean;
 };
 export type ParsedJoinFlags = Readonly<JF1 & JF2 & { skipService: boolean }>;
 export type RunnerPairHandler = (
@@ -610,6 +612,8 @@ export type RunnerPairHandler = (
     Readonly<{
       pair: S;
       devicePluginSlugs?: readonly S[];
+      artifactPluginSlugs?: readonly S[];
+      noArtifactPlugins?: boolean;
       ctx: CliContext;
       loadPluginModule?: typeof loadRunnerPluginModule;
     }>,
@@ -618,8 +622,9 @@ type PJO1 = { isPairAlias?: boolean; env?: Readonly<Record<S, S | undefined>>; c
 type PJO = Readonly<PJO1 & { explicitUrl?: S; cliToken?: S }>;
 const DEV_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const PLUGIN_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const ARTIFACT_PLUGIN_SLUG_RE = /^[a-z][a-z0-9-]*$/;
 const J_FLG =
-  "name configDir wall:container|host devices:a devicePlugin:a skipService:b pair via:auto|direct|tailscale|wireguard|webrtc signalUrl turn tailscaleAuthKeyFile";
+  "name configDir wall:container|host devices:a devicePlugin:a artifactPlugin:a noArtifactPlugins:b skipService:b pair via:auto|direct|tailscale|wireguard|webrtc signalUrl turn tailscaleAuthKeyFile";
 const JOIN_FLAGS = spec(J_FLG);
 
 export async function parseJoinFlags(args: readonly S[], o: PJO = {}): Promise<ParsedJoinFlags> {
@@ -665,6 +670,24 @@ export async function parseJoinFlags(args: readonly S[], o: PJO = {}): Promise<P
       devicePlugins.push(slug);
     }
   }
+  const rawArtPlugins = Array.isArray(v.artifactPlugin) ? (v.artifactPlugin as S[]) : [];
+  const artifactPlugins: S[] = [];
+  const seenArtPlugins = new Set<S>();
+  for (const raw of rawArtPlugins) {
+    const slug = String(raw).trim();
+    if (!slug) continue;
+    if (!ARTIFACT_PLUGIN_SLUG_RE.test(slug)) {
+      usageErr(`Invalid artifact plugin "${slug}" in --artifact-plugin.`);
+    }
+    if (!seenArtPlugins.has(slug)) {
+      seenArtPlugins.add(slug);
+      artifactPlugins.push(slug);
+    }
+  }
+  const noArtifactPlugins = v.noArtifactPlugins === true;
+  if (noArtifactPlugins && artifactPlugins.length > 0) {
+    usageErr("Cannot combine --artifact-plugin with --no-artifact-plugins.");
+  }
   const s = (x: unknown) => (typeof x === "string" ? x : undefined);
   return {
     via: (v.via as JoinViaMode | undefined) ?? "auto",
@@ -680,6 +703,8 @@ export async function parseJoinFlags(args: readonly S[], o: PJO = {}): Promise<P
     ...opt("wallMode", resolveWallMode(v.wall, env.THERMITE_RUNNER_WALL)),
     ...opt("allowedDevices", allowedDevices.length ? allowedDevices : undefined),
     ...opt("devicePlugins", devicePlugins.length ? devicePlugins : undefined),
+    ...opt("artifactPlugins", artifactPlugins.length ? artifactPlugins : undefined),
+    ...(noArtifactPlugins ? { noArtifactPlugins: true } : {}),
   };
 }
 export async function runJoinCommand(
@@ -725,6 +750,8 @@ export async function runJoinCommand(
         ...p,
         pair: p.pair,
         ...opt("devicePluginSlugs", p.devicePlugins),
+        ...opt("artifactPluginSlugs", p.artifactPlugins),
+        ...(p.noArtifactPlugins ? { noArtifactPlugins: true } : {}),
         ctx,
         loadPluginModule: loadRunnerPluginModule,
       });
@@ -738,6 +765,9 @@ export async function runJoinCommand(
       ...opt("wallMode", p.wallMode),
       ...opt("allowedDevices", p.allowedDevices),
       ...opt("devicePluginSlugs", p.devicePlugins),
+      ...opt("artifactPluginSlugs", p.artifactPlugins),
+      ...(p.noArtifactPlugins ? { noArtifactPlugins: true } : {}),
+      pluginEnv: ctx.io.env,
       fetchImpl: ctx.io.fetch,
     });
     const net = { controlUrl: config.controlUrl, natsUrl: config.natsUrl };

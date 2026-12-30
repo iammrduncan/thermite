@@ -5,9 +5,18 @@ import { join } from "node:path";
 import { createUser } from "@nats-io/nkeys";
 import { createThermiteClient } from "@thermite/core/client";
 import type { DeviceInfo } from "@thermite/core/machine";
-import type { DevicePlugin, WallPlugin, WallSelfTestTargets } from "@thermite/core/plugin";
+import {
+  type DevicePlugin,
+  PLUGIN_NAME_RE,
+  type WallPlugin,
+  type WallSelfTestTargets,
+} from "@thermite/core/plugin";
 import { createBuiltinDevicePlugins, filterDevicePlugins } from "./devices/index.ts";
-import { createWallHostPlugin, loadRunnerDevicePlugin } from "./runtime.ts";
+import {
+  createWallHostPlugin,
+  discoverInstalledArtifactPlugins,
+  loadRunnerDevicePlugin,
+} from "./runtime.ts";
 import type { RunnerRuntimePolicy } from "./runtime-provisioner.ts";
 import { type ServiceFileResult, writeServiceFile } from "./service.ts";
 import { normalizeRunnerVersion, RUNNER_VERSION } from "./version.ts";
@@ -56,6 +65,8 @@ type J2 = {
   existsSyncImpl?: (path: string) => boolean;
   pluginEnv?: R<Record<string, string | undefined>>;
   artifactPluginSlugs?: readonly string[];
+  noArtifactPlugins?: boolean;
+  discoverArtifactPlugins?: (env?: R<Record<string, string | undefined>>) => readonly string[];
   pluginSettings?: R<Record<string, Record<string, unknown>>>;
   allowedDevices?: readonly string[];
   runtimePolicy?: RunnerRuntimePolicy;
@@ -249,6 +260,20 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
   const allowedDevices = opts.allowedDevices
     ? [...new Set(opts.allowedDevices.map((id) => id.trim()).filter(Boolean))]
     : [];
+  const explicitArtifactSlugs =
+    opts.artifactPluginSlugs !== undefined
+      ? [...new Set(opts.artifactPluginSlugs.map((s) => s.trim()).filter(Boolean))]
+      : undefined;
+  if (explicitArtifactSlugs) {
+    for (const slug of explicitArtifactSlugs) {
+      if (!PLUGIN_NAME_RE.test(slug)) {
+        throw new Error(`Invalid runner artifact plugin "${slug}".`);
+      }
+    }
+  }
+  if (opts.noArtifactPlugins && explicitArtifactSlugs && explicitArtifactSlugs.length > 0) {
+    throw new Error("Cannot combine artifactPluginSlugs with noArtifactPlugins.");
+  }
   const { plugins: rawPlugins, persistedSlugs } = await resolveJoinDevicePlugins({
     devicePlugins: opts.devicePlugins,
     devicePluginSlugs: opts.devicePluginSlugs,
@@ -344,6 +369,20 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
   const caPem = en.busCaPem ?? health.busCaPem;
   const natsUrl = en.natsUrl ?? health.natsUrl ?? "nats://127.0.0.1:4222";
   const wsPart = ws ? { wsFallbackUrl: ws } : {};
+  let resolvedArtifactPlugins: readonly string[] | undefined;
+  if (opts.noArtifactPlugins) {
+    resolvedArtifactPlugins = undefined;
+  } else if (explicitArtifactSlugs !== undefined) {
+    resolvedArtifactPlugins = explicitArtifactSlugs.length > 0 ? explicitArtifactSlugs : undefined;
+  } else {
+    const recommended = en.recommendedArtifactPlugins ?? [];
+    if (recommended.length > 0) {
+      const discover = opts.discoverArtifactPlugins ?? discoverInstalledArtifactPlugins;
+      const installed = new Set(discover(opts.pluginEnv ?? process.env));
+      const matched = [...new Set(recommended.filter((slug) => installed.has(slug)))];
+      if (matched.length > 0) resolvedArtifactPlugins = matched;
+    }
+  }
   const cfg: RunnerConfigFile = {
     machineId,
     controlUrl,
@@ -354,7 +393,7 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
     wallVersion,
     ...(allowedDevices.length ? { allowedDevices } : {}),
     ...(persistedSlugs.length ? { devicePlugins: [...persistedSlugs] } : {}),
-    ...(opts.artifactPluginSlugs?.length ? { artifactPlugins: [...opts.artifactPluginSlugs] } : {}),
+    ...(resolvedArtifactPlugins?.length ? { artifactPlugins: [...resolvedArtifactPlugins] } : {}),
     ...(opts.pluginSettings ? { pluginSettings: opts.pluginSettings } : {}),
     ...(opts.runtimePolicy ? { runtimePolicy: opts.runtimePolicy } : {}),
   };
