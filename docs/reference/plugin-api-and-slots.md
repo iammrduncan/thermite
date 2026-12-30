@@ -27,7 +27,7 @@ Validated by `PluginManifestSchema` (`packages/core/src/plugin/manifest.ts`).
 | `extensions["com.usethermite"].css` | `string` | No | Relative path to `theme.css` (required whenever `theme` is present). |
 | `extensions["com.usethermite"].theme` | `ThemeMeta` | No | `{ label, modes?: ("light" \| "dark")[], swatches?: { bg, fg, accent, card? }, author? }`. Hex colors only (`#RGB`, `#RRGGBB`, `#RRGGBBAA`). |
 | `extensions["com.usethermite"].migrations` | `string` | No | Relative directory for plugin SQL migrations (executed inside `plugin_<name>`). |
-| `extensions["com.usethermite"].provides` | `string[]` | No | Logical capability tags advertised to dependents and registries (max `64`). |
+| `extensions["com.usethermite"].provides` | `string[]` | No | Logical capability tags advertised to dependents and registries (max `64`). Include `"artifact_provider"` (together with `runner` and/or `category: "artifacts"`) to advertise a runner-capable artifact provider for `machines.enroll` `recommendedArtifactPlugins` and runner boot-time discovery. |
 | `extensions["com.usethermite"].settings` | `SettingDef[]` | No | Array of `{ name, description, default?, secret? }`. |
 | `extensions["com.usethermite"].needs` | `Record<slug, string \| { optional?, range? }>` | No | Plugin dependencies by slug. |
 | `extensions["com.usethermite"].defaultEnabled` | `boolean` | No | Whether a bundled plugin is enabled by default. |
@@ -76,7 +76,7 @@ Defined in `packages/core/src/plugin/types.ts`. `setup(t)` may return an optiona
 | `t.onEvent(filter, fn)` | `void` | Volatile, fire-and-forget live listener for a `DomainEvent["type"]` or `"*"` (errors isolated per subscriber). |
 | `t.callAction(name, input, grant?)` | `Promise<Output>` | Invoke a registered core action in-process. |
 | `t.isOfflineMode()` | `Promise<boolean>` | Returns whether Control is running in `offlineMode`. |
-| `t.dispatchMachineArtifactOp(req)` | `Promise<MachineArtifactOpResult>` | Dispatch `prewarm`, `verify`, `prune`, `scan`, or `set_storage_target` ops to a runner. |
+| `t.dispatchMachineArtifactOp(req)` | `Promise<MachineArtifactOpResult>` | Dispatch `prewarm`, `verify`, `prune`, `scan`, or `set_storage_target` ops to a runner (`set_artifact_plugins` is reserved for Control Door `machines.set_artifact_plugins` with `compute:manage` + audit). |
 
 ### Registration methods
 
@@ -100,6 +100,22 @@ Defined in `packages/core/src/plugin/types.ts`. `setup(t)` may return an optiona
 | `t.registerAgentExtension(ext)` | Supply verified static `SKILL.md` packages, `getPromptSection`, or read-only tools subject to the Core Trust-Wall. |
 | `t.registerHiddenInputGenerator(gen)` | Generate dynamic Judge-only hidden inputs per attempt. |
 | `t.registerResourceLeaseProvider(fn)` | Report external device leases (such as active notebook kernels) into Control's scheduler admission check. |
+
+### Action metadata for Thermy (`ActionDef.thermy`)
+
+Plugin actions registered via `definePluginAction(...)` support an optional additive `thermy` metadata object (`packages/core/src/api/types.ts`):
+
+```ts
+thermy?: Readonly<{
+  readonly exposed?: boolean;
+  readonly mandatoryHold?: boolean;
+}>;
+```
+
+- **Read-only auto-exposure:** Optional plugin actions with `mcp: { readOnly: true }` are automatically exposed to interactive Thermy sessions (intersected with `callerGrant`) unless the action sets `thermy: { exposed: false }`.
+- **Default-deny mutations:** Mutating optional plugin actions are hidden from Thermy by default. Set `thermy: { exposed: true }` to opt a mutating plugin action into interactive Thermy sessions (still gated by `callerGrant ∩ thermyGrant` and the active permission mode).
+- **Mandatory per-call hold:** Set `thermy: { exposed: true, mandatoryHold: true }` to require an interactive per-call human approval click (**Allow once** / **Deny** only) even when permission mode is `auto` or `yolo`.
+- **Structural bounds & live sync:** Structurally blocked capabilities (`*`, `plugin:*`, `thermy:*`, `tokens:manage`, `settings:write`, `plugins:manage`, `terminal:input`) are never exposed regardless of `ActionDef.thermy`, and autonomous background briefings remain strictly read-only. Enabling or disabling a plugin hot-syncs Thermy's live tool catalog immediately with zero Control restart.
 
 ## Lifecycle hooks (`t.registerHook`)
 

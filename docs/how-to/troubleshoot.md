@@ -136,6 +136,29 @@ Use this symptom-to-fix checklist when a runner fails to join or pass its wall s
      ```
   2. Run the returned `join.sh --upgrade` command (including `--version v<controlVersion>`) on the target runner machine and restart `thermite-runner.service` (or `com.usethermite.runner.plist` on macOS).
 
+## Artifact provider plugin errors on runners
+
+### Symptom: Campaign dry-run reports a missing artifact provider, or Machine Detail shows `"Provider off"` / `404` / `403` / `409`
+
+- **Cause:** The artifact plugin (for example `machinelearning-models`) is enabled on Control, but the target runner has not enabled that provider locally, is busy running jobs holding mounts, has locked its policy on host, or is missing the plugin on disk.
+- **Fix:**
+  1. Open **Compute › Machine Detail** (`#/compute/:machineId`) and toggle the provider on under **Runtime Storage & Caches › Artifact providers** (or click **Enable on `<machine>`** in **ML Models & Cache**), or run from the CLI:
+     ```sh
+     thermite machines set-artifact-plugins \
+       --machine-id <machineId> \
+       --artifact-plugins '["machinelearning-models"]' --json
+     ```
+  2. **`409 CONFLICT` (active jobs):** Wait for active jobs holding `:ro` mounts to finish, then retry the toggle.
+  3. **`403 FORBIDDEN` (locked on host):** The runner host explicitly sets `"lockArtifactPlugins": true` under `runtimePolicy` in `/var/lib/thermite/runner/runner.json`. Update `runner.json` on the host if you want remote Control management.
+  4. **`404 NOT_FOUND` (not installed on runner disk):** Runners never download arbitrary plugin code from Control. Re-stage the thin runner bundle with `join.sh --upgrade` (or install the plugin package under `THERMITE_PLUGINS_DIR`) so `availableArtifactProviders` advertises it.
+
+### Symptom: Updating runner artifact providers returns `409 CONFLICT` asking for `join.sh --upgrade`
+
+- **Cause:** The enrolled machine is running a pre-`v1.0.0-alpha.4` `thermite-runner` build that does not recognize the live `set_artifact_plugins` artifact operation.
+- **Fix:**
+  1. Fetch the exact upgrade command from Control (`thermite system updates --json`) or copy it directly from the error callout in **Compute › Machine Detail**.
+  2. Run `join.sh --upgrade` on the target runner host. Upgrading preserves `/var/lib/thermite/runner/{runner.json,runner.nk}` without re-enrolling, and enables live artifact provider toggling immediately after the service restarts.
+
 ## Thermy `offlineMode` and disabled web tools
 
 ### Symptom: Thermy declines web lookups or `thermite plugin web.search` fails with an offline error

@@ -9,10 +9,10 @@ Thermite v1 defines one typed action surface across `packages/core/src/api/actio
 | Metric | Value |
 | --- | --- |
 | Schema / Core version | `1.0.0-alpha.3` |
-| Core actions (`CORE_ACTIONS`) | **95** |
+| Core actions (`CORE_ACTIONS`) | **96** |
 | Bundled Control plugin actions (6 default-on plugins) | **59** |
-| Total default-on actions | **154** |
-| MCP tool coverage | **154 / 154 (100%)** |
+| Total default-on actions | **155** |
+| MCP tool coverage | **155 / 155 (100%)** |
 | Special non-MCP endpoints | **33** |
 | First-class ergonomic CLI commands | **20** |
 | Host wrapper lifecycle commands | **4** |
@@ -23,15 +23,15 @@ Every Core and bundled plugin action checks a single capability through `@thermi
 
 | Profile / Principal | Kind | Allowed Actions | Coverage | Summary |
 | --- | --- | --- | --- | --- |
-| `viewer` | Read-only token | **58 / 154** | 38% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
-| `operator` | Day-to-day operator | **118 / 154** | 77% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
-| `autonomous_delegate` | Full campaign delegation | **133 / 154** | 86% | End-to-end campaign operations (including promotions, needs, settings, terminal, read-only Thermy, and plugins) excluding `tokens:manage`, `plugins:manage`, and `thermy:{chat,approve,manage}`. |
-| `owner` | Full control (`*`) | **154 / 154** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
-| `run_worker` | Internal agent (blocked) | **0 / 154** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
-| `run_advisor` | Internal agent (blocked) | **0 / 154** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
+| `viewer` | Read-only token | **58 / 155** | 37% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
+| `operator` | Day-to-day operator | **119 / 155** | 77% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
+| `autonomous_delegate` | Full campaign delegation | **134 / 155** | 86% | End-to-end campaign operations (including promotions, needs, settings, terminal, read-only Thermy, and plugins) excluding `tokens:manage`, `plugins:manage`, and `thermy:{chat,approve,manage}`. |
+| `owner` | Full control (`*`) | **155 / 155** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
+| `run_worker` | Internal agent (blocked) | **0 / 155** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
+| `run_advisor` | Internal agent (blocked) | **0 / 155** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
 
 <details>
-<summary>Per-action PolicyGrant matrix (154 actions across 4 profiles + 2 blocked internal principals)</summary>
+<summary>Per-action PolicyGrant matrix (155 actions across 4 profiles + 2 blocked internal principals)</summary>
 
 | Action | Capability | `viewer` | `operator` | `autonomous_delegate` | `owner` | `run_worker` | `run_advisor` |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -91,6 +91,7 @@ Every Core and bundled plugin action checks a single capability through `@thermi
 | `machines.reverify` | `compute:manage` | — | Yes | Yes | Yes | — | — |
 | `machines.prune_runtime_cache` | `compute:manage` | — | Yes | Yes | Yes | — | — |
 | `machines.set_artifact_storage` | `compute:manage` | — | Yes | Yes | Yes | — | — |
+| `machines.set_artifact_plugins` | `compute:manage` | — | Yes | Yes | Yes | — | — |
 | `machines.drain` | `compute:manage` | — | Yes | Yes | Yes | — | — |
 | `machines.undrain` | `compute:manage` | — | Yes | Yes | Yes | — | — |
 | `machines.retire` | `compute:manage` | — | Yes | Yes | Yes | — | — |
@@ -192,7 +193,7 @@ Every Core and bundled plugin action checks a single capability through `@thermi
 
 </details>
 
-## Core Actions (95)
+## Core Actions (96)
 
 All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mcp`, filtered per caller `PolicyGrant`), and CLI (`thermite <group> <subcommand>` with `--json` output and `--camelCase` / `--kebab-case` / `--snake_case` flags).
 
@@ -326,7 +327,7 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 
 ### `machines`
 
-*12 actions.*
+*13 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
@@ -339,6 +340,7 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`machines.reverify`**<br>Queue immediate wall self-test reverification on a runner. | `POST /v1/machines/:machineId/reverify` | `machines_reverify` | `thermite machines reverify` | `compute:manage`<br>idempotent | `machineId` (string, required) — Unique enrolled machine identifier. |
 | **`machines.prune_runtime_cache`**<br>Queue runtime OCI image or artifact cache prune on a compute runner. | `POST /v1/machines/:machineId/runtime-cache/prune` | `machines_prune_runtime_cache` | `thermite machines prune-cache` | `compute:manage`<br>idempotent | `machineId` (string, required) — Enrolled compute machine ID whose runtime cache to prune.<br>`maxCacheGb` (number, optional) — Target maximum retained cache size in GiB.<br>`all` (boolean, optional) — Prune all unused cached images, artifacts, or build caches when true.<br>`scope` (`images` \| `artifacts` \| `build_cache` \| `all`, optional) — Cache subsystem to prune (images, artifacts, build_cache, or all). |
 | **`machines.set_artifact_storage`**<br>Configure per-machine artifact storage target (container_volume or runner_host). | `PATCH /v1/machines/:machineId/artifact-storage` | `machines_set_artifact_storage` | `thermite machines set-artifact-storage` | `compute:manage`<br>idempotent | `machineId` (string, required) — Enrolled compute machine ID to configure.<br>`artifactStorage` (`container_volume` \| `runner_host`, required) — Target artifact storage backend (container_volume or runner_host). |
+| **`machines.set_artifact_plugins`**<br>Configure enabled runner-side artifact provider plugins on a machine. | `PATCH /v1/machines/:machineId/artifact-plugins` | `machines_set_artifact_plugins` | `thermite machines set-artifact-plugins` | `compute:manage`<br>idempotent | `machineId` (string, required) — Enrolled compute machine ID to configure.<br>`artifactPlugins` (string[], required) — Artifact provider plugin slugs to enable on the runner (replaces active list). |
 | **`machines.drain`**<br>Drain compute machine. | `POST /v1/machines/:machineId/drain` | `machines_drain` | `thermite machines drain` | `compute:manage`<br>idempotent | `machineId` (string, required) — Unique enrolled machine identifier.<br>`reason` (string, optional) — Optional operator reason recorded in the machine audit trail. |
 | **`machines.undrain`**<br>Restore a draining compute machine to online or offline without clearing degraded state. | `POST /v1/machines/:machineId/undrain` | `machines_undrain` | `thermite machines undrain` | `compute:manage`<br>idempotent | `machineId` (string, required) — Unique enrolled machine identifier.<br>`reason` (string, optional) — Optional operator reason recorded in the machine audit trail. |
 | **`machines.retire`**<br>Retire compute machine. | `DELETE /v1/machines/:machineId` | `machines_retire` | `thermite machines retire` | `compute:manage`<br>idempotent, destructive | `machineId` (string, required) — Unique enrolled machine identifier.<br>`reason` (string, optional) — Optional operator reason recorded in the machine audit trail. |
@@ -585,7 +587,7 @@ The Control server exposes 33 non-MCP HTTP/WebSocket endpoints for unauthenticat
 
 ## First-Class Ergonomic CLI & Host Commands (20 CLI + 4 Host)
 
-In addition to auto-generating commands for all 154 default-on actions (95 Core + 59 Bundled Plugins), the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
+In addition to auto-generating commands for all 155 default-on actions (96 Core + 59 Bundled Plugins), the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
 
 | Command | Usage | Layer | Purpose |
 | --- | --- | --- | --- |
@@ -618,7 +620,7 @@ Host installs provisioned by `setup.sh` bootstrap authenticated NATS credentials
 
 ### Runner Join CLI (`thermite join`, `thermite pair`, `join.sh`, `thermite-runner`)
 
-- **Direct CLI enrollment:** `thermite join <controlUrl> --token <tok> [flags]` (or set `THERMITE_JOIN_TOKEN` to keep tokens out of process argv). Global `--token` plus flags: `--name`, `--config-dir`, `--wall` (container\|host), `--devices`, `--device-plugin`, `--skip-service`, `--pair`, `--via` (auto\|direct\|tailscale\|wireguard\|webrtc), `--signal-url`, `--turn`, `--tailscale-auth-key-file`.
+- **Direct CLI enrollment:** `thermite join <controlUrl> --token <tok> [flags]` (or set `THERMITE_JOIN_TOKEN` to keep tokens out of process argv). Global `--token` plus flags: `--name`, `--config-dir`, `--wall` (container\|host), `--devices`, `--device-plugin`, `--artifact-plugin`, `--no-artifact-plugins`, `--skip-service`, `--pair`, `--via` (auto\|direct\|tailscale\|wireguard\|webrtc), `--signal-url`, `--turn`, `--tailscale-auth-key-file`.
 - **NAT / P2P / overlay pairing:** `thermite join --pair <thm_pair_v1_...> [--via auto|direct|tailscale|wireguard|webrtc]` (alias: `thermite pair <thm_pair_v1_...>`).
 - **Standalone host/runner bootstrapper (`join.sh`):** `curl -fsSL https://usethermite.com/join.sh | sudo sh -s -- <controlUrl> --token <tok> [options]` (or `--pair <tok>`, or `--upgrade --version <tag>` to upgrade in place without burning a new token). Runs non-destructive `/v1/health` and `/v1/machines/preflight` checks, installs the thin runner CLI bundle at `/usr/local/bin/thermite`, executes `thermite join`, and configures `systemd` / `launchd`.
 - **Container / daemon runner binary (`thermite-runner`):** `thermite-runner [--config-dir <dir>] [--work-dir <dir>] [--wall container|host] [--heartbeat-ms <ms>] [--auto-join]` (auto-joins on first boot when `THERMITE_CONTROL_URL` and `THERMITE_JOIN_TOKEN` are set, scrubbing `THERMITE_JOIN_TOKEN` from `process.env` immediately).

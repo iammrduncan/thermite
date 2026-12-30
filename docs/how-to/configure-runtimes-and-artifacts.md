@@ -14,6 +14,11 @@ Pick at most **one** container source in `runtime:` — `image`, `dockerfile`, o
 - **`dockerfile`** — build from a `Dockerfile` inside the campaign repository (Control automatically excludes `runtime.dockerfile` from worker `editable_paths` and builds from the epoch's immutable Judge snapshot). Optional `context` defaults to `"."`.
 - **`dockerfile_inline`** — embed a compact Dockerfile directly in `thermite.yaml` (`<= 16 KiB` UTF-8).
 
+**Choosing between `runtime.dockerfile_inline` and `runtime.mounts[]`:**
+
+- Use **`runtime.dockerfile_inline`** (or repo `runtime.dockerfile`) for compilers, toolchains, language runtimes, and build SDKs on container runners (`allowDockerfileBuild: true`). Phase 1 online `prepare_runtime` downloads, SHA-256-verifies, and installs those tools into a content-addressed local image (`localhost/thermite-rt:<hash16>`) with zero host edits or `runner.json` changes, then Phase 2 executes workers and Judge strictly offline (`--network=none`).
+- Reserve **`runtime.mounts[]`** for multi-GB reusable assets (model weights, large datasets) staged via an artifact provider (`provider:` + `source:` + `digest:`) or pre-configured host aliases already advertised by `thermite machines get <machineId>`.
+
 You can also tune container limits (`tmpfs_mb`, `tmpfs_exec`, `max_procs`), non-secret runtime `env`, and read-only `mounts`:
 
 ```yaml title="thermite.yaml"
@@ -93,6 +98,23 @@ All mounts attach `:ro` (read-only) inside the offline execution container.
 ## Provision pinned weights with `machinelearning-models`
 
 To fetch and cache Hugging Face or direct-URL model weights declaratively with SHA-256 verification instead of copying files onto every runner by hand, enable the optional [`plugins/machinelearning-models`](../../plugins/machinelearning-models/README.md) plugin under **Setup › Plugins**.
+
+### Enable runner artifact providers without SSH
+
+Fresh runners joined via `join.sh` or `thermite join` automatically enable Control's active artifact plugins (`recommendedArtifactPlugins`) when those plugins are installed on the runner's disk (override with `--artifact-plugin <slug>` or `--no-artifact-plugins`).
+
+For already-enrolled runners, enable or disable installed artifact providers live over NATS with zero SSH and zero daemon restarts:
+
+- **Web UI:** Open **Compute › Machine Detail** (`#/compute/:machineId`), scroll to **Runtime Storage & Caches › Artifact providers**, and toggle any installed runner provider (or click **Enable on `<machine>`** inside the **ML Models & Cache** panel).
+- **CLI, REST, or MCP (`machines.set_artifact_plugins`):**
+
+  ```sh
+  thermite machines set-artifact-plugins \
+    --machine-id <machineId> \
+    --artifact-plugins '["machinelearning-models"]' --json
+  ```
+
+Runners load strictly from artifact plugins already installed on local disk (`404 NOT_FOUND` otherwise), persist the active list atomically to `runtimePolicy.artifactPlugins` in `runner.json`, and refuse swaps while active jobs hold mounts (`409 CONFLICT`) or on older runners that need `join.sh --upgrade` (`409 CONFLICT`). To prevent remote changes from Control on a locked-down host, set `"lockArtifactPlugins": true` under `runtimePolicy` in `runner.json` (Control and the UI then display **Locked by host** and return `403 FORBIDDEN`).
 
 ### Pin weights directly in `runtime.mounts[]`
 

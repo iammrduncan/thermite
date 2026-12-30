@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-24T04:54:01Z",
+  "generatedAt": "2026-12-30T06:14:20Z",
   "plugins": [
     {
       "name": "audit-siem",
@@ -206,7 +206,7 @@
       "license": "Apache-2.0",
       "bundled": false,
       "category": "artifacts",
-      "provides": [],
+      "provides": ["artifact_provider"],
       "needs": [],
       "minThermite": "1.0.0",
       "defaultEnabled": false,

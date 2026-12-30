@@ -11,7 +11,18 @@ thermite plugins install --source machinelearning-models --json
 thermite plugins set-enabled machinelearning-models --enabled true --json
 ```
 
-To allow enrolled compute runners to stage, cache, and scan models on disk, add `"machinelearning-models"` to `artifactPlugins` in each target runner's `runner.json` (or under `runtimePolicy.artifactPlugins`). See [Configure runtimes and artifacts](../../docs/how-to/configure-runtimes-and-artifacts.md) for runner artifact policies.
+To enable `machinelearning-models` on compute runners so they can stage, cache, and scan models on disk:
+
+- **Fresh runners:** Once `machinelearning-models` is enabled on Control, `machines.enroll` returns it in `recommendedArtifactPlugins` and `join.sh` / `thermite join` enables it automatically when staged on disk (override with `--artifact-plugin <slug>` or `--no-artifact-plugins`).
+- **Already-enrolled runners (zero SSH, zero restart):** Open **Compute › Machine Detail** (`#/compute/:machineId`) and toggle `machinelearning-models` on under **Runtime Storage & Caches › Artifact providers** (or click **Enable on `<machine>`** in the **ML Models & Cache** section), or run:
+
+  ```sh
+  thermite machines set-artifact-plugins \
+    --machine-id <machineId> \
+    --artifact-plugins '["machinelearning-models"]' --json
+  ```
+
+- **Host-level configuration / lock:** You can also configure `runtimePolicy.artifactPlugins` directly in `/var/lib/thermite/runner/runner.json`, or set `"lockArtifactPlugins": true` under `runtimePolicy` to block remote updates from Control (`403 FORBIDDEN`). See [Configure runtimes and artifacts](../../docs/how-to/configure-runtimes-and-artifacts.md) for runner artifact policies.
 
 ## Configuration & secrets
 
@@ -36,7 +47,7 @@ To download gated Hugging Face repositories, save a read-only Hugging Face token
 ### Control UI surfaces
 
 - **Models workspace:** Browse pinned models and discovered runner-local models (`$HF_HOME/hub`, `~/.ollama/models`, `safetensors`, `gguf`, `mlx`), resolve Hugging Face repos to immutable 40-character commit SHAs without downloading weights, pin models, and inspect file checksums.
-- **Compute › Machine Detail › ML Models & Cache:** Prewarm weights onto specific GPUs/nodes, re-verify SHA-256 integrity, trigger local scans, or prune unused cache entries.
+- **Compute › Machine Detail › ML Models & Cache:** Enable the runner-side provider in 1 click when off, prewarm weights onto specific GPUs/nodes, re-verify SHA-256 integrity, trigger local scans, or prune unused cache entries.
 - **Campaign Setup › Model artifacts & weights:** Pick pinned or local models and generate normalized `runtime.mounts[]` entries automatically.
 
 ### Campaign manifest (`thermite.yaml`)
@@ -64,7 +75,7 @@ Thermite mounts the staged volume read-only at `target`, exports `MODEL_PATH` (o
 
 ### CLI & API actions
 
-Invoke actions via `thermite ml <subcommand>` (or `thermite plugin ml <subcommand>`), REST, or MCP:
+Invoke actions via `thermite ml <subcommand>` (or `thermite plugin ml <subcommand>`), REST, MCP, or interactive Thermy chats (`ml.models.{list,get,resolve}` auto-expose read-only; `ml.models.{pin,unpin,prewarm,verify,prune,scan}` opt in via `thermy: { exposed: true }` under `callerGrant ∩ thermyGrant` and your active permission mode):
 
 ```sh
 # List pinned and discovered runner-local models

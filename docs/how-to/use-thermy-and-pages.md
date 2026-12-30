@@ -63,7 +63,7 @@ Type `$` (or a leading `/`) in any Thermy composer to autocomplete and load a bu
 
 | Playbook | Purpose |
 | --- | --- |
-| `$campaign-setup` | Author, validate, and dry-run `thermite.yaml` campaigns |
+| `$campaign-setup` | Author, validate, and dry-run `thermite.yaml` campaigns (including Phase-1 `runtime.dockerfile_inline` toolchain packaging vs. `runtime.mounts[]`) |
 | `$inspect-run` | Fast health and status briefing on active, paused, or finished runs |
 | `$goal-diagnosis` | Triage stalled, build-looping, or non-converging `goal` runs |
 | `$experiment-review` | Scientific audit of candidate diffs, A/A noise, guards, and Inbox holds |
@@ -133,13 +133,21 @@ Thermy runs inside the intersection of your `PolicyGrant` and Thermy's own grant
 | **`Auto`** | A separate reviewer model checks proposed mutations against your request and asks you only when uncertain. |
 | **`Yolo`** | Executes routine actions permitted by `callerGrant ∩ thermyGrant` without interactive confirmation, except mandatory per-call holds listed below. |
 
+### Optional plugin tools
+
+When you enable an optional plugin on Control, Thermy updates its live tool catalog immediately with zero Control restart:
+
+- **Read-only actions (`mcp.readOnly: true`):** Auto-exposed in interactive chats (subject to `callerGrant ∩ thermyGrant`) unless the plugin explicitly sets `thermy: { exposed: false }`.
+- **Mutating actions:** Hidden by default (default-deny). Only plugin actions that explicitly opt in with `thermy: { exposed: true }` (such as `ml.models.{pin,unpin,prewarm,verify,prune,scan}` in `machinelearning-models`) appear in interactive chats, where they still require caller capability authorization and follow your permission mode (`Ask`, `Auto`, or `Yolo`). Disabling a plugin removes its tools from Thermy immediately.
+
 ### Mandatory per-call human holds
 
-Interactive Thermy sessions (Workbench, `⌘J` overlay, Home, and Inbox replies) enforce a **mandatory per-call human approval hold** on three high-impact operations:
+Interactive Thermy sessions (Workbench, `⌘J` overlay, Home, and Inbox replies) enforce a **mandatory per-call human approval hold** on high-impact operations:
 
 - **Tier 3 judge/evaluation edits** (`runs.update_campaign` changing `goals`, `build`/`run`/`check`, `score`, `guards`, `cases`, `runtime.*`, or `judge.*`, which also require `runs:edit_judge` on the caller's grant — allowed for `owner` or custom grants combining `runs:edit_judge` with `thermy:{chat,approve}`, denied `403` for default `operator`)
 - **Runner join token minting** (`machines.token_create`)
 - **Local host runner configuration** (`machines.local_host_configure`)
+- **Runner artifact provider changes** (`machines.set_artifact_plugins`), plus any opted-in plugin action declaring `thermy: { exposed: true, mandatoryHold: true }`
 
 These calls always display an inline approval card offering only **Allow once** and **Deny** (**Always allow** is never offered and cannot be saved), even when permission mode is **`Auto`** or **`Yolo`**. Autonomous background event reactions are strictly read-only and never invoke mutating tools or open approval cards.
 

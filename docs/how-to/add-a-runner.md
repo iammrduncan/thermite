@@ -60,7 +60,7 @@ Before modifying disk or burning the token, `join.sh` calls `GET <control>/v1/he
 
 During enrollment, the runner mints a local Ed25519 NKey (`runner.nk`, `0600`), runs its fail-closed `wall.selfTest()`, registers only its public key via `POST /v1/machines/enroll`, connects over NATS TLS (`:4222`) or WebSocket fallback (`wss://<control>/nats`), and writes its OS service unit (`thermite-runner.service` on Linux or `/Library/LaunchDaemons/com.usethermite.runner.plist` on macOS). Follow any printed activation commands if you did not run as root.
 
-*(Optional Linux GPU device plugins: pass `--device-plugin device-rocm` or `--device-plugin device-vulkan`; `join.sh` also auto-detects NVIDIA drivers and runs `nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml` when run with `sudo`.)*
+*(Optional runner plugins: pass repeatable `--device-plugin device-rocm` or `--device-plugin device-vulkan` for AMD/Vulkan GPUs; `join.sh` also auto-detects NVIDIA drivers and runs `nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml` when run with `sudo`. For artifact provider plugins such as `machinelearning-models`, `machines.enroll` returns `recommendedArtifactPlugins` for active Control artifact plugins and `join.sh` / `thermite join` automatically enables any matching plugin already staged on disk — pass repeatable `--artifact-plugin <slug>` to override with an explicit list, or `--no-artifact-plugins` to keep artifact providers disabled at join time. You can also toggle installed artifact providers live after enrollment from **Compute › Machine Detail** or `thermite machines set-artifact-plugins` without SSH or restarting the runner.)*
 
 ## Option 2: Join across NAT with WebRTC P2P (`--pair`)
 

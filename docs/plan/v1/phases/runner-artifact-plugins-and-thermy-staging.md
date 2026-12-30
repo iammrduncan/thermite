@@ -199,18 +199,18 @@ Live telemetry from a guided `goal` campaign draft targeting a CPU container run
 - [x] Verify mockup in Chromium at `1440px` & `390px` in Light & Dark (`0` console errors, `0` failed requests, `0px` overflow) and pass `npm run ui:mockup:patch -- check`.
 
 **M1. Core logic, Runner & Contract (W1 + W3)**
-- [ ] Pure Sans-I/O tests prove `machines.set_artifact_plugins` schema, `PolicyGrant` enforcement, and `ActionDef.thermy` metadata parity across REST, policy-filtered MCP, `ThermiteClient`, and CLI.
-- [ ] Runner tests prove boot-time `discoverInstalledArtifactPlugins`, live hot-load/unload via `artifact_op: "set_artifact_plugins"`, authoritative `runtimePolicy.artifactPlugins` persistence across restart (removed plugins stay removed), fail-closed `404` for uninstalled plugins, `409` while active mounts are held, `403` on `lockArtifactPlugins: true`, and `joinMachine` `--artifact-plugin` + `recommendedArtifactPlugins` auto-enable.
-- [ ] Control integration tests prove `machines.set_artifact_plugins` end-to-end (including graceful `409` upgrade guidance for older runners), `machines.enroll` `recommendedArtifactPlugins`, and Thermy `door-bridge` + `fxbot-bridge` live tool sync, `callerGrant ∩ thermyGrant` intersection, default-deny for non-opted-in mutating plugins, mandatory hold enforcement, and strict read-only wall for autonomous background briefings.
+- [x] Pure Sans-I/O tests prove `machines.set_artifact_plugins` schema, `PolicyGrant` enforcement, and `ActionDef.thermy` metadata parity across REST, policy-filtered MCP, `ThermiteClient`, and CLI.
+- [x] Runner tests prove boot-time `discoverInstalledArtifactPlugins`, live hot-load/unload via `artifact_op: "set_artifact_plugins"`, authoritative `runtimePolicy.artifactPlugins` persistence across restart (removed plugins stay removed), fail-closed `404` for uninstalled plugins, `409` while active mounts are held, `403` on `lockArtifactPlugins: true`, and `joinMachine` `--artifact-plugin` + `recommendedArtifactPlugins` auto-enable.
+- [x] Control integration tests prove `machines.set_artifact_plugins` end-to-end (including graceful `409` upgrade guidance for older runners), `machines.enroll` `recommendedArtifactPlugins`, and Thermy `door-bridge` + `fxbot-bridge` live tool sync, `callerGrant ∩ thermyGrant` intersection, default-deny for non-opted-in mutating plugins, mandatory hold enforcement, and strict read-only wall for autonomous background briefings.
 
 **M2. Integration, UI & docs**
 - [ ] Real browser check at `1440px` & `390px` in Light & Dark: zero console errors, zero overflow, disabled/enabled/error states verified on `#/compute/:machineId`.
 - [ ] `< 2 min` checks pass: `npm run check -- --all` and `node scripts/checks/public.mjs --untracked` (`0` hits), plus `sh -n join.sh`.
-- [ ] Generated API, MCP & CLI reference (`npm run docs:generate -- --check`) and public registries (`npm run registries:generate -- --check`) are up to date.
+- [x] Generated API, MCP & CLI reference (`npm run docs:generate -- --check`) and public registries (`npm run registries:generate -- --check`) are up to date.
 - [ ] Structural docs check (`npm run check:docs`) and website build (`npm run build:website`) pass.
-- [ ] Canonical `docs/` and affected package/plugin `README.md` files updated in the same commit.
+- [x] Canonical `docs/` and affected package/plugin `README.md` files updated in the same commit.
 - [ ] Fresh subagent docs review completed against the phase diff (auditing canonical `docs/`, `docs/manifest.json`, and `README.md`s for stale claims, changed UI labels/flags, and missed secondary pages) with findings resolved.
-- [ ] Linked `REQ-193`–`REQ-195` status updated in [`requirements.md`](../requirements.md).
+- [x] Linked `REQ-193`–`REQ-195` status updated in [`requirements.md`](../requirements.md).
 
 **Human checks (owner runs before moving to `phases/_completed/` and `mockups/_completed/`)**
 - [ ] Upgrade a container runner (`join.sh --upgrade`), open **Compute › Machine Detail** (`#/compute/:machineId`), toggle `machinelearning-models` ON in 1 click without SSH or restarting `thermite-runner`, and confirm `machines.get` immediately reports `artifactProviders: ["machinelearning-models"]` and persists across a runner restart.
@@ -234,4 +234,27 @@ Owner confirmed decisions on `2026-12-30` (`1a, 2a, 3a, 4a`):
 
 ## What the build changed
 
-*(Filled in honestly at Gate 6 close-out: plan-vs-built deltas, actual LOC vs. bound, what was verified, and what remains for owner Human Checks.)*
+### Built scope & plan-vs-built deltas
+
+- **Contract & invariants matched plan exactly:** `CORE_ACTIONS` `95 → 96` (`machines.set_artifact_plugins`), `CONTROL_TABLES = 32` (`0` SQL migrations), `PLUGIN_UI_SLOTS = 14` (`0` new slots), `0` new runtime npm dependencies, `plugin-breaks.json: []`, and `0` hardcoded optional plugin names in Core or bundled `thermy`.
+- **W1 (`REQ-193`) — Zero-SSH Runner Artifact Plugins & Join Wiring:** Implemented `machines.set_artifact_plugins` (`PATCH /v1/machines/:machineId/artifact-plugins`, `compute:manage`, idempotent, audited), widened `MachineArtifactOpKind` with `"set_artifact_plugins"` (blocked via `PluginHost.dispatchMachineArtifactOp` with `403 FORBIDDEN` so mutations stay audited through Door), added `PluginHost.listPlugins()`, added `availableArtifactProviders` & `artifactPluginsLocked` to `MachineRuntimeCapabilities`, added manifest-derived `recommendedArtifactPlugins` to `machines.enroll`, wired `discoverInstalledArtifactPlugins`, live hot-load/unload `set_artifact_plugins`, authoritative `runtimePolicy.artifactPlugins` persistence (clearing legacy top-level `artifactPlugins`), immediate heartbeat sync, `--artifact-plugin` / `--no-artifact-plugins` across `join.ts`, `packages/cli/src/ergonomic.ts`, and `join.sh`, inline **Artifact providers** toggles in `MachineDetailView.tsx` + `mock-control.ts`, and 1-click **Enable on `<machine>`** + `"Provider off"` states in `plugins/machinelearning-models/ui/client.mjs`.
+  - *Delta:* Control `runtime.ts` extracted shared `runCoreArtifactPolicyOp` and `syncMachineHeartbeatFromOp` helpers to deduplicate `set_storage_target` and `set_artifact_plugins`.
+- **W2 (`REQ-194`) — Two-Phase Runtime Guidance:** Updated `packages/control/src/plugins/thermy/skills/campaign-setup/SKILL.md` (`2774/2800 B`) and `src/soul.ts` (`2680/2800 B`) with Phase-1 `runtime.dockerfile_inline` vs. `runtime.mounts[]` guidance and `thermite_machines_set_artifact_plugins` readiness checks.
+- **W3 (`REQ-195`) — Safe Dynamic Plugin Tool Exposure in Thermy:** Added `ActionDef.thermy?: { exposed?: boolean; mandatoryHold?: boolean }`, wired `resolveInstalledPluginPrefixes` and `subscribePluginActionsChanged` from Control `runtime.ts` into `createThermyPlugin` → `createThermyDoorBridge` + live `fxbot-bridge/server.js` `syncDoorTools()` / `offered()` hot-sync (`0` edits to `fxbot-backend.ts`), added `machines.set_artifact_plugins` to `THERMY_ALWAYS_MANDATORY_HOLD_ACTIONS`, and marked `ml.models.{pin,unpin,prewarm,verify,prune,scan}` with `thermy: { exposed: true }` (`+6` LOC).
+  - *Delta:* Adding the 96th Core action pushed serialized Door tool schemas 85 B over `thermy-context-backend.test.ts`'s `<= 64 KiB` budget (`65,621 B`). Instead of loosening the budget, `stripSchemaMeta` in `door-bridge.ts` (`+25` LOC) now normalizes 2-branch nullable `anyOf`/`oneOf` (`[{ type: T }, { type: "null" }]`) into compact standard JSON Schema `type: [T, "null"]`, restoring comfortable headroom under `64 KiB` while keeping every field, enum, and description intact.
+
+### LOC breakdown vs. Gate 4 bound (`git diff --stat 08b9b081..HEAD`, excluding this phase doc)
+
+- **Gate 4 bound:** `<= 780` prod LOC (`W1 <= 440`, `W2 <= 40`, `W3 <= 300`) + `<= 650` test LOC.
+- **Actual prod LOC:** `+1,670 / -333` (`+1,337` net) across 23 files:
+  - **W1 Core + Runner + Control + CLI + `join.sh`:** `+786 / -129` (`+657` net) — over bound due to shared `runCoreArtifactPolicyOp`/`syncMachineHeartbeatFromOp` extraction, full runner disk discovery + atomic rollback/persistence, `join.sh` dry-run/validation, and `PluginHost` guards.
+  - **W1 UI + Mockup + `machinelearning-models` UI/manifest:** `+559 / -125` (`+434` net) — over bound due to full `mock-control.ts` validation/error parity (`+118/-4`), `MachineDetailView.tsx` (`+185/-3`), `api.ts` (`+16`), `plugin.json` (`+2`), and `machinelearning-models/ui/client.mjs` (`+238/-118`, `+120` net for 1-click enable + merged 409 upgrade callout).
+  - **W2 Thermy `$campaign-setup` & `soul.ts`:** `+36 / -36` (`0` net; within `<= 40` bound).
+  - **W3 Thermy Dynamic Plugin Tools + `ActionDef.thermy` + `ml.models.*` opt-in:** `+289 / -43` (`+246` net; within `<= 300` bound).
+- **Actual test LOC:** `+2,949 / -22` (`+2,927` net) across 26 test files (comprehensive Core, Runner, Join, CLI, `join.sh`, UI SSR/mock-control, `machinelearning-models`, Thermy unit/security, and live `bootControlRuntime` + real `thermy` + real `machinelearning-models` E2E hot-sync & mandatory hold coverage).
+- **Docs, READMEs & registries:** `+120 / -29` (`+91` net) across 12 files (`docs/reference/api-mcp-cli.md`, `plugins/registry.json`, `docs/plan/v1/requirements.md`, 5 canonical `docs/` guides, and 3 package/plugin `README.md`s).
+
+### Verified checks & remaining QA / Human Checks
+
+- **Passed:** `npm run typecheck` (18 configs), `npm run lint` (`0` errors across 856 files), `npm run check:design`, `npm run check:boundaries`, `npm run docs:generate -- --check`, `npm run registries:generate -- --check`, `npm run check:docs` (65 manifest, 71 docs, 533 links, 28 READMEs, 14 YAML, 48 shots, 155 actions / 1273 depth-3 fields), `sh -n join.sh`, `node scripts/checks/public.mjs --untracked` (`0` hits), and all affected test suites (`packages/{core,runner,cli,ui}/tests/*`, `plugins/machinelearning-models/tests/*`, and Control Thermy + artifact-staging + API/portal/docs/drafts suites: **984 / 984 passed**, 185 suites, 0 failed, 0 skipped).
+- **Remaining before archival:** Fresh subagent docs review against phase diff, full `npm run check -- --all` (including `build:ui` and `build:website`), Chromium browser verification at `1440px` & `390px` in Light & Dark, and Owner Human Checks above.
