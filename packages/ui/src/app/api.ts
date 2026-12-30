@@ -389,17 +389,8 @@ export type PruneRuntimeCacheInput = InputOf<"machines.prune_runtime_cache">;
 export type PruneRuntimeCacheResult = OutputOf<"machines.prune_runtime_cache">;
 export type SetArtifactStorageInput = InputOf<"machines.set_artifact_storage">;
 export type SetArtifactStorageResult = OutputOf<"machines.set_artifact_storage">;
-export type SetArtifactPluginsInput = Readonly<{
-  machineId: S;
-  artifactPlugins: readonly S[];
-}>;
-export type SetArtifactPluginsResult = Readonly<{
-  machineId: S;
-  artifactPlugins: readonly S[];
-  previousArtifactPlugins?: readonly S[];
-  availableArtifactProviders?: readonly S[];
-  updatedAt: S;
-}>;
+export type SetArtifactPluginsInput = InputOf<"machines.set_artifact_plugins">;
+export type SetArtifactPluginsResult = OutputOf<"machines.set_artifact_plugins">;
 export type KbCollection = OutputOf<"kb.collections_list">["collections"][number];
 export type KbCollectionKind = KbCollection["kind"];
 export type ListKbCollectionsInput = InputOf<"kb.collections_list">;
@@ -899,53 +890,20 @@ export const setMachineArtifactStorage = (
   artifactStorage: SetArtifactStorageInput["artifactStorage"],
 ): Promise<SetArtifactStorageResult> =>
   createAppClient().call("machines.set_artifact_storage", { machineId, artifactStorage });
-const passthroughSchema = {
-  safeParse: (v: unknown) => ({ success: true as const, data: v }),
-};
-const SET_ARTIFACT_PLUGINS_DEF = {
-  name: "machines.set_artifact_plugins",
-  summary: "Configure enabled runner-side artifact provider plugins on a machine.",
-  capability: "compute:manage",
-  idempotent: true,
-  http: { method: "PATCH" as const, path: "/v1/machines/:machineId/artifact-plugins" },
-  input: passthroughSchema,
-  output: passthroughSchema,
-};
-const GET_MACHINE_EXT_DEF = {
-  name: "machines.get",
-  summary: "Get machine details including additive artifact-provider capabilities.",
-  capability: "compute:read",
-  idempotent: true,
-  http: { method: "GET" as const, path: "/v1/machines/:machineId" },
-  input: passthroughSchema,
-  output: passthroughSchema,
-};
-export type MachineSummaryWithArtifactProviders = MachineSummary & {
-  runtimeCapabilities?: NonNullable<MachineSummary["runtimeCapabilities"]> & {
-    availableArtifactProviders?: readonly S[];
-    artifactPluginsLocked?: B;
-  };
-};
-type AnyClientActionDef = Parameters<ThermiteClient["callAction"]>[0];
-export const getMachineWithArtifactProviders = (
+export const getMachine = (
   machineId: S,
   client: ThermiteClient = createAppClient(),
   opts?: CallOptions,
-): Promise<MachineSummaryWithArtifactProviders | null> =>
-  client.callAction(
-    GET_MACHINE_EXT_DEF as unknown as AnyClientActionDef,
-    { machineId },
-    opts,
-  ) as Promise<MachineSummaryWithArtifactProviders | null>;
+): Promise<MachineSummary> => client.call("machines.get", { machineId }, opts);
 export const setMachineArtifactPlugins = (
   machineId: S,
   artifactPlugins: readonly S[],
   client: ThermiteClient = createAppClient(),
 ): Promise<SetArtifactPluginsResult> =>
-  client.callAction(SET_ARTIFACT_PLUGINS_DEF as unknown as AnyClientActionDef, {
+  client.call("machines.set_artifact_plugins", {
     machineId,
     artifactPlugins: [...artifactPlugins],
-  }) as Promise<SetArtifactPluginsResult>;
+  });
 export const listCampaigns = (
   input: InputOf<"campaigns.list"> = {},
   client: ThermiteClient = createAppClient(),

@@ -252,7 +252,7 @@ describe("MachineDetailView runner artifact providers UI & live toggle (REQ-193)
     const { ctrl, client } = makeMockClient({ scenario: "active-lab" });
 
     // Initial state on m_mac_01: installed on runner, currently off
-    const beforeMac = await apiMod.getMachineWithArtifactProviders("m_mac_01", client);
+    const beforeMac = await apiMod.getMachine("m_mac_01", client);
     assert.ok(beforeMac);
     assert.deepEqual(beforeMac.runtimeCapabilities?.artifactProviders, []);
     assert.deepEqual(beforeMac.runtimeCapabilities?.availableArtifactProviders, [
@@ -272,8 +272,8 @@ describe("MachineDetailView runner artifact providers UI & live toggle (REQ-193)
     assert.deepEqual(enabled.availableArtifactProviders, ["machinelearning-models"]);
     assert.ok(enabled.updatedAt);
 
-    const afterEnable = await apiMod.getMachineWithArtifactProviders("m_mac_01", client);
-    assert.deepEqual(afterEnable?.runtimeCapabilities?.artifactProviders, [
+    const afterEnable = await apiMod.getMachine("m_mac_01", client);
+    assert.deepEqual(afterEnable.runtimeCapabilities?.artifactProviders, [
       "machinelearning-models",
     ]);
 
@@ -281,8 +281,8 @@ describe("MachineDetailView runner artifact providers UI & live toggle (REQ-193)
     const disabled = await apiMod.setMachineArtifactPlugins("m_mac_01", [], client);
     assert.deepEqual(disabled.artifactPlugins, []);
     assert.deepEqual(disabled.previousArtifactPlugins, ["machinelearning-models"]);
-    const afterDisable = await apiMod.getMachineWithArtifactProviders("m_mac_01", client);
-    assert.deepEqual(afterDisable?.runtimeCapabilities?.artifactProviders, []);
+    const afterDisable = await apiMod.getMachine("m_mac_01", client);
+    assert.deepEqual(afterDisable.runtimeCapabilities?.artifactProviders, []);
 
     // 409 active jobs on m_gpu_a (has activeJobs: ["job_cuda_09"])
     await assert.rejects(
@@ -370,7 +370,7 @@ describe("MachineDetailView runner artifact providers UI & live toggle (REQ-193)
     assert.doesNotMatch(detailSrc, /machinelearning-models|ml-models|ML Models/i);
     assert.doesNotMatch(apiSrc, /machinelearning-models|ml-models|ML Models/i);
     assert.doesNotMatch(detailSrc, /\bfetch\s*\(/);
-    assert.match(detailSrc, /Api\.getMachineWithArtifactProviders\(/);
+    assert.match(detailSrc, /client\.call\("machines\.get"/);
     assert.match(detailSrc, /Api\.setMachineArtifactPlugins\(/);
   });
 });

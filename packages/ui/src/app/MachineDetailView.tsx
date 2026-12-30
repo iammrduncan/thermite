@@ -469,13 +469,13 @@ export function MachineDetailView({
       Api.listMachines(client, {}, { signal }).catch(() => ({
         machines: [] as Api.MachineSummary[],
       })),
-      Api.getMachineWithArtifactProviders(machineId, client, { signal }).catch(() => null),
+      client.call("machines.get", { machineId }, { signal }).catch(() => null),
       Api.listRuns(client, { archived: false, includeCost: false }, { signal }).catch(() => ({
         runs: [] as Api.RunSummary[],
       })),
     ]);
     const fromList = listRes.machines.find((m) => m.machineId === machineId) ?? null;
-    const machine = (detailRes as Api.MachineSummaryWithArtifactProviders | null) ?? fromList;
+    const machine = detailRes ?? fromList;
     return {
       machine,
       machines: listRes.machines,
@@ -718,15 +718,9 @@ export function MachineDetailView({
     caps.artifactCacheLimitBytes > 0
       ? caps.artifactCacheLimitBytes
       : 0;
-  const capsExt = caps as
-    | (NonNullable<typeof caps> & {
-        availableArtifactProviders?: readonly string[];
-        artifactPluginsLocked?: boolean;
-      })
-    | undefined;
   const artifactProviders = caps?.artifactProviders ?? [];
-  const availableArtifactProviders = capsExt?.availableArtifactProviders ?? [];
-  const artifactPluginsLocked = Boolean(capsExt?.artifactPluginsLocked);
+  const availableArtifactProviders = caps?.availableArtifactProviders ?? [];
+  const artifactPluginsLocked = Boolean(caps?.artifactPluginsLocked);
   const artifacts = machine.artifacts ?? [];
   const availableArtifactsCount = artifacts.filter((a) => a.available).length;
 

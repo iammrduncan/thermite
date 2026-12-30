@@ -685,20 +685,13 @@ const MOCK_PLUGIN_UPDATES: Readonly<
   },
 };
 
-type MockRuntimeCapabilitiesExt = NonNullable<
-  MockControlState["machines"][number]["runtimeCapabilities"]
-> & {
-  availableArtifactProviders?: string[];
-  artifactPluginsLocked?: boolean;
-};
-
 function seedMockWaveBState(state: MockControlState): void {
   const knownArtifactProviders = [
     ...new Set(state.machines.flatMap((m) => m.runtimeCapabilities?.artifactProviders ?? [])),
   ];
   state.machines = state.machines.map((m) => {
-    const baseCaps = m.runtimeCapabilities as MockRuntimeCapabilitiesExt | undefined;
-    const nextCaps: MockRuntimeCapabilitiesExt | undefined = baseCaps
+    const baseCaps = m.runtimeCapabilities;
+    const nextCaps = baseCaps
       ? {
           ...baseCaps,
           availableArtifactProviders: baseCaps.availableArtifactProviders ?? [
@@ -758,7 +751,7 @@ function handleSetMachineArtifactPlugins(
       `Machine "${machineId}" is ${mach.status} and cannot update artifact providers.`,
     );
   }
-  const caps = mach.runtimeCapabilities as MockRuntimeCapabilitiesExt | undefined;
+  const caps = mach.runtimeCapabilities;
   if (caps?.artifactPluginsLocked === true) {
     return err(
       403,
@@ -792,7 +785,7 @@ function handleSetMachineArtifactPlugins(
       artifactProviders: normalized,
       availableArtifactProviders: available,
       artifactPluginsLocked: Boolean(caps?.artifactPluginsLocked),
-    } as MockRuntimeCapabilitiesExt,
+    },
   };
   return {
     body: {
@@ -2169,6 +2162,14 @@ function handleCoreAction(
       };
     }
 
+    case "machines.set_artifact_plugins":
+      return handleSetMachineArtifactPlugins(
+        state,
+        str(input.machineId),
+        input.artifactPlugins,
+        nowIso,
+      );
+
     case "machines.drain": {
       const machineId = str(input.machineId);
       const idx = state.machines.findIndex((m) => m.machineId === machineId);
@@ -3127,16 +3128,6 @@ function handleCoreAction(
 function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRouteResult | null {
   const { method, pathname, body, state } = ctx;
   const b = rec(body);
-
-  const setArtPlugs = /^\/v1\/machines\/([^/]+)\/artifact-plugins$/.exec(pathname);
-  if (method === "PATCH" && setArtPlugs?.[1]) {
-    return handleSetMachineArtifactPlugins(
-      state,
-      decodeURIComponent(setArtPlugs[1]),
-      b.artifactPlugins,
-      nowIso,
-    );
-  }
 
   if (method === "GET" && pathname === "/v1/health") {
     return {

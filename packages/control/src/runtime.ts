@@ -265,7 +265,6 @@ import {
   createThermyPlugin,
   isEnvTruthy,
   THERMY_PLUGIN_MANIFEST,
-  type ThermyPluginOptions,
 } from "./plugins/thermy/src/index.ts";
 import {
   createWebPlugin,
@@ -11467,11 +11466,8 @@ export async function bootControlRuntime(
         manifest: THERMY_PLUGIN_MANIFEST,
         defaultEnabled: true,
         core: true,
-        create: () => {
-          const thermyOpts: ThermyPluginOptions & {
-            resolveInstalledPluginPrefixes?: () => readonly string[];
-            subscribePluginActionsChanged?: (listener: () => void) => () => void;
-          } = {
+        create: () =>
+          createThermyPlugin({
             getState: () => {
               if (!recordRef) {
                 throw new ThermiteError("INTERNAL", "Control record not initialized.");
@@ -11508,9 +11504,7 @@ export async function bootControlRuntime(
             ...(opts.fetch ? { fetch: opts.fetch } : {}),
             ...(opts.resolveHost ? { resolveHost: opts.resolveHost } : {}),
             now: () => clock.now(),
-          };
-          return createThermyPlugin(thermyOpts);
-        },
+          }),
       });
     }
     const corePluginSlugs = [...BUNDLED_PLUGINS.values()]

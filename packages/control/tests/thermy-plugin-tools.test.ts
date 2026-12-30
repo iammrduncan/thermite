@@ -1,17 +1,22 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path, { resolve } from "node:path";
 import { describe, it } from "node:test";
 import {
   type ActionDef,
   createDoorExecutor,
   defineAction,
+  getCoreAction,
   type PluginActionBinding,
 } from "@thermite/core/api";
+import { createThermiteClient } from "@thermite/core/client";
 import { isThermiteError } from "@thermite/core/errors";
-import { createPluginHost } from "@thermite/core/plugin";
+import { createPluginHost, type HarnessEvent } from "@thermite/core/plugin";
 import { createGrantFromProfile, type PolicyGrant } from "@thermite/core/policy";
 import { z } from "zod";
+import { bootControlRuntime } from "../src/index.ts";
 import {
   createStubThermyBackend,
   createThermyDoorBridge,
@@ -19,17 +24,13 @@ import {
   intersectPolicyGrants,
   resolveBridgePluginDir,
   THERMY_ALWAYS_MANDATORY_HOLD_ACTIONS,
-  type ThermyActionMetadata,
   type ThermyProvidedApi,
 } from "../src/plugins/thermy/src/index.ts";
 import { createPluginSql } from "../src/record/pg.ts";
+import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../../..");
-
-function withThermyMeta<T extends ActionDef>(def: T, thermy: ThermyActionMetadata): T {
-  return { ...def, thermy };
-}
 
 function makeOwnerGrant(overrides: Partial<PolicyGrant> = {}): PolicyGrant {
   return {
@@ -53,41 +54,35 @@ function makeTestPluginBindings() {
     input: z.object({}),
     output: z.object({ items: z.array(z.string()) }),
   });
-  const acmeHiddenRead = withThermyMeta(
-    defineAction({
-      name: "acme.hidden_read",
-      summary: "Internal read action explicitly opted out of Thermy.",
-      capability: "acme-artifacts:read",
-      idempotent: true,
-      http: { method: "GET", path: "/v1/plugins/acme-artifacts/internal" },
-      mcp: { readOnly: true },
-      input: z.object({}),
-      output: z.object({ ok: z.literal(true) }),
-    }),
-    { exposed: false },
-  );
-  const acmePrewarm = withThermyMeta(
-    defineAction({
-      name: "acme.prewarm",
-      summary: "Stage an artifact onto a machine.",
-      capability: "acme-artifacts:manage",
-      http: { method: "POST", path: "/v1/plugins/acme-artifacts/prewarm" },
-      input: z.object({ machineId: z.string().min(1), slug: z.string().min(1) }),
-      output: z.object({ staged: z.literal(true), slug: z.string() }),
-    }),
-    { exposed: true },
-  );
-  const acmeReset = withThermyMeta(
-    defineAction({
-      name: "acme.reset",
-      summary: "Reset artifact cache with mandatory human approval.",
-      capability: "acme-artifacts:manage",
-      http: { method: "POST", path: "/v1/plugins/acme-artifacts/reset" },
-      input: z.object({ machineId: z.string().min(1) }),
-      output: z.object({ reset: z.literal(true) }),
-    }),
-    { exposed: true, mandatoryHold: true },
-  );
+  const acmeHiddenRead = defineAction({
+    name: "acme.hidden_read",
+    summary: "Internal read action explicitly opted out of Thermy.",
+    capability: "acme-artifacts:read",
+    idempotent: true,
+    http: { method: "GET", path: "/v1/plugins/acme-artifacts/internal" },
+    mcp: { readOnly: true },
+    thermy: { exposed: false },
+    input: z.object({}),
+    output: z.object({ ok: z.literal(true) }),
+  });
+  const acmePrewarm = defineAction({
+    name: "acme.prewarm",
+    summary: "Stage an artifact onto a machine.",
+    capability: "acme-artifacts:manage",
+    http: { method: "POST", path: "/v1/plugins/acme-artifacts/prewarm" },
+    thermy: { exposed: true },
+    input: z.object({ machineId: z.string().min(1), slug: z.string().min(1) }),
+    output: z.object({ staged: z.literal(true), slug: z.string() }),
+  });
+  const acmeReset = defineAction({
+    name: "acme.reset",
+    summary: "Reset artifact cache with mandatory human approval.",
+    capability: "acme-artifacts:manage",
+    http: { method: "POST", path: "/v1/plugins/acme-artifacts/reset" },
+    thermy: { exposed: true, mandatoryHold: true },
+    input: z.object({ machineId: z.string().min(1) }),
+    output: z.object({ reset: z.literal(true) }),
+  });
   const acmeDestroy = defineAction({
     name: "acme.destroy",
     summary: "Mutating action sharing acme-artifacts:manage WITHOUT Thermy opt-in.",
@@ -185,50 +180,42 @@ describe("Thermy W3: Generic optional plugin tool exposure, grant intersection &
         input: z.object({}),
         output: z.object({ runs: z.array(z.string()) }),
       }),
-      withThermyMeta(
-        defineAction({
-          name: "settings.secret_write",
-          summary: "Attempt to opt-in a blocked settings:write capability.",
-          capability: "settings:write",
-          http: { method: "POST", path: "/v1/settings/secret" },
-          input: z.object({}),
-          output: z.object({ ok: z.literal(true) }),
-        }),
-        { exposed: true },
-      ),
-      withThermyMeta(
-        defineAction({
-          name: "tokens.mint",
-          summary: "Attempt to opt-in tokens:manage.",
-          capability: "tokens:manage",
-          http: { method: "POST", path: "/v1/tokens/mint" },
-          input: z.object({}),
-          output: z.object({ ok: z.literal(true) }),
-        }),
-        { exposed: true },
-      ),
-      withThermyMeta(
-        defineAction({
-          name: "dashboards.save",
-          summary: "Bundled core plugin write must stay blocked from optional shortcut.",
-          capability: "dashboards:write",
-          http: { method: "POST", path: "/v1/plugins/dashboards/save" },
-          input: z.object({}),
-          output: z.object({ ok: z.literal(true) }),
-        }),
-        { exposed: true },
-      ),
-      withThermyMeta(
-        defineAction({
-          name: "thermy.self_approve",
-          summary: "Self-approval attempt.",
-          capability: "thermy:approve",
-          http: { method: "POST", path: "/v1/plugins/thermy/self-approve" },
-          input: z.object({}),
-          output: z.object({ ok: z.literal(true) }),
-        }),
-        { exposed: true },
-      ),
+      defineAction({
+        name: "settings.secret_write",
+        summary: "Attempt to opt-in a blocked settings:write capability.",
+        capability: "settings:write",
+        http: { method: "POST", path: "/v1/settings/secret" },
+        thermy: { exposed: true },
+        input: z.object({}),
+        output: z.object({ ok: z.literal(true) }),
+      }),
+      defineAction({
+        name: "tokens.mint",
+        summary: "Attempt to opt-in tokens:manage.",
+        capability: "tokens:manage",
+        http: { method: "POST", path: "/v1/tokens/mint" },
+        thermy: { exposed: true },
+        input: z.object({}),
+        output: z.object({ ok: z.literal(true) }),
+      }),
+      defineAction({
+        name: "dashboards.save",
+        summary: "Bundled core plugin write must stay blocked from optional shortcut.",
+        capability: "dashboards:write",
+        http: { method: "POST", path: "/v1/plugins/dashboards/save" },
+        thermy: { exposed: true },
+        input: z.object({}),
+        output: z.object({ ok: z.literal(true) }),
+      }),
+      defineAction({
+        name: "thermy.self_approve",
+        summary: "Self-approval attempt.",
+        capability: "thermy:approve",
+        http: { method: "POST", path: "/v1/plugins/thermy/self-approve" },
+        thermy: { exposed: true },
+        input: z.object({}),
+        output: z.object({ ok: z.literal(true) }),
+      }),
     ];
 
     const door = createDoorExecutor({
@@ -468,18 +455,7 @@ describe("Thermy W3: Generic optional plugin tool exposure, grant intersection &
 
   it("enforces mandatory per-call hold on machines.set_artifact_plugins and ActionDef.thermy.mandatoryHold, and keeps autonomous briefings strictly read-only", async () => {
     const { acmeBindings } = makeTestPluginBindings();
-    const setArtifactPlugins = defineAction({
-      name: "machines.set_artifact_plugins",
-      summary: "Configure runner-side artifact plugins.",
-      capability: "compute:manage",
-      idempotent: true,
-      http: { method: "PATCH", path: "/v1/machines/:machineId/artifact-plugins" },
-      input: z.object({
-        machineId: z.string().min(1),
-        artifactPlugins: z.array(z.string()),
-      }),
-      output: z.object({ ok: z.literal(true) }),
-    });
+    const setArtifactPlugins = getCoreAction("machines.set_artifact_plugins");
     const webSearch = defineAction({
       name: "web.search",
       summary: "Web search.",
@@ -494,7 +470,11 @@ describe("Thermy W3: Generic optional plugin tool exposure, grant intersection &
     const door = createDoorExecutor({
       actions: [setArtifactPlugins, webSearch],
       handlers: {
-        "machines.set_artifact_plugins": async () => ({ ok: true as const }),
+        "machines.set_artifact_plugins": async () => ({
+          machineId: "m_1",
+          artifactPlugins: ["acme-artifacts"],
+          updatedAt: "2026-12-30T00:00:00.000Z",
+        }),
         "web.search": async () => ({ hits: [] }),
       },
       installedPluginPrefixes: ["acme-artifacts", "web"],
@@ -821,6 +801,192 @@ describe("Thermy W3: Generic optional plugin tool exposure, grant intersection &
         "thermy unload must unsubscribe plugin action listener",
       );
       await baseSql.end();
+    }
+  });
+
+  it("wires bootControlRuntime + real thermy + real machinelearning-models for live tool hot-sync and machines.set_artifact_plugins mandatory hold", async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-thermy-ml-e2e-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const rt = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus,
+      port: 0,
+      noAuthLoopback: true,
+      connectRetries: 1,
+      retryDelayMs: 10,
+      harness: {
+        id: "thermy-ml-e2e-harness",
+        name: "Thermy ML E2E Harness",
+        version: "1.0.0",
+        capabilities: {
+          tools: "host_fn",
+          steering: "none",
+          durableResume: false,
+          interactiveTerminal: false,
+          compactionControl: "native_only",
+          supportsResearch: false,
+        },
+        supportsAuth: () => true,
+        async openSession(spec) {
+          return {
+            sessionId: spec.sessionId,
+            async *runTurn(): AsyncIterable<HarnessEvent> {
+              yield { type: "turn_end", stopReason: "end_turn" };
+            },
+            async steer(_t, id) {
+              return { id: id ?? "s1", mode: "queued" };
+            },
+            async cancel() {},
+            async close() {},
+          };
+        },
+      },
+    });
+
+    const ac = new AbortController();
+    try {
+      const client = createThermiteClient({ baseUrl: rt.server.url });
+      const provided = rt.pluginHost.getProvidedApi<ThermyProvidedApi>("thermy");
+      assert.ok(provided?.doorBridge, "bootControlRuntime must expose thermy doorBridge");
+      const doorBridge = provided.doorBridge;
+
+      // Attach real fxbot-bridge/server.js against the live Control runtime's doorBridge.
+      const registeredTools = new Map<string, MockFxTool>();
+      const hooks = new Map<string, (ev: unknown) => Promise<unknown>>();
+      const heldCalls: Array<{ tool: string; reason: string }> = [];
+      let registerCalls = 0;
+
+      const bridgeDir = resolveBridgePluginDir();
+      const serverMod = (await import(`file://${bridgeDir}/server.js`)) as {
+        default: (fx: unknown) => Promise<() => void>;
+      };
+      const BRIDGE_SYMBOL = Symbol.for("thermite.thermy.bridge");
+      const g = globalThis as Record<PropertyKey, unknown>;
+      g[BRIDGE_SYMBOL] = {
+        doorBridge,
+        isOfflineMode: () => false,
+      };
+      try {
+        await serverMod.default({
+          tool: (t: MockFxTool) => {
+            if (registeredTools.has(t.name)) {
+              throw new Error(`Duplicate tool registration: ${t.name}`);
+            }
+            registerCalls += 1;
+            registeredTools.set(t.name, t);
+          },
+          on: (ev: string, fn: (e: unknown) => Promise<unknown>) => hooks.set(ev, fn),
+          need: (name: string) =>
+            name === "permissions"
+              ? {
+                  on: () => () => undefined,
+                  hold: async (ev: { tool: string }, reason: string) => {
+                    heldCalls.push({ tool: ev.tool, reason });
+                    return { answer: "once" };
+                  },
+                }
+              : null,
+          signal: ac.signal,
+        });
+      } finally {
+        delete g[BRIDGE_SYMBOL];
+      }
+
+      // 1. Fresh boot: machinelearning-models is default-OFF (0 ml_models_* tools)
+      assert.equal(
+        [...registeredTools.keys()].some((k) => k.startsWith("ml_models_")),
+        false,
+        "ml_models_* tools must not exist before plugin install",
+      );
+
+      // 2. machines.set_artifact_plugins is exposed AND enforces mandatory per-call hold even for owner
+      const setArtifactPluginsTool = registeredTools.get("machines_set_artifact_plugins");
+      assert.ok(setArtifactPluginsTool, "machines_set_artifact_plugins must be exposed to Thermy");
+      assert.equal(setArtifactPluginsTool.safe, false);
+      const toolBefore = hooks.get("tool.before");
+      assert.ok(toolBefore);
+      doorBridge.bindTurnGrant({ messageId: "m_hold", sessionId: "s_hold" }, makeOwnerGrant());
+      const holdRes = (await toolBefore({
+        tool: "thermite_machines_set_artifact_plugins",
+        input: { machineId: "m_1", artifactPlugins: ["machinelearning-models"] },
+        messageId: "m_hold",
+        callId: "c_hold",
+        session: "s_hold",
+      })) as { wait?: () => Promise<unknown> };
+      assert.equal(typeof holdRes?.wait, "function", "machines.set_artifact_plugins must hold");
+      await holdRes.wait?.();
+      assert.equal(heldCalls.length, 1);
+      assert.equal(heldCalls[0]?.tool, "thermite_machines_set_artifact_plugins");
+
+      // 3. Install real machinelearning-models via Door -> live hot-sync registers all 9 tools with 0 restart!
+      await client.call("plugins.install", { source: "machinelearning-models" });
+      const expectedReadOnly = ["ml_models_list", "ml_models_get", "ml_models_resolve"];
+      const expectedOptInMutating = [
+        "ml_models_pin",
+        "ml_models_unpin",
+        "ml_models_prewarm",
+        "ml_models_verify",
+        "ml_models_prune",
+        "ml_models_scan",
+      ];
+      for (const name of expectedReadOnly) {
+        const tool = registeredTools.get(name);
+        assert.ok(tool, `${name} must be live-registered on plugins.install`);
+        assert.equal(tool.safe, true, `${name} must be safe (read-only)`);
+        assert.equal(tool.offered?.(), true, `${name} must be offered when enabled`);
+      }
+      for (const name of expectedOptInMutating) {
+        const tool = registeredTools.get(name);
+        assert.ok(tool, `${name} must be live-registered on plugins.install`);
+        assert.equal(tool.safe, false, `${name} must not be marked safe (mutating)`);
+        assert.equal(tool.offered?.(), true, `${name} must be offered when enabled`);
+      }
+
+      // Execute real ml.models.list through Thermy's doorBridge with owner grant
+      doorBridge.bindTurnGrant({ messageId: "m_ml", sessionId: "s_ml" }, makeOwnerGrant());
+      const listTool = registeredTools.get("ml_models_list");
+      assert.ok(listTool);
+      const listOut = (await listTool.execute(
+        {},
+        {
+          bot: "thermy",
+          session: "s_ml",
+          label: null,
+          messageId: "m_ml",
+          signal: ac.signal,
+        },
+      )) as { items?: unknown[]; cacheSummary?: { totalModels: number } };
+      assert.deepEqual(listOut.items, []);
+      assert.equal(listOut.cacheSummary?.totalModels, 0);
+
+      // 4. Disable machinelearning-models -> offered() immediately flips false with 0 restart
+      const countAfterInstall = registerCalls;
+      await client.call("plugins.set_enabled", { name: "machinelearning-models", enabled: false });
+      for (const name of [...expectedReadOnly, ...expectedOptInMutating]) {
+        assert.equal(
+          registeredTools.get(name)?.offered?.(),
+          false,
+          `${name} must stop being offered immediately on disable`,
+        );
+      }
+
+      // 5. Re-enable machinelearning-models -> offered() flips true with 0 duplicate fx.tool calls
+      await client.call("plugins.set_enabled", { name: "machinelearning-models", enabled: true });
+      assert.equal(registerCalls, countAfterInstall, "re-enabling must add 0 duplicate tools");
+      for (const name of [...expectedReadOnly, ...expectedOptInMutating]) {
+        assert.equal(
+          registeredTools.get(name)?.offered?.(),
+          true,
+          `${name} must be re-offered immediately on re-enable`,
+        );
+      }
+    } finally {
+      ac.abort();
+      await rt.close();
+      await sql.end();
+      await fs.rm(dataDir, { recursive: true, force: true });
     }
   });
 });

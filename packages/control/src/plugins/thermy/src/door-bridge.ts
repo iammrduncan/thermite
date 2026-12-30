@@ -81,21 +81,6 @@ export const THERMY_ALWAYS_MANDATORY_HOLD_ACTIONS: ReadonlySet<string> = new Set
   "machines.set_artifact_plugins",
 ]);
 
-// Temporary intersection until `core-runner` lands `ActionDef.thermy` in `@thermite/core/api`;
-// `lander` can drop this cast after merging `core-runner`.
-export type ThermyActionMetadata = Readonly<{
-  exposed?: boolean;
-  mandatoryHold?: boolean;
-}>;
-
-type ActionDefWithThermy = ActionDef & {
-  readonly thermy?: ThermyActionMetadata;
-};
-
-function getActionThermyMeta(action: ActionDef): ThermyActionMetadata | undefined {
-  return (action as ActionDefWithThermy).thermy;
-}
-
 const THERMY_BLOCKED_CAPABILITIES: ReadonlySet<string> = new Set([
   "*",
   "plugin:*",
@@ -1080,8 +1065,7 @@ function isActionExposedToThermy(
   if (action.name.startsWith("thermy.")) return false;
   if (isStructurallyBlockedCapability(action.capability)) return false;
   if (THERMY_EXCLUDED_ACTIONS.has(action.name)) return false;
-  const thermyMeta = getActionThermyMeta(action);
-  if (thermyMeta?.exposed === false) return false;
+  if (action.thermy?.exposed === false) return false;
   if (!isGrantActive(baseGrant, nowMs).ok) return false;
   const mOpts = installedPluginPrefixes ? { installedPluginPrefixes } : undefined;
   if (
@@ -1093,7 +1077,7 @@ function isActionExposedToThermy(
     return true;
   }
   if (isOptionalPluginCapability(action.capability, installedPluginPrefixes)) {
-    return action.mcp?.readOnly === true || thermyMeta?.exposed === true;
+    return action.mcp?.readOnly === true || action.thermy?.exposed === true;
   }
   return false;
 }
@@ -1925,7 +1909,7 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
           "Changing runner-side artifact plugins modifies remote runner runtime capabilities and requires explicit per-call human approval.",
       };
     }
-    if (getActionThermyMeta(action)?.mandatoryHold === true) {
+    if (action.thermy?.mandatoryHold === true) {
       return {
         mandatoryHold: true,
         requiredCapability: action.capability,
@@ -1988,7 +1972,7 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
           "Changing runner-side artifact plugins modifies remote runner runtime capabilities and requires explicit per-call human approval.",
       };
     }
-    if (getActionThermyMeta(action)?.mandatoryHold === true) {
+    if (action.thermy?.mandatoryHold === true) {
       return {
         mandatoryHold: true,
         requiredCapability: action.capability,
