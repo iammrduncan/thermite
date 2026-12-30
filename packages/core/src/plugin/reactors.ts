@@ -29,6 +29,50 @@ export const REACTOR_READ_CAPABILITIES = [
 export type ReactorReadCapability = (typeof REACTOR_READ_CAPABILITIES)[number];
 export const REACTOR_READ_CAPABILITY_SET: ReadonlySet<string> = new Set(REACTOR_READ_CAPABILITIES);
 
+export const REACTOR_READ_ACTION_NAMES = [
+  "campaigns.list",
+  "campaigns.validate",
+  "campaigns.dry_run",
+  "campaigns.inspect_repo",
+  "campaigns.drafts_list",
+  "campaigns.drafts_get",
+  "events.list",
+  "logs.query",
+  "logs.facets",
+  "logs.context",
+  "llm_requests.list",
+  "llm_requests.get",
+  "runs.list",
+  "runs.get",
+  "runs.get_campaign",
+  "ideas.list",
+  "runs.bootstrap_log",
+  "attempts.list",
+  "attempts.diff",
+  "attempts.logs",
+  "attempts.artifacts",
+  "attempts.artifact_get",
+  "needs.list",
+  "machines.list",
+  "machines.local_host_get",
+  "machines.get",
+  "kb.collections_list",
+  "kb.tree",
+  "kb.search",
+  "kb.item_get",
+  "kb.grants_list",
+  "samples.matmul_cpu",
+  "templates.list",
+  "templates.get",
+  "explorer.views_list",
+  "analytics.query",
+] as const satisfies readonly CoreReadActionName[];
+export type ReactorReadActionName = (typeof REACTOR_READ_ACTION_NAMES)[number];
+export const REACTOR_READ_ACTION_NAME_SET: ReadonlySet<string> = new Set(REACTOR_READ_ACTION_NAMES);
+export function isReactorReadActionName(name: string): name is ReactorReadActionName {
+  return REACTOR_READ_ACTION_NAME_SET.has(name);
+}
+
 export const EVENT_REACTOR_DEFAULTS = Object.freeze({
   concurrency: 1,
   maxQueueSize: 64,
@@ -65,7 +109,7 @@ export type EventReactorContext = Readonly<{
   readonly attempt: number;
   readonly headSeq: number;
   readonly isOfflineMode: () => Promise<boolean>;
-  readonly callReadAction: <K extends CoreReadActionName>(
+  readonly callReadAction: <K extends ReactorReadActionName>(
     action: K,
     input: InputOf<K>,
   ) => Promise<OutputOf<K>>;

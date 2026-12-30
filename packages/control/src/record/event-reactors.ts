@@ -1,11 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import {
-  type CoreReadActionName,
-  type DoorExecutor,
-  type InputOf,
-  isCoreReadActionName,
-  type OutputOf,
-} from "@thermite/core/api";
+import type { DoorExecutor, InputOf, OutputOf } from "@thermite/core/api";
 import { ThermiteError } from "@thermite/core/errors";
 import type { ControlState, PersistedDomainEvent, StoredEvent } from "@thermite/core/machine";
 import {
@@ -16,6 +10,7 @@ import {
   type EventReactorContext,
   type EventReactorHandle,
   EventReactorSkipError,
+  isReactorReadActionName,
   MAX_REACTION_DEPTH,
   type NormalizedEventReactorSpec,
   type PersistedEventType,
@@ -23,6 +18,7 @@ import {
   type PluginSql,
   REACTOR_READ_CAPABILITIES,
   REACTOR_READ_CAPABILITY_SET,
+  type ReactorReadActionName,
   reactorInterestedEventTypes,
   reactorMatchesCancelOn,
   reactorMatchesEvent,
@@ -297,14 +293,14 @@ export function createEventReactorHost(deps: EventReactorHostDeps): EventReactor
     }
   };
 
-  const executeScopedReadAction = async <K extends CoreReadActionName>(
+  const executeScopedReadAction = async <K extends ReactorReadActionName>(
     pluginName: string,
     qualifiedId: string,
     stored: StoredEvent,
     action: K,
     input: InputOf<K>,
   ): Promise<OutputOf<K>> => {
-    if (!isCoreReadActionName(action)) {
+    if (!isReactorReadActionName(action)) {
       throw new ThermiteError(
         "FORBIDDEN",
         `Event reactor "${qualifiedId}" cannot invoke non-read action "${String(action)}".`,
@@ -742,7 +738,7 @@ export function createEventReactorHost(deps: EventReactorHostDeps): EventReactor
         attempt: item.retryAttempt + 1,
         headSeq: deps.getState().seq,
         isOfflineMode: async () => Boolean(await deps.isOfflineMode?.()),
-        callReadAction: <K extends CoreReadActionName>(action: K, input: InputOf<K>) =>
+        callReadAction: <K extends ReactorReadActionName>(action: K, input: InputOf<K>) =>
           executeScopedReadAction(pluginName, qualifiedId, item.stored, action, input),
       });
 

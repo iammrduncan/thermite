@@ -198,6 +198,12 @@ describe("W5 (REQ-172): Durable Control-Restart Job Re-Attachment", () => {
         `repo: "${repoPath}"`,
         "editable_paths: ['src/**']",
         "device: cpu",
+        "judge:",
+        "  hidden:",
+        "    hidden_feedback: category",
+        "    mounts:",
+        "      - artifact: hidden-fixture-set",
+        "        target: /data/hidden-fixtures",
         "goals:",
         '  - { id: g1, run: "true", review: true }',
         '  - { id: h1, run: "true", hidden: true }',
@@ -251,6 +257,7 @@ describe("W5 (REQ-172): Durable Control-Restart Job Re-Attachment", () => {
       // Runner reconnects on bus2 and sends heartbeat reporting activeJob STILL running + a stale preview:* orphan!
       const port2 = bus2.createRunnerPort(mid);
       let cleanRoomDispatched = false;
+      let cleanRoomPayload: Record<string, unknown> | null = null;
       loop2 = (async () => {
         while (!runnerStop2.signal.aborted) {
           const pulled = await port2.pullJob(25);
@@ -258,6 +265,7 @@ describe("W5 (REQ-172): Durable Control-Restart Job Re-Attachment", () => {
           const { job } = pulled;
           if (job.cleanRoom === true || job.executionRole === "clean_room") {
             cleanRoomDispatched = true;
+            cleanRoomPayload = job as unknown as Record<string, unknown>;
           }
           await port2.publishJobResult({
             jobId: job.jobId,
@@ -319,6 +327,19 @@ describe("W5 (REQ-172): Durable Control-Restart Job Re-Attachment", () => {
       assert.equal(finalState.attempts[activeJob.attemptId!]?.status, "promoted");
       assert.equal(reviewerRunsAfterRestart, 1, "re-attached goal_judge must run Reviewer");
       assert.equal(cleanRoomDispatched, true, "re-attached goal_judge must run Clean-Room");
+      assert.ok(cleanRoomPayload, "re-attached clean-room payload must be captured");
+      const crp = cleanRoomPayload as {
+        limits?: { memoryMb?: number };
+        hiddenMounts?: Array<{ source?: string; target?: string }>;
+        resourceLease?: unknown;
+        artifactUploadUrl?: string;
+      };
+      assert.ok((crp.limits?.memoryMb ?? 0) > 0, "re-attached clean-room job must include limits");
+      assert.ok(crp.resourceLease, "re-attached clean-room job must include resourceLease");
+      assert.ok(crp.artifactUploadUrl, "re-attached clean-room job must include artifactUploadUrl");
+      assert.deepEqual(crp.hiddenMounts, [
+        { kind: "bind", source: "hidden-fixture-set", target: "/data/hidden-fixtures" },
+      ]);
     } finally {
       runnerStop1.abort();
       runnerStop2.abort();

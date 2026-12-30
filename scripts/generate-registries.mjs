@@ -786,12 +786,20 @@ export function buildReleasesRegistry(rootDir, nowIso) {
     SHA256_HEX_RE.test(existingCurrent.sourceTarballSha256)
       ? existingCurrent.sourceTarballSha256
       : undefined;
+  const previousRelease = [...historicalByVersion.values()]
+    .sort((a, b) => compareSemver(b.version, a.version))
+    .find((r) => compareSemver(r.version, version) < 0);
   const minRunnerVersion =
     existingCurrent &&
     typeof existingCurrent.minRunnerVersion === "string" &&
     SEMVER_RE.test(existingCurrent.minRunnerVersion)
       ? existingCurrent.minRunnerVersion
-      : version;
+      : previousRelease &&
+          typeof previousRelease.minRunnerVersion === "string" &&
+          SEMVER_RE.test(previousRelease.minRunnerVersion) &&
+          compareSemver(previousRelease.minRunnerVersion, version) <= 0
+        ? previousRelease.minRunnerVersion
+        : version;
 
   /** @type {ReleaseRegistryEntryV1} */
   const currentEntry = {

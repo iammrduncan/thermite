@@ -11083,9 +11083,43 @@ export async function bootControlRuntime(
             forbiddenRoots: [worktreesDir],
           });
         }
+        const dispatchRuntime = snapshot
+          ? buildJobDispatchRuntime(parsedMf, snapshot, serverUrl)
+          : undefined;
         const cleanRoomRuntime = snapshot
           ? buildJobDispatchRuntime(parsedMf, snapshot, serverUrl, { cleanRoom: true })
           : undefined;
+        const reattachHiddenCfg = parsedMf.judge?.hidden;
+        let reattachHiddenRepo: { repoId: string; commitRef: string; mountAt?: string } | null =
+          null;
+        if (reattachHiddenCfg?.repo?.url) {
+          const hRepoId = hiddenMirrorRepoId(job.runId);
+          await worktrees.ensureBareMirror(hRepoId, reattachHiddenCfg.repo.url, {
+            gitCredentialId: reattachHiddenCfg.repo.credentialId ?? null,
+          });
+          const hSha = await worktrees.resolveCommitSha(
+            hRepoId,
+            reattachHiddenCfg.repo.ref ?? "HEAD",
+          );
+          if (!hSha) {
+            throw new ThermiteError(
+              "VALIDATION_ERROR",
+              `Hidden judge repository ref "${reattachHiddenCfg.repo.ref ?? "HEAD"}" could not be resolved.`,
+            );
+          }
+          reattachHiddenRepo = {
+            repoId: hRepoId,
+            commitRef: hSha,
+            ...(reattachHiddenCfg.repo.mountAt ? { mountAt: reattachHiddenCfg.repo.mountAt } : {}),
+          };
+        }
+        const reattachHiddenMounts: readonly JobHiddenMountSpec[] = (
+          reattachHiddenCfg?.mounts ?? []
+        ).map((m) => ({
+          kind: "bind" as const,
+          source: m.source ?? m.artifact,
+          target: m.target,
+        }));
         const reattachEpoch = randomBytes(3).toString("hex");
         const scopeId = (id: string) => (id.startsWith("job:") ? `${id}_ra_${reattachEpoch}` : id);
         const scopedRecord: ControlRecord = {
@@ -11124,32 +11158,195 @@ export async function bootControlRuntime(
               error: `Machine "${targetMid}" ineligible`,
             };
           }
+          const curRunNow = stNow.runs[job.runId] ?? liveRun;
+          const resources = curRunNow.config.resources;
+          const machineSlice =
+            getAllocationForMachine(resources, targetMid) ??
+            (getMachineAllocations(resources).length === 0 ? resources : undefined);
+          const targetRes = extractMachineResources(targetMachine.devices);
+          const runnerRamBytes =
+            targetRes.ramBytes > 0
+              ? targetRes.ramBytes
+              : targetMachine.devices.find(
+                  (d) => deviceMatchesPool(d, parsedMf.device) && d.memoryBytes,
+                )?.memoryBytes;
+          const hostLim = computeHostProportionalLimits({
+            runnerRamBytes,
+            overrides: parsedMf.limits,
+          });
           const timeoutMs = opts.jobTimeoutMs ?? Math.max(1_000, innerJob.deadlineAt - clock.now());
+          const effExecRole =
+            ctx.executionRole ??
+            innerJob.executionRole ??
+            (innerJob.cleanRoom ? "clean_room" : "judge");
+          const isCleanRoom =
+            ctx.cleanRoom === true || innerJob.cleanRoom === true || effExecRole === "clean_room";
+          const targetExternalLeases = realPluginHost?.getExternalMachineLeases(targetMid);
+          const stateInnerJob = stNow.jobs[innerJobId];
+          const persistedOrSpecLease = stateInnerJob?.resourceLease ?? innerJob.resourceLease;
+          let effectiveLease: ResourceLease;
+          if (persistedOrSpecLease) {
+            if (
+              persistedOrSpecLease.cpusetCpus === undefined &&
+              isPoolCpuPinnedForLease(curRunNow, parsedMf, targetMachine, persistedOrSpecLease)
+            ) {
+              return {
+                outcome: "crash_infra",
+                passed: false,
+                error: `CPU core pinning lease missing persisted cpusetCpus in ControlState for job "${innerJobId}" on machine "${targetMid}"`,
+              };
+            }
+            effectiveLease = persistedOrSpecLease;
+          } else {
+            const built = buildJobResourceLeaseResult({
+              run: curRunNow,
+              manifest: parsedMf,
+              machine: targetMachine,
+              deviceIds: innerJob.deviceIds,
+              executionRole: isCleanRoom ? "clean_room" : effExecRole,
+              laneId: innerJob.laneId,
+              state: stNow,
+              externalLeases: targetExternalLeases,
+              excludeJobId: innerJobId,
+            });
+            if (!built.ok) {
+              return {
+                outcome: "crash_infra",
+                passed: false,
+                error: built.error,
+              };
+            }
+            effectiveLease = built.lease;
+          }
+          const admitCheck = canAdmitExcludingJob(
+            stNow,
+            targetMachine,
+            effectiveLease,
+            innerJobId,
+            targetExternalLeases,
+          );
+          if (!admitCheck.ok) {
+            return {
+              outcome: "crash_infra",
+              passed: false,
+              error: `Admission denied for machine "${targetMid}": ${admitCheck.reason ?? "capacity_exceeded"}`,
+            };
+          }
+          const finalLease: ResourceLease =
+            effectiveLease.isolationMode === undefined && admitCheck.effectiveIsolationMode
+              ? { ...effectiveLease, isolationMode: admitCheck.effectiveIsolationMode }
+              : effectiveLease;
+          const resolvedDeviceIds = finalLease.deviceIds?.length
+            ? [...finalLease.deviceIds]
+            : innerJob.deviceIds;
+          const effCpuCores = finalLease.cpuCores ?? machineSlice?.cpuCores;
+          const limits: JobDispatchLimits = {
+            memoryMb: finalLease.memoryMb ?? machineSlice?.memoryMb ?? hostLim.memoryMb,
+            ...(effCpuCores !== undefined ? { cpuCores: effCpuCores } : {}),
+            ...(machineSlice?.gpuCount !== undefined ? { gpuCount: machineSlice.gpuCount } : {}),
+            ...(machineSlice?.gpuMemoryMb !== undefined
+              ? { gpuMemoryMb: machineSlice.gpuMemoryMb }
+              : {}),
+            ...(parsedMf.runtime?.maxProcs !== undefined
+              ? { maxProcs: parsedMf.runtime.maxProcs }
+              : {}),
+          };
+          const allowHidden =
+            (effExecRole === "judge" || effExecRole === "clean_room") &&
+            (ctx.includeHidden === true || isCleanRoom);
           const controlBase = gitBaseUrl();
           let jobToken = "";
+          let hiddenJobToken = "";
           try {
             if (repo) {
               jobToken = srv.jobTokens.issue({
                 jobId: innerJobId,
                 machineId: targetMid,
                 repoId: repo.repoId,
-                executionRole: innerJob.cleanRoom ? "clean_room" : "judge",
+                executionRole: effExecRole,
                 ttlMs: Math.max(30_000, timeoutMs + 15_000),
               });
             }
             const repoUrl = repo ? `${controlBase}/git/${encodeURIComponent(repo.repoId)}.git` : "";
+            const allowArtifactUpload = effExecRole === "judge" || effExecRole === "clean_room";
+            const artifactUploadUrl = allowArtifactUpload
+              ? `${controlBase}/v1/jobs/${encodeURIComponent(innerJobId)}/artifacts`
+              : undefined;
+            let hiddenRepo: JobHiddenRepoSpec | undefined;
+            if (allowHidden && reattachHiddenRepo) {
+              hiddenJobToken = srv.jobTokens.issue({
+                jobId: innerJobId,
+                machineId: targetMid,
+                repoId: reattachHiddenRepo.repoId,
+                hidden: true,
+                ttlMs: Math.max(30_000, timeoutMs + 15_000),
+              });
+              hiddenRepo = {
+                repoUrl: `${controlBase}/git/${encodeURIComponent(reattachHiddenRepo.repoId)}.git`,
+                commitRef: reattachHiddenRepo.commitRef,
+                jobToken: hiddenJobToken,
+                ...(reattachHiddenRepo.mountAt ? { mountAt: reattachHiddenRepo.mountAt } : {}),
+              };
+            }
+            const effectiveHiddenMounts =
+              allowHidden && reattachHiddenMounts.length > 0 ? reattachHiddenMounts : undefined;
+            const effectiveHiddenFiles =
+              allowHidden && ctx.hiddenFiles?.length ? ctx.hiddenFiles : undefined;
+            const cacheMounts = buildJobCacheMounts(
+              parsedMf,
+              job.runId,
+              cont.judgeEpoch ?? curRunNow.judgeEpoch ?? 1,
+              isCleanRoom,
+            );
+            let jobRuntime = isCleanRoom ? cleanRoomRuntime : dispatchRuntime;
+            if (jobRuntime?.mounts?.length && realPluginHost) {
+              const providerIds = new Set<string>();
+              for (const mount of jobRuntime.mounts) {
+                if (mount.provider) providerIds.add(mount.provider);
+              }
+              for (const pid of providerIds) {
+                const tok = await realPluginHost
+                  .issueArtifactPrepToken(pid, {
+                    jobId: innerJobId,
+                    machineId: targetMid,
+                    mounts: jobRuntime.mounts.filter((m) => m.provider === pid),
+                    ttlMs: Math.max(60_000, timeoutMs + 60_000),
+                  })
+                  .catch(() => null);
+                if (tok) {
+                  jobRuntime = { ...jobRuntime, artifactPrepToken: tok };
+                  break;
+                }
+              }
+            }
+            const {
+              cacheMounts: _dropSpecCache,
+              hiddenRepo: _dropSpecHiddenRepo,
+              hiddenMounts: _dropSpecHiddenMounts,
+              hiddenFiles: _dropSpecHiddenFiles,
+              ...innerJobRest
+            } = innerJob;
             const payload: JobDispatchPayload = {
-              ...innerJob,
+              ...innerJobRest,
               jobId: innerJobId,
+              deviceIds: resolvedDeviceIds,
               deadlineAt: clock.now() + timeoutMs,
-              executionRole: innerJob.cleanRoom ? "clean_room" : "judge",
-              cleanRoom: innerJob.cleanRoom === true,
+              executionRole: effExecRole,
+              cleanRoom: isCleanRoom,
+              resourceLease: finalLease,
+              ...(cacheMounts.length > 0 ? { cacheMounts } : {}),
+              ...(hiddenRepo ? { hiddenRepo } : {}),
+              ...(effectiveHiddenMounts ? { hiddenMounts: effectiveHiddenMounts } : {}),
+              ...(effectiveHiddenFiles ? { hiddenFiles: effectiveHiddenFiles } : {}),
               ...(ctx.commitRef ? { commitRef: ctx.commitRef } : {}),
               ...(repoUrl ? { repoUrl } : {}),
+              ...(allowArtifactUpload ? { controlUrl: controlBase } : {}),
+              ...(artifactUploadUrl ? { artifactUploadUrl } : {}),
               ...(jobToken ? { jobToken } : {}),
               ...(ctx.steps?.length ? { steps: ctx.steps } : {}),
-              ...(cleanRoomRuntime ? { runtime: cleanRoomRuntime } : {}),
+              ...(jobRuntime ? { runtime: jobRuntime } : {}),
               env: { THERMITE_JOB_ROLE: ctx.role ?? "goal_check" },
+              limits,
             };
             const waiter = waitForJobResult(
               innerJobId,
@@ -11159,8 +11356,40 @@ export async function bootControlRuntime(
               innerJob.evalContinuation !== undefined,
             );
             void waiter.catch(() => {});
-            await rawBus.dispatchJob(targetMid, payload);
+            const canSkipCpuPinDrain = () =>
+              finalLease.gpuMilliShare === 0 &&
+              finalLease.cpusetCpus !== undefined &&
+              !hasUnpinnedCpuWorkloadOnMachine(
+                rec.getState(),
+                targetMid,
+                innerJobId,
+                realPluginHost?.getExternalMachineLeases(targetMid),
+              );
+            if (!isNonExclusiveFractionalLease(finalLease) && !canSkipCpuPinDrain()) {
+              await waitForDevicesDrained(targetMid, resolvedDeviceIds, reattachAc.signal);
+            }
+            if (reattachAc.signal.aborted || closed) {
+              const p = pendingJobs.get(innerJobId);
+              if (p) {
+                p.cleanup();
+                pendingJobs.delete(innerJobId);
+              }
+              return { outcome: "cancelled", passed: false };
+            }
+            try {
+              await rawBus.dispatchJob(targetMid, payload);
+            } catch (dispatchErr) {
+              const p = pendingJobs.get(innerJobId);
+              if (p) {
+                p.cleanup();
+                pendingJobs.delete(innerJobId);
+              }
+              throw dispatchErr;
+            }
             const r = await waiter;
+            if (!isNonExclusiveFractionalLease(finalLease) && !canSkipCpuPinDrain()) {
+              await waitForDevicesDrained(targetMid, resolvedDeviceIds, reattachAc.signal);
+            }
             return {
               outcome: r.outcome,
               ...(r.errorHash ? { errorHash: r.errorHash } : {}),
@@ -11172,11 +11401,19 @@ export async function bootControlRuntime(
               ...(r.runtimeImageDigest ? { runtimeImageDigest: r.runtimeImageDigest } : {}),
               ...(r.runtimeCacheHit !== undefined ? { runtimeCacheHit: r.runtimeCacheHit } : {}),
               ...(r.stepResults ? { stepResults: sanitizeJobStepResults(r.stepResults) } : {}),
+              ...(typeof r.exitCode === "number" ? { exitCode: r.exitCode } : {}),
+              ...(r.uploadedArtifacts?.length ? { uploadedArtifacts: r.uploadedArtifacts } : {}),
+              ...(r.artifactWarnings?.length ? { artifactWarnings: r.artifactWarnings } : {}),
+              ...(r.hiddenFeedbackCategory
+                ? { hiddenFeedbackCategory: r.hiddenFeedbackCategory }
+                : {}),
               passed: r.outcome === "ok",
             };
           } finally {
             if (!(closed && innerJob.evalContinuation !== undefined)) {
               if (jobToken) srv.jobTokens.revoke(jobToken);
+              if (hiddenJobToken) srv.jobTokens.revoke(hiddenJobToken);
+              await realPluginHost?.revokeArtifactPrepTokensForJob(innerJobId).catch(() => {});
             }
           }
         };
@@ -11246,6 +11483,9 @@ export async function bootControlRuntime(
           reviewPanel: parsedMf.reviewPanel,
           ...(parsedMf.build ? { build: parsedMf.build } : {}),
           ...(parsedMf.check ? { check: parsedMf.check } : {}),
+          ...(parsedMf.judge?.hidden?.hiddenFeedback
+            ? { hiddenFeedback: parsedMf.judge.hidden.hiddenFeedback }
+            : {}),
           ...(parsedMf.runtime ? { runtime: parsedMf.runtime } : {}),
           ...((opts.jobTimeoutMs ?? parsedMf.limits?.timeoutMs)
             ? { timeoutMs: opts.jobTimeoutMs ?? parsedMf.limits?.timeoutMs }
@@ -11680,6 +11920,12 @@ export async function bootControlRuntime(
       await removePluginOverlay(dataDir, pluginName);
     };
     const onPluginSetEnabled = async (pluginName: string, enabled: boolean) => {
+      if (enabled && thermyDisabled && pluginName === THERMY_PLUGIN_MANIFEST.name) {
+        throw new ThermiteError(
+          "CONFLICT",
+          "Thermy is disabled by server configuration (--no-thermy / THERMITE_DISABLE_THERMY); restart Control without that flag to enable it.",
+        );
+      }
       if (!enabled && BUNDLED_PLUGINS.get(pluginName)?.core === true) {
         throw new ThermiteError(
           "FORBIDDEN",

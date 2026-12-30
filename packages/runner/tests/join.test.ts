@@ -801,6 +801,21 @@ test("joinMachine intersects recommendedArtifactPlugins with disk plugins (Decis
         }),
       /Cannot combine/i,
     );
+    await assert.rejects(
+      () =>
+        joinMachine({
+          controlUrl: "http://127.0.0.1:8800",
+          token: "thm_art_missing",
+          configDir: join(dir, "missing"),
+          wall: createHostTestWallPlugin(),
+          devicePlugins: createBuiltinDevicePlugins(),
+          artifactPluginSlugs: ["artifact-not-installed"],
+          discoverArtifactPlugins,
+          fetchImpl: fakeFetch,
+          skipService: true,
+        }),
+      /Runner artifact plugin "artifact-not-installed" is not installed/i,
+    );
     assert.equal(enrollCalls, callsBeforeErr);
   } finally {
     await rm(dir, { recursive: true, force: true });

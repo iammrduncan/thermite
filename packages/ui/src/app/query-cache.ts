@@ -12,11 +12,13 @@ interface CacheEntry<T = unknown> {
   value: T;
   hasValue: boolean;
   fetchedAt: number;
+  epoch: number;
   tags: Set<string>;
   inFlight: {
     promise: Promise<T>;
     controller: AbortController;
     subscribers: number;
+    epoch: number;
   } | null;
 }
 
@@ -183,13 +185,19 @@ export function createQueryCache(nowFn: () => number = () => Date.now()): QueryC
       const existing = entries.get(key);
       const tagSet = new Set(existing?.tags ?? []);
       for (const t of tags) tagSet.add(t);
+      const nextEpoch = (existing?.epoch ?? 0) + 1;
+      if (existing) {
+        existing.epoch = nextEpoch;
+        existing.inFlight = null;
+      }
       entries.delete(key);
       entries.set(key, {
         value,
         hasValue: true,
         fetchedAt: nowFn(),
+        epoch: nextEpoch,
         tags: tagSet,
-        inFlight: existing?.inFlight ?? null,
+        inFlight: null,
       });
       evictIfNeeded();
     },
@@ -221,7 +229,7 @@ export function createQueryCache(nowFn: () => number = () => Date.now()): QueryC
         }
       }
 
-      if (entry?.inFlight) {
+      if (!force && entry?.inFlight && entry.inFlight.epoch === entry.epoch) {
         const flight = entry.inFlight;
         flight.subscribers += 1;
         if (opts?.tags) {
@@ -255,6 +263,7 @@ export function createQueryCache(nowFn: () => number = () => Date.now()): QueryC
           value: undefined as T,
           hasValue: false,
           fetchedAt: 0,
+          epoch: 1,
           tags: tagSet,
           inFlight: null,
         };
@@ -262,27 +271,35 @@ export function createQueryCache(nowFn: () => number = () => Date.now()): QueryC
         evictIfNeeded();
       } else {
         entry.tags = tagSet;
+        if (force) {
+          entry.epoch += 1;
+          entry.inFlight = null;
+        }
       }
 
       const controller = new AbortController();
       const targetEntry = entry;
+      const flightEpoch = targetEntry.epoch;
       const flight = {
         promise: null as unknown as Promise<T>,
         controller,
         subscribers: 1,
+        epoch: flightEpoch,
       };
       flight.promise = runWithRetry(fetcher, controller.signal, retries).then(
         (data) => {
-          if (targetEntry.inFlight === flight) {
-            targetEntry.inFlight = null;
+          if (entries.get(key) === targetEntry && targetEntry.epoch === flight.epoch) {
+            if (targetEntry.inFlight === flight) {
+              targetEntry.inFlight = null;
+            }
+            targetEntry.value = data;
+            targetEntry.hasValue = true;
+            targetEntry.fetchedAt = nowFn();
           }
-          targetEntry.value = data;
-          targetEntry.hasValue = true;
-          targetEntry.fetchedAt = nowFn();
           return data;
         },
         (err) => {
-          if (targetEntry.inFlight === flight) {
+          if (entries.get(key) === targetEntry && targetEntry.inFlight === flight) {
             targetEntry.inFlight = null;
           }
           throw err;
@@ -313,11 +330,11 @@ export function createQueryCache(nowFn: () => number = () => Date.now()): QueryC
     invalidateTag(tag: string): void {
       for (const [k, entry] of entries) {
         if (entry.tags.has(tag)) {
+          entry.epoch += 1;
           entry.fetchedAt = 0;
-          if (!entry.inFlight) {
-            entry.hasValue = false;
-            entries.delete(k);
-          }
+          entry.hasValue = false;
+          entry.inFlight = null;
+          entries.delete(k);
         }
       }
     },
@@ -329,11 +346,11 @@ export function createQueryCache(nowFn: () => number = () => Date.now()): QueryC
     invalidatePrefix(prefix: string): void {
       for (const [k, entry] of entries) {
         if (k === prefix || k.startsWith(`${prefix}:`)) {
+          entry.epoch += 1;
           entry.fetchedAt = 0;
-          if (!entry.inFlight) {
-            entry.hasValue = false;
-            entries.delete(k);
-          }
+          entry.hasValue = false;
+          entry.inFlight = null;
+          entries.delete(k);
         }
       }
     },

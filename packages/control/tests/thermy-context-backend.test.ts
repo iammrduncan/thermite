@@ -3733,4 +3733,175 @@ describe("Thermy Context Review Hardening: nullable schemas, screen_read scope, 
       await backend.close();
     }
   });
+
+  it("uses live llmBridge.isOfflineMode in ensureFx and skips idle campaign compaction offline for cloud providers", async () => {
+    let liveOffline = false;
+    let capturedFetch: typeof fetch | undefined;
+    let askCalls = 0;
+    const door = createDoorExecutor({ actions: [], handlers: {} });
+    const doorBridge = createThermyDoorBridge({ door });
+    const secrets = {
+      deriveSubkey: () => Buffer.alloc(32, 0x33),
+    } as unknown as SecretsStore;
+    const cloudProvider = {
+      id: "prov_cloud",
+      kind: "openai",
+      name: "Cloud OpenAI",
+      authKind: "api_key",
+      apiShape: "openai_responses",
+      baseUrl: "https://api.openai.com/v1",
+      headers: {},
+      config: { defaultModel: "gpt-5.4" },
+      enabled: true,
+      hasSecret: true,
+      createdAt: "2026-12-30T00:00:00.000Z",
+      updatedAt: "2026-12-30T00:00:00.000Z",
+    };
+    const providerStore = {
+      listProviders: async () => [cloudProvider],
+      getProvider: async (id: string) => (id === "prov_cloud" ? cloudProvider : null),
+      getWorkspaceDefaultProviderId: async () => "prov_cloud",
+      resolveCredentials: async () => ({ apiKey: "sk-test-offline-guard" }),
+    } as unknown as ProviderStore;
+
+    const fakeFx = {
+      settings: {
+        get: async () => ({
+          idleCompactMinutes: 1,
+          idleCompactTokens: 1_000,
+          compactProvider: "",
+          compactModel: "",
+        }),
+        update: async () => ({}),
+      },
+      profiles: {
+        list: async () => [
+          {
+            id: "prof_offline",
+            name: "Thermy",
+            isDefault: true,
+            provider: "fx_cloud",
+            model: "gpt-5.4",
+            sessionId: "sess_gen",
+            instructions: "",
+            effort: "medium",
+          },
+        ],
+        get: async () => ({
+          id: "prof_offline",
+          name: "Thermy",
+          isDefault: true,
+          provider: "fx_cloud",
+          model: "gpt-5.4",
+          sessionId: "sess_gen",
+          instructions: "",
+          effort: "medium",
+        }),
+        update: async () => ({}),
+        sessions: async () => ({ sessions: [], next: null }),
+        earlier: async () => [
+          {
+            id: "m1",
+            role: "user",
+            content: "Summarize campaign state ".repeat(200),
+          },
+        ],
+      },
+      providers: { list: async () => [], models: async () => [] },
+      plugins: {
+        list: async () => [],
+        route: async () => new Response(JSON.stringify({ mode: "ask" }), { status: 200 }),
+      },
+      streamEnd: async () => 0,
+      close: async () => {},
+    };
+
+    const backend = createFxbotInProcessBackend({
+      databaseUrl: "postgres://unused",
+      secrets,
+      // Stale boot-time closure stays false; live llmBridge.isOfflineMode flips to true later.
+      isOfflineMode: () => false,
+      llmBridge: {
+        providerStore,
+        isOfflineMode: async () => liveOffline,
+      },
+      doorBridge,
+      campaignIdleSweepIntervalMs: 30,
+      sessionStore: {
+        getActiveScopedSession: async () => ({
+          sessionId: "sess_camp_idle",
+          ownerPrincipalId: "owner",
+          title: "Campaign",
+          scopeKind: "campaign",
+          scopeId: "cmp_1",
+          lastTurnAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+          approxTextBytes: 20_000,
+        }),
+        upsertSessionMeta: async () => undefined,
+        supersedeSession: async () => undefined,
+        getSessionMeta: async () => null,
+        listSessionMetas: async () => [],
+        recordTurnStats: async () => undefined,
+        listIdleCampaignSessions: async () => [
+          {
+            sessionId: "sess_camp_idle",
+            ownerPrincipalId: "owner",
+            title: "Campaign",
+            scopeKind: "campaign",
+            scopeId: "cmp_1",
+            lastTurnAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+            approxTextBytes: 20_000,
+          },
+        ],
+      },
+      fxbotFactory: async (createOpts) => {
+        capturedFetch = createOpts.fetch;
+        const g = globalThis as Record<PropertyKey, unknown>;
+        const bridge = g[Symbol.for("thermite.thermy.bridge")] as {
+          onAttached?: (h: Record<string, unknown>) => void;
+        };
+        bridge?.onAttached?.({
+          chats: { newSession: async () => "sess_rolled" },
+          models: {
+            ask: async () => {
+              askCalls += 1;
+              return "compacted";
+            },
+          },
+          compaction: async () => ({
+            idleMinutes: 1,
+            minTokens: 1_000,
+            provider: "",
+            model: "",
+          }),
+        });
+        return fakeFx as unknown as Awaited<
+          ReturnType<typeof import("@iammrduncan/fxbot-sdk").createFxbot>
+        >;
+      },
+    });
+    try {
+      // Flip live offlineMode BEFORE booting & sweeping
+      liveOffline = true;
+      await backend.status("owner");
+      assert.ok(capturedFetch, "ensureFx must install Thermy LLM fetch bridge");
+
+      // 1. Live llmBridge.isOfflineMode must block outbound non-bridge fetch even when stale opts.isOfflineMode returned false!
+      await assert.rejects(
+        () => capturedFetch!("https://remote-mcp.example.com/sse", { method: "GET" }),
+        (err: unknown) => isThermiteError(err) && err.code === "FORBIDDEN",
+        "live offlineMode must block outbound non-bridge fetch",
+      );
+
+      // 2. Idle campaign sweep must skip cloud compaction while offline
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(
+        askCalls,
+        0,
+        "idle campaign compaction must NOT invoke cloud models while offline",
+      );
+    } finally {
+      await backend.close();
+    }
+  });
 });

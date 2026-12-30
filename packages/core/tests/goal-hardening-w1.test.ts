@@ -309,6 +309,19 @@ describe("W1 (REQ-168): Audit-gated frontier, single run frontier (1A), and all_
 
   it("handles audit.timed_out(proceed) and audit.timed_out(hold) with exact live-vs-replay parity", () => {
     const h = setupGoalRun({ onAuditTimeout: "proceed" });
+    h.step(
+      {
+        type: "idea.enqueued",
+        runId: "run-1",
+        ideaId: "idea-g1",
+        title: "Solve g1",
+        priority: "normal",
+        payload: { mode: "goal", targetGoalIds: ["g1"] },
+        provenance: { producerKind: "owner", producerId: "owner-1" },
+        dedupeKey: "goal:solve-g1",
+      },
+      1_500,
+    );
     submitAndJudge(h, {
       attemptId: "att-t1",
       outcome: "pass",
@@ -316,12 +329,15 @@ describe("W1 (REQ-168): Audit-gated frontier, single run frontier (1A), and all_
       now: 2_000,
     });
     assert.equal(h.getState().runs["run-1"]?.frontierAttemptId, undefined);
+    assert.equal(h.getState().ideas["idea-g1"]?.status, "queued");
     const deadline = h.getState().runs["run-1"]!.pendingAudits["att-t1"]!.deadlineAt;
     h.step({ type: "clock.tick", now: deadline + 1 }, deadline + 1);
     assert.equal(h.getState().runs["run-1"]?.frontierAttemptId, "att-t1");
     assert.equal(h.getState().runs["run-1"]?.frontierStage, "pass");
+    assert.equal(h.getState().ideas["idea-g1"]?.status, "superseded");
     const replayed = replay(createInitialState(), h.log);
     assert.deepEqual(replayed.runs["run-1"], h.getState().runs["run-1"]);
+    assert.deepEqual(replayed.ideas, h.getState().ideas);
   });
 
   it("Decision 1A: collapses per-lane shadow frontiers into ONE shared run frontier so idle lanes never pin to stale branches", () => {

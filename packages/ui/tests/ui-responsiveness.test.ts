@@ -15,7 +15,12 @@ import {
 } from "../src/app/agentThreadReducer.ts";
 import type * as Api from "../src/app/api.ts";
 import type * as PluginBridgeMod from "../src/app/plugin-bridge.ts";
-import { createQueryCache, isAbortError, stableQueryKey } from "../src/app/query-cache.ts";
+import {
+  createQueryCache,
+  getClientQueryCache,
+  isAbortError,
+  stableQueryKey,
+} from "../src/app/query-cache.ts";
 import { createRunLiveStore } from "../src/app/useRunLiveStream.ts";
 
 const UI_ROOT = resolve(import.meta.dirname, "..");
@@ -453,6 +458,104 @@ describe("M3 UI responsiveness invariants", () => {
     );
     assert.deepEqual(retried, { recovered: true });
     assert.equal(attempts, 2);
+
+    // 4. force: true bypasses in-flight coalescing and older flight cannot clobber newer forced result
+    let resolveSlow!: (v: { v: number }) => void;
+    let resolveFast!: (v: { v: number }) => void;
+    const slowP = cache.fetch(
+      "force:race",
+      () =>
+        new Promise<{ v: number }>((r) => {
+          resolveSlow = r;
+        }),
+      { staleTimeMs: 5_000, tags: ["machines"] },
+    );
+    const fastP = cache.fetch(
+      "force:race",
+      () =>
+        new Promise<{ v: number }>((r) => {
+          resolveFast = r;
+        }),
+      { staleTimeMs: 5_000, tags: ["machines"], force: true },
+    );
+    resolveFast({ v: 2 });
+    assert.deepEqual(await fastP, { v: 2 });
+    resolveSlow({ v: 1 });
+    assert.deepEqual(await slowP, { v: 1 });
+    assert.deepEqual(
+      cache.peek("force:race"),
+      { v: 2 },
+      "stale in-flight read must NOT overwrite newer forced result",
+    );
+
+    // 5. invalidateTag while a read is in-flight prevents stale writeback & starts a fresh read immediately
+    let resolvePreMut!: (v: { state: string }) => void;
+    let freshCalls = 0;
+    const preMutP = cache.fetch(
+      "machines.list",
+      () =>
+        new Promise<{ state: string }>((r) => {
+          resolvePreMut = r;
+        }),
+      { staleTimeMs: 5_000, tags: ["machines"] },
+    );
+    cache.invalidateTag("machines");
+    const postMutP = cache.fetch(
+      "machines.list",
+      async () => {
+        freshCalls += 1;
+        return { state: "draining" };
+      },
+      { staleTimeMs: 5_000, tags: ["machines"] },
+    );
+    assert.deepEqual(await postMutP, { state: "draining" });
+    assert.equal(
+      freshCalls,
+      1,
+      "post-invalidation fetch must not coalesce onto pre-invalidation flight",
+    );
+    resolvePreMut({ state: "online" });
+    assert.deepEqual(await preMutP, { state: "online" });
+    assert.deepEqual(
+      cache.peek("machines.list"),
+      { state: "draining" },
+      "pre-invalidation in-flight read must NOT overwrite invalidated entry as fresh",
+    );
+  });
+
+  it("machine mutations invalidate the machines SWR cache and campaign launch uses notifyRunsChanged", async () => {
+    const apiMod = (await vite.ssrLoadModule("/src/app/api.ts")) as typeof Api;
+    let listCalls = 0;
+    const fakeClient = {
+      call: async (action: string) => {
+        if (action === "machines.list") {
+          listCalls += 1;
+          return { machines: [], version: listCalls };
+        }
+        if (action === "machines.set_artifact_plugins") {
+          return {
+            machineId: "m-1",
+            previousArtifactPlugins: [],
+            artifactPlugins: ["machinelearning-models"],
+            availableArtifactProviders: ["machinelearning-models"],
+          };
+        }
+        return {};
+      },
+    } as unknown as Parameters<typeof apiMod.listMachines>[0];
+
+    await apiMod.listMachines(fakeClient);
+    await apiMod.listMachines(fakeClient);
+    assert.equal(listCalls, 1, "second machines.list within SWR window should hit cache");
+
+    await apiMod.setMachineArtifactPlugins("m-1", ["machinelearning-models"], fakeClient);
+    assert.equal(
+      getClientQueryCache(fakeClient).peek(stableQueryKey("machines.list", {})),
+      undefined,
+      "setMachineArtifactPlugins must invalidate machines SWR cache",
+    );
+    await apiMod.listMachines(fakeClient);
+    assert.equal(listCalls, 2, "machines.list after mutation must re-fetch immediately");
   });
 
   it("production Vite bundle has zero static import cycles, keeps streamdown/mermaid off eager boot, and keeps mermaid lazy", async () => {

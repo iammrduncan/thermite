@@ -274,6 +274,15 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
   if (opts.noArtifactPlugins && explicitArtifactSlugs && explicitArtifactSlugs.length > 0) {
     throw new Error("Cannot combine artifactPluginSlugs with noArtifactPlugins.");
   }
+  if (explicitArtifactSlugs && explicitArtifactSlugs.length > 0) {
+    const discover = opts.discoverArtifactPlugins ?? discoverInstalledArtifactPlugins;
+    const installed = new Set(discover(opts.pluginEnv ?? process.env));
+    for (const slug of explicitArtifactSlugs) {
+      if (!installed.has(slug)) {
+        throw new Error(`Runner artifact plugin "${slug}" is not installed.`);
+      }
+    }
+  }
   const { plugins: rawPlugins, persistedSlugs } = await resolveJoinDevicePlugins({
     devicePlugins: opts.devicePlugins,
     devicePluginSlugs: opts.devicePluginSlugs,

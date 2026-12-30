@@ -1634,6 +1634,36 @@ describe("Control EventReactorHost (PGlite)", () => {
           "aborted-on-unload event must NOT advance cursor past its seq",
         );
 
+        // Simulate a DB that previously had Thermy installed before restarting with --no-thermy:
+        // plugins.set_enabled("thermy", true) must reject with 409 CONFLICT and keep enabled=FALSE.
+        await sql`
+          INSERT INTO thermite_plugins (name, version, description, source, settings, enabled)
+          VALUES ('thermy', '1.0.0', 'Thermy', 'bundled:thermy', '{}'::jsonb, FALSE)
+          ON CONFLICT (name) DO UPDATE SET enabled = FALSE
+        `;
+        await assert.rejects(
+          () =>
+            rt.server.door.execute(
+              "plugins.set_enabled",
+              { name: "thermy", enabled: true },
+              {
+                principalId: "owner",
+                grant: createGrantFromProfile({
+                  id: "g-owner",
+                  label: "Owner",
+                  profile: "owner",
+                  grantedBy: "owner",
+                }),
+                nowMs: Date.now(),
+              },
+            ),
+          (err: unknown) => isThermiteError(err) && err.code === "CONFLICT" && err.status === 409,
+        );
+        const [thermyRow] = await sql<{ enabled: boolean }>`
+          SELECT enabled FROM thermite_plugins WHERE name = 'thermy'
+        `;
+        assert.equal(thermyRow?.enabled, false);
+
         // Trigger shutdown-drain reactor & verify rt.close() drains BEFORE plugin cleanup
         await rt.server.record.dispatch({
           type: "need.opened",

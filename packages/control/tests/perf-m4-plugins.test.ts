@@ -107,6 +107,20 @@ describe("M4 Bundled Plugins Performance & Hydration", () => {
           ) VALUES ($1, $2, '', 'workspace', NULL, '{}'::jsonb, $3::jsonb, 1, FALSE, 'nbvol-legacy')`,
           ["nb-legacy", "Legacy Notebook", JSON.stringify(legacyDoc)],
         );
+        // Simulate real PostgreSQL 18 + postgres.js double-encoded JSONB string row (jsonb_typeof = 'string')
+        // and a defensive non-JSON string row that must be ignored without error.
+        await pluginSql.unsafe?.(
+          `INSERT INTO notebooks (
+            id, title, description, scope, scope_id, default_target_json, doc_json, revision, html_trusted, workspace_volume
+          ) VALUES ($1, $2, '', 'workspace', NULL, '{}'::jsonb, to_jsonb($3::text), 1, FALSE, 'nbvol-double')`,
+          ["nb-double-encoded", "Double-Encoded PG18 Notebook", JSON.stringify(legacyDoc)],
+        );
+        await pluginSql.unsafe?.(
+          `INSERT INTO notebooks (
+            id, title, description, scope, scope_id, default_target_json, doc_json, revision, html_trusted, workspace_volume
+          ) VALUES ($1, $2, '', 'workspace', NULL, '{}'::jsonb, to_jsonb($3::text), 1, FALSE, 'nbvol-plain')`,
+          ["nb-plain-string", "Non-JSON String Row", "not-a-json-object"],
+        );
 
         // 2. Wrap pluginSql to record every SQL query string.
         const executedQueries: string[] = [];
@@ -216,6 +230,16 @@ describe("M4 Bundled Plugins Performance & Hydration", () => {
           3,
           "002_cell_count.sql must backfill legacy row",
         );
+        assert.equal(
+          byId.get("nb-double-encoded")?.cellCount,
+          3,
+          "002_cell_count.sql must unwrap and backfill double-encoded JSONB string rows on real PG 18",
+        );
+        assert.equal(
+          byId.get("nb-plain-string")?.cellCount,
+          0,
+          "002_cell_count.sql must safely leave non-object JSONB string rows at 0",
+        );
         assert.equal(byId.get("nb-created")?.cellCount, 4, "save must update cell_count");
         assert.equal(byId.get("nb-imported")?.cellCount, 1, "import must set cell_count");
 
@@ -223,7 +247,7 @@ describe("M4 Bundled Plugins Performance & Hydration", () => {
         const page1 = await store.list(grant, { limit: 2, offset: 0 });
         const page2 = await store.list(grant, { limit: 2, offset: 2 });
         assert.equal(page1.length, 2);
-        assert.equal(page2.length, 1);
+        assert.equal(page2.length, 2);
         assert.notEqual(page1[0]?.id, page2[0]?.id);
       } finally {
         await baseSql.end();

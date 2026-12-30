@@ -23,6 +23,7 @@ import {
   createThermyDoorBridge,
   THERMY_AGENT_PRINCIPAL_ID,
 } from "../src/plugins/thermy/src/door-bridge.ts";
+import { resolveThermyOwnerPrincipal } from "../src/plugins/thermy/src/index.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
@@ -882,6 +883,61 @@ test("Thermy DoorBridge delegates draft ownership to caller ownerPrincipalId whi
     assert.equal(navRes.ok, true);
     assert.equal(dispatchedCmds[0]?.kind, "campaign_setup.open");
     assert.equal(dispatchedCmds[0]?.draftId, thermySaved.draft.draftId);
+
+    // 4. Scoped wildcard (*) Bearer token NEVER collapses to "owner" in resolveThermyOwnerPrincipal
+    //    and non-owner-session Bearer tokens NEVER delegate drafts to "owner" (matching direct REST).
+    const scopedWildcardGrant = {
+      ...createGrantFromProfile({
+        id: "tok_scoped_star",
+        label: "Scoped Wildcard",
+        profile: "owner",
+        principalKind: "operator_token",
+        grantedBy: "owner",
+      }),
+      scope: { campaignIds: ["cmp_only_one"] },
+    };
+    assert.equal(
+      resolveThermyOwnerPrincipal("token:tok_scoped_star", scopedWildcardGrant),
+      "token:tok_scoped_star",
+      "scoped wildcard token must remain isolated under its own principal",
+    );
+
+    const unscopedWildcardAuth: DoorAuth = {
+      principalId: "token:tok_unscoped_star",
+      grant: createGrantFromProfile({
+        id: "tok_unscoped_star",
+        label: "Unscoped CLI Wildcard",
+        profile: "owner",
+        principalKind: "operator_token",
+        grantedBy: "owner",
+      }),
+      nowMs: t0,
+    };
+    assert.equal(
+      resolveThermyOwnerPrincipal("token:tok_unscoped_star", unscopedWildcardAuth.grant),
+      "owner",
+      "unscoped wildcard token shares owner Thermy profile",
+    );
+    const cliCallCtx = { sessionId: "sess_cli_1", messageId: "msg_cli_1", botId: "bot_cli" };
+    // Even if the Thermy profile bound "owner", DoorBridge delegates Bearer token drafts to token:<grantId>.
+    bridge.bindTurnGrant(cliCallCtx, unscopedWildcardAuth.grant!, "owner");
+    const cliSaved = (await bridge.executeAction(
+      "campaigns.drafts_save",
+      { name: "cli-token-draft", mode: "hill_climb", entry: "guided", yaml: VALID_YAML },
+      cliCallCtx,
+    )) as { draft: { draftId: string } };
+    const cliDirectList = await door.execute("campaigns.drafts_list", {}, unscopedWildcardAuth);
+    assert.deepEqual(
+      cliDirectList.drafts.map((d) => d.draftId),
+      [cliSaved.draft.draftId],
+      "unscoped wildcard Bearer token sees its Thermy-saved draft via direct REST",
+    );
+    const ownerListAfterCli = await door.execute("campaigns.drafts_list", {}, ownerAuth);
+    assert.deepEqual(
+      ownerListAfterCli.drafts.map((d) => d.draftId),
+      [thermySaved.draft.draftId],
+      "owner browser session drafts stay isolated from Bearer token drafts",
+    );
   } finally {
     await sql.end();
     await rm(dir, { recursive: true, force: true });

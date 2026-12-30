@@ -916,4 +916,81 @@ describe("M2 Thermy Morning Desk Home Briefing: quiet lab, debounce, fingerprint
       await baseSql.end();
     }
   });
+
+  it("does not return stuck status 'updating' on thermy.briefing_get when offline (cloud provider) or at daily spend cap", async () => {
+    const baseSql = await createTestPgSql();
+    await migrateControlDb(baseSql);
+    const pluginSql = await createPluginSql(baseSql, "thermy");
+    const state = makeActiveLabState();
+    let offline = true;
+    let dailySpendUsd = 0;
+    let summaryCalls = 0;
+
+    const door = createDoorExecutor({
+      actions: [],
+      handlers: {},
+      installedPluginPrefixes: ["thermy"],
+    });
+    const host = createPluginHost({
+      thermiteVersion: "1.0.0",
+      callAction: (name, input, grant) =>
+        door.execute(name, input, { principalId: "plugin:thermy", grant, nowMs: Date.now() }),
+      registerPluginActions: (p, defs) => door.registerPluginActions(p, defs),
+      unregisterPluginActions: (p) => door.unregisterPluginActions(p),
+      isOfflineMode: async () => offline,
+    });
+
+    const backend = createStubThermyBackend({
+      onAutonomousHomeSummary: async () => {
+        summaryCalls += 1;
+        return {
+          text: JSON.stringify({ headline: "Should not run", narrative: "Blocked." }),
+          model: "claude-sonnet-4-6",
+        };
+      },
+    });
+
+    const providerStore = makeProviderStore(() => [makeProviderRecord({ authKind: "api_key" })]);
+    const def = createThermyPlugin({
+      getDoor: () => door,
+      getState: () => state,
+      providerStore,
+      backend,
+      getDailySpendUsd: async () => dailySpendUsd,
+      now: () => 1_700_000_300_000,
+    });
+    await host.load({ manifest: def.manifest, setup: def.setup, sql: pluginSql });
+
+    try {
+      const ownerAuth = {
+        principalId: "owner",
+        grant: makeOwnerGrant(),
+        nowMs: 1_700_000_300_000,
+      };
+
+      // 1. Offline with cloud provider -> immediate fallback, never stuck "updating"
+      const offlineRes = (await door.execute("thermy.briefing_get", {}, ownerAuth)) as Record<
+        string,
+        unknown
+      >;
+      assert.equal(offlineRes.status, "fallback");
+      assert.equal(offlineRes.source, "deterministic");
+      assert.equal(summaryCalls, 0);
+
+      // 2. Online but daily spend cap reached -> immediate fallback, never stuck "updating"
+      offline = false;
+      dailySpendUsd = 10;
+      await door.execute("thermy.config_update", { dailySpendCapUsd: 5 }, ownerAuth);
+      const capRes = (await door.execute("thermy.briefing_get", {}, ownerAuth)) as Record<
+        string,
+        unknown
+      >;
+      assert.equal(capRes.status, "fallback");
+      assert.equal(capRes.source, "deterministic");
+      assert.equal(summaryCalls, 0);
+    } finally {
+      await host.unload("thermy");
+      await baseSql.end();
+    }
+  });
 });

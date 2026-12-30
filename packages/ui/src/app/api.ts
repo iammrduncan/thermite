@@ -865,31 +865,55 @@ export const getTemplate = (
   });
 export const getLocalHost = (): Promise<LocalHostStatus> =>
   createAppClient().call("machines.local_host_get", {});
+const invalidateMachines = (client?: ThermiteClient) => {
+  if (client) invalidateClientQueries(client, ["machines"]);
+  invalidateActiveQueryTags(["machines"]);
+};
 export const configureLocalHost = (
   body: ConfigureLocalHostBody = {},
 ): Promise<ConfigureLocalHostResult> =>
-  createAppClient().call("machines.local_host_configure", {
-    ...(body.name !== undefined ? { name: body.name } : {}),
-    ...(body.devices !== undefined ? { devices: body.devices ? [...body.devices] : null } : {}),
-    ...(body.wall !== undefined ? { wall: body.wall } : {}),
-  });
+  createAppClient()
+    .call("machines.local_host_configure", {
+      ...(body.name !== undefined ? { name: body.name } : {}),
+      ...(body.devices !== undefined ? { devices: body.devices ? [...body.devices] : null } : {}),
+      ...(body.wall !== undefined ? { wall: body.wall } : {}),
+    })
+    .then((res) => {
+      invalidateMachines();
+      return res;
+    });
 export const reverifyMachine = (machineId: S) =>
-  createAppClient().call("machines.reverify", { machineId });
+  createAppClient()
+    .call("machines.reverify", { machineId })
+    .then((res) => {
+      invalidateMachines();
+      return res;
+    });
 export const pruneMachineRuntimeCache = (
   machineId: S,
   opts?: Readonly<{ maxCacheGb?: number; all?: B; scope?: PruneRuntimeCacheInput["scope"] }>,
 ): Promise<PruneRuntimeCacheResult> =>
-  createAppClient().call("machines.prune_runtime_cache", {
-    machineId,
-    ...(opts?.maxCacheGb !== undefined ? { maxCacheGb: opts.maxCacheGb } : {}),
-    ...(opts?.all !== undefined ? { all: opts.all } : {}),
-    ...(opts?.scope !== undefined ? { scope: opts.scope } : {}),
-  });
+  createAppClient()
+    .call("machines.prune_runtime_cache", {
+      machineId,
+      ...(opts?.maxCacheGb !== undefined ? { maxCacheGb: opts.maxCacheGb } : {}),
+      ...(opts?.all !== undefined ? { all: opts.all } : {}),
+      ...(opts?.scope !== undefined ? { scope: opts.scope } : {}),
+    })
+    .then((res) => {
+      invalidateMachines();
+      return res;
+    });
 export const setMachineArtifactStorage = (
   machineId: S,
   artifactStorage: SetArtifactStorageInput["artifactStorage"],
 ): Promise<SetArtifactStorageResult> =>
-  createAppClient().call("machines.set_artifact_storage", { machineId, artifactStorage });
+  createAppClient()
+    .call("machines.set_artifact_storage", { machineId, artifactStorage })
+    .then((res) => {
+      invalidateMachines();
+      return res;
+    });
 export const getMachine = (
   machineId: S,
   client: ThermiteClient = createAppClient(),
@@ -900,10 +924,15 @@ export const setMachineArtifactPlugins = (
   artifactPlugins: readonly S[],
   client: ThermiteClient = createAppClient(),
 ): Promise<SetArtifactPluginsResult> =>
-  client.call("machines.set_artifact_plugins", {
-    machineId,
-    artifactPlugins: [...artifactPlugins],
-  });
+  client
+    .call("machines.set_artifact_plugins", {
+      machineId,
+      artifactPlugins: [...artifactPlugins],
+    })
+    .then((res) => {
+      invalidateMachines(client);
+      return res;
+    });
 export const listCampaigns = (
   input: InputOf<"campaigns.list"> = {},
   client: ThermiteClient = createAppClient(),

@@ -1246,6 +1246,8 @@ export function ComputeView({
       .call(action, { machineId })
       .then(
         () => {
+          Api.invalidateClientQueries(client, ["machines"]);
+          Api.invalidateActiveQueryTags(["machines"]);
           if (action === "machines.undrain") {
             setMachineNotice((prev) => ({
               ...prev,

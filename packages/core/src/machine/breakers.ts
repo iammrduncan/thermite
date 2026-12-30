@@ -851,7 +851,7 @@ export function evaluateLaneStagnationBreaker(
 }
 
 export function evaluateAuditTimeouts(state: S.ControlState, now: number) {
-  let { seq, runs, attempts, needs } = state;
+  let { seq, runs, attempts, needs, ideas } = state;
   const live: Effect[] = [];
   const stored: StoredEvent[] = [];
   const pubs: Effect[] = [];
@@ -890,6 +890,7 @@ export function evaluateAuditTimeouts(state: S.ControlState, now: number) {
               a.verdict,
               GF.findGoalAttemptStepResults(state, runId, attemptId),
             ).run;
+            ideas = GF.autoSupersedeMetGoalIdeas(ideas, curRun, a.verdict, now);
           }
         }
         live.push(runLive(curRun, "audit", { type: "audit.timeout", attemptId, action }));
@@ -946,7 +947,7 @@ export function evaluateAuditTimeouts(state: S.ControlState, now: number) {
     runs = S.put(runs, runId, curRun);
   }
   if (!changed) return { state, effects: [] as readonly Effect[] };
-  const next: S.ControlState = { ...state, seq, runs, attempts, needs };
+  const next: S.ControlState = { ...state, seq, runs, attempts, needs, ideas };
   const projections = S.diffProjections(state, next);
   const pg: Effect = { kind: "persist_pg", events: stored, projections };
   return { state: next, effects: [...(stored.length ? [pg, ...pubs] : []), ...live] };

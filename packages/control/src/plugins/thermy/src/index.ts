@@ -188,9 +188,32 @@ function parseAutoBriefKinds(raw: unknown): string[] {
   return out.slice(0, 32);
 }
 
+function hasGrantScopeRestriction(
+  scope?: {
+    readonly campaignIds?: readonly string[];
+    readonly runIds?: readonly string[];
+    readonly collectionIds?: readonly string[];
+  } | null,
+): boolean {
+  if (!scope) return false;
+  return (
+    scope.campaignIds !== undefined ||
+    scope.runIds !== undefined ||
+    scope.collectionIds !== undefined
+  );
+}
+
 export function resolveThermyOwnerPrincipal(
   principalId?: string,
-  grant?: { principalKind?: string; capabilities?: readonly string[] } | null,
+  grant?: {
+    principalKind?: string;
+    capabilities?: readonly string[];
+    scope?: {
+      readonly campaignIds?: readonly string[];
+      readonly runIds?: readonly string[];
+      readonly collectionIds?: readonly string[];
+    };
+  } | null,
 ): string {
   const trimmed = principalId?.trim() ?? "";
   if (!trimmed || trimmed === "owner" || trimmed.startsWith("owner:")) {
@@ -198,6 +221,7 @@ export function resolveThermyOwnerPrincipal(
   }
   if (
     trimmed.startsWith("token:") &&
+    !hasGrantScopeRestriction(grant?.scope) &&
     (grant?.principalKind === "owner_session" ||
       (Array.isArray(grant?.capabilities) && grant.capabilities.includes("*")))
   ) {

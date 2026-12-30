@@ -996,11 +996,16 @@ export function createHomeBriefingController(
       );
 
       // Non-blocking lazy warm on first Home visit when enabled, non-quiet, provider configured,
-      // and cached narrative is missing or stale (> 15m with changed fingerprint).
+      // online (or local_http), within daily spend cap, and cached narrative is missing or stale.
       const hasUsableProvider = providerCheck.hasEnabledProviders === true;
+      const offline = await deps.isOfflineMode().catch(() => false);
+      const offlineBlocked = offline && providerCheck.authKind !== "local_http";
+      const spendCapped = await deps.isDailySpendCapReached().catch(() => false);
       const needsLazyWarm =
         config.autoBriefHome &&
         hasUsableProvider &&
+        !offlineBlocked &&
+        !spendCapped &&
         Boolean(deps.backend.askAutonomousHomeSummary) &&
         !inFlight &&
         !debounceTimer &&

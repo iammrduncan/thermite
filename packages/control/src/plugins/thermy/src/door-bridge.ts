@@ -1638,10 +1638,17 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
     callerGrantOrCall: PolicyGrant | ThermyToolCallContext,
     callerGrant: PolicyGrant,
   ): string | undefined => {
+    if (
+      !isPolicyGrant(callerGrantOrCall) &&
+      callerGrantOrCall.messageId &&
+      autonomousMessageIds.has(callerGrantOrCall.messageId)
+    ) {
+      return undefined;
+    }
+    if (callerGrant.principalKind === "owner_session") return "owner";
+    // Non-owner-session principals (Bearer tokens) must NEVER delegate draft ownership to "owner"
+    // so scoped tokens cannot read/write owner drafts and unscoped tokens match direct REST principalId.
     if (!isPolicyGrant(callerGrantOrCall)) {
-      if (callerGrantOrCall.messageId && autonomousMessageIds.has(callerGrantOrCall.messageId)) {
-        return undefined;
-      }
       const bound =
         (callerGrantOrCall.messageId
           ? messageOwners.get(callerGrantOrCall.messageId)
@@ -1651,9 +1658,15 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
           : undefined) ??
         (callerGrantOrCall.botId ? botOwners.get(callerGrantOrCall.botId) : undefined) ??
         resolveTurnClient(callerGrantOrCall)?.ownerPrincipalId;
-      if (bound?.trim()) return bound.trim();
+      const cleanBound = bound?.trim();
+      if (cleanBound && cleanBound !== "owner" && !cleanBound.startsWith("owner:")) {
+        return cleanBound;
+      }
     }
-    if (callerGrant.principalKind === "owner_session") return "owner";
+    const grantId = callerGrant.id?.trim();
+    if (grantId) {
+      return grantId.startsWith("token:") ? grantId : `token:${grantId}`;
+    }
     return undefined;
   };
 

@@ -513,6 +513,7 @@ describe("Public system registries generator failure & determinism guards (isola
       const first = initial.releases[0];
       assert.ok(first);
       const initialVersions = initial.releases.map((r) => String(r.version));
+      const initialMinRunnerVersion = String(first.minRunnerVersion);
       first.sourceTarballSha256 = VALID_TARBALL_SHA256;
       writeFileSync(releasesPath, `${JSON.stringify(initial, null, 2)}\n`, "utf8");
 
@@ -530,6 +531,7 @@ describe("Public system registries generator failure & determinism guards (isola
       );
       assert.equal(rel1.releases[0]?.tag, "v1.0.0");
       assert.equal(rel1.releases[0]?.image, "ghcr.io/iammrduncan/thermite:v1.0.0");
+      assert.equal(rel1.releases[0]?.minRunnerVersion, initialMinRunnerVersion);
       assert.equal(rel1.releases[1]?.sourceTarballSha256, VALID_TARBALL_SHA256);
 
       const check1 = runGeneratorCli(["--check", "--root", tempRoot]);
@@ -547,6 +549,7 @@ describe("Public system registries generator failure & determinism guards (isola
         rel2.releases.map((r) => r.version),
         ["1.1.0-rc.1", "1.0.0", ...initialVersions],
       );
+      assert.equal(rel2.releases[0]?.minRunnerVersion, initialMinRunnerVersion);
 
       const check2 = runGeneratorCli(["--check", "--root", tempRoot]);
       assert.equal(check2.status, 0, check2.stderr);

@@ -1076,6 +1076,20 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
   };
   const activeRefs = new Map<string, number>();
   let buildCacheOpQueue: Promise<void> = Promise.resolve();
+  let policyOpQueue: Promise<void> = Promise.resolve();
+  const withPolicyOpLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const prev = policyOpQueue;
+    let release!: () => void;
+    policyOpQueue = new Promise<void>((r) => {
+      release = r;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
   let detectedEngine: ContainerEngine | null = null;
   let artifactListCache: readonly M.MachineArtifactInfo[] | null = null;
   let artifactListCacheAt = 0;
@@ -1880,92 +1894,95 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
     const signal = input.signal ?? new AbortController().signal;
 
     if (input.op === "set_storage_target") {
-      const rawTarget = input.params?.artifactStorage;
-      if (rawTarget !== "container_volume" && rawTarget !== "runner_host") {
-        return {
-          ok: false,
-          code: "INVALID_INPUT",
-          detail: `Invalid artifactStorage "${String(rawTarget)}" (expected "container_volume" or "runner_host")`,
-        };
-      }
-      if (currentPolicy.lockArtifactStorage === true) {
-        const detail =
-          "FORBIDDEN: artifactStorage is locked by runner policy (lockArtifactStorage: true)";
-        emit("stderr", `[artifact_op] op=set_storage_target error=${detail}`);
-        return {
-          ok: false,
-          code: "FORBIDDEN",
-          detail,
-          data: { ok: false, code: "FORBIDDEN", detail },
-        };
-      }
-      if (activeRefs.size > 0) {
-        const detail = "CONFLICT: cannot change artifactStorage while active jobs hold mounts";
-        emit("stderr", `[artifact_op] op=set_storage_target error=${detail}`);
-        return {
-          ok: false,
-          code: "CONFLICT",
-          detail,
-          data: { ok: false, code: "CONFLICT", detail, activeRefCount: activeRefs.size },
-        };
-      }
-      if (rawTarget === "container_volume") {
-        if (opts.wallBoundary === "app" || !(await detectEngine())) {
-          const detail =
-            "Cannot switch artifactStorage to container_volume without a container engine";
+      return withPolicyOpLock(async () => {
+        const rawTarget = input.params?.artifactStorage;
+        if (rawTarget !== "container_volume" && rawTarget !== "runner_host") {
           return {
             ok: false,
             code: "INVALID_INPUT",
-            detail,
-            data: { ok: false, code: "INVALID_INPUT", detail },
+            detail: `Invalid artifactStorage "${String(rawTarget)}" (expected "container_volume" or "runner_host")`,
           };
         }
-      }
-      const previousStorage = await resolveArtifactStorage();
-      const prevPolicy = currentPolicy;
-      const nextPolicy: RunnerRuntimePolicy = { ...currentPolicy, artifactStorage: rawTarget };
-      currentPolicy = nextPolicy;
-      try {
-        await opts.persistPolicy?.(nextPolicy);
-      } catch (err) {
-        currentPolicy = prevPolicy;
-        throw err;
-      }
-      for (const p of providers) {
-        if (typeof p.setStorageTarget === "function") {
-          await p.setStorageTarget(rawTarget);
+        if (currentPolicy.lockArtifactStorage === true) {
+          const detail =
+            "FORBIDDEN: artifactStorage is locked by runner policy (lockArtifactStorage: true)";
+          emit("stderr", `[artifact_op] op=set_storage_target error=${detail}`);
+          return {
+            ok: false,
+            code: "FORBIDDEN",
+            detail,
+            data: { ok: false, code: "FORBIDDEN", detail },
+          };
         }
-      }
-      artifactListCache = null;
-      artifactStatsCache = null;
-      await refreshArtifacts(true).catch(() => {});
-      emit(
-        "stdout",
-        `[artifact_op] op=set_storage_target previousStorage=${previousStorage} artifactStorage=${rawTarget}`,
-      );
-      return {
-        ok: true,
-        previousStorage,
-        artifactStorage: rawTarget,
-        data: { ok: true, previousStorage, artifactStorage: rawTarget },
-      };
+        if (activeRefs.size > 0) {
+          const detail = "CONFLICT: cannot change artifactStorage while active jobs hold mounts";
+          emit("stderr", `[artifact_op] op=set_storage_target error=${detail}`);
+          return {
+            ok: false,
+            code: "CONFLICT",
+            detail,
+            data: { ok: false, code: "CONFLICT", detail, activeRefCount: activeRefs.size },
+          };
+        }
+        if (rawTarget === "container_volume") {
+          if (opts.wallBoundary === "app" || !(await detectEngine())) {
+            const detail =
+              "Cannot switch artifactStorage to container_volume without a container engine";
+            return {
+              ok: false,
+              code: "INVALID_INPUT",
+              detail,
+              data: { ok: false, code: "INVALID_INPUT", detail },
+            };
+          }
+        }
+        const previousStorage = await resolveArtifactStorage();
+        // Re-check after async engine/storage probes to close TOCTOU window with active mounts.
+        if (activeRefs.size > 0) {
+          const detail = "CONFLICT: cannot change artifactStorage while active jobs hold mounts";
+          emit("stderr", `[artifact_op] op=set_storage_target error=${detail}`);
+          return {
+            ok: false,
+            code: "CONFLICT",
+            detail,
+            data: { ok: false, code: "CONFLICT", detail, activeRefCount: activeRefs.size },
+          };
+        }
+        const prevPolicy = currentPolicy;
+        const nextPolicy: RunnerRuntimePolicy = { ...currentPolicy, artifactStorage: rawTarget };
+        currentPolicy = nextPolicy;
+        try {
+          await opts.persistPolicy?.(nextPolicy);
+        } catch (err) {
+          currentPolicy = prevPolicy;
+          throw err;
+        }
+        for (const p of providers) {
+          if (typeof p.setStorageTarget === "function") {
+            await p.setStorageTarget(rawTarget);
+          }
+        }
+        artifactListCache = null;
+        artifactStatsCache = null;
+        await refreshArtifacts(true).catch(() => {});
+        emit(
+          "stdout",
+          `[artifact_op] op=set_storage_target previousStorage=${previousStorage} artifactStorage=${rawTarget}`,
+        );
+        return {
+          ok: true,
+          previousStorage,
+          artifactStorage: rawTarget,
+          data: { ok: true, previousStorage, artifactStorage: rawTarget },
+        };
+      });
     }
 
     if (input.op === "set_artifact_plugins") {
-      const rawSlugs = input.params?.artifactPlugins;
-      if (!Array.isArray(rawSlugs) || rawSlugs.length > 16) {
-        const detail = "Invalid artifactPlugins (expected array of up to 16 valid plugin slugs)";
-        return {
-          ok: false,
-          code: "INVALID_INPUT",
-          detail,
-          data: { ok: false, code: "INVALID_INPUT", detail },
-        };
-      }
-      const requested: string[] = [];
-      for (const item of rawSlugs) {
-        if (typeof item !== "string" || !PLUGIN_NAME_RE.test(item.trim())) {
-          const detail = `Invalid artifact plugin slug "${String(item)}"`;
+      return withPolicyOpLock(async () => {
+        const rawSlugs = input.params?.artifactPlugins;
+        if (!Array.isArray(rawSlugs) || rawSlugs.length > 16) {
+          const detail = "Invalid artifactPlugins (expected array of up to 16 valid plugin slugs)";
           return {
             ok: false,
             code: "INVALID_INPUT",
@@ -1973,93 +1990,116 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
             data: { ok: false, code: "INVALID_INPUT", detail },
           };
         }
-        const clean = item.trim();
-        if (!requested.includes(clean)) requested.push(clean);
-      }
-      if (currentPolicy.lockArtifactPlugins === true) {
-        const detail =
-          "FORBIDDEN: artifactPlugins is locked by runner policy (lockArtifactPlugins: true)";
-        emit("stderr", `[artifact_op] op=set_artifact_plugins error=${detail}`);
-        return {
-          ok: false,
-          code: "FORBIDDEN",
-          detail,
-          data: { ok: false, code: "FORBIDDEN", detail },
-        };
-      }
-      if (activeRefs.size > 0) {
-        const detail = "CONFLICT: cannot change artifactPlugins while active jobs hold mounts";
-        emit("stderr", `[artifact_op] op=set_artifact_plugins error=${detail}`);
-        return {
-          ok: false,
-          code: "CONFLICT",
-          detail,
-          data: { ok: false, code: "CONFLICT", detail, activeRefCount: activeRefs.size },
-        };
-      }
-      const previousArtifactPlugins = providers.map((p) => p.id);
-      const nextProviders: P.RuntimeArtifactProvider[] = [];
-      const seenIds = new Set<string>();
-      const activeStorage = await resolveArtifactStorage(opts.wallBoundary);
-      for (const slug of requested) {
-        let provider = providersById.get(slug);
-        if (!provider) {
-          provider = await opts.loadArtifactProvider?.(slug, currentPolicy);
-          if (!provider) {
-            const detail = `Artifact plugin "${slug}" is not installed on ${machineLabel}.`;
-            emit("stderr", `[artifact_op] op=set_artifact_plugins error=${detail}`);
+        const requested: string[] = [];
+        for (const item of rawSlugs) {
+          if (typeof item !== "string" || !PLUGIN_NAME_RE.test(item.trim())) {
+            const detail = `Invalid artifact plugin slug "${String(item)}"`;
             return {
               ok: false,
-              code: "NOT_FOUND",
+              code: "INVALID_INPUT",
               detail,
-              data: { ok: false, code: "NOT_FOUND", detail },
+              data: { ok: false, code: "INVALID_INPUT", detail },
             };
           }
-          if (typeof provider.setStorageTarget === "function") {
-            await provider.setStorageTarget(activeStorage);
+          const clean = item.trim();
+          if (!requested.includes(clean)) requested.push(clean);
+        }
+        if (currentPolicy.lockArtifactPlugins === true) {
+          const detail =
+            "FORBIDDEN: artifactPlugins is locked by runner policy (lockArtifactPlugins: true)";
+          emit("stderr", `[artifact_op] op=set_artifact_plugins error=${detail}`);
+          return {
+            ok: false,
+            code: "FORBIDDEN",
+            detail,
+            data: { ok: false, code: "FORBIDDEN", detail },
+          };
+        }
+        if (activeRefs.size > 0) {
+          const detail = "CONFLICT: cannot change artifactPlugins while active jobs hold mounts";
+          emit("stderr", `[artifact_op] op=set_artifact_plugins error=${detail}`);
+          return {
+            ok: false,
+            code: "CONFLICT",
+            detail,
+            data: { ok: false, code: "CONFLICT", detail, activeRefCount: activeRefs.size },
+          };
+        }
+        const previousArtifactPlugins = providers.map((p) => p.id);
+        const nextProviders: P.RuntimeArtifactProvider[] = [];
+        const seenIds = new Set<string>();
+        const activeStorage = await resolveArtifactStorage(opts.wallBoundary);
+        for (const slug of requested) {
+          let provider = providersById.get(slug);
+          if (!provider) {
+            provider = await opts.loadArtifactProvider?.(slug, currentPolicy);
+            if (!provider) {
+              const detail = `Artifact plugin "${slug}" is not installed on ${machineLabel}.`;
+              emit("stderr", `[artifact_op] op=set_artifact_plugins error=${detail}`);
+              return {
+                ok: false,
+                code: "NOT_FOUND",
+                detail,
+                data: { ok: false, code: "NOT_FOUND", detail },
+              };
+            }
+            if (typeof provider.setStorageTarget === "function") {
+              await provider.setStorageTarget(activeStorage);
+            }
+          }
+          if (!seenIds.has(provider.id)) {
+            seenIds.add(provider.id);
+            nextProviders.push(provider);
           }
         }
-        if (!seenIds.has(provider.id)) {
-          seenIds.add(provider.id);
-          nextProviders.push(provider);
+        // Re-check after async plugin loading to close TOCTOU window with active mounts.
+        if (activeRefs.size > 0) {
+          const detail = "CONFLICT: cannot change artifactPlugins while active jobs hold mounts";
+          emit("stderr", `[artifact_op] op=set_artifact_plugins error=${detail}`);
+          return {
+            ok: false,
+            code: "CONFLICT",
+            detail,
+            data: { ok: false, code: "CONFLICT", detail, activeRefCount: activeRefs.size },
+          };
         }
-      }
-      const nextSlugs = nextProviders.map((p) => p.id);
-      const prevPolicy = currentPolicy;
-      const nextPolicy: RunnerRuntimePolicy = { ...currentPolicy, artifactPlugins: nextSlugs };
-      currentPolicy = nextPolicy;
-      try {
-        await opts.persistPolicy?.(nextPolicy);
-      } catch (err) {
-        currentPolicy = prevPolicy;
-        throw err;
-      }
-      providers.length = 0;
-      providers.push(...nextProviders);
-      rebuildProviderIndexes();
-      artifactListCache = null;
-      artifactStatsCache = null;
-      const artifacts = await refreshArtifacts(true).catch(
-        () => [] as readonly M.MachineArtifactInfo[],
-      );
-      const availableArtifactProviders = resolveAvailableArtifactProviders();
-      emit(
-        "stdout",
-        `[artifact_op] op=set_artifact_plugins previousArtifactPlugins=${previousArtifactPlugins.join(",") || "none"} artifactPlugins=${nextSlugs.join(",") || "none"}`,
-      );
-      return {
-        ok: true,
-        previousArtifactPlugins,
-        artifactPlugins: nextSlugs,
-        availableArtifactProviders,
-        artifacts,
-        data: {
+        const nextSlugs = nextProviders.map((p) => p.id);
+        const prevPolicy = currentPolicy;
+        const nextPolicy: RunnerRuntimePolicy = { ...currentPolicy, artifactPlugins: nextSlugs };
+        currentPolicy = nextPolicy;
+        try {
+          await opts.persistPolicy?.(nextPolicy);
+        } catch (err) {
+          currentPolicy = prevPolicy;
+          throw err;
+        }
+        providers.length = 0;
+        providers.push(...nextProviders);
+        rebuildProviderIndexes();
+        artifactListCache = null;
+        artifactStatsCache = null;
+        const artifacts = await refreshArtifacts(true).catch(
+          () => [] as readonly M.MachineArtifactInfo[],
+        );
+        const availableArtifactProviders = resolveAvailableArtifactProviders();
+        emit(
+          "stdout",
+          `[artifact_op] op=set_artifact_plugins previousArtifactPlugins=${previousArtifactPlugins.join(",") || "none"} artifactPlugins=${nextSlugs.join(",") || "none"}`,
+        );
+        return {
           ok: true,
           previousArtifactPlugins,
           artifactPlugins: nextSlugs,
           availableArtifactProviders,
-        },
-      };
+          artifacts,
+          data: {
+            ok: true,
+            previousArtifactPlugins,
+            artifactPlugins: nextSlugs,
+            availableArtifactProviders,
+          },
+        };
+      });
     }
 
     if (input.op === "scan") {

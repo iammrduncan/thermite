@@ -3299,7 +3299,7 @@ function NewCampaignWorkbench({
       draftDirtyRef.current = false;
       activeDraftIdRef.current = "";
       setActiveDraftId("");
-      window.dispatchEvent(new CustomEvent("thermite:runs-changed"));
+      notifyRunsChanged();
       onNavigate(`#/runs/${encodeURIComponent(run.runId)}`);
     });
   };

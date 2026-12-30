@@ -30,6 +30,11 @@ import {
 import { createThermiteClient } from "../src/client.ts";
 import { isThermiteError, ThermiteError } from "../src/errors.ts";
 import {
+  isReactorReadActionName,
+  REACTOR_READ_ACTION_NAMES,
+  REACTOR_READ_CAPABILITY_SET,
+} from "../src/plugin/index.ts";
+import {
   CORE_CAPABILITIES,
   createGrantFromProfile,
   type PolicyGrant,
@@ -1211,6 +1216,18 @@ describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
     assert.equal(isCoreReadActionName("runs.close"), false);
     assert.equal(isCoreReadActionName("machines.list"), true);
     assert.equal(isCoreReadActionName("machines.get"), true);
+
+    // ReactorReadActionName parity: exact match with mcp.readOnly === true && REACTOR_READ_CAPABILITIES
+    const expectedReactorReadNames = CORE_ACTIONS.filter(
+      (def) => def.mcp?.readOnly === true && REACTOR_READ_CAPABILITY_SET.has(def.capability),
+    ).map((def) => def.name);
+    assert.deepEqual([...REACTOR_READ_ACTION_NAMES], expectedReactorReadNames);
+    assert.equal(isReactorReadActionName("settings.get"), false);
+    assert.equal(isReactorReadActionName("providers.list"), false);
+    assert.equal(isReactorReadActionName("plugins.list"), false);
+    assert.equal(isReactorReadActionName("system.updates"), false);
+    assert.equal(isReactorReadActionName("runs.get"), true);
+    assert.equal(isReactorReadActionName("machines.get"), true);
 
     // machines.list and machines.get defer scope evaluation to handler (roScoped)
     const machinesListDef = getCoreAction("machines.list");

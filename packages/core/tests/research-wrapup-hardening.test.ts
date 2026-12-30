@@ -525,4 +525,239 @@ describe("REQ-173..176: Research wrap-up, live campaign sync, honest progress cl
       s.runs["r-wrap"]?.researchProgressClock,
     );
   });
+
+  it("reactivates settled research hypotheses when target_grade is raised or question text changes without re-opening manually dismissed hypotheses", () => {
+    const log: ReplayEntry[] = [];
+    let s = createInitialState();
+    ({ state: s } = applyAndLog(
+      s,
+      log,
+      {
+        type: "run.created",
+        runId: "r-reactivate",
+        campaignId: "c-reactivate",
+        mode: "research",
+        config: { mode: "research", live: false, gitPolicy: { onChampion: "none" } },
+        researchTargetGrade: "solid",
+        researchQuestions: [
+          { id: "q1", text: "Question one" },
+          { id: "q2", text: "Question two" },
+          { id: "q3", text: "Manually dismissed question" },
+        ],
+      },
+      1_000,
+    ));
+
+    // Seed hypotheses via rounds
+    for (const qid of ["q1", "q2", "q3"]) {
+      ({ state: s } = applyAndLog(
+        s,
+        log,
+        {
+          type: "research.round_recorded",
+          runId: "r-reactivate",
+          hypothesisId: qid,
+          decision: "support",
+          certainty: "medium",
+          summary: `seed ${qid}`,
+        },
+        1_500,
+      ));
+    }
+
+    // Grade q1 and q2 as solid (meets target -> settled); dismiss q3 manually via oscillation need while still tentative
+    for (const qid of ["q1", "q2"]) {
+      ({ state: s } = applyAndLog(
+        s,
+        log,
+        {
+          type: "research.grade_updated",
+          runId: "r-reactivate",
+          questionId: qid,
+          grade: "solid",
+        },
+        2_000,
+      ));
+    }
+    ({ state: s } = applyAndLog(
+      s,
+      log,
+      {
+        type: "research.grade_updated",
+        runId: "r-reactivate",
+        questionId: "q3",
+        grade: "minimal",
+      },
+      2_100,
+    ));
+    ({ state: s } = applyAndLog(
+      s,
+      log,
+      {
+        type: "need.opened",
+        needId: "need-osc-q3",
+        runId: "r-reactivate",
+        kind: "research_oscillation",
+        scope: { hypothesisId: "q3" },
+        summary: "Oscillating q3",
+        advisory: true,
+      },
+      2_200,
+    ));
+    ({ state: s } = applyAndLog(
+      s,
+      log,
+      {
+        type: "need.resolved",
+        needId: "need-osc-q3",
+        runId: "r-reactivate",
+        resolution: "dismiss",
+        actor: OWNER,
+      },
+      2_300,
+    ));
+
+    assert.equal(s.runs["r-reactivate"]?.hypotheses.q1?.status, "settled");
+    assert.equal(s.runs["r-reactivate"]?.hypotheses.q2?.status, "settled");
+    assert.equal(s.runs["r-reactivate"]?.hypotheses.q3?.status, "settled");
+
+    // 1. Raise global target_grade to verified -> q1 & q2 (previously met) reactivate; manually dismissed q3 stays settled.
+    ({ state: s } = applyAndLog(
+      s,
+      log,
+      {
+        type: "run.campaign_updated",
+        runId: "r-reactivate",
+        yaml: "name: r\nmode: research\n",
+        yamlSha256: "sha-1",
+        judgeContractDigest: "digest-1",
+        tier: "scope",
+        changedFields: ["target_grade"],
+        actor: OWNER,
+        researchTargetGrade: "verified",
+      },
+      3_000,
+    ));
+    assert.equal(s.runs["r-reactivate"]?.hypotheses.q1?.status, "active");
+    assert.equal(s.runs["r-reactivate"]?.hypotheses.q2?.status, "active");
+    assert.equal(s.runs["r-reactivate"]?.hypotheses.q3?.status, "settled");
+
+    // Re-settle q2 at verified, then rewrite q2's text -> grade resets to unanswered and hypothesis reactivates.
+    ({ state: s } = applyAndLog(
+      s,
+      log,
+      {
+        type: "research.grade_updated",
+        runId: "r-reactivate",
+        questionId: "q2",
+        grade: "verified",
+      },
+      3_500,
+    ));
+    assert.equal(s.runs["r-reactivate"]?.hypotheses.q2?.status, "settled");
+
+    ({ state: s } = applyAndLog(
+      s,
+      log,
+      {
+        type: "run.campaign_updated",
+        runId: "r-reactivate",
+        yaml: "name: r\nmode: research\n",
+        yamlSha256: "sha-2",
+        judgeContractDigest: "digest-1",
+        tier: "scope",
+        changedFields: ["questions"],
+        actor: OWNER,
+        researchQuestions: [
+          { id: "q1", text: "Question one" },
+          { id: "q2", text: "Question two rewritten" },
+          { id: "q3", text: "Manually dismissed question" },
+        ],
+      },
+      4_000,
+    ));
+    assert.equal(
+      s.runs["r-reactivate"]?.researchQuestions?.find((q) => q.id === "q2")?.grade,
+      "unanswered",
+    );
+    assert.equal(s.runs["r-reactivate"]?.hypotheses.q2?.status, "active");
+    assert.equal(s.runs["r-reactivate"]?.hypotheses.q3?.status, "settled");
+
+    const replayed = replay(createInitialState(), log);
+    assert.deepEqual(replayed.runs["r-reactivate"]?.hypotheses, s.runs["r-reactivate"]?.hypotheses);
+  });
+
+  it("clears wrapUpRequestedAt, wrapUpReason, and wrapUpMode when approving a proposed research question", () => {
+    const log: ReplayEntry[] = [];
+    let s = createInitialState();
+    ({ state: s } = applyAndLog(
+      s,
+      log,
+      {
+        type: "run.created",
+        runId: "r-prop-clear",
+        campaignId: "c-prop-clear",
+        mode: "research",
+        config: { mode: "research", live: false, gitPolicy: { onChampion: "none" } },
+        researchQuestions: [{ id: "q1", text: "Original question" }],
+      },
+      1_000,
+    ));
+
+    ({ state: s } = applyAndLog(
+      s,
+      log,
+      {
+        type: "research.wrap_up_requested",
+        runId: "r-prop-clear",
+        reason: "operator_requested",
+        activeElapsedMs: 5_000,
+        mode: "drain",
+        actor: OWNER,
+      },
+      6_000,
+    ));
+    assert.equal(s.runs["r-prop-clear"]?.researchProgressClock?.wrapUpRequestedAt, 6_000);
+    assert.equal(s.runs["r-prop-clear"]?.researchProgressClock?.wrapUpReason, "operator_requested");
+    assert.equal(s.runs["r-prop-clear"]?.researchProgressClock?.wrapUpMode, "drain");
+
+    ({ state: s } = applyAndLog(
+      s,
+      log,
+      {
+        type: "need.opened",
+        needId: "need-prop-q2",
+        runId: "r-prop-clear",
+        kind: "research_question_proposal",
+        scope: {},
+        summary: "Propose follow-up question",
+        questionProposal: { id: "q2", text: "New follow-up question" },
+      },
+      7_000,
+    ));
+    ({ state: s } = applyAndLog(
+      s,
+      log,
+      {
+        type: "need.resolved",
+        needId: "need-prop-q2",
+        runId: "r-prop-clear",
+        resolution: "approve",
+        actor: OWNER,
+      },
+      8_000,
+    ));
+
+    const clock = s.runs["r-prop-clear"]?.researchProgressClock;
+    assert.equal(clock?.wrapUpRequestedAt, undefined);
+    assert.equal(clock?.wrapUpReason, undefined);
+    assert.equal(clock?.wrapUpMode, undefined);
+    assert.equal(clock?.lastProgressAt, 8_000);
+
+    const replayed = replay(createInitialState(), log);
+    assert.deepEqual(
+      replayed.runs["r-prop-clear"]?.researchProgressClock,
+      s.runs["r-prop-clear"]?.researchProgressClock,
+    );
+  });
 });

@@ -89,47 +89,6 @@ function applyIdeaReleasedMap(
   return stalled ? I.pruneTerminalIdeas(updated, prev.runId) : updated;
 }
 
-function autoSupersedeMetGoalIdeas(
-  ideas: Readonly<Record<string, I.IdeaState>>,
-  run: S.RunState,
-  verdict: T.Verdict | undefined,
-  now: number,
-): Readonly<Record<string, I.IdeaState>> {
-  if (run.mode !== "goal") return ideas;
-  const metMask = run.frontierMetMask ?? [];
-  if (metMask.length === 0) return ideas;
-  const metSet = new Set(metMask);
-  const reviewCleared = run.frontierStage === "pass";
-  const rawRevIds =
-    verdict?.details && typeof verdict.details === "object"
-      ? (verdict.details as { reviewGoalIds?: unknown }).reviewGoalIds
-      : undefined;
-  const unreviewedGoalSet = new Set<string>(
-    !reviewCleared && Array.isArray(rawRevIds)
-      ? rawRevIds.filter((x): x is string => typeof x === "string")
-      : [],
-  );
-  let next = ideas;
-  let changed = false;
-  for (const idea of Object.values(ideas)) {
-    if (idea.runId !== run.runId || idea.status !== "queued") continue;
-    if (idea.payload.mode !== "goal" || !idea.payload.targetGoalIds?.length) continue;
-    const allSatisfied = idea.payload.targetGoalIds.every(
-      (gid) => metSet.has(gid) && !unreviewedGoalSet.has(gid),
-    );
-    if (!allSatisfied) continue;
-    changed = true;
-    next = S.put(next, idea.ideaId, {
-      ...idea,
-      status: "superseded",
-      dismissedReason: "target_goals_met_on_frontier",
-      dismissedAt: now,
-      updatedAt: now,
-    });
-  }
-  return changed ? I.pruneTerminalIdeas(next, run.runId) : ideas;
-}
-
 function applyIdeaCompletedMap(
   ideas: Readonly<Record<string, I.IdeaState>>,
   prev: I.IdeaState,
@@ -1484,11 +1443,11 @@ function reducePersisted(
               ? e.researchTargetGrade
               : prevResearchTargetGrade
           : prevResearchTargetGrade;
+      const prevQuestionsById = new Map((prevResearchQuestions ?? []).map((q) => [q.id, q]));
       let nextResearchQuestions = prevResearchQuestions;
       if (run.mode === "research" && e.researchQuestions !== undefined) {
-        const prevById = new Map((prevResearchQuestions ?? []).map((q) => [q.id, q]));
         nextResearchQuestions = e.researchQuestions.map((q) => {
-          const prior = prevById.get(q.id);
+          const prior = prevQuestionsById.get(q.id);
           const preserveGrade =
             !epochBumped && prior?.grade !== undefined && prior.text.trim() === q.text.trim();
           return {
@@ -1503,6 +1462,7 @@ function reducePersisted(
         run.mode === "research" &&
         (e.researchTargetGrade !== undefined || e.researchQuestions !== undefined)
       ) {
+        const prevEffTarget: T.AnswerGrade = prevResearchTargetGrade ?? "solid";
         const effTarget: T.AnswerGrade = nextResearchTargetGrade ?? "solid";
         for (const q of nextResearchQuestions ?? []) {
           const curGrade = q.grade ?? "unanswered";
@@ -1519,6 +1479,25 @@ function reducePersisted(
                 ...hRest
               } = h;
               nextHypotheses = S.put(nextHypotheses, q.id, { ...hRest, status: "settled" });
+            }
+          } else {
+            const h = nextHypotheses[q.id];
+            if (h && h.status === "settled") {
+              const prior = prevQuestionsById.get(q.id);
+              const priorGrade = prior?.grade ?? "unanswered";
+              const priorTarget = prior?.targetGrade ?? prevEffTarget;
+              const priorMet =
+                priorGrade !== "unanswered" &&
+                ANSWER_GRADE_RANK[priorGrade] >= ANSWER_GRADE_RANK[priorTarget];
+              const textChanged = prior !== undefined && prior.text.trim() !== q.text.trim();
+              if (priorMet || textChanged || epochBumped) {
+                const {
+                  oscillationTeacherCycles: _dc,
+                  lastOscillationTeacherRound: _dr,
+                  ...hRest
+                } = h;
+                nextHypotheses = S.put(nextHypotheses, q.id, { ...hRest, status: "active" });
+              }
             }
           }
         }
@@ -2685,7 +2664,7 @@ function reducePersisted(
       }
       let nextIdeas = s.ideas;
       if (r.mode === "goal" && !awaitingAudit && rejudgeOf === undefined) {
-        nextIdeas = autoSupersedeMetGoalIdeas(nextIdeas, r, verdict, now);
+        nextIdeas = GF.autoSupersedeMetGoalIdeas(nextIdeas, r, verdict, now);
       }
       if (rejudgeOf === undefined && target.ideaId && !replayingPersisted) {
         const linked = nextIdeas[target.ideaId];
@@ -3382,7 +3361,7 @@ function reducePersisted(
             att.verdict,
             GF.findGoalAttemptStepResults(s, nextRun.runId, att.attemptId),
           ).run;
-          nextIdeas = autoSupersedeMetGoalIdeas(nextIdeas, nextRun, att.verdict, now);
+          nextIdeas = GF.autoSupersedeMetGoalIdeas(nextIdeas, nextRun, att.verdict, now);
         }
       }
       return fin("advisor", {
@@ -3419,7 +3398,7 @@ function reducePersisted(
             att.verdict,
             GF.findGoalAttemptStepResults(s, r.runId, att.attemptId),
           ).run;
-          nextIdeas = autoSupersedeMetGoalIdeas(nextIdeas, r, att.verdict, now);
+          nextIdeas = GF.autoSupersedeMetGoalIdeas(nextIdeas, r, att.verdict, now);
         }
       }
       return fin("audit", { p: { r, ...(nextIdeas !== s.ideas ? { ideas: nextIdeas } : {}) } });
@@ -3608,7 +3587,7 @@ function reducePersisted(
               a.verdict,
               GF.findGoalAttemptStepResults(s, curR.runId, a.attemptId),
             ).run;
-            nextIdeas = autoSupersedeMetGoalIdeas(nextIdeas, r, a.verdict, now);
+            nextIdeas = GF.autoSupersedeMetGoalIdeas(nextIdeas, r, a.verdict, now);
           }
         } else {
           const evictRun = GF.recomputeGoalFrontierAfterInvalidation(
@@ -3636,7 +3615,12 @@ function reducePersisted(
           : [...prevQuestions, { ...q, grade: q.grade ?? ("unanswered" as const) }];
         const nextClock = curR.researchProgressClock
           ? (() => {
-              const { wrapUpRequestedAt: _clearWrap, ...clockRest } = curR.researchProgressClock;
+              const {
+                wrapUpRequestedAt: _clearWrap,
+                wrapUpReason: _clearReason,
+                wrapUpMode: _clearMode,
+                ...clockRest
+              } = curR.researchProgressClock;
               return { ...clockRest, lastProgressAt: now };
             })()
           : undefined;

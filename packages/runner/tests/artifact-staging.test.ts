@@ -1566,3 +1566,136 @@ test("discoverInstalledArtifactPlugins, live set_artifact_plugins hot-load/unloa
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("runtime provisioner serializes concurrent policy ops and guards activeRefs TOCTOU races", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-policy-race-"));
+  try {
+    const persistedHistory: RunnerRuntimePolicy[] = [];
+    let releaseBetaLoad!: () => void;
+    const betaLoadStarted = new Promise<void>((resolve) => {
+      releaseBetaLoad = resolve;
+    });
+    let continueBetaLoad!: () => void;
+    const betaGate = new Promise<void>((resolve) => {
+      continueBetaLoad = resolve;
+    });
+
+    const makeProv = (id: string, prefix: string): RuntimeArtifactProvider => ({
+      id,
+      version: "1.0.0",
+      mountPrefixes: [prefix],
+      listArtifacts: async () => [],
+      resolveArtifact: async () => null,
+      prepareArtifact: async () => {
+        const hostPath = path.join(dir, id, "data");
+        await fs.mkdir(hostPath, { recursive: true });
+        return { kind: "dir", hostPath, release: async () => {} };
+      },
+    });
+
+    const prov = createRuntimeProvisioner({
+      workRoot: path.join(dir, "work"),
+      machineId: "m-race",
+      wallBoundary: "app",
+      policy: { artifactStorage: "runner_host" },
+      artifactProviders: [makeProv("artifact-alpha", "/alpha/")],
+      availableArtifactProviders: ["artifact-alpha", "artifact-beta"],
+      persistPolicy: async (next) => {
+        await new Promise((r) => setTimeout(r, 15));
+        persistedHistory.push({ ...next });
+      },
+      loadArtifactProvider: async (slug) => {
+        if (slug === "artifact-beta") {
+          releaseBetaLoad();
+          await betaGate;
+          return makeProv("artifact-beta", "/beta/");
+        }
+        return undefined;
+      },
+    });
+
+    // 1. Concurrent set_artifact_plugins + set_storage_target serialize without losing either field
+    const pPlugins = prov.runArtifactOp({
+      jobId: "op-plugins-1",
+      op: "set_artifact_plugins",
+      params: { artifactPlugins: ["artifact-alpha", "artifact-beta"] },
+    });
+    await betaLoadStarted;
+    const pStorage = prov.runArtifactOp({
+      jobId: "op-storage-1",
+      op: "set_storage_target",
+      params: { artifactStorage: "runner_host" },
+    });
+    continueBetaLoad();
+    const [resPlugins, resStorage] = await Promise.all([pPlugins, pStorage]);
+    assert.equal(resPlugins.ok, true);
+    assert.equal(resStorage.ok, true);
+    const finalPolicy = persistedHistory.at(-1);
+    assert.deepEqual(finalPolicy?.artifactPlugins, ["artifact-alpha", "artifact-beta"]);
+    assert.equal(finalPolicy?.artifactStorage, "runner_host");
+
+    // 2. TOCTOU activeRefs guard: if a job mounts an artifact while loadArtifactProvider awaits,
+    //    set_artifact_plugins must fail with 409 CONFLICT and NOT mutate policy or providers.
+    let releaseGamma!: () => void;
+    let gammaEntered!: () => void;
+    const gammaStarted = new Promise<void>((r) => {
+      gammaEntered = r;
+    });
+    const gammaGate = new Promise<void>((r) => {
+      releaseGamma = r;
+    });
+    let toctouPersisted = 0;
+    const prov2 = createRuntimeProvisioner({
+      workRoot: path.join(dir, "work-2"),
+      machineId: "m-toctou",
+      wallBoundary: "app",
+      artifactProviders: [makeProv("artifact-alpha", "/data/")],
+      availableArtifactProviders: ["artifact-alpha", "artifact-gamma"],
+      persistPolicy: async () => {
+        toctouPersisted += 1;
+      },
+      loadArtifactProvider: async (slug) => {
+        if (slug === "artifact-gamma") {
+          gammaEntered();
+          await gammaGate;
+          return makeProv("artifact-gamma", "/models/");
+        }
+        return undefined;
+      },
+    });
+    const pendingSwap = prov2.runArtifactOp({
+      jobId: "op-toctou",
+      op: "set_artifact_plugins",
+      params: { artifactPlugins: ["artifact-gamma"] },
+    });
+    await gammaStarted;
+    const prepared = await prov2.prepare({
+      jobId: "job-toctou",
+      skipImage: true,
+      runtime: {
+        mounts: [
+          {
+            artifact: "artifact-alpha/x",
+            target: "/data/x",
+            provider: "artifact-alpha",
+            source: "demo://x",
+          },
+        ],
+      },
+    });
+    try {
+      releaseGamma();
+      const swapRes = await pendingSwap;
+      assert.equal(swapRes.ok, false);
+      assert.equal(swapRes.code, "CONFLICT");
+      assert.equal(toctouPersisted, 0, "must not persist policy when activeRefs appeared mid-load");
+      assert.deepEqual((await prov2.getCapabilities({ wallBoundary: "app" })).artifactProviders, [
+        "artifact-alpha",
+      ]);
+    } finally {
+      await prepared.release();
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

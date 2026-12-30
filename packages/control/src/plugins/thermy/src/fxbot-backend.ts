@@ -1943,12 +1943,44 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
     };
   };
 
+  const isLiveOfflineMode = async (): Promise<boolean> => {
+    const fn = opts.llmBridge.isOfflineMode ?? opts.refreshOfflineMode ?? opts.isOfflineMode;
+    if (!fn) return false;
+    return Boolean(await Promise.resolve(fn()).catch(() => false));
+  };
+
+  const isCompactTargetBlockedOffline = async (
+    fx: Fxbot,
+    target: { provider?: string; model?: string },
+  ): Promise<boolean> => {
+    if (!(await isLiveOfflineMode())) return false;
+    if (target.provider) {
+      const fxProviders = await fx.providers.list().catch(() => []);
+      const matched = fxProviders.find((p) => p.id === target.provider);
+      const thermiteId = matched ? extractThermyProviderIdFromBaseUrl(matched.baseUrl) : null;
+      if (!thermiteId) return true;
+      const rec = await opts.llmBridge.providerStore.getProvider(thermiteId).catch(() => null);
+      return !(rec?.enabled && rec.authKind === "local_http");
+    }
+    const defaultId = await opts.llmBridge.providerStore
+      .getWorkspaceDefaultProviderId()
+      .catch(() => null);
+    if (defaultId) {
+      const rec = await opts.llmBridge.providerStore.getProvider(defaultId).catch(() => null);
+      if (rec?.enabled) return rec.authKind !== "local_http";
+    }
+    const all = await opts.llmBridge.providerStore.listProviders().catch(() => []);
+    const firstEnabled = all.find((p) => p.enabled);
+    return firstEnabled?.authKind !== "local_http";
+  };
+
   const sweepIdleCampaignSessions = async (): Promise<void> => {
     if (closed || campaignSweeping || !fxInstance || !opts.sessionStore) return;
     campaignSweeping = true;
     try {
       const target = await resolveCompactTarget(fxInstance);
       if (!target.idleMinutes || target.idleMinutes <= 0) return;
+      if (await isCompactTargetBlockedOffline(fxInstance, target)) return;
       if (await isDailySpendCapReached()) return;
       const minTextBytes = Math.max(4_000, Math.max(1_000, target.minTokens) * 4);
       const cutoffIso = new Date(now() - target.idleMinutes * 60_000).toISOString();
@@ -1958,10 +1990,11 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       for (const row of candidates) {
         if (closed) break;
         if (activeScopedTurns.has(row.sessionId)) continue;
+        if (await isCompactTargetBlockedOffline(fxInstance, target)) break;
+        if (await isDailySpendCapReached()) break;
         const triedSig = `${row.lastTurnAt ?? ""}@${target.minTokens}`;
         if (idleTriedKeys.get(row.sessionId) === triedSig) continue;
         idleTriedKeys.set(row.sessionId, triedSig);
-        if (await isDailySpendCapReached()) break;
         const lockKey = `${row.ownerPrincipalId}:${row.scopeKind}:${row.scopeId}`;
         await withScopeLock(lockKey, async () => {
           if (closed || activeScopedTurns.has(row.sessionId)) return;
@@ -1997,11 +2030,13 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         );
       }
       const derivedKey = opts.secrets.deriveSubkey("plugin:thermy:fxbot");
+      const liveIsOfflineMode =
+        opts.llmBridge.isOfflineMode ?? opts.refreshOfflineMode ?? opts.isOfflineMode;
       const llmFetch = createThermyLlmFetch({
         ...opts.llmBridge,
         resolveTurnOverride: (nonce) =>
           turnOverridesByNonce.get(nonce) ?? opts.llmBridge.resolveTurnOverride?.(nonce),
-        ...(opts.isOfflineMode ? { isOfflineMode: opts.isOfflineMode } : {}),
+        ...(liveIsOfflineMode ? { isOfflineMode: liveIsOfflineMode } : {}),
       });
       const permDirs = resolvePermissionsPluginDir();
       const bridgeDir = resolveBridgePluginDir();
@@ -3459,6 +3494,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
               opts.doorBridge.bindTurnGrant(
                 { sessionId: targetSessionId, messageId, botId: profileId },
                 input.callerGrant,
+                input.ownerPrincipalId,
               );
               if (clientId) {
                 opts.doorBridge.bindTurnClient(

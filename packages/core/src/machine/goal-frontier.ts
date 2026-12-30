@@ -1,4 +1,4 @@
-import type { IdeaState } from "./ideas.ts";
+import { type IdeaState, pruneTerminalIdeas } from "./ideas.ts";
 import type * as S from "./state.ts";
 import { ensureLane, put, resolveBreakerConfig } from "./state.ts";
 import type * as T from "./types.ts";
@@ -1399,4 +1399,45 @@ export function resolveGoalExecutionBase(
     source: "epoch_base",
     ...(ideaBaseAtt ? { ignoredIdeaBaseAttemptId: ideaBaseAtt.attemptId } : {}),
   };
+}
+
+export function autoSupersedeMetGoalIdeas(
+  ideas: Readonly<Record<string, IdeaState>>,
+  run: S.RunState,
+  verdict: T.Verdict | undefined,
+  now: number,
+): Readonly<Record<string, IdeaState>> {
+  if (run.mode !== "goal") return ideas;
+  const metMask = run.frontierMetMask ?? [];
+  if (metMask.length === 0) return ideas;
+  const metSet = new Set(metMask);
+  const reviewCleared = run.frontierStage === "pass";
+  const rawRevIds =
+    verdict?.details && typeof verdict.details === "object"
+      ? (verdict.details as { reviewGoalIds?: unknown }).reviewGoalIds
+      : undefined;
+  const unreviewedGoalSet = new Set<string>(
+    !reviewCleared && Array.isArray(rawRevIds)
+      ? rawRevIds.filter((x): x is string => typeof x === "string")
+      : [],
+  );
+  let next = ideas;
+  let changed = false;
+  for (const idea of Object.values(ideas)) {
+    if (idea.runId !== run.runId || idea.status !== "queued") continue;
+    if (idea.payload.mode !== "goal" || !idea.payload.targetGoalIds?.length) continue;
+    const allSatisfied = idea.payload.targetGoalIds.every(
+      (gid) => metSet.has(gid) && !unreviewedGoalSet.has(gid),
+    );
+    if (!allSatisfied) continue;
+    changed = true;
+    next = put(next, idea.ideaId, {
+      ...idea,
+      status: "superseded",
+      dismissedReason: "target_goals_met_on_frontier",
+      dismissedAt: now,
+      updatedAt: now,
+    });
+  }
+  return changed ? pruneTerminalIdeas(next, run.runId) : ideas;
 }

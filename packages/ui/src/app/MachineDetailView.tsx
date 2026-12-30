@@ -526,6 +526,8 @@ export function MachineDetailView({
         machineId: machine.machineId,
         artifactStorage: next,
       });
+      Api.invalidateClientQueries(client, ["machines"]);
+      Api.invalidateActiveQueryTags(["machines"]);
       setNotice(`Artifact storage switched to ${formatStorageLabel(next)}.`);
       await view.refresh();
     } catch (e) {
@@ -573,6 +575,8 @@ export function MachineDetailView({
         machineId: machine.machineId,
         scope: "images",
       });
+      Api.invalidateClientQueries(client, ["machines"]);
+      Api.invalidateActiveQueryTags(["machines"]);
       setNotice("OCI image cache prune queued — active images are preserved.");
       await view.refresh();
     } catch (e) {
@@ -589,6 +593,8 @@ export function MachineDetailView({
     setNotice("");
     try {
       await client.call("machines.reverify", { machineId: machine.machineId });
+      Api.invalidateClientQueries(client, ["machines"]);
+      Api.invalidateActiveQueryTags(["machines"]);
       setNotice("Wall & device probe reverification queued.");
       await view.refresh();
     } catch (e) {
@@ -607,6 +613,8 @@ export function MachineDetailView({
     setNotice("");
     try {
       await client.call(action, { machineId: machine.machineId });
+      Api.invalidateClientQueries(client, ["machines"]);
+      Api.invalidateActiveQueryTags(["machines"]);
       setNotice(
         action === "machines.drain"
           ? "Machine draining."
