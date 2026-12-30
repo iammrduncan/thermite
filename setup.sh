@@ -783,11 +783,14 @@ install_app_bundle() {
     for pkg in core runner cli; do
       cp -R -- "${src_dir}/packages/${pkg}" "${stage_dir}/packages/${pkg}"
     done
-    local plugin
-    for plugin in p2p-webrtc net-wireguard; do
-      if [[ -d "${src_dir}/plugins/${plugin}" ]]; then
+    local plugin_manifest plugin_dir plugin
+    for plugin_manifest in "${src_dir}"/plugins/*/plugin.json; do
+      [[ -f "$plugin_manifest" ]] || continue
+      if node --input-type=module -e 'import { readFileSync } from "node:fs"; const m = JSON.parse(readFileSync(process.argv[1], "utf8")); const r = m?.extensions?.["com.usethermite"]?.runner; process.exit(typeof r === "string" && r.trim() ? 0 : 1);' "$plugin_manifest" >/dev/null 2>&1; then
+        plugin_dir="$(dirname -- "$plugin_manifest")"
+        plugin="$(basename -- "$plugin_dir")"
         mkdir -p -- "${stage_dir}/plugins"
-        cp -R -- "${src_dir}/plugins/${plugin}" "${stage_dir}/plugins/${plugin}"
+        cp -R -- "$plugin_dir" "${stage_dir}/plugins/${plugin}"
       fi
     done
     if [[ -d "${src_dir}/node_modules" ]]; then

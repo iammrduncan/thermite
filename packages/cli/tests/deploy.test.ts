@@ -430,7 +430,6 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   assert.ok(setupSh.includes("SHASUMS256.txt"));
   assert.ok(setupSh.includes(".tar.gz"));
   assert.match(setupSh, /if \[\[ -x "\$\{THERMITE_HOME\}\/node\/bin\/node" \]\]; then/);
-  assert.ok(setupSh.includes("p2p-webrtc net-wireguard"));
   assert.ok(setupSh.includes("build_local_image_if_needed"));
   assert.ok(setupSh.includes("podman build --format docker"));
   assert.ok(setupSh.includes("journalctl -u thermite.service"));
@@ -450,6 +449,10 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
     "setup.sh must not use --workspaces=false with npm ci (breaks @thermite/* workspace links)",
   );
   assert.ok(setupSh.includes("npm ci --omit=dev"));
+  assert.ok(
+    setupSh.includes("plugins/*/plugin.json"),
+    "setup.sh must bundle all runner-capable plugins (including artifact and device plugins) from source checkouts",
+  );
 
   // join.sh macOS default config dir aligns with launchd plist (/var/lib/thermite/runner),
   // includes official Node 22 SHA-256 bootstrap, workspace manifests, net-wireguard, and wrapper PATH.
