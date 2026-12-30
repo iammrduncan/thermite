@@ -221,10 +221,14 @@ function mapDetailRow(row: DraftDetailRow): CampaignDraftDetail {
 /**
  * Resolves the principal owner key for `thermite_campaign_drafts`:
  * interactive owner browser / loopback sessions share `"owner"` across sessions/devices,
- * while Bearer PolicyGrant tokens are strictly isolated by `actorPrincipalId`.
+ * in-process copilot calls (e.g. Thermy) inherit their caller's `delegatedOwnerPrincipalId`
+ * so saved drafts are visible to the human/token caller who requested them,
+ * and Bearer PolicyGrant tokens stay strictly isolated by `actorPrincipalId`.
  */
 export function resolveDraftOwnerPrincipalId(auth: DoorAuth, actorPrincipalId: string): string {
   if (isOwnerSessionAuth(auth)) return "owner";
+  const delegated = auth.delegatedOwnerPrincipalId?.trim();
+  if (delegated) return delegated;
   return actorPrincipalId;
 }
 

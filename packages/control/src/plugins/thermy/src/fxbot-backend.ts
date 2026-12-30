@@ -21,6 +21,7 @@ import {
   type ThermyAutonomousInboxTurnResult,
   type ThermyBackend,
   type ThermyBotPluginItem,
+  type ThermyChatPart,
   type ThermyChatStep,
   type ThermyChatTurn,
   type ThermyConfig,
@@ -737,16 +738,28 @@ export function resolveThermySessionTitle(opts: {
 
 export function mapFxbotTurnToThermyTurn(turn: FxClientTurn): ThermyChatTurn {
   const steps: ThermyChatStep[] = [];
+  const parts: ThermyChatPart[] = [];
   let reasoningIdx = 0;
+  let textIdx = 0;
   for (const part of turn.parts ?? []) {
     if (part.type === "reasoning") {
-      steps.push({
+      const step: ThermyChatStep = {
         type: "reasoning",
         id: `${turn.messageId}:reasoning:${reasoningIdx++}`,
         text: part.text,
-      });
+      };
+      steps.push(step);
+      parts.push(step);
+    } else if (part.type === "text") {
+      if (part.text) {
+        parts.push({
+          type: "text",
+          id: `${turn.messageId}:text:${textIdx++}`,
+          text: part.text,
+        });
+      }
     } else if (part.type === "tool") {
-      steps.push({
+      const step: ThermyChatStep = {
         type: "tool",
         id: part.id,
         name: part.name,
@@ -755,7 +768,9 @@ export function mapFxbotTurnToThermyTurn(turn: FxClientTurn): ThermyChatTurn {
         ...(part.input !== undefined ? { input: part.input } : {}),
         ...(part.inputPreview !== undefined ? { inputPreview: part.inputPreview } : {}),
         ...(part.output !== undefined ? { output: part.output } : {}),
-      });
+      };
+      steps.push(step);
+      parts.push(step);
     }
   }
   const error =
@@ -768,6 +783,7 @@ export function mapFxbotTurnToThermyTurn(turn: FxClientTurn): ThermyChatTurn {
     ...(userText ? { userText } : {}),
     ...(turn.files?.length ? { files: turn.files.map((f) => f.name) } : {}),
     ...(steps.length ? { steps } : {}),
+    ...(parts.length ? { parts } : {}),
     ...(turn.reply ? { reply: turn.reply } : {}),
     done: Boolean(turn.done),
     ...(error ? { error } : {}),
@@ -862,10 +878,14 @@ export async function drainFxbotStreamToTurns(
 type LiveTurnTracker = {
   turn: ThermyChatTurn;
   steps: ThermyChatStep[];
+  parts: ThermyChatPart[];
   toolStartMs: Map<string, number>;
   reasoningCount: number;
   activeReasoningId: string | null;
   activeReasoningText: string;
+  textCount: number;
+  activeTextId: string | null;
+  activeText: string;
 };
 
 export function createFxbotStreamLineTranslator(now: () => number) {
@@ -877,19 +897,30 @@ export function createFxbotStreamLineTranslator(now: () => number) {
         turn: {
           id: messageId,
           steps: [],
+          parts: [],
           reply: "",
           done: false,
           createdAt: new Date(now()).toISOString(),
         },
         steps: [],
+        parts: [],
         toolStartMs: new Map(),
         reasoningCount: 0,
         activeReasoningId: null,
         activeReasoningText: "",
+        textCount: 0,
+        activeTextId: null,
+        activeText: "",
       };
       turns.set(messageId, entry);
     }
     return entry;
+  };
+
+  const upsertPart = (parts: ThermyChatPart[], part: ThermyChatPart) => {
+    const idx = part.id ? parts.findIndex((p) => p.type === part.type && p.id === part.id) : -1;
+    if (idx >= 0) parts[idx] = part;
+    else parts.push(part);
   };
 
   return (sessionId: string, line: Record<string, unknown>): ThermyStreamEvent[] => {
@@ -914,6 +945,7 @@ export function createFxbotStreamLineTranslator(now: () => number) {
         ...(userText !== undefined ? { userText } : {}),
         ...(files?.length ? { files } : {}),
         steps: [],
+        parts: [],
         reply: "",
         done: false,
         createdAt: new Date(now()).toISOString(),
@@ -921,10 +953,14 @@ export function createFxbotStreamLineTranslator(now: () => number) {
       turns.set(messageId, {
         turn,
         steps: [],
+        parts: [],
         toolStartMs: new Map(),
         reasoningCount: 0,
         activeReasoningId: null,
         activeReasoningText: "",
+        textCount: 0,
+        activeTextId: null,
+        activeText: "",
       });
       return [{ event: "turn", data: { sessionId, turn } }];
     }
@@ -933,9 +969,24 @@ export function createFxbotStreamLineTranslator(now: () => number) {
 
     if (type === "text_delta" && typeof line.delta === "string" && line.delta) {
       tracker.activeReasoningId = null;
+      const continuingText =
+        tracker.activeTextId !== null && tracker.parts[tracker.parts.length - 1]?.type === "text";
+      if (!continuingText) {
+        tracker.activeTextId = `${messageId}:text:${tracker.textCount++}`;
+        tracker.activeText = line.delta;
+      } else {
+        tracker.activeText += line.delta;
+      }
+      upsertPart(tracker.parts, {
+        type: "text",
+        id: tracker.activeTextId as string,
+        text: tracker.activeText,
+      });
+      const sep = continuingText || !tracker.turn.reply ? "" : "\n\n";
       tracker.turn = {
         ...tracker.turn,
-        reply: `${tracker.turn.reply ?? ""}${line.delta}`,
+        parts: [...tracker.parts],
+        reply: `${tracker.turn.reply ?? ""}${sep}${line.delta}`,
         done: false,
       };
       return [
@@ -947,6 +998,8 @@ export function createFxbotStreamLineTranslator(now: () => number) {
     }
 
     if (type === "reasoning_delta" && typeof line.delta === "string" && line.delta) {
+      tracker.activeTextId = null;
+      tracker.activeText = "";
       if (!tracker.activeReasoningId) {
         tracker.activeReasoningId = `${messageId}:reasoning:${tracker.reasoningCount++}`;
         tracker.activeReasoningText = line.delta;
@@ -956,7 +1009,8 @@ export function createFxbotStreamLineTranslator(now: () => number) {
           text: tracker.activeReasoningText,
         };
         tracker.steps.push(step);
-        tracker.turn = { ...tracker.turn, steps: [...tracker.steps] };
+        tracker.parts.push(step);
+        tracker.turn = { ...tracker.turn, steps: [...tracker.steps], parts: [...tracker.parts] };
         return [{ event: "step", data: { sessionId, turnId: messageId, messageId, step } }];
       }
       tracker.activeReasoningText += line.delta;
@@ -968,12 +1022,15 @@ export function createFxbotStreamLineTranslator(now: () => number) {
       const idx = tracker.steps.findIndex((s) => s.id === step.id);
       if (idx >= 0) tracker.steps[idx] = step;
       else tracker.steps.push(step);
-      tracker.turn = { ...tracker.turn, steps: [...tracker.steps] };
+      upsertPart(tracker.parts, step);
+      tracker.turn = { ...tracker.turn, steps: [...tracker.steps], parts: [...tracker.parts] };
       return [{ event: "step", data: { sessionId, turnId: messageId, messageId, step } }];
     }
 
     if (type === "tool_start" && typeof line.id === "string" && line.id) {
       tracker.activeReasoningId = null;
+      tracker.activeTextId = null;
+      tracker.activeText = "";
       tracker.toolStartMs.set(line.id, now());
       const step: ThermyChatStep = {
         type: "tool",
@@ -986,12 +1043,15 @@ export function createFxbotStreamLineTranslator(now: () => number) {
       const idx = tracker.steps.findIndex((s) => s.type === "tool" && s.id === step.id);
       if (idx >= 0) tracker.steps[idx] = step;
       else tracker.steps.push(step);
-      tracker.turn = { ...tracker.turn, steps: [...tracker.steps] };
+      upsertPart(tracker.parts, step);
+      tracker.turn = { ...tracker.turn, steps: [...tracker.steps], parts: [...tracker.parts] };
       return [{ event: "step", data: { sessionId, turnId: messageId, messageId, step } }];
     }
 
     if (type === "tool_end" && typeof line.id === "string" && line.id) {
       tracker.activeReasoningId = null;
+      tracker.activeTextId = null;
+      tracker.activeText = "";
       const started = tracker.toolStartMs.get(line.id);
       const durationMs =
         started !== undefined ? Math.max(0, Math.round(now() - started)) : undefined;
@@ -1012,14 +1072,20 @@ export function createFxbotStreamLineTranslator(now: () => number) {
       };
       if (prevIdx >= 0) tracker.steps[prevIdx] = step;
       else tracker.steps.push(step);
-      tracker.turn = { ...tracker.turn, steps: [...tracker.steps] };
+      upsertPart(tracker.parts, step);
+      tracker.turn = { ...tracker.turn, steps: [...tracker.steps], parts: [...tracker.parts] };
       return [{ event: "step", data: { sessionId, turnId: messageId, messageId, step } }];
     }
 
     if (type === "turn_end") {
       tracker.activeReasoningId = null;
+      tracker.activeTextId = null;
+      tracker.activeText = "";
       const finalizedSteps = tracker.steps.map((s) =>
         s.type === "tool" && !s.done ? { ...s, done: true } : s,
+      );
+      const finalizedParts = tracker.parts.map((p) =>
+        p.type === "tool" && !p.done ? { ...p, done: true } : p,
       );
       const errObj =
         line.error && typeof line.error === "object" ? (line.error as { message?: unknown }) : null;
@@ -1032,6 +1098,7 @@ export function createFxbotStreamLineTranslator(now: () => number) {
       const finalizedTurn: ThermyChatTurn = {
         ...tracker.turn,
         ...(finalizedSteps.length ? { steps: finalizedSteps } : {}),
+        ...(finalizedParts.length ? { parts: finalizedParts } : {}),
         done: true,
         ...(errMsg ? { error: errMsg } : {}),
       };
@@ -2247,7 +2314,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           if (closed || abort.signal.aborted) return;
           const profile = await fx.profiles.get(profileId);
           const isOwn = profile.sessionId === targetSessionId;
-          const startCursor =
+          let cursor =
             initialCursor !== undefined
               ? initialCursor
               : isOwn
@@ -2257,50 +2324,90 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
                       .end(profileId, targetSessionId)
                       .catch(() => fx.sessionEnd(profileId, targetSessionId).catch(() => 0))
                   : await fx.sessionEnd(profileId, targetSessionId).catch(() => 0);
-          const stream = isOwn
-            ? await fx.stream(profileId, startCursor, targetSessionId)
-            : bridgeHandle?.chats?.stream
-              ? await bridgeHandle.chats
-                  .stream(profileId, targetSessionId, startCursor)
-                  .catch(() => fx.sessionStream(profileId, targetSessionId, startCursor))
-              : await fx.sessionStream(profileId, targetSessionId, startCursor);
-          reader = stream.getReader();
-          const onAbort = () => {
-            void reader?.cancel().catch(() => undefined);
-          };
-          abort.signal.addEventListener("abort", onAbort, { once: true });
-          const decoder = new TextDecoder();
-          let rest = "";
           let movedTo: string | null = null;
-          try {
-            for (;;) {
-              const { done, value } = await reader.read();
-              if (done || abort.signal.aborted) break;
-              const parts = (rest + decoder.decode(value, { stream: true })).split("\n");
-              rest = parts.pop() ?? "";
-              for (const raw of parts) {
-                if (!raw.trim()) continue;
-                let line: Record<string, unknown>;
-                try {
-                  line = JSON.parse(raw) as Record<string, unknown>;
-                } catch {
-                  continue;
+          let retryDelayMs = 400;
+          let emptyCloseCount = 0;
+
+          while (!closed && !abort.signal.aborted && !movedTo) {
+            const stream = isOwn
+              ? await fx.stream(profileId, cursor, targetSessionId)
+              : bridgeHandle?.chats?.stream
+                ? await bridgeHandle.chats
+                    .stream(profileId, targetSessionId, cursor)
+                    .catch(() => fx.sessionStream(profileId, targetSessionId, cursor))
+                : await fx.sessionStream(profileId, targetSessionId, cursor);
+            reader = stream.getReader();
+            const onAbort = () => {
+              void reader?.cancel().catch(() => undefined);
+            };
+            abort.signal.addEventListener("abort", onAbort, { once: true });
+            const decoder = new TextDecoder();
+            let rest = "";
+            let sawLine = false;
+            try {
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (done || abort.signal.aborted) break;
+                const parts = (rest + decoder.decode(value, { stream: true })).split("\n");
+                rest = parts.pop() ?? "";
+                for (const raw of parts) {
+                  if (!raw.trim()) continue;
+                  let line: Record<string, unknown>;
+                  try {
+                    line = JSON.parse(raw) as Record<string, unknown>;
+                  } catch {
+                    continue;
+                  }
+                  sawLine = true;
+                  retryDelayMs = 400;
+                  emptyCloseCount = 0;
+                  if (typeof line.cursor === "number" && line.cursor >= cursor) {
+                    cursor = line.cursor;
+                  }
+                  if (line.type === "moved" && typeof line.sessionId === "string") {
+                    movedTo = line.sessionId;
+                    break;
+                  }
+                  const events = translate(targetSessionId, line);
+                  for (const ev of events) {
+                    emit(ownerPrincipalId, targetSessionId, ev);
+                  }
                 }
-                if (line.type === "moved" && typeof line.sessionId === "string") {
-                  movedTo = line.sessionId;
-                  break;
-                }
-                const events = translate(targetSessionId, line);
-                for (const ev of events) {
-                  emit(ownerPrincipalId, targetSessionId, ev);
-                }
+                if (movedTo) break;
               }
-              if (movedTo) break;
+            } finally {
+              abort.signal.removeEventListener("abort", onAbort);
+              await reader.cancel().catch(() => undefined);
+              reader.releaseLock();
+              reader = null;
             }
-          } finally {
-            abort.signal.removeEventListener("abort", onAbort);
-            await reader.cancel().catch(() => undefined);
-            reader.releaseLock();
+            if (
+              closed ||
+              abort.signal.aborted ||
+              movedTo ||
+              !hasMatchingSubscriber(ownerPrincipalId, targetSessionId)
+            ) {
+              break;
+            }
+            if (!sawLine) {
+              emptyCloseCount += 1;
+              if (emptyCloseCount >= 5) break;
+            }
+            // fxbot can close a stream cleanly (e.g. provider restart / pool reset); reopen from
+            // the last cursor while an SSE subscriber is still listening so turns never stall.
+            await new Promise<void>((resolveWait) => {
+              const onStop = () => {
+                clearTimeout(timer);
+                resolveWait();
+              };
+              const timer = setTimeout(() => {
+                abort.signal.removeEventListener("abort", onStop);
+                resolveWait();
+              }, retryDelayMs);
+              timer.unref?.();
+              abort.signal.addEventListener("abort", onStop, { once: true });
+            });
+            retryDelayMs = Math.min(retryDelayMs * 2, 5_000);
           }
           if (movedTo && !closed) {
             const oldMeta = opts.sessionStore
@@ -3286,6 +3393,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           opts.doorBridge.bindTurnGrant(
             { sessionId: targetSessionId, messageId, botId: profileId },
             input.callerGrant,
+            input.ownerPrincipalId,
           );
           if (clientId) {
             opts.doorBridge.bindTurnClient(
@@ -3536,6 +3644,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           botId: profileId,
         },
         input.callerGrant,
+        input.ownerPrincipalId,
       );
       if (clientId) {
         opts.doorBridge.bindTurnClient(
@@ -3590,7 +3699,11 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         activeGeneralSessionByOwner.set(input.ownerPrincipalId, sessionId);
       }
 
-      opts.doorBridge.bindTurnGrant({ sessionId, messageId, botId: profileId }, input.callerGrant);
+      opts.doorBridge.bindTurnGrant(
+        { sessionId, messageId, botId: profileId },
+        input.callerGrant,
+        input.ownerPrincipalId,
+      );
       if (clientId) {
         opts.doorBridge.bindTurnClient(
           { sessionId, messageId, botId: profileId },
@@ -3989,6 +4102,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
             botId: profileId,
           },
           callerGrant,
+          ownerPrincipalId,
         );
       }
 
@@ -4550,7 +4664,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
       }
       if (callerGrant) {
-        opts.doorBridge.bindTurnGrant({ botId: profileId }, callerGrant);
+        opts.doorBridge.bindTurnGrant({ botId: profileId }, callerGrant, ownerPrincipalId);
       }
       const profile = await fx.profiles.get(profileId).catch(() => null);
       if (profile?.sessionId) {
@@ -5014,19 +5128,25 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       };
       subscribers.add(entry);
       let cleaned = false;
-      if (fxInstance) {
+      const startSubscriberPump = () => {
+        if (cleaned || closed || !fxInstance) return;
         if (sessionId) {
           ensureLiveSessionPump(ownerPrincipalId, sessionId);
         } else {
           void ensureProfile(ownerPrincipalId)
             .then(({ fx, profileId }) => fx.profiles.get(profileId))
             .then((profile) => {
-              if (!cleaned && profile.sessionId) {
+              if (!cleaned && !closed && profile.sessionId) {
                 ensureLiveSessionPump(ownerPrincipalId, profile.sessionId);
               }
             })
             .catch(() => undefined);
         }
+      };
+      if (fxInstance) {
+        startSubscriberPump();
+      } else if (fxPromise) {
+        void fxPromise.then(() => startSubscriberPump()).catch(() => undefined);
       }
       const cleanup = () => {
         if (cleaned) return;

@@ -772,7 +772,7 @@ describe("M2 Thermy Inbox Briefings: llm-bridge nonce stripping, effort & purpos
       // Verify Branch 2 (Responses)
       assert.equal(captured[1]!.headers.has("content-length"), false);
       assert.ok(!JSON.stringify(captured[1]!.body).includes("[thermy-turn:"));
-      assert.deepEqual(captured[1]!.body.reasoning, { effort: "medium" });
+      assert.deepEqual(captured[1]!.body.reasoning, { effort: "medium", summary: "auto" });
 
       // Verify Branch 3a (OpenAI chat reasoning)
       assert.equal(captured[2]!.headers.has("content-length"), false);

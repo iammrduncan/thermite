@@ -58,6 +58,12 @@ export type DoorAuth = {
   readonly callerKind?: P.PrincipalKind | P.InternalPrincipalKind;
   readonly nowMs: number;
   readonly viaWebPairing?: boolean;
+  /**
+   * Delegated caller owner principal when an in-process copilot (e.g. Thermy) executes
+   * a Door action on behalf of a human/token caller while keeping `principalId` attributed
+   * to the copilot (`agent:thermy`) for audit and self-exclusion. Never populated from HTTP.
+   */
+  readonly delegatedOwnerPrincipalId?: string;
 };
 export type ActionHandler<I extends Z = Z, O extends Z = Z> = (
   input: z.output<I>,

@@ -207,6 +207,7 @@ export const CampaignDraftUpdateInputSchema = GuidedCampaignDraftPatchSchema.ext
 export const OpenCampaignSetupInputSchema = z
   .object({
     path: z.enum(["guided", "template-guided", "thermy", "template-thermy"]).optional(),
+    draftId: z.string().trim().min(1).max(128).optional(),
     templateId: z.string().trim().min(1).max(128).optional(),
     prompt: z.string().trim().min(1).max(4000).optional(),
     repoUrl: z.string().trim().min(1).max(2048).optional(),
@@ -280,6 +281,7 @@ const UiNavigationCommandSchema = z.discriminatedUnion("kind", [
     .object({
       kind: z.literal("campaign_setup.open"),
       path: z.enum(["guided", "template-guided", "thermy", "template-thermy"]),
+      draftId: z.string().trim().min(1).max(128).optional(),
       templateId: z.string().trim().min(1).max(128).optional(),
       prompt: z.string().trim().min(1).max(4000).optional(),
       repoUrl: z.string().trim().min(1).max(2048).optional(),
@@ -587,9 +589,13 @@ export type ThermyScreenSnapshot = Readonly<{
 }>;
 
 export type ThermyDoorBridge = Readonly<{
-  bindSessionGrant(sessionId: string, callerGrant: PolicyGrant): void;
+  bindSessionGrant(sessionId: string, callerGrant: PolicyGrant, ownerPrincipalId?: string): void;
   clearSessionGrant(sessionId: string): void;
-  bindTurnGrant(ctx: ThermyToolCallContext, callerGrant: PolicyGrant): void;
+  bindTurnGrant(
+    ctx: ThermyToolCallContext,
+    callerGrant: PolicyGrant,
+    ownerPrincipalId?: string,
+  ): void;
   bindAutonomousTurnGrant(messageId: string, readOnlyGrant: PolicyGrant): void;
   isAutonomousReadOnlyTurn(messageId?: string): boolean;
   isToolAllowedForAutonomousTurn(
@@ -1534,6 +1540,9 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
   const autonomousMessageIds = new Set<string>();
   const mandatoryHoldCalls = new Map<string, ThermyMandatoryHoldMeta>();
   const botGrants = new Map<string, PolicyGrant>();
+  const sessionOwners = new Map<string, string>();
+  const messageOwners = new Map<string, string>();
+  const botOwners = new Map<string, string>();
   const sessionScreens = new Map<string, ThermyScreenSnapshot>();
   const messageScreens = new Map<string, ThermyScreenSnapshot>();
   const botScreens = new Map<string, ThermyScreenSnapshot>();
@@ -1623,6 +1632,29 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
       if (byBot) return byBot;
     }
     return null;
+  };
+
+  const resolveDelegatedOwner = (
+    callerGrantOrCall: PolicyGrant | ThermyToolCallContext,
+    callerGrant: PolicyGrant,
+  ): string | undefined => {
+    if (!isPolicyGrant(callerGrantOrCall)) {
+      if (callerGrantOrCall.messageId && autonomousMessageIds.has(callerGrantOrCall.messageId)) {
+        return undefined;
+      }
+      const bound =
+        (callerGrantOrCall.messageId
+          ? messageOwners.get(callerGrantOrCall.messageId)
+          : undefined) ??
+        (callerGrantOrCall.sessionId
+          ? sessionOwners.get(callerGrantOrCall.sessionId)
+          : undefined) ??
+        (callerGrantOrCall.botId ? botOwners.get(callerGrantOrCall.botId) : undefined) ??
+        resolveTurnClient(callerGrantOrCall)?.ownerPrincipalId;
+      if (bound?.trim()) return bound.trim();
+    }
+    if (callerGrant.principalKind === "owner_session") return "owner";
+    return undefined;
   };
 
   const getActionForTool = (toolName: string): ActionDef | null => {
@@ -2299,33 +2331,40 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
       );
     }
     const effectiveGrant = getEffectiveGrant(callerGrant);
+    const delegatedOwnerPrincipalId = resolveDelegatedOwner(callerGrantOrCall, callerGrant);
     const preparedInput = applyThermyInputDefaults(actionName, rawInput);
     const result = await opts.door.execute(actionName, preparedInput, {
       principalId: THERMY_AGENT_PRINCIPAL_ID,
       grant: effectiveGrant,
       nowMs: now(),
+      ...(delegatedOwnerPrincipalId ? { delegatedOwnerPrincipalId } : {}),
     });
     return shapeThermyToolOutput(actionName, result);
   };
 
   return {
-    bindSessionGrant(sessionId, callerGrant) {
+    bindSessionGrant(sessionId, callerGrant, ownerPrincipalId) {
       if (!sessionId) return;
       sessionGrants.set(sessionId, callerGrant);
+      if (ownerPrincipalId?.trim()) sessionOwners.set(sessionId, ownerPrincipalId.trim());
     },
     clearSessionGrant(sessionId) {
       if (!sessionId) return;
       sessionGrants.delete(sessionId);
+      sessionOwners.delete(sessionId);
       activeTurnsBySession.delete(sessionId);
       sessionClients.delete(sessionId);
     },
-    bindTurnGrant(ctx, callerGrant) {
+    bindTurnGrant(ctx, callerGrant, ownerPrincipalId) {
+      const owner = ownerPrincipalId?.trim();
       if (ctx.messageId) {
         autonomousMessageIds.delete(ctx.messageId);
         messageGrants.set(ctx.messageId, callerGrant);
+        if (owner) messageOwners.set(ctx.messageId, owner);
       }
       if (ctx.sessionId) {
         sessionGrants.set(ctx.sessionId, callerGrant);
+        if (owner) sessionOwners.set(ctx.sessionId, owner);
         if (ctx.messageId) {
           let set = activeTurnsBySession.get(ctx.sessionId);
           if (!set) {
@@ -2337,6 +2376,7 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
       }
       if (ctx.botId) {
         botGrants.set(ctx.botId, callerGrant);
+        if (owner) botOwners.set(ctx.botId, owner);
         if (ctx.messageId) {
           let set = activeTurnsByBot.get(ctx.botId);
           if (!set) {
@@ -2361,6 +2401,7 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
       }
       if (ctx.messageId) {
         messageGrants.delete(ctx.messageId);
+        messageOwners.delete(ctx.messageId);
         messageClients.delete(ctx.messageId);
       }
       if (ctx.sessionId) {
@@ -2371,6 +2412,7 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
         if (!set || set.size === 0) {
           activeTurnsBySession.delete(ctx.sessionId);
           sessionGrants.delete(ctx.sessionId);
+          sessionOwners.delete(ctx.sessionId);
           sessionClients.delete(ctx.sessionId);
         }
       } else if (ctx.messageId) {
@@ -2378,6 +2420,7 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
           if (set.delete(ctx.messageId) && set.size === 0) {
             activeTurnsBySession.delete(sid);
             sessionGrants.delete(sid);
+            sessionOwners.delete(sid);
             sessionClients.delete(sid);
           }
         }
@@ -2390,6 +2433,7 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
         if (!set || set.size === 0) {
           activeTurnsByBot.delete(ctx.botId);
           botGrants.delete(ctx.botId);
+          botOwners.delete(ctx.botId);
           botClients.delete(ctx.botId);
         }
       } else if (ctx.messageId) {
@@ -2397,6 +2441,7 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
           if (set.delete(ctx.messageId) && set.size === 0) {
             activeTurnsByBot.delete(bid);
             botGrants.delete(bid);
+            botOwners.delete(bid);
             botClients.delete(bid);
           }
         }
@@ -2414,6 +2459,9 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
     clearAllGrants() {
       sessionGrants.clear();
       messageGrants.clear();
+      sessionOwners.clear();
+      messageOwners.clear();
+      botOwners.clear();
       autonomousMessageIds.clear();
       mandatoryHoldCalls.clear();
       botGrants.clear();
@@ -2867,6 +2915,7 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
         {
           kind: "campaign_setup.open",
           path: normalizedPath,
+          ...(raw.draftId ? { draftId: raw.draftId } : {}),
           ...(raw.templateId ? { templateId: raw.templateId } : {}),
           ...(raw.prompt ? { prompt: raw.prompt } : {}),
           ...(raw.repoUrl ? { repoUrl: raw.repoUrl } : {}),
@@ -2878,6 +2927,7 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
       return {
         ...uiRes,
         path: normalizedPath,
+        ...(raw.draftId ? { draftId: raw.draftId } : {}),
         ...(raw.templateId ? { templateId: raw.templateId } : {}),
         ...(raw.parentRunId ? { parentRunId: raw.parentRunId } : {}),
         ...(raw.parentHandoffRef ? { parentHandoffRef: raw.parentHandoffRef } : {}),

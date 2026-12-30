@@ -189,7 +189,11 @@ export declare function computeIsNoModel(
   },
 ): boolean;
 export declare function lookupThermyToolLabel(name: unknown): ThermyToolLabelSpec | undefined;
+export type ThermyReplyBlock =
+  { kind: "steps"; steps: ThermyTraceStep[] } | { kind: "text"; text: string };
+
 export declare function normalizeTraceStep(step: unknown, idx?: number): ThermyTraceStep | null;
+export declare function buildThermyReplyBlocks(turn: unknown): ThermyReplyBlock[];
 export declare function parseThermyInternalLink(
   href: unknown,
   origin?: string,
@@ -215,6 +219,7 @@ export declare function normalizeThermyRoutePath(
 ): string;
 export declare function buildCampaignSetupHash(cmd: {
   path?: string;
+  draftId?: string;
   templateId?: string;
   prompt?: string;
   repoUrl?: string;

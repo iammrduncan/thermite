@@ -19,6 +19,10 @@ import {
   pruneOldLaunchedDrafts,
   saveCampaignDraft,
 } from "../src/index.ts";
+import {
+  createThermyDoorBridge,
+  THERMY_AGENT_PRINCIPAL_ID,
+} from "../src/plugins/thermy/src/door-bridge.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
@@ -760,6 +764,124 @@ test("campaign drafts: partial update preserves yaml/mode/entry, depth > 10 fail
     `;
     assert.equal(launchedRows[0]?.status, "launched");
     assert.equal(launchedRows[0]?.name, "already-launched");
+  } finally {
+    await sql.end();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Thermy DoorBridge delegates draft ownership to caller ownerPrincipalId while preserving agent:thermy audit & isolation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-drafts-thermy-"));
+  const sql = await createTestPgSql();
+  const t0 = 1_772_200_000_000;
+  try {
+    await migrateControlDb(sql);
+    const record = await createControlRecord({ sql, now: () => t0 });
+    const bus = createTestBus();
+    const secrets = await createSecretsStore(sql, join(dir, "secret.key"));
+    const gitCredentialStore = createGitCredentialStore(sql, secrets);
+    const door = createControlDoor({
+      record,
+      bus,
+      sql,
+      natsUrl: "nats://127.0.0.1:4222",
+      gitCredentialStore,
+      now: () => t0,
+    });
+
+    const ownerAuth = makeAuth("owner:alice", "owner", {
+      grantId: "session:owner-browser-1",
+      nowMs: t0,
+    });
+    const ownerGrant = ownerAuth.grant!;
+
+    const bobAuth = makeAuth("token:tok_bob", "operator", {
+      grantId: "token:tok_bob",
+      principalKind: "operator_token",
+      nowMs: t0,
+    });
+    const bobGrant = bobAuth.grant!;
+
+    const dispatchedCmds: Array<Record<string, unknown>> = [];
+    const bridge = createThermyDoorBridge({
+      door,
+      now: () => t0,
+      dispatchUiCommandEvent: (ownerId, clientId, commandId, command) => {
+        dispatchedCmds.push(command as Record<string, unknown>);
+        queueMicrotask(() => {
+          bridge.resolveUiCommandResult(ownerId, { commandId, clientId, ok: true });
+        });
+        return true;
+      },
+    });
+
+    // 1. Owner asks Thermy to save a Goal draft -> stored under owner_principal_id='owner'
+    const ownerCallCtx = { sessionId: "sess_owner_1", messageId: "msg_owner_1", botId: "bot_1" };
+    bridge.bindTurnGrant(ownerCallCtx, ownerGrant, "owner");
+    bridge.bindTurnClient(ownerCallCtx, "owner", "tab_owner_1");
+
+    const thermySaved = (await bridge.executeAction(
+      "campaigns.drafts_save",
+      {
+        name: "ftlzig-repo-bootstrap",
+        mode: "goal",
+        entry: "guided",
+        yaml: "name: ftlzig-repo-bootstrap\nmode: goal\ndevice: cpu\ngoals:\n  - name: smoke\n    run: echo ok\n",
+      },
+      ownerCallCtx,
+    )) as { draft: { draftId: string; name: string; mode: string } };
+    assert.ok(thermySaved.draft.draftId.startsWith("draft_"));
+
+    // Owner browser session immediately lists and opens Thermy's saved draft (no 404 "Draft unavailable")
+    const ownerList = await door.execute("campaigns.drafts_list", {}, ownerAuth);
+    assert.equal(ownerList.drafts.length, 1);
+    assert.equal(ownerList.drafts[0]?.draftId, thermySaved.draft.draftId);
+    const ownerLoaded = await door.execute(
+      "campaigns.drafts_get",
+      { draftId: thermySaved.draft.draftId },
+      ownerAuth,
+    );
+    assert.equal(ownerLoaded.draft.name, "ftlzig-repo-bootstrap");
+    assert.equal(ownerLoaded.draft.mode, "goal");
+
+    // Audit trail still attributes the write to agent:thermy
+    const auditRows = await sql<{ principal_id: string; action: string }>`
+      SELECT principal_id, action FROM thermite_audit WHERE action = 'campaigns.drafts_save'
+    `;
+    assert.ok(
+      auditRows.some((r) => r.principal_id === THERMY_AGENT_PRINCIPAL_ID),
+      "audit log must still attribute Thermy draft save to agent:thermy",
+    );
+
+    // 2. Non-owner bearer token calling Thermy stays isolated under token:tok_bob
+    const bobCallCtx = { sessionId: "sess_bob_1", messageId: "msg_bob_1", botId: "bot_bob" };
+    bridge.bindTurnGrant(bobCallCtx, bobGrant, "token:tok_bob");
+    const bobSaved = (await bridge.executeAction(
+      "campaigns.drafts_save",
+      { name: "bob-private-draft", mode: "hill_climb", entry: "guided", yaml: VALID_YAML },
+      bobCallCtx,
+    )) as { draft: { draftId: string } };
+
+    // Bob sees his own Thermy draft, NOT the owner's; owner does NOT see Bob's draft
+    const bobList = await door.execute("campaigns.drafts_list", {}, bobAuth);
+    assert.deepEqual(
+      bobList.drafts.map((d) => d.draftId),
+      [bobSaved.draft.draftId],
+    );
+    const ownerListAfterBob = await door.execute("campaigns.drafts_list", {}, ownerAuth);
+    assert.deepEqual(
+      ownerListAfterBob.drafts.map((d) => d.draftId),
+      [thermySaved.draft.draftId],
+    );
+
+    // 3. open_campaign_setup forwards draftId directly so Thermy can open a saved draft cleanly
+    const navRes = await bridge.openCampaignSetup(ownerCallCtx, {
+      path: "guided",
+      draftId: thermySaved.draft.draftId,
+    });
+    assert.equal(navRes.ok, true);
+    assert.equal(dispatchedCmds[0]?.kind, "campaign_setup.open");
+    assert.equal(dispatchedCmds[0]?.draftId, thermySaved.draft.draftId);
   } finally {
     await sql.end();
     await rm(dir, { recursive: true, force: true });

@@ -377,7 +377,7 @@ function textOfContent(content: unknown): string {
 function translateChatToResponsesReq(
   body: Obj,
   effort?: string,
-  opts?: { isChatgptPlan?: boolean },
+  opts?: { isChatgptPlan?: boolean; isGrokPlan?: boolean; supportsReasoning?: boolean },
 ): Obj {
   const instructions: string[] = [];
   const input: Obj[] = [];
@@ -470,10 +470,15 @@ function translateChatToResponsesReq(
   });
 
   const resolvedEffort = asStr(body.reasoning_effort).trim() || effort?.trim() || "";
+  const reasoningDisabled = resolvedEffort === "off" || resolvedEffort === "none";
   const activeEffort =
-    resolvedEffort && resolvedEffort !== "off" && resolvedEffort !== "default"
+    resolvedEffort && !reasoningDisabled && resolvedEffort !== "default"
       ? resolvedEffort
       : undefined;
+  const wantsSummary =
+    !opts?.isGrokPlan &&
+    !reasoningDisabled &&
+    (Boolean(activeEffort) || Boolean(opts?.isChatgptPlan) || Boolean(opts?.supportsReasoning));
   const maxOutput = asNum(body.max_completion_tokens) ?? asNum(body.max_tokens);
 
   const req: Obj = {
@@ -493,7 +498,12 @@ function translateChatToResponsesReq(
     req.tool_choice = "auto";
     req.parallel_tool_calls = true;
   }
-  if (activeEffort) req.reasoning = { effort: activeEffort };
+  if (activeEffort || wantsSummary) {
+    req.reasoning = {
+      ...(activeEffort ? { effort: activeEffort } : {}),
+      ...(wantsSummary ? { summary: "auto" } : {}),
+    };
+  }
   if (maxOutput !== undefined && !opts?.isChatgptPlan) req.max_output_tokens = maxOutput;
   return req;
 }
@@ -519,15 +529,24 @@ function responsesUsageToChatUsage(rawUsage: Obj | null): Obj | undefined {
 
 function extractResponsesOutputParts(parsed: Obj): {
   content: string;
+  reasoning: string;
   toolCalls: Obj[];
 } {
   let content = asStr(parsed.output_text);
+  const reasoningParts: string[] = [];
   const toolCalls: Obj[] = [];
   const outputs = Array.isArray(parsed.output) ? parsed.output : [];
   for (const rawItem of outputs) {
     const item = asObj(rawItem);
     if (!item) continue;
-    if (item.type === "message" && Array.isArray(item.content)) {
+    if (item.type === "reasoning") {
+      const summaries = Array.isArray(item.summary) ? item.summary : [];
+      for (const s of summaries) {
+        const so = asObj(s);
+        const t = asStr(so?.text).trim();
+        if (t) reasoningParts.push(t);
+      }
+    } else if (item.type === "message" && Array.isArray(item.content)) {
       for (const c of item.content) {
         const co = asObj(c);
         if ((co?.type === "output_text" || co?.type === "text") && asStr(co.text)) {
@@ -548,7 +567,7 @@ function extractResponsesOutputParts(parsed: Obj): {
       });
     }
   }
-  return { content, toolCalls };
+  return { content, reasoning: reasoningParts.join("\n\n"), toolCalls };
 }
 
 function translateResponsesSseToChatSse(
@@ -564,6 +583,8 @@ function translateResponsesSseToChatSse(
     model: reqModel,
     sentRole: false,
     emittedText: false,
+    emittedReasoning: false,
+    needReasoningBreak: false,
     toolCount: 0,
     finished: false,
   };
@@ -594,6 +615,10 @@ function translateResponsesSseToChatSse(
 
   const emitExtractedParts = (respObj: Obj) => {
     const extracted = extractResponsesOutputParts(respObj);
+    if (extracted.reasoning && !state.emittedReasoning) {
+      state.emittedReasoning = true;
+      emitDelta({ reasoning_content: extracted.reasoning });
+    }
     if (extracted.content) {
       state.emittedText = true;
       emitDelta({ content: extracted.content });
@@ -625,7 +650,12 @@ function translateResponsesSseToChatSse(
     }
     if (type === "response.output_text.delta" && asStr(ev.delta)) {
       state.emittedText = true;
+      state.needReasoningBreak = false;
       emitDelta({ content: asStr(ev.delta) });
+      return;
+    }
+    if (type === "response.reasoning_summary_part.done") {
+      if (state.emittedReasoning) state.needReasoningBreak = true;
       return;
     }
     if (
@@ -633,12 +663,17 @@ function translateResponsesSseToChatSse(
         type === "response.reasoning_text.delta") &&
       asStr(ev.delta)
     ) {
-      emitDelta({ reasoning_content: asStr(ev.delta) });
+      const delta = asStr(ev.delta);
+      const text = state.needReasoningBreak ? `\n\n${delta}` : delta;
+      state.needReasoningBreak = false;
+      state.emittedReasoning = true;
+      emitDelta({ reasoning_content: text });
       return;
     }
     if (type === "response.output_item.added") {
       const item = asObj(ev.item);
       if (item?.type === "function_call") {
+        state.needReasoningBreak = false;
         const idx = state.toolCount++;
         const callId = asStr(item.call_id) || asStr(item.id) || `call_${idx}`;
         const itemId = asStr(item.id);
@@ -793,11 +828,13 @@ async function translateResponsesJsonToChatSse(
   }
   const id = asStr(parsed?.id) || `chatcmpl-resp-${randomUUID().slice(0, 8)}`;
   const model = asStr(parsed?.model) || reqModel;
-  const extracted = parsed ? extractResponsesOutputParts(parsed) : { content: "", toolCalls: [] };
+  const extracted = parsed
+    ? extractResponsesOutputParts(parsed)
+    : { content: "", reasoning: "", toolCalls: [] };
   const usage = responsesUsageToChatUsage(asObj(parsed?.usage));
   const frames: string[] = [];
   let sentRole = false;
-  if (extracted.content) {
+  if (extracted.reasoning) {
     sentRole = true;
     frames.push(
       `data: ${JSON.stringify({
@@ -808,7 +845,29 @@ async function translateResponsesJsonToChatSse(
         choices: [
           {
             index: 0,
-            delta: { role: "assistant", content: extracted.content },
+            delta: { role: "assistant", reasoning_content: extracted.reasoning },
+            finish_reason: null,
+          },
+        ],
+      })}\n\n`,
+    );
+  }
+  if (extracted.content) {
+    const delta: Obj = {
+      ...(!sentRole ? { role: "assistant" } : {}),
+      content: extracted.content,
+    };
+    sentRole = true;
+    frames.push(
+      `data: ${JSON.stringify({
+        id,
+        object: "chat.completion.chunk",
+        created,
+        model,
+        choices: [
+          {
+            index: 0,
+            delta,
             finish_reason: null,
           },
         ],
@@ -895,7 +954,7 @@ async function translateResponsesJsonToChatJson(
   if (!parsed || Array.isArray(parsed.choices)) {
     return new Response(rawText, { status: res.status, headers: res.headers });
   }
-  const { content, toolCalls } = extractResponsesOutputParts(parsed);
+  const { content, reasoning, toolCalls } = extractResponsesOutputParts(parsed);
   const usage = responsesUsageToChatUsage(asObj(parsed.usage));
   const chatBody: Obj = {
     id: asStr(parsed.id) || `chatcmpl-resp-${randomUUID().slice(0, 8)}`,
@@ -907,6 +966,7 @@ async function translateResponsesJsonToChatJson(
         message: {
           role: "assistant",
           content: content || null,
+          ...(reasoning ? { reasoning_content: reasoning } : {}),
           ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
         },
         finish_reason: toolCalls.length > 0 ? "tool_calls" : "stop",
@@ -1160,6 +1220,8 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
       delete parsedReqBody.reasoning_effort;
       reqBodyModified = true;
     }
+    const cachedModels = opts.providerModelCache?.peekModels(provider.id);
+    const supportsReasoning = modelSupportsReasoningEffort(modelId, cachedModels);
     const isStandardOpenAiChat =
       provider.apiShape !== "anthropic_messages" &&
       !isResponsesProvider(provider) &&
@@ -1167,17 +1229,15 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
     if (
       parsedReqBody &&
       isStandardOpenAiChat &&
-      turnOverride &&
       resolvedEffort &&
       resolvedEffort !== "default" &&
       resolvedEffort !== "off" &&
-      !parsedReqBody.reasoning_effort
+      resolvedEffort !== "none" &&
+      !parsedReqBody.reasoning_effort &&
+      supportsReasoning
     ) {
-      const cachedModels = opts.providerModelCache?.peekModels(provider.id);
-      if (modelSupportsReasoningEffort(modelId, cachedModels)) {
-        parsedReqBody.reasoning_effort = resolvedEffort;
-        reqBodyModified = true;
-      }
+      parsedReqBody.reasoning_effort = resolvedEffort;
+      reqBodyModified = true;
     }
     const effectiveInit: RequestInit =
       parsedReqBody && reqBodyModified
@@ -1283,9 +1343,12 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
         const parsedBody = parsedReqBody;
         if (parsedBody) {
           const isChatgptPlan = provider.authKind === "chatgpt_plan";
+          const isGrokPlan = provider.authKind === "grok_plan";
           const wantsStream = parsedBody.stream !== false;
           const translatedBody = translateChatToResponsesReq(parsedBody, resolvedEffort, {
             isChatgptPlan,
+            isGrokPlan,
+            supportsReasoning,
           });
           const headers = buildBaseHeaders(true);
           headers.delete("content-length");

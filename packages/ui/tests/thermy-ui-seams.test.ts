@@ -3402,4 +3402,445 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       }
     }
   });
+
+  it("interleaves reasoning, tool runs, and intermediate assistant text in fxbot Reply order with live working trace state", async () => {
+    // 1. Pure block grouping helper matches fxbot's Reply: consecutive reasoning/tool steps fold together, text sits inline between runs.
+    const grouped = ThermyUiClient.buildThermyReplyBlocks({
+      parts: [
+        { type: "reasoning", id: "r0", text: "Checking run first." },
+        { type: "tool", id: "c1", name: "thermite_runs_get", done: true, output: "{}" },
+        { type: "text", id: "t0", text: "Run paused on Goal 2. Checking logs next." },
+        { type: "reasoning", id: "r1", text: "Reading verifier stderr." },
+        { type: "tool", id: "c2", name: "thermite_logs_query", done: false },
+      ],
+      reply: "Run paused on Goal 2. Checking logs next.",
+      done: false,
+    });
+    assert.equal(grouped.length, 3);
+    assert.equal(grouped[0]?.kind, "steps");
+    assert.equal(grouped[0]?.kind === "steps" ? grouped[0].steps.length : 0, 2);
+    assert.deepEqual(grouped[1], {
+      kind: "text",
+      text: "Run paused on Goal 2. Checking logs next.",
+    });
+    assert.equal(grouped[2]?.kind, "steps");
+    assert.equal(grouped[2]?.kind === "steps" ? grouped[2].steps.length : 0, 2);
+
+    // Fallback for legacy turns without parts preserves steps + reply cleanly.
+    const legacy = ThermyUiClient.buildThermyReplyBlocks({
+      steps: [{ type: "reasoning", text: "Old thought" }],
+      reply: "Old reply",
+      done: true,
+    });
+    assert.equal(legacy.length, 2);
+    assert.equal(legacy[0]?.kind, "steps");
+    assert.deepEqual(legacy[1], { kind: "text", text: "Old reply" });
+
+    // 2. Live SSE stream (step -> delta -> step -> delta) builds interleaved parts and \n\n-spaced reply,
+    //    and renders fxbot-style live "Thermy is working…" on the trailing step run while earlier steps & inline text show cleanly.
+    const esListeners = new Map<string, Array<(ev: { data: string }) => void>>();
+    class MockInterleavedEventSource {
+      constructor(_url: string) {}
+      addEventListener(type: string, fn: (ev: { data: string }) => void) {
+        esListeners.set(type, [...(esListeners.get(type) ?? []), fn]);
+      }
+      close() {}
+    }
+    const emitSse = (type: string, payload: Record<string, unknown>) => {
+      const data = JSON.stringify(payload);
+      for (const fn of esListeners.get(type) ?? []) fn({ data });
+    };
+
+    const prevES = (globalThis as { EventSource?: unknown }).EventSource;
+    const prevRaf = (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+    Object.defineProperty(globalThis, "EventSource", {
+      value: MockInterleavedEventSource,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, "requestAnimationFrame", {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+
+    const { rt, tabs } = makeMockRuntime({
+      sessionGetHandler: (sid) => ({
+        id: sid,
+        title: "Interleaved run",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        current: true,
+        turns: [
+          {
+            id: "turn_stream_1",
+            userText: "Why did Goal 2 fail?",
+            steps: [
+              { type: "reasoning", id: "r0", text: "Checking run first." },
+              { type: "tool", id: "c1", name: "thermite_runs_get", done: true, output: "{}" },
+              { type: "reasoning", id: "r1", text: "Reading verifier stderr." },
+              { type: "tool", id: "c2", name: "thermite_logs_query", done: false },
+            ],
+            parts: [
+              { type: "reasoning", id: "r0", text: "Checking run first." },
+              { type: "tool", id: "c1", name: "thermite_runs_get", done: true, output: "{}" },
+              { type: "text", id: "t0", text: "Run paused on Goal 2. Checking logs next." },
+              { type: "reasoning", id: "r1", text: "Reading verifier stderr." },
+              { type: "tool", id: "c2", name: "thermite_logs_query", done: false },
+            ],
+            reply: "Run paused on Goal 2. Checking logs next.",
+            done: false,
+          },
+        ],
+      }),
+    });
+
+    const dispose = ThermyUiClient.registerThermyUi(rt, { eagerBootstrap: true });
+    const store = ThermyUiClient.createThermyStore(rt);
+    try {
+      await store.bootstrap();
+      await new Promise((r) => setTimeout(r, 25));
+      store.connectStream("sess_1");
+
+      // Stream interleaved turn via SSE into store
+      emitSse("turn", {
+        sessionId: "sess_1",
+        turn: {
+          id: "turn_live_2",
+          userText: "Inspect",
+          steps: [],
+          parts: [],
+          reply: "",
+          done: false,
+        },
+      });
+      emitSse("step", {
+        sessionId: "sess_1",
+        turnId: "turn_live_2",
+        step: { type: "reasoning", id: "turn_live_2:reasoning:0", text: "Step one thought." },
+      });
+      emitSse("step", {
+        sessionId: "sess_1",
+        turnId: "turn_live_2",
+        step: { type: "tool", id: "call_1", name: "thermite_runs_get", done: true, output: "{}" },
+      });
+      emitSse("delta", { sessionId: "sess_1", turnId: "turn_live_2", delta: "First update. " });
+      emitSse("delta", { sessionId: "sess_1", turnId: "turn_live_2", delta: "Digging deeper." });
+      emitSse("step", {
+        sessionId: "sess_1",
+        turnId: "turn_live_2",
+        step: { type: "reasoning", id: "turn_live_2:reasoning:1", text: "Step two thought." },
+      });
+      emitSse("delta", { sessionId: "sess_1", turnId: "turn_live_2", delta: "Final verdict." });
+
+      const liveTurn = (
+        store.getState().sessionDetails as Record<
+          string,
+          {
+            turns?: Array<{
+              id: string;
+              reply?: string;
+              parts?: Array<{ type: string; text?: string }>;
+            }>;
+          }
+        >
+      ).sess_1?.turns?.find((t) => t.id === "turn_live_2");
+      assert.ok(liveTurn);
+      assert.deepEqual(
+        liveTurn.parts?.map((p) => p.type),
+        ["reasoning", "tool", "text", "reasoning", "text"],
+      );
+      assert.equal(liveTurn.reply, "First update. Digging deeper.\n\nFinal verdict.");
+
+      // Render Workbench with streaming turn: earlier block is completed ("Thought and used 1 tool"),
+      // intermediate text renders inline between blocks, trailing active step block shows "Thermy is working…"
+      const workbenchTab = tabs.get("thermy");
+      assert.ok(workbenchTab);
+      const html = renderToStaticMarkup(
+        createElement(
+          "div",
+          null,
+          workbenchTab.render({ client: MOCK_CLIENT, pluginId: "thermy" }),
+        ),
+      );
+      const idxFirstTrace = html.indexOf("Thought and used 1 tool");
+      const idxInlineText = html.indexOf("Run paused on Goal 2. Checking logs next.");
+      const idxWorkingTrace = html.indexOf("Thermy is working…");
+      assert.ok(idxFirstTrace >= 0, "earlier step block must render completed summary");
+      assert.ok(
+        idxInlineText > idxFirstTrace,
+        "intermediate text must render inline after first step block",
+      );
+      assert.ok(
+        idxWorkingTrace > idxInlineText,
+        "active trailing step block must render Thermy is working… after intermediate text",
+      );
+      assert.match(html, /Thermy is working… · Querying run logs/);
+
+      // Live SSE turn also renders interleaved blocks in order: step run -> intermediate text -> thought -> final text
+      const idxSseFirst = html.indexOf("First update. Digging deeper.");
+      const idxSseThought = html.indexOf("Thought · 1 step", idxSseFirst);
+      const idxSseFinal = html.indexOf("Final verdict.", idxSseThought);
+      assert.ok(idxSseFirst > idxWorkingTrace);
+      assert.ok(idxSseThought > idxSseFirst);
+      assert.ok(idxSseFinal > idxSseThought);
+
+      // Verify Magnesium TraceSteps receives working: true for active reasoning/tool steps
+      const TraceStepsComp = mgChat.TraceSteps as React.ComponentType<{
+        steps: unknown[];
+        working?: boolean;
+        toolLabels: unknown;
+      }>;
+      const activeTraceHtml = renderToStaticMarkup(
+        createElement(TraceStepsComp, {
+          steps: grouped[2]?.kind === "steps" ? grouped[2].steps : [],
+          working: true,
+          toolLabels: ThermyUiClient.THERMY_TOOL_LABELS,
+        }),
+      );
+      assert.match(activeTraceHtml, /data-status="running"/);
+      assert.match(activeTraceHtml, /animate-spin/);
+      assert.match(activeTraceHtml, /Querying run logs/);
+    } finally {
+      store.dispose();
+      dispose();
+      if (prevES === undefined) {
+        delete (globalThis as { EventSource?: unknown }).EventSource;
+      } else {
+        Object.defineProperty(globalThis, "EventSource", {
+          value: prevES,
+          configurable: true,
+          writable: true,
+        });
+      }
+      if (prevRaf === undefined) {
+        delete (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+      } else {
+        Object.defineProperty(globalThis, "requestAnimationFrame", {
+          value: prevRaf,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
+  });
+
+  it("reconciles stuck streaming turns on SSE ready/reconnect/visibilitychange, adopts optimistic turns on step/done, and builds draftId setup URLs", async () => {
+    // 1. buildCampaignSetupHash forwards draftId directly
+    assert.equal(
+      ThermyUiClient.buildCampaignSetupHash({ path: "guided", draftId: "draft_efc0bf33449929de" }),
+      "#/campaigns/new?path=guided&draft=draft_efc0bf33449929de",
+    );
+
+    // 2. SSE reconnect ("error" -> "ready"), visibilitychange unhide, and early step/done before send() settles
+    const esInstances: Array<{
+      url: string;
+      listeners: Map<string, Array<(ev: { data: string }) => void>>;
+      onerror?: () => void;
+    }> = [];
+    class MockReconnectEventSource {
+      url: string;
+      listeners = new Map<string, Array<(ev: { data: string }) => void>>();
+      onerror?: () => void;
+      constructor(url: string) {
+        this.url = url;
+        esInstances.push(this);
+      }
+      addEventListener(type: string, fn: (ev: { data: string }) => void) {
+        this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);
+      }
+      close() {}
+    }
+    const emitToLatest = (type: string, payload: Record<string, unknown>) => {
+      const es = esInstances[esInstances.length - 1];
+      if (!es) return;
+      const data = JSON.stringify(payload);
+      for (const fn of es.listeners.get(type) ?? []) fn({ data });
+    };
+
+    let serverDone = false;
+    let sessionGetCount = 0;
+    let resolveSend!: (res: Record<string, unknown>) => void;
+    const { rt } = makeMockRuntime({
+      sendHandler: () =>
+        new Promise<Record<string, unknown>>((resolve) => {
+          resolveSend = resolve;
+        }),
+      sessionGetHandler: (sid) => {
+        sessionGetCount += 1;
+        return {
+          id: sid,
+          title: "Recovery test",
+          updatedAt: "2026-12-30T08:00:00.000Z",
+          current: true,
+          turns: serverDone
+            ? [
+                {
+                  id: "msg_stuck_1",
+                  userText: "Check status",
+                  steps: [{ type: "reasoning", id: "r0", text: "Checked." }],
+                  parts: [
+                    { type: "reasoning", id: "r0", text: "Checked." },
+                    { type: "text", id: "t0", text: "All good." },
+                  ],
+                  reply: "All good.",
+                  done: true,
+                },
+              ]
+            : [
+                {
+                  id: "msg_stuck_1",
+                  userText: "Check status",
+                  steps: [],
+                  parts: [],
+                  reply: "",
+                  done: false,
+                },
+              ],
+        };
+      },
+    });
+
+    const prevES = (globalThis as { EventSource?: unknown }).EventSource;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const docListeners = new Map<string, Array<() => void>>();
+    const mockDoc = {
+      hidden: false,
+      addEventListener(type: string, fn: () => void) {
+        docListeners.set(type, [...(docListeners.get(type) ?? []), fn]);
+      },
+      removeEventListener(type: string, fn: () => void) {
+        docListeners.set(
+          type,
+          (docListeners.get(type) ?? []).filter((f) => f !== fn),
+        );
+      },
+    };
+    Object.defineProperty(globalThis, "EventSource", {
+      value: MockReconnectEventSource,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, "document", {
+      value: mockDoc,
+      configurable: true,
+      writable: true,
+    });
+
+    const store = ThermyUiClient.createThermyStore(rt);
+    try {
+      await store.bootstrap();
+      store.connectStream("sess_1");
+
+      // 2a. Start a turn while serverDone=false -> turn is streaming
+      const sendP = store.sendMessage("Check status", { target: "workbench" });
+
+      // Step arrives BEFORE send() resolves (turn still has optimistic id opt_*) -> must NOT be dropped!
+      emitToLatest("step", {
+        sessionId: "sess_1",
+        turnId: "msg_stuck_1",
+        step: { type: "reasoning", id: "r0", text: "Early thought before send resolved." },
+      });
+      const turnsMidSend = (
+        store.getState().sessionDetails as Record<
+          string,
+          { turns?: Array<{ id: string; steps?: Array<{ text?: string }>; done?: boolean }> }
+        >
+      ).sess_1?.turns;
+      const adopted = turnsMidSend?.find((t) => t.id === "msg_stuck_1");
+      assert.ok(adopted, "step arriving before send() resolves must adopt optimistic turn");
+      assert.equal(adopted?.steps?.[0]?.text, "Early thought before send resolved.");
+
+      resolveSend({ sessionId: "sess_1", messageId: "msg_stuck_1" });
+      await sendP;
+      assert.equal(store.getState().streamingSessionId, "sess_1");
+
+      // 2b. Simulate turn finishing on server while SSE missed it, then visibilitychange returns to tab
+      serverDone = true;
+      const countBeforeVisible = sessionGetCount;
+      mockDoc.hidden = false;
+      for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+      await new Promise((r) => setTimeout(r, 25));
+
+      assert.ok(
+        sessionGetCount > countBeforeVisible,
+        "visibilitychange return while streaming must call loadSession to catch missed turn completion",
+      );
+      const settledTurns = (
+        store.getState().sessionDetails as Record<
+          string,
+          { turns?: Array<{ id: string; reply?: string; done?: boolean }> }
+        >
+      ).sess_1?.turns;
+      const finished = settledTurns?.find((t) => t.id === "msg_stuck_1");
+      assert.equal(finished?.done, true);
+      assert.equal(finished?.reply, "All good.");
+      assert.equal(
+        store.getState().streamingSessionId,
+        "",
+        "loadSession completing a pending turn must clear streamingSessionId",
+      );
+
+      // 2c. Simulate SSE error + reconnect "ready" triggering loadSession catch-up
+      const countBeforeReady = sessionGetCount;
+      esInstances[esInstances.length - 1]?.onerror?.();
+      store.connectStream("sess_1");
+      emitToLatest("ready", { sessionId: "sess_1" });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.ok(
+        sessionGetCount > countBeforeReady,
+        "SSE ready after reconnect must trigger loadSession catch-up",
+      );
+
+      // 2d. Early delta arriving before send() resolves must adopt the single optimistic turn (no duplicate opt_* bubble)
+      store.update({
+        sessionDetails: {
+          ...(store.getState().sessionDetails as Record<string, unknown>),
+          sess_1: {
+            id: "sess_1",
+            title: "Stuck turn test",
+            updatedAt: "2026-12-30T08:00:00.000Z",
+            current: true,
+            turns: [{ id: "opt_early_delta", userText: "Hello", done: false }],
+          },
+        },
+      });
+      emitToLatest("delta", {
+        sessionId: "sess_1",
+        turnId: "msg_early_delta",
+        delta: "Hi there!",
+      });
+      await new Promise((r) => setTimeout(r, 35));
+      const earlyDeltaTurns =
+        (
+          store.getState().sessionDetails as Record<
+            string,
+            { turns?: Array<{ id: string; reply?: string; userText?: string }> }
+          >
+        ).sess_1?.turns ?? [];
+      assert.equal(earlyDeltaTurns.length, 1);
+      assert.equal(earlyDeltaTurns[0]?.id, "msg_early_delta");
+      assert.equal(earlyDeltaTurns[0]?.userText, "Hello");
+      assert.equal(earlyDeltaTurns[0]?.reply, "Hi there!");
+    } finally {
+      store.dispose();
+      if (prevES === undefined) {
+        delete (globalThis as { EventSource?: unknown }).EventSource;
+      } else {
+        Object.defineProperty(globalThis, "EventSource", {
+          value: prevES,
+          configurable: true,
+          writable: true,
+        });
+      }
+      if (prevDoc === undefined) {
+        delete (globalThis as { document?: unknown }).document;
+      } else {
+        Object.defineProperty(globalThis, "document", {
+          value: prevDoc,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
+  });
 });

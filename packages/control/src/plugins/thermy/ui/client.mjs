@@ -861,6 +861,45 @@ export function normalizeTraceStep(step, idx = 0) {
   };
 }
 
+export function buildThermyReplyBlocks(turn) {
+  const rawParts = Array.isArray(turn?.parts) && turn.parts.length > 0 ? turn.parts : null;
+  if (!rawParts) {
+    const blocks = [];
+    const steps = (turn?.steps ?? []).map((s, idx) => normalizeTraceStep(s, idx)).filter(Boolean);
+    if (steps.length > 0) blocks.push({ kind: "steps", steps });
+    if (turn?.reply) blocks.push({ kind: "text", text: String(turn.reply) });
+    return blocks;
+  }
+  const blocks = [];
+  let stepIdx = 0;
+  for (const part of rawParts) {
+    if (!part || typeof part !== "object") continue;
+    if (part.type === "text") {
+      const text = String(part.text ?? "");
+      if (!text) continue;
+      const last = blocks[blocks.length - 1];
+      if (last?.kind === "text") {
+        last.text += text;
+      } else {
+        blocks.push({ kind: "text", text });
+      }
+      continue;
+    }
+    const normalized = normalizeTraceStep(part, stepIdx++);
+    if (!normalized) continue;
+    const last = blocks[blocks.length - 1];
+    if (last?.kind === "steps") {
+      last.steps.push(normalized);
+    } else {
+      blocks.push({ kind: "steps", steps: [normalized] });
+    }
+  }
+  if (blocks.length === 0 && turn?.reply) {
+    blocks.push({ kind: "text", text: String(turn.reply) });
+  }
+  return blocks;
+}
+
 export function captureActiveScreenSnapshot() {
   if (typeof document === "undefined") return { activeTab: undefined, screenSummary: undefined };
   const main = document.querySelector("main") ?? document.body;
@@ -1083,12 +1122,14 @@ export function buildCampaignSetupHash(cmd) {
           ? "template-guided"
           : "guided";
   const parts = [`path=${encodeURIComponent(normPath)}`];
+  const draftId = typeof cmd?.draftId === "string" ? cmd.draftId.trim() : "";
   const templateId = typeof cmd?.templateId === "string" ? cmd.templateId.trim() : "";
   const prompt = typeof cmd?.prompt === "string" ? cmd.prompt.trim() : "";
   const repoUrl = typeof cmd?.repoUrl === "string" ? cmd.repoUrl.trim() : "";
   const parentRunId = typeof cmd?.parentRunId === "string" ? cmd.parentRunId.trim() : "";
   const parentHandoffRef =
     typeof cmd?.parentHandoffRef === "string" ? cmd.parentHandoffRef.trim() : "";
+  if (draftId) parts.push(`draft=${encodeURIComponent(draftId)}`);
   if (templateId) parts.push(`template=${encodeURIComponent(templateId)}`);
   if (prompt) parts.push(`prompt=${encodeURIComponent(prompt)}`);
   if (repoUrl) parts.push(`repo=${encodeURIComponent(repoUrl)}`);
@@ -1877,6 +1918,7 @@ export function createThermyStore(rt) {
   let reconnectTimer = null;
   let hiddenPauseTimer = null;
   let pausedForHidden = false;
+  let needsReconnectSync = false;
   let sseActivated = false;
   let visibilityListener = null;
   let deltaRafId = null;
@@ -2095,12 +2137,14 @@ export function createThermyStore(rt) {
       if (
         !st.done &&
         ((pt.reply?.length ?? 0) > (st.reply?.length ?? 0) ||
-          (pt.steps?.length ?? 0) > (st.steps?.length ?? 0))
+          (pt.steps?.length ?? 0) > (st.steps?.length ?? 0) ||
+          (pt.parts?.length ?? 0) > (st.parts?.length ?? 0))
       ) {
         return {
           ...st,
           reply: (pt.reply?.length ?? 0) >= (st.reply?.length ?? 0) ? pt.reply : st.reply,
           steps: (pt.steps?.length ?? 0) >= (st.steps?.length ?? 0) ? pt.steps : st.steps,
+          parts: (pt.parts?.length ?? 0) >= (st.parts?.length ?? 0) ? pt.parts : st.parts,
           done: Boolean(pt.done || st.done),
         };
       }
@@ -2112,7 +2156,7 @@ export function createThermyStore(rt) {
         pt?.id &&
         !String(pt.id).startsWith("opt_") &&
         !seen.has(pt.id) &&
-        (pt.done || Boolean(pt.reply) || (pt.steps?.length ?? 0) > 0)
+        (pt.done || Boolean(pt.reply) || (pt.steps?.length ?? 0) > 0 || (pt.parts?.length ?? 0) > 0)
       ) {
         merged.push(pt);
       }
@@ -2215,8 +2259,17 @@ export function createThermyStore(rt) {
             const nextSession = prevDetail
               ? { ...session, turns: mergeLoadedTurns(prevDetail.turns, serverTurns) }
               : session;
+            const prevHadPending = Boolean(prevDetail?.turns?.some((t) => t && !t.done));
+            const nextTurnsList = Array.isArray(nextSession.turns) ? nextSession.turns : [];
+            const nextHasPending = nextTurnsList.some((t) => t && !t.done);
+            const clearStreaming =
+              prev.streamingSessionId === session.id &&
+              prevHadPending &&
+              !nextHasPending &&
+              nextTurnsList.some((t) => t?.done);
             return {
               ...prev,
+              ...(clearStreaming ? { streamingSessionId: "" } : {}),
               sessionDetails: { ...prev.sessionDetails, [session.id]: nextSession },
             };
           });
@@ -2922,12 +2975,40 @@ export function createThermyStore(rt) {
           turns: [],
         };
         const turns = [...(cur.turns ?? [])];
-        const idx = turnId ? turns.findIndex((t) => t.id === turnId) : turns.length - 1;
+        const idx = findTurnIndexForStreamEvent(turns, turnId);
         if (idx < 0) {
-          turns.push({ id: turnId || `turn_${Date.now()}`, reply: chunk, done: false });
+          turns.push({
+            id: turnId || `turn_${Date.now()}`,
+            parts: [{ type: "text", text: chunk }],
+            reply: chunk,
+            done: false,
+          });
         } else {
           const prevTurn = turns[idx];
-          turns[idx] = { ...prevTurn, reply: `${prevTurn.reply ?? ""}${chunk}`, done: false };
+          const prevParts = Array.isArray(prevTurn.parts)
+            ? [...prevTurn.parts]
+            : [
+                ...(prevTurn.steps ?? []),
+                ...(prevTurn.reply ? [{ type: "text", text: prevTurn.reply }] : []),
+              ];
+          const lastPart = prevParts[prevParts.length - 1];
+          const continuingText = lastPart?.type === "text";
+          if (continuingText) {
+            prevParts[prevParts.length - 1] = {
+              ...lastPart,
+              text: `${lastPart.text ?? ""}${chunk}`,
+            };
+          } else {
+            prevParts.push({ type: "text", text: chunk });
+          }
+          const sep = continuingText || !prevTurn.reply ? "" : "\n\n";
+          turns[idx] = {
+            ...prevTurn,
+            ...(turnId && String(prevTurn.id).startsWith("opt_") ? { id: turnId } : {}),
+            parts: prevParts,
+            reply: `${prevTurn.reply ?? ""}${sep}${chunk}`,
+            done: false,
+          };
         }
         if (nextDetails === prev.sessionDetails) nextDetails = { ...prev.sessionDetails };
         nextDetails[sid] = { ...cur, turns };
@@ -2986,6 +3067,7 @@ export function createThermyStore(rt) {
               streamSource
             ) {
               pausedForHidden = true;
+              needsReconnectSync = true;
               closeStream();
             }
           }, SSE_HIDDEN_PAUSE_MS);
@@ -2996,17 +3078,60 @@ export function createThermyStore(rt) {
           hiddenPauseTimer = null;
         }
         flushPendingDeltas();
+        const targetSid =
+          lastDesiredStreamSessionId || getState().streamingSessionId || getState().activeSessionId;
         if (pausedForHidden && sseActivated && !streamSource) {
           pausedForHidden = false;
-          connectStream(lastDesiredStreamSessionId || getState().activeSessionId);
+          connectStream(targetSid);
+          if (targetSid && !isPendingSessionId(targetSid)) {
+            void loadSession(targetSid);
+          }
+        } else if (
+          getState().streamingSessionId &&
+          !isPendingSessionId(getState().streamingSessionId)
+        ) {
+          // Catch up any turn updates missed while background tab was throttled or device slept.
+          void loadSession(getState().streamingSessionId);
         }
       }
     };
     document.addEventListener("visibilitychange", visibilityListener);
   }
 
+  function findTurnIndexForStreamEvent(turns, turnId) {
+    if (turnId) {
+      const exact = turns.findIndex((t) => t?.id === turnId);
+      if (exact >= 0) return exact;
+      const optIndices = [];
+      for (let i = 0; i < turns.length; i += 1) {
+        if (String(turns[i]?.id).startsWith("opt_") && !turns[i]?.done) {
+          optIndices.push(i);
+        }
+      }
+      if (optIndices.length === 1) return optIndices[0];
+      return -1;
+    }
+    return turns.length - 1;
+  }
+
   function handleStreamEvent(eventName, payload) {
     if (!payload || typeof payload !== "object") return;
+    if (eventName === "ready") {
+      const sid =
+        (typeof payload.sessionId === "string" && payload.sessionId) ||
+        lastDesiredStreamSessionId ||
+        getState().streamingSessionId ||
+        getState().activeSessionId;
+      const shouldSync =
+        Boolean(sid) &&
+        !isPendingSessionId(sid) &&
+        (needsReconnectSync || getState().streamingSessionId === sid);
+      if (shouldSync) {
+        needsReconnectSync = false;
+        void loadSession(sid);
+      }
+      return;
+    }
     if (eventName === "ui_command") {
       void handleUiCommand(payload);
       return;
@@ -3151,19 +3276,48 @@ export function createThermyStore(rt) {
       const step = payload.step ?? payload;
       if (!sid || isPendingSessionId(sid) || !step) return;
       update((prev) => {
-        const cur = prev.sessionDetails[sid];
-        if (!cur) return prev;
+        const cur = prev.sessionDetails[sid] ?? {
+          id: sid,
+          title: "Current chat",
+          updatedAt: new Date().toISOString(),
+          current: true,
+          turns: [],
+        };
         const turns = [...(cur.turns ?? [])];
-        const idx = turnId ? turns.findIndex((t) => t.id === turnId) : turns.length - 1;
-        if (idx < 0) return prev;
-        const t = turns[idx];
-        const steps = [...(t.steps ?? [])];
-        const sIdx = step.id ? steps.findIndex((s) => s.id === step.id) : -1;
-        if (sIdx >= 0) steps[sIdx] = { ...steps[sIdx], ...step };
-        else steps.push(step);
-        turns[idx] = { ...t, steps };
+        const idx = findTurnIndexForStreamEvent(turns, turnId);
+        if (idx < 0) {
+          if (!turnId) return prev;
+          turns.push({
+            id: turnId,
+            steps: [step],
+            parts: [step],
+            reply: "",
+            done: false,
+          });
+        } else {
+          const t = turns[idx];
+          const steps = [...(t.steps ?? [])];
+          const sIdx = step.id ? steps.findIndex((s) => s.id === step.id) : -1;
+          if (sIdx >= 0) steps[sIdx] = { ...steps[sIdx], ...step };
+          else steps.push(step);
+          const parts = Array.isArray(t.parts)
+            ? [...t.parts]
+            : [...(t.steps ?? []), ...(t.reply ? [{ type: "text", text: t.reply }] : [])];
+          const pIdx = step.id
+            ? parts.findIndex((p) => p.type === step.type && p.id === step.id)
+            : -1;
+          if (pIdx >= 0) parts[pIdx] = { ...parts[pIdx], ...step };
+          else parts.push(step);
+          turns[idx] = {
+            ...t,
+            ...(turnId && String(t.id).startsWith("opt_") ? { id: turnId } : {}),
+            steps,
+            parts,
+          };
+        }
         return {
           ...prev,
+          streamingSessionId: prev.streamingSessionId || sid,
           sessionDetails: { ...prev.sessionDetails, [sid]: { ...cur, turns } },
         };
       });
@@ -3186,10 +3340,11 @@ export function createThermyStore(rt) {
           };
         }
         const turns = [...(cur.turns ?? [])];
-        const idx = turnId ? turns.findIndex((t) => t.id === turnId) : turns.length - 1;
+        const idx = findTurnIndexForStreamEvent(turns, turnId);
         if (idx >= 0) {
           turns[idx] = {
             ...turns[idx],
+            ...(turnId && String(turns[idx]?.id).startsWith("opt_") ? { id: turnId } : {}),
             done: true,
             ...(errText ? { error: errText } : {}),
           };
@@ -3248,6 +3403,7 @@ export function createThermyStore(rt) {
       }
       es.onerror = () => {
         if (disposed) return;
+        needsReconnectSync = true;
         closeStream();
         reconnectTimer = setTimeout(() => {
           if (!disposed) {
@@ -4602,7 +4758,12 @@ function makeSharedUi(rt, store) {
     return h(M.Count, null, unreadCount);
   }
 
-  const CollapsedTrace = memo(function CollapsedTrace({ steps, chatMod }) {
+  const CollapsedTrace = memo(function CollapsedTrace({
+    steps,
+    chatMod,
+    working = false,
+    label = "Thermy is working…",
+  }) {
     const [open, setOpen] = useState(false);
     const normalizedSteps = (steps ?? [])
       .map((s, idx) => normalizeTraceStep(s, idx))
@@ -4611,9 +4772,15 @@ function makeSharedUi(rt, store) {
     const tools = normalizedSteps.filter((s) => s.type === "tool");
     const failed = tools.filter((t) => Boolean(t.error)).length;
     const thought = normalizedSteps.some((s) => s.type === "reasoning");
-    const title = !tools.length
-      ? "Thought"
-      : `${thought ? "Thought and used" : "Used"} ${tools.length} ${tools.length === 1 ? "tool" : "tools"}`;
+    const title = working
+      ? label
+      : !tools.length
+        ? "Thought"
+        : `${thought ? "Thought and used" : "Used"} ${tools.length} ${tools.length === 1 ? "tool" : "tools"}`;
+    const description =
+      !working && failed
+        ? `${failed} failed`
+        : `${normalizedSteps.length} ${normalizedSteps.length === 1 ? "step" : "steps"}`;
 
     if (chatMod?.Trace && chatMod?.TraceCollapsible && chatMod?.TraceSteps) {
       return h(
@@ -4627,26 +4794,28 @@ function makeSharedUi(rt, store) {
             null,
             h(
               chatMod.TraceLine,
-              { status: failed ? "error" : undefined },
+              { status: working ? "running" : failed ? "error" : undefined },
               h(
                 chatMod.TraceIcon,
                 null,
-                failed ? ICONS.circleAlert(h, "size-3.5") : ICONS.circleCheck(h, "size-3.5"),
+                working
+                  ? ICONS.loaderCircle(h, "size-3.5 animate-spin")
+                  : failed
+                    ? ICONS.circleAlert(h, "size-3.5")
+                    : ICONS.circleCheck(h, "size-3.5"),
               ),
               h(chatMod.TraceTitle, null, title),
-              h(
-                chatMod.TraceDescription,
-                null,
-                failed
-                  ? `${failed} failed`
-                  : `${normalizedSteps.length} ${normalizedSteps.length === 1 ? "step" : "steps"}`,
-              ),
+              h(chatMod.TraceDescription, null, description),
             ),
           ),
           h(
             chatMod.TraceCollapsibleContent,
             null,
-            h(chatMod.TraceSteps, { steps: normalizedSteps, toolLabels: THERMY_TOOL_LABELS }),
+            h(chatMod.TraceSteps, {
+              steps: normalizedSteps,
+              working,
+              toolLabels: THERMY_TOOL_LABELS,
+            }),
           ),
         ),
       );
@@ -4657,7 +4826,7 @@ function makeSharedUi(rt, store) {
     const detailText =
       firstTool && firstLabel
         ? `${firstTool.error ? firstLabel.failed : firstTool.done ? firstLabel.done : firstLabel.doing}`
-        : `${normalizedSteps.length} ${normalizedSteps.length === 1 ? "step" : "steps"}`;
+        : description;
     return h(
       "div",
       { className: "rounded-md border border-border bg-muted/60 px-2.5 py-1.5 text-xs text-soft" },
@@ -4789,8 +4958,32 @@ function makeSharedUi(rt, store) {
 
   const TurnItem = memo(function TurnItem({ turn, chatMod, navigate }) {
     const savedPages = useMemo(() => extractSavedPagesFromSteps(turn.steps), [turn.steps]);
+    const blocks = useMemo(
+      () => buildThermyReplyBlocks(turn),
+      [turn.parts, turn.steps, turn.reply],
+    );
     const isStreamingTurn = !turn.done;
     const scrollerItem = P?.MessageScrollerItem;
+    const renderedBlocks = blocks.map((block, i) =>
+      block.kind === "text"
+        ? h(
+            "div",
+            { key: `text-${i}`, className: "min-w-0 text-sm leading-relaxed text-foreground" },
+            h(MarkdownText, {
+              text: block.text,
+              chatMod,
+              navigate,
+              streaming: isStreamingTurn && i === blocks.length - 1,
+            }),
+          )
+        : h(CollapsedTrace, {
+            key: `steps-${i}`,
+            steps: block.steps,
+            working: isStreamingTurn && i === blocks.length - 1,
+            label: "Thermy is working…",
+            chatMod,
+          }),
+    );
     const inner = h(
       Fragment,
       null,
@@ -4865,7 +5058,7 @@ function makeSharedUi(rt, store) {
                   turn.userText,
                 ),
             )),
-      (turn.steps?.length || turn.reply || turn.error || !turn.done) &&
+      (blocks.length > 0 || turn.error || !turn.done) &&
         (chatMod?.Message
           ? h(
               chatMod.Message,
@@ -4873,30 +5066,21 @@ function makeSharedUi(rt, store) {
               h(
                 chatMod.MessageContent,
                 { className: "gap-2.5" },
-                turn.steps &&
-                  turn.steps.length > 0 &&
-                  h(CollapsedTrace, { steps: turn.steps, chatMod }),
-                turn.reply &&
-                  h(
-                    "div",
-                    { className: "min-w-0 text-sm leading-relaxed text-foreground" },
-                    h(MarkdownText, {
-                      text: turn.reply,
-                      chatMod,
-                      navigate,
-                      streaming: isStreamingTurn,
-                    }),
-                  ),
+                ...renderedBlocks,
                 savedPages.length > 0 &&
                   h(
                     "div",
                     { className: "flex flex-col gap-1.5" },
                     ...savedPages.map((pg) => h(SavedPageCard, { key: pg.id, page: pg })),
                   ),
-                !turn.reply &&
+                blocks.length === 0 &&
                   !turn.done &&
                   !turn.error &&
-                  h("span", { className: "text-xs text-quiet" }, "Thinking…"),
+                  h(
+                    "span",
+                    { className: "animate-pulse text-xs text-quiet" },
+                    "Thermy is working…",
+                  ),
                 turn.error && h(M.Wrong, { said: turn.error }),
                 turn.done &&
                   turn.reply &&
@@ -4911,25 +5095,17 @@ function makeSharedUi(rt, store) {
           : h(
               "div",
               { className: "flex flex-col gap-2" },
-              turn.steps &&
-                turn.steps.length > 0 &&
-                h(CollapsedTrace, { steps: turn.steps, chatMod }),
-              turn.reply &&
-                h(MarkdownText, {
-                  text: turn.reply,
-                  chatMod,
-                  navigate,
-                  streaming: isStreamingTurn,
-                }),
+              ...renderedBlocks,
               savedPages.length > 0 &&
                 h(
                   "div",
                   { className: "flex flex-col gap-1.5" },
                   ...savedPages.map((pg) => h(SavedPageCard, { key: pg.id, page: pg })),
                 ),
-              !turn.reply &&
+              blocks.length === 0 &&
                 !turn.done &&
-                h("span", { className: "text-xs text-quiet" }, "Thinking…"),
+                !turn.error &&
+                h("span", { className: "animate-pulse text-xs text-quiet" }, "Thermy is working…"),
               turn.error && h(M.Wrong, { said: turn.error }),
             )),
     );

@@ -2411,6 +2411,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
               ...(turn.userText !== undefined ? { userText: turn.userText } : {}),
               ...(turn.files ? { files: [...turn.files] } : {}),
               ...(turn.steps ? { steps: turn.steps.map((s) => ({ ...s })) } : {}),
+              ...(turn.parts ? { parts: turn.parts.map((p) => ({ ...p })) } : {}),
               ...(turn.reply !== undefined ? { reply: turn.reply } : {}),
               done: turn.done,
               ...(turn.error !== undefined ? { error: turn.error } : {}),

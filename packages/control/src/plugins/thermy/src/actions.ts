@@ -136,11 +136,39 @@ export const ThermyChatStepSchema = z.discriminatedUnion("type", [
   }),
 ]);
 
+export const ThermyChatPartSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("reasoning"),
+    id: z.string().optional(),
+    text: z.string(),
+  }),
+  z.object({
+    type: z.literal("text"),
+    id: z.string().optional(),
+    text: z.string(),
+  }),
+  z.object({
+    type: z.literal("tool"),
+    id: z.string(),
+    name: z.string(),
+    done: z.boolean(),
+    error: z.boolean().optional(),
+    input: z.unknown().optional(),
+    inputPreview: z.string().optional(),
+    output: z.string().optional(),
+    durationMs: z.number().nonnegative().optional(),
+  }),
+]);
+
 export const ThermyChatTurnSchema = z.object({
   id: z.string(),
   userText: z.string().optional(),
   files: z.array(z.string()).optional(),
   steps: z.array(ThermyChatStepSchema).optional(),
+  parts: z
+    .array(ThermyChatPartSchema)
+    .optional()
+    .describe("Ordered turn timeline interleaving reasoning, assistant text, and tool calls."),
   reply: z.string().optional(),
   done: z.boolean(),
   error: z.string().optional(),

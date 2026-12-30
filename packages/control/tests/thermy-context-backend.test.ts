@@ -1041,10 +1041,10 @@ describe("Thermy Context Backend: llm-bridge 4-tier /models, compaction effort &
       },
     );
     assert.equal(compactRes.status, 200);
-    assert.deepEqual(capturedBodies[0]?.reasoning, { effort: "low" });
+    assert.deepEqual(capturedBodies[0]?.reasoning, { effort: "low", summary: "auto" });
     assert.equal(recorded[0]?.purpose, "thermy_compact");
 
-    // Tool-bearing chat call keeps user's "high" effort and purpose "thermy"
+    // Tool-bearing chat call keeps user's "high" effort + summary:"auto" and purpose "thermy"
     const chatRes = await llmFetch(`${buildThermyProviderBaseUrl("prov_codex")}/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -1056,7 +1056,7 @@ describe("Thermy Context Backend: llm-bridge 4-tier /models, compaction effort &
       }),
     });
     assert.equal(chatRes.status, 200);
-    assert.deepEqual(capturedBodies[1]?.reasoning, { effort: "high" });
+    assert.deepEqual(capturedBodies[1]?.reasoning, { effort: "high", summary: "auto" });
     assert.equal(recorded[1]?.purpose, "thermy");
 
     // offlineMode blocks non-bridge outbound URLs while keeping local LAN bridged LLM calls working
@@ -1074,6 +1074,250 @@ describe("Thermy Context Backend: llm-bridge 4-tier /models, compaction effort &
       }),
     });
     assert.equal(lanRes.status, 200);
+  });
+
+  it("requests reasoning summaries on Responses API, separates summary parts, and injects reasoning_effort on interactive reasoning chat models", async () => {
+    const publicIp = [93, 184, 216, 34].join(".");
+    const providers = new Map<string, ProviderRecord>([
+      [
+        "prov_chatgpt",
+        {
+          id: "prov_chatgpt",
+          kind: "openai-chatgpt",
+          name: "ChatGPT",
+          authKind: "chatgpt_plan",
+          apiShape: "plan",
+          baseUrl: null,
+          headers: {},
+          config: { defaultModel: "gpt-6.2-sol" },
+          enabled: true,
+          hasSecret: true,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      [
+        "prov_openai_resp",
+        {
+          id: "prov_openai_resp",
+          kind: "openai",
+          name: "OpenAI Responses",
+          authKind: "api_key",
+          apiShape: "openai_responses",
+          baseUrl: "https://api.openai.com/v1",
+          headers: {},
+          config: { defaultModel: "gpt-4o" },
+          enabled: true,
+          hasSecret: true,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      [
+        "prov_grok",
+        {
+          id: "prov_grok",
+          kind: "grok",
+          name: "Grok",
+          authKind: "grok_plan",
+          apiShape: "plan",
+          baseUrl: null,
+          headers: {},
+          config: { defaultModel: "grok-4" },
+          enabled: true,
+          hasSecret: true,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      [
+        "prov_openrouter",
+        {
+          id: "prov_openrouter",
+          kind: "openrouter",
+          name: "OpenRouter",
+          authKind: "api_key",
+          apiShape: "openai_chat",
+          baseUrl: "https://openrouter.ai/api/v1",
+          headers: {},
+          config: { defaultModel: "deepseek-r1:7b" },
+          enabled: true,
+          hasSecret: true,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+    ]);
+    const providerStore = {
+      getProvider: async (id: string) => providers.get(id) ?? null,
+      resolveCredentials: async () => ({ apiKey: "sk-test", accessToken: "tok-test" }),
+    } as unknown as ProviderStore;
+
+    let configuredEffort: string | undefined = "default";
+    const captured: Array<{ url: string; body: Record<string, unknown> }> = [];
+
+    const llmFetch = createThermyLlmFetch({
+      providerStore,
+      resolveHost: async () => [publicIp],
+      getEffort: () => configuredEffort,
+      baseFetch: async (url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        captured.push({ url: String(url), body });
+        if (String(url).includes("/responses") && body.stream === true) {
+          const sse = [
+            `data: ${JSON.stringify({ type: "response.created", response: { id: "resp_s", model: body.model } })}`,
+            `data: ${JSON.stringify({ type: "response.reasoning_summary_text.delta", delta: "**Checking run**" })}`,
+            `data: ${JSON.stringify({ type: "response.reasoning_summary_part.done" })}`,
+            `data: ${JSON.stringify({ type: "response.reasoning_summary_text.delta", delta: "**Inspecting logs**" })}`,
+            `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Found it." })}`,
+            `data: ${JSON.stringify({ type: "response.completed", response: { id: "resp_s", status: "completed", usage: { input_tokens: 10, output_tokens: 5, output_tokens_details: { reasoning_tokens: 4 } } } })}`,
+            "",
+          ].join("\n\n");
+          return new Response(sse, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (String(url).includes("/responses")) {
+          return Response.json({
+            id: "resp_json",
+            model: body.model,
+            output: [
+              {
+                type: "reasoning",
+                summary: [
+                  { type: "summary_text", text: "Part one." },
+                  { type: "summary_text", text: "Part two." },
+                ],
+              },
+              { type: "message", content: [{ type: "output_text", text: "Done." }] },
+            ],
+            usage: { input_tokens: 8, output_tokens: 4 },
+          });
+        }
+        return Response.json({
+          id: "chat_1",
+          choices: [
+            { index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" },
+          ],
+          usage: { prompt_tokens: 5, completion_tokens: 2 },
+        });
+      },
+    });
+
+    const toolList = [
+      { type: "function", function: { name: "thermite_runs_list", parameters: {} } },
+    ];
+
+    // 1. chatgpt_plan with effort="default" still requests summary:"auto" and separates reasoning summary parts with \n\n
+    const res1 = await llmFetch(`${buildThermyProviderBaseUrl("prov_chatgpt")}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-6.2-sol",
+        stream: true,
+        messages: [{ role: "user", content: "Check" }],
+        tools: toolList,
+      }),
+    });
+    const sseText = await res1.text();
+    assert.deepEqual(captured[0]?.body.reasoning, { summary: "auto" });
+    const reasoningChunks = sseText
+      .split("\n")
+      .filter((l) => l.startsWith("data: {"))
+      .map(
+        (l) =>
+          JSON.parse(l.slice(6)) as { choices?: Array<{ delta?: { reasoning_content?: string } }> },
+      )
+      .map((c) => c.choices?.[0]?.delta?.reasoning_content ?? "")
+      .join("");
+    assert.equal(reasoningChunks, "**Checking run**\n\n**Inspecting logs**");
+
+    // 2. Non-reasoning openai_responses model (gpt-4o) with effort="default" must NOT send reasoning
+    await llmFetch(`${buildThermyProviderBaseUrl("prov_openai_resp")}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4o",
+        stream: false,
+        messages: [{ role: "user", content: "Hi" }],
+        tools: toolList,
+      }),
+    });
+    assert.equal(captured[1]?.body.reasoning, undefined);
+
+    // 3. effort="off" disables reasoning even on chatgpt_plan
+    configuredEffort = "off";
+    await llmFetch(`${buildThermyProviderBaseUrl("prov_chatgpt")}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-6.2-sol",
+        stream: false,
+        messages: [{ role: "user", content: "Hi" }],
+        tools: toolList,
+      }),
+    });
+    assert.equal(captured[2]?.body.reasoning, undefined);
+
+    // 4. Non-streaming Responses JSON extracts reasoning summary into reasoning_content
+    configuredEffort = "high";
+    const jsonRes = await llmFetch(
+      `${buildThermyProviderBaseUrl("prov_chatgpt")}/chat/completions`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "gpt-6.2-sol",
+          stream: false,
+          messages: [{ role: "user", content: "Hi" }],
+          tools: toolList,
+        }),
+      },
+    );
+    const jsonParsed = (await jsonRes.json()) as {
+      choices: Array<{ message: { content: string; reasoning_content?: string } }>;
+    };
+    assert.deepEqual(captured[3]?.body.reasoning, { effort: "high", summary: "auto" });
+    assert.equal(jsonParsed.choices[0]?.message.reasoning_content, "Part one.\n\nPart two.");
+
+    // 5. grok_plan keeps effort without unsupported summary field
+    await llmFetch(`${buildThermyProviderBaseUrl("prov_grok")}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "grok-4",
+        stream: false,
+        messages: [{ role: "user", content: "Hi" }],
+        tools: toolList,
+      }),
+    });
+    assert.deepEqual(captured[4]?.body.reasoning, { effort: "high" });
+
+    // 6. Interactive standard openai_chat injects reasoning_effort for reasoning models, omits for non-reasoning
+    await llmFetch(`${buildThermyProviderBaseUrl("prov_openrouter")}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "deepseek-r1:7b",
+        stream: false,
+        messages: [{ role: "user", content: "Explain" }],
+        tools: toolList,
+      }),
+    });
+    assert.equal(captured[5]?.body.reasoning_effort, "high");
+
+    await llmFetch(`${buildThermyProviderBaseUrl("prov_openrouter")}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "llama3.1:8b",
+        stream: false,
+        messages: [{ role: "user", content: "Explain" }],
+        tools: toolList,
+      }),
+    });
+    assert.equal(captured[6]?.body.reasoning_effort, undefined);
   });
 });
 
@@ -3371,6 +3615,121 @@ describe("Thermy Context Review Hardening: nullable schemas, screen_read scope, 
       assert.equal(ownFxSends.length, 1);
       assert.equal(ownFxSends[0]?.text, "/fresh");
     } finally {
+      await backend.close();
+    }
+  });
+
+  it("re-opens live fxbot session pump from last cursor when stream closes cleanly while SSE subscriber is still active", async () => {
+    const encoder = new TextEncoder();
+    const streamCursors: number[] = [];
+    const seenEvents: Array<{ event: string; data: Record<string, unknown> }> = [];
+    const door = createDoorExecutor({ actions: [], handlers: {} });
+    const doorBridge = createThermyDoorBridge({ door });
+    const secrets = {
+      deriveSubkey: () => Buffer.alloc(32, 0x22),
+    } as unknown as SecretsStore;
+    const providerStore = {
+      getProvider: async () => null,
+      resolveCredentials: async () => ({}),
+    } as unknown as ProviderStore;
+
+    const fakeFx = {
+      settings: { update: async () => ({}) },
+      profiles: {
+        list: async () => [
+          {
+            id: "prof_1",
+            name: "Thermy",
+            isDefault: true,
+            provider: "fx_p1",
+            model: "gpt-6.2-sol",
+            sessionId: "sess_pump_1",
+            instructions: "",
+            effort: "medium",
+          },
+        ],
+        get: async () => ({
+          id: "prof_1",
+          name: "Thermy",
+          isDefault: true,
+          provider: "fx_p1",
+          model: "gpt-6.2-sol",
+          sessionId: "sess_pump_1",
+          instructions: "",
+          effort: "medium",
+        }),
+        update: async () => ({}),
+        sessions: async () => ({ sessions: [], next: null }),
+        earlier: async () => [],
+      },
+      providers: {
+        list: async () => [],
+        models: async () => [],
+      },
+      plugins: {
+        list: async () => [],
+        route: async () => new Response(JSON.stringify({ mode: "ask" }), { status: 200 }),
+      },
+      streamEnd: async () => 0,
+      stream: async (_profileId: string, cursor: number) => {
+        streamCursors.push(cursor);
+        if (streamCursors.length === 1) {
+          // Emit turn_start at cursor 1, then close cleanly (simulating provider restart / transient close).
+          return new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  `${JSON.stringify({ cursor: 1, type: "turn_start", messageId: "m_heal", input: "Hi" })}\n`,
+                ),
+              );
+              controller.close();
+            },
+          });
+        }
+        // Second open must resume from cursor 1 and deliver the reply + turn_end.
+        return new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `${JSON.stringify({ cursor: 2, type: "text_delta", messageId: "m_heal", delta: "Recovered!" })}\n` +
+                  `${JSON.stringify({ cursor: 3, type: "turn_end", messageId: "m_heal", stopReason: "end_turn" })}\n`,
+              ),
+            );
+          },
+        });
+      },
+      close: async () => {},
+    };
+
+    const backend = createFxbotInProcessBackend({
+      databaseUrl: "postgres://unused",
+      secrets,
+      llmBridge: { providerStore },
+      doorBridge,
+      fxbotFactory: async () =>
+        fakeFx as unknown as Awaited<
+          ReturnType<typeof import("@iammrduncan/fxbot-sdk").createFxbot>
+        >,
+    });
+    const ac = new AbortController();
+    try {
+      await backend.status("owner");
+      backend.subscribe(
+        "owner",
+        "sess_pump_1",
+        (ev) => seenEvents.push({ event: ev.event, data: ev.data }),
+        ac.signal,
+      );
+
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline && !seenEvents.some((e) => e.event === "done")) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.deepEqual(streamCursors.slice(0, 2), [0, 1]);
+      assert.ok(seenEvents.some((e) => e.event === "delta" && e.data.delta === "Recovered!"));
+      assert.ok(seenEvents.some((e) => e.event === "done"));
+    } finally {
+      ac.abort();
       await backend.close();
     }
   });

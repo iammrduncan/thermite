@@ -171,11 +171,20 @@ export type ThermyChatStep =
       durationMs?: number;
     }>;
 
+export type ThermyChatPart =
+  | ThermyChatStep
+  | Readonly<{
+      type: "text";
+      id?: string;
+      text: string;
+    }>;
+
 export type ThermyChatTurn = Readonly<{
   id: string;
   userText?: string;
   files?: readonly string[];
   steps?: readonly ThermyChatStep[];
+  parts?: readonly ThermyChatPart[];
   reply?: string;
   done: boolean;
   error?: string;

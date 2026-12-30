@@ -45,7 +45,9 @@ import {
   THERMY_DEFAULT_ENABLED_BOT_PLUGINS,
   THERMY_MANAGED_SENTINEL_KEY,
   THERMY_PLUGIN_MANIFEST,
+  ThermyChatPartSchema,
   ThermyChatStepSchema,
+  ThermyChatTurnSchema,
   validateBotPluginToggle,
   validateThermyMcpUrl,
 } from "../src/plugins/thermy/src/index.ts";
@@ -960,6 +962,121 @@ describe("Thermy bundled core plugin backend", () => {
       evEnd.some((e) => e.event === "done"),
       true,
     );
+
+    // Interleaved reasoning -> tool -> intermediate text -> reasoning -> tool -> final text preserves ordered parts & \n\n reply spacing
+    const interleavedNdjson = [
+      JSON.stringify({ cursor: 1, type: "turn_start", messageId: "msg_i", input: "Diagnose" }),
+      JSON.stringify({
+        cursor: 2,
+        type: "reasoning_delta",
+        messageId: "msg_i",
+        delta: "Check run.",
+      }),
+      JSON.stringify({
+        cursor: 3,
+        type: "tool_start",
+        messageId: "msg_i",
+        id: "t1",
+        name: "thermite_runs_get",
+        input: { runId: "r1" },
+      }),
+      JSON.stringify({
+        cursor: 4,
+        type: "tool_end",
+        messageId: "msg_i",
+        id: "t1",
+        name: "thermite_runs_get",
+        content: "{}",
+        isError: false,
+      }),
+      JSON.stringify({
+        cursor: 5,
+        type: "text_delta",
+        messageId: "msg_i",
+        delta: "Run is paused. ",
+      }),
+      JSON.stringify({
+        cursor: 6,
+        type: "text_delta",
+        messageId: "msg_i",
+        delta: "Checking logs next.",
+      }),
+      JSON.stringify({
+        cursor: 7,
+        type: "reasoning_delta",
+        messageId: "msg_i",
+        delta: "Inspect stderr.",
+      }),
+      JSON.stringify({
+        cursor: 8,
+        type: "tool_start",
+        messageId: "msg_i",
+        id: "t2",
+        name: "thermite_logs_query",
+        input: { runId: "r1" },
+      }),
+      JSON.stringify({
+        cursor: 9,
+        type: "tool_end",
+        messageId: "msg_i",
+        id: "t2",
+        name: "thermite_logs_query",
+        content: "[]",
+        isError: false,
+      }),
+      JSON.stringify({
+        cursor: 10,
+        type: "text_delta",
+        messageId: "msg_i",
+        delta: "Found the regex bug.",
+      }),
+      JSON.stringify({
+        cursor: 11,
+        type: "turn_end",
+        messageId: "msg_i",
+        stopReason: "end_turn",
+      }),
+    ].join("\n");
+
+    const interleavedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(`${interleavedNdjson}\n`));
+      },
+    });
+    const rawInterleaved = await drainFxbotStreamToTurns(interleavedStream, 11);
+    const hydratedInterleaved = mapFxbotTurnToThermyTurn(rawInterleaved[0]!);
+    assert.doesNotThrow(() => ThermyChatTurnSchema.parse(hydratedInterleaved));
+    assert.equal(hydratedInterleaved.steps?.length, 4);
+    assert.deepEqual(
+      hydratedInterleaved.parts?.map((p) => p.type),
+      ["reasoning", "tool", "text", "reasoning", "tool", "text"],
+    );
+    for (const part of hydratedInterleaved.parts ?? []) {
+      assert.doesNotThrow(() => ThermyChatPartSchema.parse(part));
+    }
+    assert.equal(
+      hydratedInterleaved.reply,
+      "Run is paused. Checking logs next.\n\nFound the regex bug.",
+    );
+
+    // Live translator matches hydrated interleaved parts & \n\n boundary spacing
+    const liveTranslate = createFxbotStreamLineTranslator(() => 2000);
+    let finalLiveTurn: Record<string, unknown> | undefined;
+    for (const line of interleavedNdjson.split("\n")) {
+      const evs = liveTranslate("sess_i", JSON.parse(line) as Record<string, unknown>);
+      for (const ev of evs) {
+        if (ev.event === "turn" && (ev.data.turn as { done?: boolean }).done) {
+          finalLiveTurn = ev.data.turn as Record<string, unknown>;
+        }
+      }
+    }
+    assert.ok(finalLiveTurn);
+    assert.doesNotThrow(() => ThermyChatTurnSchema.parse(finalLiveTurn));
+    assert.deepEqual(
+      (finalLiveTurn.parts as Array<{ type: string }>).map((p) => p.type),
+      ["reasoning", "tool", "text", "reasoning", "tool", "text"],
+    );
+    assert.equal(finalLiveTurn.reply, "Run is paused. Checking logs next.\n\nFound the regex bug.");
   });
 
   it("handles /models locally, preserves Anthropic thinking signatures + OAuth Bearer, supports chatgpt_plan/grok_plan/vertex, blocks SSRF redirects, and enforces dailySpendCapUsd", async () => {

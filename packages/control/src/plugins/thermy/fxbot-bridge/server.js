@@ -406,6 +406,11 @@ export default async function setup(fx) {
             description:
               'Target Campaign Studio entry: "guided" (from scratch) or "template-guided" (starting from a template).',
           },
+          draftId: {
+            type: "string",
+            description:
+              "Optional saved campaign draft ID (from thermite_campaigns_drafts_save/list) to open directly in Campaign Studio.",
+          },
           templateId: {
             type: "string",
             description: "Optional starter template ID (e.g. matmul-cpu, cuda-fp8-gemm).",
