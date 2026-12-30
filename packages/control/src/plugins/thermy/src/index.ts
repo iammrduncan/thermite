@@ -287,16 +287,23 @@ export function defaultInboxActions(
         { resolution: "dismiss", label: "Accept grade & settle" },
       ];
     case "worker_blocked":
-      return need.scope.goalId
-        ? [
-            { resolution: "resume", label: "Resolve & resume lane", primary: true },
-            { resolution: "override", label: "Redirect lane to other goal" },
-            { resolution: "dismiss", label: "Dismiss" },
-          ]
-        : [
-            { resolution: "resume", label: "Resolve & resume lane", primary: true },
-            { resolution: "dismiss", label: "Dismiss" },
-          ];
+      return need.advisory === true
+        ? need.scope.goalId
+          ? [
+              { resolution: "dismiss", label: "Acknowledge", primary: true },
+              { resolution: "override", label: "Redirect lane to other goal" },
+            ]
+          : [{ resolution: "dismiss", label: "Acknowledge", primary: true }]
+        : need.scope.goalId
+          ? [
+              { resolution: "resume", label: "Resolve & resume lane", primary: true },
+              { resolution: "override", label: "Redirect lane to other goal" },
+              { resolution: "dismiss", label: "Dismiss" },
+            ]
+          : [
+              { resolution: "resume", label: "Resolve & resume lane", primary: true },
+              { resolution: "dismiss", label: "Dismiss" },
+            ];
     case "build_loop":
     case "goal_stalled":
       return [

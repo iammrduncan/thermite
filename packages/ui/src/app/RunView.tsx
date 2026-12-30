@@ -1370,7 +1370,7 @@ export function resolveAttemptSelection(
  */
 export function classifyRunNeedStatus(
   runStatus: string | undefined,
-  openNeeds: readonly Pick<Api.NeedSummary, "kind">[],
+  openNeeds: readonly Pick<Api.NeedSummary, "kind" | "advisory">[],
   wrapUpRequestedAt?: number,
 ): { isBlocked: boolean; needsReview: boolean; label: string; tone: M.Tone } {
   const activeStatus = runStatus ?? "";
@@ -1391,7 +1391,9 @@ export function classifyRunNeedStatus(
       tone: Api.runTone(activeStatus),
     };
   }
-  const hasBlockingNeed = openNeeds.some((n) => !NON_BLOCKING_NEED_KINDS.has(n.kind));
+  const hasBlockingNeed = openNeeds.some(
+    (n) => n.advisory !== true && !NON_BLOCKING_NEED_KINDS.has(n.kind),
+  );
   if (activeStatus === "running" && !hasBlockingNeed) {
     return {
       isBlocked: false,
@@ -4257,6 +4259,7 @@ export function RunNeedCard({
 }) {
   const isQuestionProposal = need.kind === "research_question_proposal";
   const isWorkerBlocked = need.kind === "worker_blocked";
+  const advisoryWorkerBlocked = isWorkerBlocked && need.advisory === true;
   const isResearchOscillation = need.kind === "research_oscillation";
   const advisoryOscillation = isResearchOscillation && need.advisory === true;
   const oscillationHypothesisId = need.scope?.hypothesisId;
@@ -4356,6 +4359,15 @@ export function RunNeedCard({
               {advisoryOscillation ? "Non-blocking" : "Hypothesis stalled"}
             </P.Badge>
           )}
+          {isWorkerBlocked && advisoryWorkerBlocked && (
+            <P.Badge
+              variant="outline"
+              data-testid={`need-blocker-mode-${need.needId}`}
+              className="ml-1.5 h-4.5 px-1.5 font-mono text-[10px] font-normal text-soft"
+            >
+              Non-blocking
+            </P.Badge>
+          )}
           {isWorkerBlocked && blockerLaneId && (
             <span className="text-quiet"> · {blockerLaneId}</span>
           )}
@@ -4381,7 +4393,10 @@ export function RunNeedCard({
         />
       }
     >
-      {Api.getNeedResolutionActions(need.kind, { goalId: blockerGoalId }).map((actSpec) => (
+      {Api.getNeedResolutionActions(need.kind, {
+        goalId: blockerGoalId,
+        advisory: need.advisory === true,
+      }).map((actSpec) => (
         <M.Act
           key={actSpec.resolution}
           look={actSpec.look}

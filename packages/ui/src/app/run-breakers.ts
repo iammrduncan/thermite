@@ -20,7 +20,7 @@ export function isNonBlockingNeedKind(kind: string): boolean {
  * whose kind is not in `NON_BLOCKING_NEED_KINDS`.
  */
 export function computeBlockedRunIds(
-  needs: readonly Pick<Api.NeedSummary, "runId" | "kind" | "status">[],
+  needs: readonly Pick<Api.NeedSummary, "runId" | "kind" | "status" | "advisory">[],
   runs: readonly Pick<Api.RunSummary, "runId" | "status">[] = [],
 ): Set<string> {
   const statusByRunId = new Map<string, string>();
@@ -30,7 +30,7 @@ export function computeBlockedRunIds(
     if (!n.runId || (n.status && n.status !== "open")) continue;
     const runStatus = statusByRunId.get(n.runId);
     if (runStatus === "completed" || runStatus === "closed") continue;
-    if (runStatus === "paused" || !isNonBlockingNeedKind(n.kind)) {
+    if (runStatus === "paused" || (n.advisory !== true && !isNonBlockingNeedKind(n.kind))) {
       blocked.add(n.runId);
     }
   }
@@ -444,6 +444,21 @@ export function evaluateNoiseBreakers(input: NoiseBreakersInput): NoiseBreakersS
       deltaTone: "wrong",
       sub: `${pausedLane.laneId} paused · ${baseCounters}`,
       tripped: true,
+    };
+  }
+
+  // 10b. Non-blocking advisory lane stall / blocker notice while run stays active
+  const advisoryBlockerNeed = activeNeeds.find(
+    (n) => n.kind === "worker_blocked" && n.advisory === true,
+  );
+  if (advisoryBlockerNeed) {
+    return {
+      value: "Advisory",
+      delta: "stalled lane",
+      deltaTone: "needs",
+      sub: `Lane stalled (active) · ${baseCounters}`,
+      detail: advisoryBlockerNeed.summary,
+      tripped: false,
     };
   }
 

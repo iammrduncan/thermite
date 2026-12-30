@@ -62,11 +62,13 @@ type Killed = "timeout" | "memory" | "disk" | "cancelled";
 type Res1 = { exitCode: number | null; signal: string | null; stdout: string };
 export type ZoneExecResult = Res1 & { stderr: string; killedFor?: Killed };
 type ReadOpts = { offset?: number; limit?: number };
+type WriteOpts = { executable?: boolean };
 type ExecOpts = { timeoutMs?: number; env?: Record<string, string>; signal?: AbortSignal };
 type Z1 = { readonly id: string; readonly workspaceDir: string };
 type Z2 = {
   readFile(r: string, o?: ReadOpts): P<string>;
-  writeFile(r: string, c: string): P<void>;
+  writeFile(r: string, c: string, o?: WriteOpts): P<void>;
+  chmod?(r: string, mode: number): P<void>;
 };
 type Z3 = { editFile(r: string, a: string, b: string, all?: boolean): P<number> };
 type Z4 = {

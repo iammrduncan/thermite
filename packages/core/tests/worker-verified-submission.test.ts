@@ -1500,4 +1500,169 @@ goals:
     assert.equal(parsedNeeds.needs[0]?.scope?.goalId, "smoke-short");
     assert.equal(parsedNeeds.needs[0]?.blocker?.category, "missing_asset");
   });
+
+  it("opens a deduplicated non-blocking advisory worker_blocked Need on prolonged default-mode stagnation without pausing the lane", () => {
+    const h = seedRun("goal");
+    h.step(
+      { type: "lane.goal_assigned", runId: "run-1", laneId: "lane-1", goalId: "scaffold-and-pin" },
+      1_050,
+    );
+
+    // Turns 1..11: Teacher fires at 4 and 8, but 0 Needs open (normal engineering iteration)
+    for (let turn = 1; turn <= 11; turn += 1) {
+      const ts = 10_000 + turn * 400_000;
+      h.step(
+        {
+          type: "lane.wip_updated",
+          runId: "run-1",
+          laneId: "lane-1",
+          workingPhase: "working",
+          wipSummary: "Scripts still 100644; no chmod in virtual bash",
+          incrementNoSubmitTurns: true,
+        },
+        ts,
+      );
+    }
+    assert.equal(
+      Object.values(h.state.needs).filter((n) => n.status === "open").length,
+      0,
+      "must NOT open an advisory Need before the 3rd Teacher stagnation cycle (turn 12)",
+    );
+
+    // Turn 12 (3rd Teacher cycle): opens ONE non-blocking advisory worker_blocked Need while lane stays active
+    const efs12 = h.step(
+      {
+        type: "lane.wip_updated",
+        runId: "run-1",
+        laneId: "lane-1",
+        workingPhase: "working",
+        wipSummary: "Scripts still 100644; no chmod in virtual bash",
+        incrementNoSubmitTurns: true,
+      },
+      10_000 + 12 * 400_000,
+    );
+    assert.equal(
+      efs12.some((ef) => ef.kind === "trigger_advisor" && ef.role === "teacher"),
+      true,
+      "turn 12 still triggers Teacher rescue",
+    );
+    const openAt12 = Object.values(h.state.needs).filter(
+      (n) => n.runId === "run-1" && n.kind === "worker_blocked" && n.status === "open",
+    );
+    assert.equal(openAt12.length, 1, "turn 12 must open one advisory worker_blocked Need");
+    assert.equal(openAt12[0]?.advisory, true);
+    assert.deepEqual(openAt12[0]?.scope, { laneId: "lane-1", goalId: "scaffold-and-pin" });
+    assert.equal(
+      h.state.runs["run-1"]?.lanes["lane-1"]?.status,
+      "active",
+      "advisory Need must NOT pause lane",
+    );
+    assert.equal(
+      h.state.runs["run-1"]?.lanes["lane-1"]?.workingPhase,
+      "working",
+      "advisory Need must NOT mark active lane blocked",
+    );
+    assert.equal(h.state.runs["run-1"]?.blockedGoalIds, undefined);
+
+    // Further stagnation turns (13..16) deduplicate cleanly (still only 1 open advisory Need)
+    for (let turn = 13; turn <= 16; turn += 1) {
+      h.step(
+        {
+          type: "lane.wip_updated",
+          runId: "run-1",
+          laneId: "lane-1",
+          workingPhase: "working",
+          incrementNoSubmitTurns: true,
+        },
+        10_000 + turn * 400_000,
+      );
+    }
+    assert.equal(
+      Object.values(h.state.needs).filter(
+        (n) => n.runId === "run-1" && n.kind === "worker_blocked" && n.status === "open",
+      ).length,
+      1,
+    );
+
+    // Dismissing the advisory Need resets noSubmitTurns while keeping workingPhase="working"
+    const advNeed = openAt12[0];
+    assert.ok(advNeed);
+    h.step(
+      {
+        type: "need.resolved",
+        needId: advNeed.needId,
+        runId: "run-1",
+        resolution: "dismiss",
+        actor: OWNER,
+      },
+      10_000 + 17 * 400_000,
+    );
+    assert.equal(h.state.runs["run-1"]?.lanes["lane-1"]?.status, "active");
+    assert.equal(h.state.runs["run-1"]?.lanes["lane-1"]?.workingPhase, "working");
+    assert.equal(h.state.runs["run-1"]?.lanes["lane-1"]?.noSubmitTurns, 0);
+
+    // Opening a blocking worker_blocked Need supersedes an open advisory Need on the same scope
+    h.step(
+      {
+        type: "need.opened",
+        needId: "need:adv-2",
+        runId: "run-1",
+        kind: "worker_blocked",
+        advisory: true,
+        scope: { laneId: "lane-1", goalId: "scaffold-and-pin" },
+        summary: "Teacher advisory blocker",
+        blocker: {
+          category: "toolchain_error",
+          laneId: "lane-1",
+          goalId: "scaffold-and-pin",
+          evidence: "verified external tool gap",
+          judgeJobsWasted: 0,
+        },
+      },
+      10_000 + 18 * 400_000,
+    );
+    assert.equal(h.state.runs["run-1"]?.lanes["lane-1"]?.status, "active");
+    h.step(
+      {
+        type: "need.opened",
+        needId: "need:blk-1",
+        runId: "run-1",
+        kind: "worker_blocked",
+        scope: { laneId: "lane-1", goalId: "scaffold-and-pin" },
+        summary: "Hard lane pause",
+        blocker: {
+          category: "toolchain_error",
+          laneId: "lane-1",
+          goalId: "scaffold-and-pin",
+          evidence: "hard pause",
+          judgeJobsWasted: 0,
+        },
+      },
+      10_000 + 19 * 400_000,
+    );
+    assert.equal(h.state.needs["need:adv-2"]?.status, "resolved");
+    assert.equal(h.state.needs["need:blk-1"]?.status, "open");
+    assert.equal(h.state.runs["run-1"]?.lanes["lane-1"]?.status, "paused");
+    assert.equal(h.state.runs["run-1"]?.lanes["lane-1"]?.workingPhase, "blocked");
+    assert.deepEqual(replay(createInitialState(), h.log), h.state);
+
+    // Pure breaker also attaches advisoryNeed on 3rd identical preview error Teacher cycle (streak 9)
+    const runDef = seedRun("goal").state.runs["run-1"];
+    assert.ok(runDef);
+    const s3Err = evaluateLaneStagnationBreaker(
+      {
+        laneId: "lane-1",
+        status: "active",
+        identicalInvalidStreak: 0,
+        activeGoalId: "scaffold-and-pin",
+        identicalPreviewErrorStreak: 9,
+      },
+      runDef,
+    );
+    assert.equal(s3Err.stage, "teacher");
+    if (s3Err.stage === "teacher") {
+      assert.ok(s3Err.advisoryNeed);
+      assert.deepEqual(s3Err.advisoryNeed?.scope, { laneId: "lane-1", goalId: "scaffold-and-pin" });
+    }
+  });
 });

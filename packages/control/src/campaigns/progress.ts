@@ -407,7 +407,13 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
 
   const blockedNeedByGoal = new Map<string, string>();
   const openBlockedNeeds = Object.values(state.needs)
-    .filter((n) => n.runId === run.runId && n.status === "open" && n.kind === "worker_blocked")
+    .filter(
+      (n) =>
+        n.runId === run.runId &&
+        n.status === "open" &&
+        n.kind === "worker_blocked" &&
+        n.advisory !== true,
+    )
     .sort((a, b) => a.openedAt - b.openedAt || a.needId.localeCompare(b.needId));
   for (const need of openBlockedNeeds) {
     const gid = need.scope.goalId ?? need.blocker?.goalId;

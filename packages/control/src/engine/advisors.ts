@@ -37,6 +37,14 @@ type Obj = Record<string, unknown>;
 const FINDING_KINDS = new Set<M.AuditFindingKind>(["clean", "note", "defect", "gaming"]);
 const DIRECTIVE_KINDS = new Set<M.DirectiveKind>(["avoid", "focus", "constraint"]);
 const SEVERITIES = new Set<"low" | "medium" | "high">(["low", "medium", "high"]);
+const BLOCKER_CATEGORIES = new Set<M.BlockerCategory>([
+  "missing_asset",
+  "env_broken",
+  "impossible_spec",
+  "toolchain_error",
+  "external_dependency",
+  "other",
+]);
 const ANSWER_GRADES = new Set<M.AnswerGrade>([
   "unanswered",
   "minimal",
@@ -91,6 +99,14 @@ const STOP_WORDS = new Set([
   "from",
 ]);
 
+export type TeacherAdvisoryBlocker = R<{
+  category: M.BlockerCategory;
+  summary: string;
+  evidence: string;
+  laneId?: string;
+  goalId?: string;
+}>;
+
 export type TeacherMemberResult = R<{
   index: number;
   sessionId?: string;
@@ -99,6 +115,7 @@ export type TeacherMemberResult = R<{
   summary?: string;
   directives: readonly M.ScopedDirective[];
   hasStructuredDirectives?: boolean;
+  advisoryBlocker?: TeacherAdvisoryBlocker;
   error?: string;
   usage?: M.UsageTotals;
 }>;
@@ -189,6 +206,7 @@ export type AdvisorRunnerDeps = R<{
   getAgentExtensionApprovals?: GetAgentExtensionApprovalsFn;
   isOfflineMode?: IsOfflineModeFn;
   getCampaignExtensions?: GetCampaignExtensionsFn;
+  workerWallId?: string;
 }>;
 
 export type AdvisorRunner = R<{
@@ -335,6 +353,32 @@ function parseFinding(raw: unknown): M.AuditFinding | undefined {
     ...(severity ? { severity } : {}),
     ...(evidence ? { evidence } : {}),
   };
+}
+
+function parseAdvisoryBlocker(raw: unknown): TeacherAdvisoryBlocker | undefined {
+  if (!isObj(raw)) return undefined;
+  const rawCat = str(raw.category) as M.BlockerCategory;
+  const category: M.BlockerCategory = BLOCKER_CATEGORIES.has(rawCat) ? rawCat : "other";
+  const summary = str(raw.summary).slice(0, 500);
+  const evidence = str(raw.evidence).slice(0, 2_000);
+  if (!summary || !evidence) return undefined;
+  const laneId = str(raw.laneId ?? raw.lane_id) || undefined;
+  const goalId = str(raw.goalId ?? raw.goal_id) || undefined;
+  return {
+    category,
+    summary,
+    evidence,
+    ...(laneId ? { laneId } : {}),
+    ...(goalId ? { goalId } : {}),
+  };
+}
+
+function describeWorkerEditingSurface(workerWallId?: string): string {
+  const id = workerWallId?.trim() || "wall-tools";
+  if (id === "wall-os" || id === "wall-microsandbox") {
+    return `${id}: workers edit Control's Git worktree via read_file/list_files/search_files/write_file(executable?: boolean)/edit_file and an isolated local shell; checkpoint_wip/run_experiment/submit_attempt snapshot Control's worktree via Git (preserving 100755 modes). Remote run_probe executes inside a disposable runner container whose filesystem edits never sync back to Control's worktree.`;
+  }
+  return `${id}: workers edit Control's Git worktree via read_file/list_files/search_files/write_file(executable?: boolean for 100755/100644)/edit_file and an in-process virtual \`bash\` (text utilities, ls -l, test -x, and jailed chmod — NO git, compilers, Python, or OS shell). checkpoint_wip/run_experiment/submit_attempt snapshot Control's worktree via Git (preserving 100755 modes). Remote run_probe executes inside a disposable runner container whose filesystem edits never sync back to Control's worktree.`;
 }
 
 function tryParseJsonObject(text: string): Obj | null {
@@ -729,19 +773,21 @@ function buildAdvisorSubmitTool(
     directives: M.ScopedDirective[];
     summary?: string;
     answerGrade?: M.AnswerGrade;
+    advisoryBlocker?: TeacherAdvisoryBlocker;
   }) => void,
   defaultLaneId?: string,
 ): P.HarnessTool {
   const needsFinding = role === "auditor" || role === "reviewer";
   const isResearchReviewer = role === "reviewer" && mode === "research";
+  const isTeacher = role === "teacher";
   return {
     name: "submit_advisor_output",
     description: isResearchReviewer
       ? "Submit structured research review finding, independent AnswerGrade (unanswered | minimal | solid | thorough | verified), and optional concise directives (replaces prior reviewer directives for this question)."
       : needsFinding
         ? `Submit structured ${role} audit finding and optional directives (replaces prior ${role} directives for the affected scope).`
-        : role === "teacher"
-          ? "Submit structured teacher summary and the current concise set of scoped directives (replaces prior teacher directives; owner directives remain sticky)."
+        : isTeacher
+          ? "Submit structured teacher summary, current concise scoped directives (replaces prior teacher directives; owner directives remain sticky), and optional advisoryBlocker ONLY for verified external/spec/tool impossibilities."
           : `Submit structured ${role} summary and scoped directives.`,
     inputSchema: {
       type: "object",
@@ -771,6 +817,33 @@ function buildAdvisorSubmitTool(
               },
             }
           : {}),
+        ...(isTeacher
+          ? {
+              advisoryBlocker: {
+                type: "object",
+                description:
+                  "Optional non-blocking operator advisory Need. Emit ONLY after independently verifying from logs/diffs/workspace that an external environment, missing asset, campaign spec, or Thermite harness/tool gap strictly outside editable_paths prevents progress.",
+                properties: {
+                  category: {
+                    type: "string",
+                    enum: [
+                      "missing_asset",
+                      "env_broken",
+                      "impossible_spec",
+                      "toolchain_error",
+                      "external_dependency",
+                      "other",
+                    ],
+                  },
+                  summary: { type: "string", minLength: 1, maxLength: 500 },
+                  evidence: { type: "string", minLength: 1, maxLength: 2000 },
+                  laneId: { type: "string" },
+                  goalId: { type: "string" },
+                },
+                required: ["category", "summary", "evidence"],
+              },
+            }
+          : {}),
         directives: { type: "array", items: DIRECTIVE_ITEM_SCHEMA },
       },
       required: needsFinding ? ["finding"] : ["directives"],
@@ -788,12 +861,22 @@ function buildAdvisorSubmitTool(
       const answerGrade = isResearchReviewer
         ? parseAnswerGrade(input.answerGrade ?? input.answer_grade)
         : undefined;
-      onCapture({ finding, directives, summary, ...(answerGrade ? { answerGrade } : {}) });
+      const advisoryBlocker = isTeacher
+        ? parseAdvisoryBlocker(input.advisoryBlocker ?? input.advisory_blocker)
+        : undefined;
+      onCapture({
+        finding,
+        directives,
+        summary,
+        ...(answerGrade ? { answerGrade } : {}),
+        ...(advisoryBlocker ? { advisoryBlocker } : {}),
+      });
       return {
         ok: true,
         directiveCount: directives.length,
         ...(finding ? { finding } : {}),
         ...(answerGrade ? { answerGrade } : {}),
+        ...(advisoryBlocker ? { advisoryBlockerRecorded: true } : {}),
       };
     },
   };
@@ -855,6 +938,7 @@ export function buildRunSummaryContext(
     pendingRequests?: readonly M.WorkerResearchRequest[];
     hookExtraPrompt?: string;
     researchEvidence?: ResearchEvidenceSnapshot | null;
+    workerWallId?: string;
   }>,
 ): string {
   const attempts = Object.values(state.attempts)
@@ -902,6 +986,9 @@ export function buildRunSummaryContext(
     ...(parsedManifest?.device ? [`Target device: ${parsedManifest.device}`] : []),
     ...(parsedManifest?.editable_paths?.length
       ? [`Editable paths: ${parsedManifest.editable_paths.join(", ")}`]
+      : []),
+    ...(ef.role === "teacher" && (run.mode === "goal" || run.mode === "hill_climb")
+      ? [`Worker editing surface: ${describeWorkerEditingSurface(extra?.workerWallId)}`]
       : []),
     ...(run.championAttemptId ? [`Current champion: ${run.championAttemptId}`] : []),
     ...(hasGoalFrontierLine
@@ -1232,8 +1319,9 @@ export function buildRunSummaryContext(
       const lid = n.scope.laneId ?? n.blocker?.laneId ?? "?";
       const gid = n.scope.goalId ?? n.blocker?.goalId;
       const cat = n.blocker?.category ?? "other";
+      const modeTag = n.advisory === true ? " [advisory]" : "";
       lines.push(
-        `- [${n.needId}] lane=${lid}${gid ? ` goal=${gid}` : ""} (${cat}): ${n.summary.slice(0, 200)}`,
+        `- [${n.needId}]${modeTag} lane=${lid}${gid ? ` goal=${gid}` : ""} (${cat}): ${n.summary.slice(0, 200)}`,
       );
     }
   }
@@ -1321,7 +1409,7 @@ function roleInstructions(
     "1. Update KB notes in lessons/, research/, or plans/ (via kb_write) when you synthesize reusable insights.",
     "2. Curate the Priority Idea Queue using list_ideas, update_idea, and dismiss_idea (reprioritize high-leverage leads, dismiss stale/redundant ideas).",
     step3,
-    "4. Watch for refusal stubs, missing-interface stalls, or over-cautious capability-gate refusal loops (workers exiting, reverting, or spending zero-edit turns because a CLI flag, telemetry endpoint, runtime hook, or target-arch/admission/version guard inside editable_paths blocks the campaign objective): remind workers they own editable_paths and are expected to implement the real underlying support (kernels, fallbacks, hooks) and update the corresponding guards once backed by real code — give concrete incremental next steps (e.g. single-file compile checks with run_probe or fast run_experiment with check: false before a final check: true) rather than warning them away from implementing missing support. Never tell workers to give up, declare a goal impossible, or wait for a human operator — treat unverified blocker claims skeptically, direct workers to verify live container paths/env/toolchains with run_probe, decompose hard changes into the smallest compiling slice inside editable_paths, or discard_wip and pivot to a different approach, and NEVER instruct workers to spam propose_idea.",
+    "4. Watch for refusal stubs, missing-interface stalls, or over-cautious capability-gate refusal loops (workers exiting, reverting, or spending zero-edit turns because a CLI flag, telemetry endpoint, runtime hook, or target-arch/admission/version guard inside editable_paths blocks the campaign objective): remind workers they own editable_paths and are expected to implement the real underlying support (kernels, fallbacks, hooks) and update the corresponding guards once backed by real code — give concrete incremental next steps (e.g. single-file compile checks with run_probe or fast run_experiment with check: false before a final check: true) rather than warning them away from implementing missing support. Respect the disclosed Worker editing surface (never tell workers to invoke tools absent from their editing wall or expect disposable run_probe edits to persist). Never tell workers to give up or wait for a human operator — treat unverified blocker claims skeptically, direct workers to verify live container paths/env/toolchains with run_probe, decompose hard changes into the smallest compiling slice inside editable_paths, or discard_wip and pivot to a different approach, and NEVER instruct workers to spam propose_idea. ONLY if you have independently verified from logs/diffs/workspace that an external environment, missing-asset, campaign-spec, or Thermite harness/tool gap strictly outside editable_paths and the worker's editing surface prevents progress, attach `advisoryBlocker` in submit_advisor_output so the operator gets a non-blocking advisory Need while workers keep advancing.",
     "5. Emit a concise, self-contained set of current scoped directives (avoid, focus, constraint) via submit_advisor_output. Your new directives supersede prior teacher directives while owner/operator directives stay sticky.",
   ].join(" ");
 }
@@ -2019,6 +2107,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
         ...(focusTopic ? { focusTopic } : {}),
         ...(pendingRequests.length ? { pendingRequests } : {}),
         ...(beforeHook?.extraPrompt ? { hookExtraPrompt: beforeHook.extraPrompt } : {}),
+        ...(deps.workerWallId ? { workerWallId: deps.workerWallId } : {}),
       });
       const ideaTools = deps.buildIdeaTools?.(run, "teacher", ef.targetId) ?? [];
       const inspectionTools = buildAdvisorInspectionTools(run, state);
@@ -2039,6 +2128,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
             finding?: M.AuditFinding;
             directives: M.ScopedDirective[];
             summary?: string;
+            advisoryBlocker?: TeacherAdvisoryBlocker;
           } | null = null;
           const tool = buildAdvisorSubmitTool("teacher", run.mode, nowMs, idPrefix, (out) => {
             captured = out;
@@ -2070,16 +2160,25 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
           let directives: M.ScopedDirective[] = [];
           let summary: string | undefined;
           let hasStructuredDirectives = false;
+          let advisoryBlocker: TeacherAdvisoryBlocker | undefined;
           if (captured) {
-            const c = captured as { directives: M.ScopedDirective[]; summary?: string };
+            const c = captured as {
+              directives: M.ScopedDirective[];
+              summary?: string;
+              advisoryBlocker?: TeacherAdvisoryBlocker;
+            };
             directives = c.directives;
             summary = c.summary;
+            advisoryBlocker = c.advisoryBlocker;
             hasStructuredDirectives = true;
           } else {
             const fallback = tryParseJsonObject(turn.text);
             if (fallback) {
               directives = parseDirectives(fallback.directives, "teacher", nowMs, idPrefix);
               summary = str(fallback.summary) || undefined;
+              advisoryBlocker = parseAdvisoryBlocker(
+                fallback.advisoryBlocker ?? fallback.advisory_blocker,
+              );
               hasStructuredDirectives = Array.isArray(fallback.directives);
             } else if (turn.text.trim()) {
               summary = turn.text.trim().slice(0, 500);
@@ -2093,6 +2192,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
             ...(summary ? { summary } : {}),
             directives: dedupeDirectives(directives),
             hasStructuredDirectives,
+            ...(advisoryBlocker ? { advisoryBlocker } : {}),
             ...(turn.usage ? { usage: turn.usage } : {}),
           };
         }),
@@ -2219,6 +2319,44 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
         directiveCount: finalDirectives.length,
         preservedCount: preservedDirectives.length,
       });
+
+      const advisoryBlocker = succeeded.find((t) => t.advisoryBlocker)?.advisoryBlocker;
+      if (advisoryBlocker) {
+        const liveSt = deps.getState?.() ?? state;
+        const liveRun = liveSt.runs[run.runId] ?? run;
+        const laneId =
+          advisoryBlocker.laneId && M.isConfiguredWorkerLaneId(liveRun, advisoryBlocker.laneId)
+            ? advisoryBlocker.laneId
+            : targetLaneId;
+        const laneObj = laneId ? liveRun.lanes[laneId] : undefined;
+        const goalId = advisoryBlocker.goalId ?? laneObj?.activeGoalId;
+        const scope: M.NeedScope = {
+          ...(laneId ? { laneId } : {}),
+          ...(goalId ? { goalId } : {}),
+        };
+        if (!M.hasOpenNeed(liveSt, run.runId, "worker_blocked", scope)) {
+          const scopeTag = [laneId ?? "run", goalId].filter(Boolean).join(":");
+          await deps
+            .dispatch({
+              type: "need.opened",
+              needId: `need:${run.runId}:teacher_advisory:${scopeTag}:${now().toString(36)}:${++seq}`,
+              runId: run.runId,
+              kind: "worker_blocked",
+              advisory: true,
+              scope,
+              summary: advisoryBlocker.summary,
+              blocker: {
+                category: advisoryBlocker.category,
+                ...(laneId ? { laneId } : {}),
+                ...(goalId ? { goalId } : {}),
+                ...(laneObj?.workerDeviceLabel ? { deviceLabel: laneObj.workerDeviceLabel } : {}),
+                evidence: advisoryBlocker.evidence,
+                judgeJobsWasted: 0,
+              },
+            })
+            .catch(() => undefined);
+        }
+      }
 
       if (deps.onRecordAdvisor) {
         await Promise.resolve(

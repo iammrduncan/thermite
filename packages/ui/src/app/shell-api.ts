@@ -357,10 +357,18 @@ export type NeedActionSpec = Readonly<{
  */
 export function getNeedResolutionActions(
   kind: S,
-  opts?: Readonly<{ goalId?: S }>,
+  opts?: Readonly<{ goalId?: S; advisory?: boolean }>,
 ): readonly NeedActionSpec[] {
   switch (kind) {
     case "worker_blocked":
+      if (opts?.advisory) {
+        return opts.goalId
+          ? [
+              { resolution: "override", label: "Redirect lane to other goal", look: "plain" },
+              { resolution: "dismiss", label: "Acknowledge", look: "main" },
+            ]
+          : [{ resolution: "dismiss", label: "Acknowledge", look: "main" }];
+      }
       return opts?.goalId
         ? [
             { resolution: "dismiss", label: "Dismiss", look: "plain" },

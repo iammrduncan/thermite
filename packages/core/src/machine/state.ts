@@ -686,7 +686,7 @@ export function mergeDirectives(
   });
 }
 
-const sameScope = (a: T.NeedScope, b: T.NeedScope) =>
+export const sameScope = (a: T.NeedScope, b: T.NeedScope) =>
   a.attemptId === b.attemptId &&
   a.laneId === b.laneId &&
   a.hypothesisId === b.hypothesisId &&

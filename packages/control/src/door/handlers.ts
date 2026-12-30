@@ -4331,7 +4331,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         pluginHost,
       });
       const openWorkerBlockedNeeds = (stateIdx.openNeedsByRun.get(runId) ?? EMPTY_NEEDS_LIST)
-        .filter((n) => n.kind === "worker_blocked")
+        .filter((n) => n.kind === "worker_blocked" && n.advisory !== true)
         .sort((a, b) => a.openedAt - b.openedAt || a.needId.localeCompare(b.needId));
       const runPools = r.config.resources?.pools ?? effMf?.resources?.pools ?? [];
       const judgePool =

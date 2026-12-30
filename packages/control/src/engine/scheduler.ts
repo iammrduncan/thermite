@@ -1604,16 +1604,34 @@ export function buildZoneTools(
   editablePaths: Strs = ["**"],
   manifest?: RuntimeManifestRef,
 ): P.HarnessTool[] {
-  const [pc, ed] = [
-    ["path", "content"],
-    ["path", "old_text", "new_text"],
-  ];
+  const ed = ["path", "old_text", "new_text"];
   const allowedDesc = editablePaths.length ? editablePaths.join(", ") : "(none)";
-  const wr: P.HarnessTool["execute"] = async (i) => {
-    const fp = str(of(i).path);
-    await assertEditableToolPath(z.workspaceDir, fp, editablePaths, manifest);
-    await z.writeFile(fp, str(of(i).content));
-    return `wrote ${fp}`;
+  const writeTool: P.HarnessTool = {
+    name: "write_file",
+    description: `Write worktree file (allowed editable_paths: ${allowedDesc}; pass executable: true to persist as 100755 or false for 100644).`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        content: { type: "string" },
+        executable: {
+          type: "boolean",
+          description:
+            "Optional POSIX executable bit: true sets executable (100755 in Git), false clears execute bits (100644). Omit to preserve an existing file's mode (new files default to 100644).",
+        },
+      },
+      required: ["path", "content"],
+    },
+    idempotent: false,
+    writes: true,
+    execute: async (i) => {
+      const o = of(i);
+      const fp = str(o.path);
+      await assertEditableToolPath(z.workspaceDir, fp, editablePaths, manifest);
+      const executable = typeof o.executable === "boolean" ? o.executable : undefined;
+      await z.writeFile(fp, str(o.content), executable !== undefined ? { executable } : undefined);
+      return `wrote ${fp}${executable === true ? " (executable)" : executable === false ? " (non-executable)" : ""}`;
+    },
   };
   const edFn: P.HarnessTool["execute"] = async (i) => {
     const o = of(i);
@@ -1622,14 +1640,6 @@ export function buildZoneTools(
     return { replacements: await z.editFile(fp, str(o.old_text), str(o.new_text)) };
   };
   const writeDefs: ToolDef[] = [
-    [
-      "write_file",
-      `Write worktree file (allowed editable_paths: ${allowedDesc}).`,
-      pc,
-      pc,
-      true,
-      wr,
-    ],
     [
       "edit_file",
       `Edit worktree file (allowed editable_paths: ${allowedDesc}).`,
@@ -1645,14 +1655,14 @@ export function buildZoneTools(
       ex(["sh", "-c", str(of(i).command)], { signal: c.signal });
     writeDefs.push([
       "bash",
-      `Run jailed command (only modify files matching editable_paths: ${allowedDesc}).`,
+      `Run jailed command (only modify files matching editable_paths: ${allowedDesc}; supports chmod, ls -l, test -x, and text utilities).`,
       ["command"],
       ["command"],
       true,
       sh,
     ]);
   }
-  return [...buildReadOnlyWorkspaceTools(z), ...writeDefs.map(mkTool)];
+  return [...buildReadOnlyWorkspaceTools(z), writeTool, ...writeDefs.map(mkTool)];
 }
 
 export type BuildIdeaQueueToolsOptions = R<{

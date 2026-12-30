@@ -1193,10 +1193,26 @@ async function makeZone(
       const [s, ls] = [Math.max(0, o.offset ?? 0), t.split("\n")];
       return ls.slice(s, o.limit !== undefined ? s + o.limit : undefined).join("\n");
     },
-    async writeFile(rel, c) {
+    async writeFile(rel, c, wo) {
       const f = await jp(rel, true);
       await mk(path.dirname(f));
       await fs.writeFile(f, c, "utf8");
+      if (wo?.executable !== undefined) {
+        const cur = (await fs.stat(f)).mode & 0o777;
+        const next = wo.executable ? (cur | ((cur & 0o444) >> 2) | 0o100) & 0o777 : cur & ~0o111;
+        if (next !== cur) await fs.chmod(f, next);
+      }
+    },
+    async chmod(rel, mode) {
+      if (!Number.isInteger(mode) || mode < 0 || mode > 0o777 || (mode & 0o400) === 0) {
+        throw new Error(
+          `Invalid file mode: ${Number.isInteger(mode) ? mode.toString(8) : String(mode)}`,
+        );
+      }
+      const f = await jp(rel, false);
+      const st = await fs.lstat(f);
+      if (!st.isFile()) throw new Error(`chmod only supports regular files: ${rel}`);
+      await fs.chmod(f, mode);
     },
     async editFile(rel, a, b, all = false) {
       if (!a) return 0;

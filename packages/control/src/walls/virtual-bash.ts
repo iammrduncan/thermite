@@ -93,6 +93,45 @@ const cmp = (o: string, a: string, b: string): boolean => {
   if (o === "-eq" || o === "-ne") return (d === 0) === (o === "-eq");
   return o === "-lt" ? d < 0 : o === "-le" ? d <= 0 : o === "-gt" ? d > 0 : o === "-ge" && d >= 0;
 };
+const fmtMode = (kind: "file" | "dir", mode: number) => {
+  const b = (m: number) => `${m & 4 ? "r" : "-"}${m & 2 ? "w" : "-"}${m & 1 ? "x" : "-"}`;
+  return `${kind === "dir" ? "d" : "-"}${b((mode >> 6) & 7)}${b((mode >> 3) & 7)}${b(mode & 7)}`;
+};
+function applyChmodSpec(spec: string, cur: number): number | null {
+  if (/^[0-7]{3,4}$/.test(spec)) {
+    if (spec.length === 4 && spec[0] !== "0") return null;
+    return Number.parseInt(spec, 8) & 0o777;
+  }
+  let mode = cur & 0o777;
+  const clauses = spec.split(",");
+  if (!clauses.length) return null;
+  for (const raw of clauses) {
+    const m = /^([ugoa]*)([+-=])([rwxX]+)$/.exec(raw);
+    if (!m) return null;
+    const who = m[1] || "a";
+    const op = m[2];
+    const perms = m[3] ?? "";
+    let whoMask = 0;
+    if (who.includes("a")) whoMask = 0o777;
+    else {
+      if (who.includes("u")) whoMask |= 0o700;
+      if (who.includes("g")) whoMask |= 0o070;
+      if (who.includes("o")) whoMask |= 0o007;
+    }
+    let permMask = 0;
+    for (const c of perms) {
+      if (c === "r") permMask |= 0o444;
+      else if (c === "w") permMask |= 0o222;
+      else if (c === "x") permMask |= 0o111;
+      else if (c === "X" && (mode & 0o111) !== 0) permMask |= 0o111;
+    }
+    const bits = whoMask & permMask;
+    if (op === "+") mode |= bits;
+    else if (op === "-") mode &= ~bits;
+    else mode = (mode & ~whoMask) | bits;
+  }
+  return mode & 0o777;
+}
 const VF: Record<string, string> = { head: "n", tail: "n", sed: "e", awk: "F", cut: "df" };
 const BUILTINS: Record<string, Fn> = {
   true: () => "",
@@ -116,11 +155,55 @@ const BUILTINS: Record<string, Fn> = {
       return t === "d" ? `${Number.parseInt(v, 10) || 0}` : t === "f" ? `${+v || 0}` : v;
     });
   },
+  chmod: async ({ a }, _, fs) => {
+    let i = 0;
+    while (i < a.length) {
+      const arg = a[i] ?? "";
+      if (arg === "--") {
+        i += 1;
+        break;
+      }
+      if (arg === "-f" || arg === "-v" || arg === "-c") {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    const spec = a[i];
+    const files = a.slice(i + 1);
+    if (!spec || !files.length) return fail("chmod: missing operand", 1);
+    for (const file of files) {
+      const st = await fs.stat(file);
+      if (!st) return fail(`chmod: cannot access '${file}': No such file or directory`, 1);
+      if (st.kind !== "file") {
+        return fail(`chmod: cannot change mode of non-regular file '${file}'`, 1);
+      }
+      const next = applyChmodSpec(spec, st.mode);
+      if (next === null) return fail(`chmod: invalid mode: '${spec}'`, 1);
+      await fs.chmod(file, next);
+    }
+    return "";
+  },
   ls: async ({ fl, pos }, _, fs) => {
-    const es = (await fs.listDir(pos[0] ?? ".")).filter((e) => fl.has("a") || e.name[0] !== ".");
-    const r = (e: { name: string; kind: string; size: number }) =>
-      `${e.kind[0] === "d" ? "d" : "-"} ${`${e.size}`.padStart(8)} ${e.name}`;
-    return fmL(es.map((e) => (fl.has("l") ? r(e) : e.name)));
+    const targets = pos.length ? pos : ["."];
+    const fmt = (kind: "file" | "dir", mode: number, size: number, name: string) =>
+      fl.has("l") ? `${fmtMode(kind, mode)} ${`${size}`.padStart(8)} ${name}` : name;
+    const out: string[] = [];
+    for (const [idx, target] of targets.entries()) {
+      const st = await fs.stat(target);
+      if (!st) return fail(`ls: cannot access '${target}': No such file or directory`, 2);
+      if (st.kind === "file") {
+        out.push(fmt("file", st.mode, st.size, target));
+        continue;
+      }
+      if (targets.length > 1) {
+        if (idx > 0) out.push("");
+        out.push(`${target}:`);
+      }
+      const es = (await fs.listDir(target)).filter((e) => fl.has("a") || e.name[0] !== ".");
+      for (const e of es) out.push(fmt(e.kind, e.mode, e.size, e.name));
+    }
+    return fmL(out);
   },
   find: async ({ a }, _, fs) => {
     const opt = (k: string) => (a.includes(k) ? (a[a.indexOf(k) + 1] ?? "") : "");
@@ -238,9 +321,15 @@ const BUILTINS: Record<string, Fn> = {
     let hit = a.length === 1 && Boolean(a[0]);
     if (a.length === 2) {
       const [op, v = ""] = a;
-      const st = op === "-e" || op === "-f" || op === "-d" ? await fs.stat(v) : null;
+      const needStat =
+        op === "-e" || op === "-f" || op === "-d" || op === "-r" || op === "-w" || op === "-x";
+      const st = needStat ? await fs.stat(v) : null;
       if (op === "-z" || op === "-n") hit = op === "-z" ? !v : Boolean(v);
-      else hit = op === "-e" ? Boolean(st) : st?.kind === (op === "-f" ? "file" : "dir");
+      else if (op === "-e") hit = Boolean(st);
+      else if (op === "-f" || op === "-d") hit = st?.kind === (op === "-f" ? "file" : "dir");
+      else if (op === "-x") hit = Boolean(st && (st.mode & 0o111) !== 0);
+      else if (op === "-r") hit = Boolean(st && (st.mode & 0o444) !== 0);
+      else if (op === "-w") hit = Boolean(st && (st.mode & 0o222) !== 0);
     } else if (a.length === 3) hit = cmp(a[1] ?? "", a[0] ?? "", a[2] ?? "");
     return { code: (neg ? !hit : hit) ? 0 : 1, out: "", err: "" };
   },

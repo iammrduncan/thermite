@@ -17,7 +17,7 @@ export type WallExecChunk = R<{ stream: "stdout" | "stderr"; data: string; atMs:
 export type WallExecOptions = R<E1 & E2 & { onChunk?: (c: WallExecChunk) => void }>;
 export type WallExecResult = P.ZoneExecResult & R<{ timedOut: boolean; cancelled: boolean }>;
 export type WallExecRunner = (a: readonly string[], o?: WallExecOptions) => Promise<WallExecResult>;
-export type JailedEntry = R<{ name: string; kind: "file" | "dir"; size: number }>;
+export type JailedEntry = R<{ name: string; kind: "file" | "dir"; size: number; mode: number }>;
 export type JailedFs = ReturnType<typeof createJailedFs>;
 const isE = (e: unknown, c: string) => e instanceof Error && "code" in e && e.code === c;
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -61,7 +61,12 @@ export function createJailedFs(ws: string, o?: R<{ maxReadBytes?: number }>) {
       if (META_RE.test(name)) continue;
       const st = await fs.lstat(path.join(dir, name)).catch(() => null);
       if (st && !st.isSymbolicLink() && (st.isDirectory() || st.isFile()))
-        out.push({ name, kind: st.isDirectory() ? "dir" : "file", size: st.size });
+        out.push({
+          name,
+          kind: st.isDirectory() ? "dir" : "file",
+          size: st.size,
+          mode: st.mode & 0o777,
+        });
     }
     return out;
   };
@@ -102,12 +107,33 @@ export function createJailedFs(ws: string, o?: R<{ maxReadBytes?: number }>) {
     const f = await resolvePath(rel).catch((e) => (isNf(e) ? "" : Promise.reject(e)));
     const st = f ? await fs.lstat(f) : null;
     if (!st?.isDirectory() && !st?.isFile()) return null;
-    return { kind: (st.isDirectory() ? "dir" : "file") as "dir" | "file", size: st.size };
+    return {
+      kind: (st.isDirectory() ? "dir" : "file") as "dir" | "file",
+      size: st.size,
+      mode: st.mode & 0o777,
+    };
   };
-  const writeFile = async (rel: string, c: string) => {
+  const writeFile = async (rel: string, c: string, wo?: { executable?: boolean }) => {
     const f = await resolvePath(rel, true);
     await fs.mkdir(path.dirname(f), { recursive: true });
     await fs.writeFile(f, c, "utf8");
+    if (wo?.executable !== undefined) {
+      const cur = (await fs.stat(f)).mode & 0o777;
+      const next = wo.executable ? (cur | ((cur & 0o444) >> 2) | 0o100) & 0o777 : cur & ~0o111;
+      if (next !== cur) await fs.chmod(f, next);
+    }
+  };
+  const chmod = async (rel: string, mode: number) => {
+    if (!Number.isInteger(mode) || mode < 0 || mode > 0o777) {
+      throw valE(`Invalid file mode: ${Number.isInteger(mode) ? mode.toString(8) : String(mode)}`);
+    }
+    if ((mode & 0o400) === 0) {
+      throw valE("File mode must preserve owner read permission");
+    }
+    const f = await resolvePath(rel, false);
+    const st = await fs.lstat(f);
+    if (!st.isFile()) throw valE(`chmod only supports regular files: ${rel}`);
+    await fs.chmod(f, mode);
   };
   const editFile = async (rel: string, a: string, b: string, all = false) => {
     const [f, s] = a ? [await resolvePath(rel), await readFile(rel)] : ["", ""];
@@ -129,7 +155,7 @@ export function createJailedFs(ws: string, o?: R<{ maxReadBytes?: number }>) {
     return out;
   };
   const a = { rootDir, resolvePath, stat, listDir, listFiles };
-  return { ...a, readFile, writeFile, editFile, searchFiles };
+  return { ...a, readFile, writeFile, chmod, editFile, searchFiles };
 }
 export async function initZoneFs(spec: P.ZoneSpec, pfx: string, maxReadBytes?: number) {
   for (const d of [spec.workspaceDir, spec.scratchDir]) await fs.mkdir(d, { recursive: true });

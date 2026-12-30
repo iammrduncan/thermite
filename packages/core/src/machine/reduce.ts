@@ -182,6 +182,47 @@ function upsertWorkerBaselineLru(
   return Object.fromEntries(entries.filter(([k]) => !dropKeys.has(k)));
 }
 
+function hasOpenBlockingWorkerBlockedNeed(
+  s: S.ControlState,
+  runId: string,
+  scope: T.NeedScope,
+): boolean {
+  return Object.values(s.needs).some(
+    (n) =>
+      n.status === "open" &&
+      n.runId === runId &&
+      n.kind === "worker_blocked" &&
+      n.advisory !== true &&
+      S.sameScope(n.scope, scope),
+  );
+}
+
+function supersedeAdvisoryWorkerBlockedNeeds(
+  needs: Readonly<Record<string, S.NeedState>>,
+  runId: string,
+  scope: T.NeedScope,
+  now: number,
+): Readonly<Record<string, S.NeedState>> {
+  let out = needs;
+  for (const n of Object.values(needs)) {
+    if (
+      n.status === "open" &&
+      n.runId === runId &&
+      n.kind === "worker_blocked" &&
+      n.advisory === true &&
+      S.sameScope(n.scope, scope)
+    ) {
+      out = S.put(out, n.needId, {
+        ...n,
+        status: "resolved",
+        resolution: "dismiss",
+        resolvedAt: now,
+      });
+    }
+  }
+  return out;
+}
+
 function hasOpenWorkerBlockedOnLane(
   s: S.ControlState,
   runId: string,
@@ -194,6 +235,7 @@ function hasOpenWorkerBlockedOnLane(
       n.runId === runId &&
       n.status === "open" &&
       n.kind === "worker_blocked" &&
+      n.advisory !== true &&
       (n.scope.laneId ?? n.blocker?.laneId) === laneId,
   );
 }
@@ -210,6 +252,7 @@ function hasOpenGoalBlockerNeed(
       n.runId === runId &&
       n.status === "open" &&
       n.kind === "worker_blocked" &&
+      n.advisory !== true &&
       (n.scope.goalId ?? n.blocker?.goalId) === goalId &&
       n.blocker !== undefined &&
       isGoalScopedBlockerCategory(n.blocker.category),
@@ -814,7 +857,11 @@ function resolveNeedRun(
           ...lRest,
           status: unpause ? "active" : l.status,
           ...(!unpause && prevPauseReason !== undefined ? { pauseReason: prevPauseReason } : {}),
-          workingPhase: "idle",
+          ...(prev.advisory === true
+            ? l.workingPhase !== undefined
+              ? { workingPhase: l.workingPhase }
+              : {}
+            : { workingPhase: "idle" as const }),
           noSubmitTurns: 0,
           identicalPreviewErrorStreak: 0,
           ...(!isRedirect && prevGoalId !== undefined ? { activeGoalId: prevGoalId } : {}),
@@ -2062,6 +2109,7 @@ function reducePersisted(
       const extra: Effect[] = [];
       const synNeeds: B.SyntheticNeed[] = [];
       const synEvents: B.SyntheticEvent[] = [];
+      let nextNeeds = s.needs;
 
       const noSubmitIncremented = (nextNoSubmit ?? 0) > prevNoSubmit;
       const errStreakIncremented = (nextErrStreak ?? 0) > prevErrStreak;
@@ -2078,8 +2126,28 @@ function reducePersisted(
             extra,
             synEvents,
           );
+          if (
+            stag.advisoryNeed &&
+            !S.hasOpenNeed(s, e.runId, "worker_blocked", stag.advisoryNeed.scope)
+          ) {
+            synNeeds.push(
+              B.createSyntheticNeed(
+                {
+                  runId: e.runId,
+                  kind: "worker_blocked",
+                  scope: stag.advisoryNeed.scope,
+                  summary: stag.advisoryNeed.summary,
+                  advisory: true,
+                  blocker: stag.advisoryNeed.blocker,
+                },
+                ctx.nextSeq(),
+                now,
+              ),
+            );
+          }
         } else if (stag.stage === "block_lane") {
-          if (!S.hasOpenNeed(s, e.runId, "worker_blocked", stag.scope)) {
+          if (!hasOpenBlockingWorkerBlockedNeed(s, e.runId, stag.scope)) {
+            nextNeeds = supersedeAdvisoryWorkerBlockedNeeds(nextNeeds, e.runId, stag.scope, now);
             nextLane = {
               ...nextLane,
               status: "paused",
@@ -2105,7 +2173,9 @@ function reducePersisted(
       }
 
       return fin("lane", {
-        p: { r: nextRun },
+        ...(nextNeeds !== s.needs
+          ? { draft: S.mergeState({ ...s, needs: nextNeeds }, { r: nextRun }) }
+          : { p: { r: nextRun } }),
         ...(extra.length ? { extra } : {}),
         ...(synNeeds.length ? { syn: synNeeds } : {}),
         ...(synEvents.length ? { synEvents } : {}),
@@ -2142,6 +2212,7 @@ function reducePersisted(
       const extra: Effect[] = [];
       const synNeeds: B.SyntheticNeed[] = [];
       const synEvents: B.SyntheticEvent[] = [];
+      let nextNeeds = s.needs;
       if (!replayingPersisted && nextNoSubmit > prevNoSubmit) {
         const stag = B.evaluateLaneStagnationBreaker(nextLane, nextRun, {
           noSubmitIncremented: true,
@@ -2155,8 +2226,28 @@ function reducePersisted(
             extra,
             synEvents,
           );
+          if (
+            stag.advisoryNeed &&
+            !S.hasOpenNeed(s, e.runId, "worker_blocked", stag.advisoryNeed.scope)
+          ) {
+            synNeeds.push(
+              B.createSyntheticNeed(
+                {
+                  runId: e.runId,
+                  kind: "worker_blocked",
+                  scope: stag.advisoryNeed.scope,
+                  summary: stag.advisoryNeed.summary,
+                  advisory: true,
+                  blocker: stag.advisoryNeed.blocker,
+                },
+                ctx.nextSeq(),
+                now,
+              ),
+            );
+          }
         } else if (stag.stage === "block_lane") {
-          if (!S.hasOpenNeed(s, e.runId, "worker_blocked", stag.scope)) {
+          if (!hasOpenBlockingWorkerBlockedNeed(s, e.runId, stag.scope)) {
+            nextNeeds = supersedeAdvisoryWorkerBlockedNeeds(nextNeeds, e.runId, stag.scope, now);
             nextLane = {
               ...nextLane,
               status: "paused",
@@ -2181,7 +2272,9 @@ function reducePersisted(
         }
       }
       return fin("lane", {
-        p: { r: nextRun },
+        ...(nextNeeds !== s.needs
+          ? { draft: S.mergeState({ ...s, needs: nextNeeds }, { r: nextRun }) }
+          : { p: { r: nextRun } }),
         ...(extra.length ? { extra } : {}),
         ...(synNeeds.length ? { syn: synNeeds } : {}),
         ...(synEvents.length ? { synEvents } : {}),
@@ -3416,8 +3509,23 @@ function reducePersisted(
         questionProposal,
         blocker,
       } = e;
-      if (kind === "worker_blocked" && S.hasOpenNeed(s, runId, "worker_blocked", scope)) {
-        return noop(s);
+      const matchingOpenWorkerBlocked =
+        kind === "worker_blocked"
+          ? Object.values(s.needs).filter(
+              (n) =>
+                n.status === "open" &&
+                n.runId === runId &&
+                n.kind === "worker_blocked" &&
+                S.sameScope(n.scope, scope),
+            )
+          : [];
+      if (kind === "worker_blocked") {
+        if (advisory === true && matchingOpenWorkerBlocked.length > 0) {
+          return noop(s);
+        }
+        if (advisory !== true && matchingOpenWorkerBlocked.some((n) => n.advisory !== true)) {
+          return noop(s);
+        }
       }
       const base = {
         needId,
@@ -3479,7 +3587,7 @@ function reducePersisted(
           };
         }
       }
-      if (kind === "worker_blocked" && !S.isTerminalRun(run)) {
+      if (kind === "worker_blocked" && advisory !== true && !S.isTerminalRun(run)) {
         let curR = r ?? run;
         const lid = scope.laneId ?? blocker?.laneId;
         if (lid) {
@@ -3533,7 +3641,16 @@ function reducePersisted(
         );
         if (evictRun !== curR) r = evictRun;
       }
-      return fin("need", { p: { n: { ...base, status: "open", openedAt: now }, a, r } });
+      const openNeed: S.NeedState = { ...base, status: "open", openedAt: now };
+      if (kind === "worker_blocked" && advisory !== true && matchingOpenWorkerBlocked.length > 0) {
+        const nextNeeds = S.put(
+          supersedeAdvisoryWorkerBlockedNeeds(s.needs, runId, scope, now),
+          openNeed.needId,
+          openNeed,
+        );
+        return fin("need", { draft: S.mergeState({ ...s, needs: nextNeeds }, { a, r }) });
+      }
+      return fin("need", { p: { n: openNeed, a, r } });
     }
     case "need.resolved": {
       const prev = s.needs[e.needId];

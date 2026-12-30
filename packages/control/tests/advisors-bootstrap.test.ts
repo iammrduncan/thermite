@@ -3532,4 +3532,154 @@ models:
       await fs.rm(tmp, { recursive: true, force: true });
     }
   });
+
+  test("Teacher sees truthful worker editing surface and can emit a non-blocking advisoryBlocker Need without pausing the lane", async () => {
+    const sql = await createTestPgSql();
+    await migrateControlDb(sql);
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-teacher-surface-"));
+    try {
+      const record = await createControlRecord({ sql, now: () => 1_700_000_000_000 });
+      const runId = "run_teacher_adv_1";
+      await record.dispatch({
+        type: "run.created",
+        runId,
+        campaignId: "cmp_adv_1",
+        mode: "goal",
+        config: {
+          mode: "goal",
+          live: true,
+          gitPolicy: { onChampion: "none" },
+          parallelism: { workerLanes: 1, judgeConcurrency: 1 },
+        },
+        campaignYaml:
+          "name: adv-test\nmode: goal\ndevice: cpu\neditable_paths: [scripts/**]\ngoals:\n  - { id: scaffold-and-pin, run: 'test -x scripts/build.sh' }\n",
+        yamlSha256: "sha256:adv-yaml",
+      });
+      await record.dispatch({
+        type: "lane.goal_assigned",
+        runId,
+        laneId: "lane-1",
+        goalId: "scaffold-and-pin",
+      });
+      await record.dispatch({
+        type: "lane.wip_updated",
+        runId,
+        laneId: "lane-1",
+        workingPhase: "working",
+        wipSummary: "Still stalled on external missing dataset",
+      });
+
+      let seenPrompt = "";
+      let seenInstructions = "";
+      const fakeHarness: HarnessPlugin = {
+        id: "fake-teacher-adv",
+        name: "Fake Teacher Adv",
+        version: "1.0.0",
+        capabilities: {
+          tools: "host_fn",
+          steering: "none",
+          durableResume: false,
+          interactiveTerminal: false,
+          supportsResearch: false,
+          compactionControl: "host",
+        },
+        supportsAuth: () => true,
+        openSession: async (spec) => {
+          seenInstructions = spec.instructions;
+          return {
+            sessionId: spec.sessionId,
+            async *runTurn(prompt: string) {
+              seenPrompt = prompt;
+              const submit = spec.tools.find((t) => t.name === "submit_advisor_output");
+              assert.ok(submit, "Teacher must receive submit_advisor_output");
+              await submit.execute(
+                {
+                  summary: "Verified external asset missing in container image",
+                  directives: [
+                    {
+                      kind: "focus",
+                      laneId: "lane-1",
+                      instruction: "Verify container fixture path and avoid empty retries",
+                    },
+                  ],
+                  advisoryBlocker: {
+                    category: "missing_asset",
+                    laneId: "lane-1",
+                    goalId: "scaffold-and-pin",
+                    summary: "Fixture archive /opt/data/pin.tar.xz is absent from runtime image",
+                    evidence: "run_probe ls /opt/data returned ENOENT across 3 checks",
+                  },
+                },
+                { callId: "c-adv-1", signal: new AbortController().signal },
+              );
+              yield {
+                type: "turn_end" as const,
+                stopReason: "end_turn" as const,
+              };
+            },
+            steer: async () => ({ id: "s1", mode: "queued" as const }),
+            cancel: async () => {},
+            close: async () => {},
+          };
+        },
+      };
+
+      const runner = createAdvisorRunner({
+        harness: fakeHarness,
+        resolveModel: async () => ({
+          config: {
+            model: { id: "gpt-4o" },
+            provider: {
+              id: "local",
+              authKind: "local_http",
+              apiShape: "openai_chat",
+              baseUrl: "http://127.0.0.1:11434/v1",
+            },
+            credentials: async () => ({ apiKey: "k" }),
+          },
+          provenance: { providerId: "local", modelId: "gpt-4o", harness: "fake-teacher-adv" },
+        }),
+        dispatch: (ev) => record.dispatch(ev),
+        getState: () => record.getState(),
+        workerWallId: "wall-tools",
+        now: () => 1_700_000_010_000,
+      });
+
+      await runner.onAdvisor(
+        {
+          kind: "trigger_advisor",
+          runId,
+          role: "teacher",
+          targetId: "lane-1",
+          reason: "lane_stagnation",
+          deadlineAt: 1_700_000_600_000,
+        },
+        record.getState(),
+      );
+
+      // 1. Prompt discloses the real worker editing surface under wall-tools
+      assert.match(seenPrompt, /Worker editing surface:/);
+      assert.match(seenPrompt, /wall-tools/);
+      assert.match(seenPrompt, /executable/);
+      assert.match(seenPrompt, /virtual `bash`/i);
+      assert.match(seenPrompt, /disposable/i);
+      assert.match(seenInstructions, /advisoryBlocker/);
+
+      // 2. Teacher advisoryBlocker opens ONE non-blocking Need without pausing lane-1
+      const stAfter = record.getState();
+      const openNeeds = Object.values(stAfter.needs).filter(
+        (n) => n.runId === runId && n.kind === "worker_blocked" && n.status === "open",
+      );
+      assert.equal(openNeeds.length, 1);
+      assert.equal(openNeeds[0]?.advisory, true);
+      assert.deepEqual(openNeeds[0]?.scope, { laneId: "lane-1", goalId: "scaffold-and-pin" });
+      assert.equal(openNeeds[0]?.blocker?.category, "missing_asset");
+      assert.equal(stAfter.runs[runId]?.lanes["lane-1"]?.status, "active");
+      assert.equal(stAfter.runs[runId]?.lanes["lane-1"]?.workingPhase, "working");
+      assert.equal(stAfter.runs[runId]?.blockedGoalIds, undefined);
+    } finally {
+      await sql.end();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
 });

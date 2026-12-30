@@ -882,7 +882,7 @@ describe("Default stall/loop breakers never pause or open Needs without explicit
     ).state;
     t += 100;
 
-    // 1. Default config across 12 non-submitting turns -> stays active, 0 worker_blocked Needs, Teacher at 4, 8, 12
+    // 1. Default config across 12 non-submitting turns -> stays active, 0 blocking Needs, 1 non-blocking advisory at turn 12, Teacher at 4, 8, 12
     const turnTeachers: number[] = [];
     for (let turn = 1; turn <= 12; turn += 1) {
       const res = reduce(
@@ -927,13 +927,38 @@ describe("Default stall/loop breakers never pause or open Needs without explicit
     assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.workingPhase, "working");
     assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.noSubmitTurns, 12);
     assert.equal(
-      Object.values(s.needs).filter((n) => n.kind === "worker_blocked").length,
+      Object.values(s.needs).filter((n) => n.kind === "worker_blocked" && n.advisory !== true)
+        .length,
       0,
-      "default config must never auto-pause lane with worker_blocked on noSubmitTurns",
+      "default config must never auto-pause lane with a blocking worker_blocked Need on noSubmitTurns",
+    );
+    const advisoryNeedsAt12 = Object.values(s.needs).filter(
+      (n) => n.kind === "worker_blocked" && n.advisory === true && n.status === "open",
+    );
+    assert.equal(
+      advisoryNeedsAt12.length,
+      1,
+      "default config opens one non-blocking advisory worker_blocked Need after 3 Teacher cycles (turn 12)",
     );
     assert.deepEqual(turnTeachers, [4, 8, 12]);
 
-    // 2. Default config across 9 identical preview errors -> stays active, 0 worker_blocked Needs, Teacher at 3, 6, 9
+    // Dismissing the advisory Need resets counters while keeping the lane active for part 2
+    const advNeed12 = advisoryNeedsAt12[0];
+    assert.ok(advNeed12);
+    s = reduce(
+      s,
+      {
+        type: "need.resolved",
+        needId: advNeed12.needId,
+        runId: "run-1",
+        resolution: "dismiss",
+        actor: OWNER,
+      },
+      t,
+    ).state;
+    t += 100;
+
+    // 2. Default config across 9 identical preview errors -> stays active, 0 blocking Needs, 1 advisory at streak 9, Teacher at 3, 6, 9
     const errTeachers: number[] = [];
     for (let errN = 1; errN <= 9; errN += 1) {
       const res = reduce(
@@ -976,9 +1001,17 @@ describe("Default stall/loop breakers never pause or open Needs without explicit
     assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.status, "active");
     assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.identicalPreviewErrorStreak, 9);
     assert.equal(
-      Object.values(s.needs).filter((n) => n.kind === "worker_blocked").length,
+      Object.values(s.needs).filter((n) => n.kind === "worker_blocked" && n.advisory !== true)
+        .length,
       0,
-      "default config must never auto-pause lane with worker_blocked on identical preview errors",
+      "default config must never auto-pause lane with a blocking worker_blocked Need on preview error streak",
+    );
+    assert.equal(
+      Object.values(s.needs).filter(
+        (n) => n.kind === "worker_blocked" && n.advisory === true && n.status === "open",
+      ).length,
+      1,
+      "default config opens one non-blocking advisory worker_blocked Need after 3 identical-error Teacher cycles (streak 9)",
     );
     assert.deepEqual(errTeachers, [3, 6, 9]);
 

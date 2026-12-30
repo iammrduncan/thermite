@@ -15,6 +15,8 @@ import {
   DEFAULT_RESEARCH_OSCILLATION_TEACHER_WINDOW,
   STAGE1_IDENTICAL_PREVIEW_ERROR_STREAK,
   STAGE1_NO_SUBMIT_TURNS,
+  STAGE2_ADVISORY_IDENTICAL_PREVIEW_ERROR_STREAK,
+  STAGE2_ADVISORY_NO_SUBMIT_TURNS,
 } from "./types.ts";
 
 type NeedEv = Extract<PersistedDomainEvent, { readonly type: "need.opened" }>;
@@ -718,6 +720,12 @@ export function evaluateAuditFinding(ctx: BreakerCtx, r0: S.RunState, ev: AdvEv)
 
 export type LaneStagnationTrigger = "no_submit_turns" | "identical_preview_error";
 
+export type LaneStagnationNeedPayload = Readonly<{
+  summary: string;
+  scope: T.NeedScope;
+  blocker: T.NeedBlockerDetail;
+}>;
+
 export type LaneStagnationEvaluation =
   | Readonly<{
       stage: "none";
@@ -730,6 +738,7 @@ export type LaneStagnationEvaluation =
       trigger: LaneStagnationTrigger;
       noSubmitTurns: number;
       identicalPreviewErrorStreak: number;
+      advisoryNeed?: LaneStagnationNeedPayload;
     }>
   | Readonly<{
       stage: "block_lane";
@@ -742,16 +751,60 @@ export type LaneStagnationEvaluation =
       blocker: T.NeedBlockerDetail;
     }>;
 
+function buildLaneStagnationNeedPayload(
+  lane: S.LaneState,
+  trigger: LaneStagnationTrigger,
+  noSubmitTurns: number,
+  identicalPreviewErrorStreak: number,
+  advisory: boolean,
+): LaneStagnationNeedPayload {
+  const goalSuffix = lane.activeGoalId ? ` on ${lane.activeGoalId}` : "";
+  const detail =
+    trigger === "no_submit_turns"
+      ? `${noSubmitTurns} turns without a verified submission`
+      : `${identicalPreviewErrorStreak} identical worker preview failures${
+          lane.identicalPreviewErrorHash ? ` (${lane.identicalPreviewErrorHash.slice(0, 12)})` : ""
+        }`;
+  const summary = advisory
+    ? `Lane ${lane.laneId} stalled${goalSuffix}: ${detail} (non-blocking advisory — lane continues running)`
+    : `Lane ${lane.laneId} paused${goalSuffix}: ${detail}`;
+  const scope: T.NeedScope = {
+    laneId: lane.laneId,
+    ...(lane.activeGoalId ? { goalId: lane.activeGoalId } : {}),
+  };
+  const evidenceParts = [detail];
+  const previewErr = lane.lastPreview?.error ? sanitizeJobExcerpt(lane.lastPreview.error, 400) : "";
+  if (previewErr) {
+    const stepTag = lane.lastPreview?.failedStepId ? `[${lane.lastPreview.failedStepId}] ` : "";
+    evidenceParts.push(`Last preview error: ${stepTag}${previewErr}`);
+  }
+  const wipNote = lane.wipSummary ? sanitizeJobExcerpt(lane.wipSummary, 300) : "";
+  if (wipNote) {
+    evidenceParts.push(`Latest worker note: ${wipNote}`);
+  }
+  const blocker: T.NeedBlockerDetail = {
+    category: "other",
+    laneId: lane.laneId,
+    ...(lane.activeGoalId ? { goalId: lane.activeGoalId } : {}),
+    ...(lane.workerDeviceLabel ? { deviceLabel: lane.workerDeviceLabel } : {}),
+    evidence: evidenceParts.join("\n"),
+    judgeJobsWasted: 0,
+  };
+  return { summary, scope, blocker };
+}
+
 /**
  * Pure Sans-I/O worker-loop stagnation breaker (REQ-111, Tenet #7 — zero default pause caps):
  * - Default (no explicit `goalStallLimit` / `identicalBuildLimit` opted in, or `0`):
- *   NEVER auto-pauses the lane or opens a `worker_blocked` Need. Triggers non-blocking Teacher
- *   rescue (`lane_stagnation`) periodically every `STAGE1_NO_SUBMIT_TURNS` (4) turns without a
- *   verified submission or every `STAGE1_IDENTICAL_PREVIEW_ERROR_STREAK` (3) identical preview
- *   failures so long multi-kernel engineering goals keep advancing uninterrupted.
+ *   NEVER auto-pauses the lane. Triggers non-blocking Teacher rescue (`lane_stagnation`)
+ *   periodically every `STAGE1_NO_SUBMIT_TURNS` (4) turns without a verified submission or every
+ *   `STAGE1_IDENTICAL_PREVIEW_ERROR_STREAK` (3) identical preview failures, and once prolonged
+ *   stagnation persists across 3 Teacher cycles (`STAGE2_ADVISORY_NO_SUBMIT_TURNS` = 12 or
+ *   `STAGE2_ADVISORY_IDENTICAL_PREVIEW_ERROR_STREAK` = 9) attaches a deduplicated non-blocking
+ *   `advisoryNeed` so the operator sees the stall without halting active work.
  * - Explicit opt-in (`run.config.goalStallLimit >= 1` for non-submitting turns or
  *   `run.config.identicalBuildLimit >= 1` for identical preview failures): pauses ONLY this lane
- *   and opens a deduplicated `worker_blocked` Need (`scope: { laneId, goalId? }`).
+ *   and opens a deduplicated blocking `worker_blocked` Need (`scope: { laneId, goalId? }`).
  */
 export function evaluateLaneStagnationBreaker(
   lane: S.LaneState,
@@ -784,49 +837,20 @@ export function evaluateLaneStagnationBreaker(
     const trigger: LaneStagnationTrigger = hitNoSubmitPause
       ? "no_submit_turns"
       : "identical_preview_error";
-    const goalSuffix = lane.activeGoalId ? ` on ${lane.activeGoalId}` : "";
-    const detail =
-      trigger === "no_submit_turns"
-        ? `${noSubmitTurns} turns without a verified submission`
-        : `${identicalPreviewErrorStreak} identical worker preview failures${
-            lane.identicalPreviewErrorHash
-              ? ` (${lane.identicalPreviewErrorHash.slice(0, 12)})`
-              : ""
-          }`;
-    const summary = `Lane ${lane.laneId} paused${goalSuffix}: ${detail}`;
-    const scope: T.NeedScope = {
-      laneId: lane.laneId,
-      ...(lane.activeGoalId ? { goalId: lane.activeGoalId } : {}),
-    };
-    const evidenceParts = [detail];
-    const previewErr = lane.lastPreview?.error
-      ? sanitizeJobExcerpt(lane.lastPreview.error, 400)
-      : "";
-    if (previewErr) {
-      const stepTag = lane.lastPreview?.failedStepId ? `[${lane.lastPreview.failedStepId}] ` : "";
-      evidenceParts.push(`Last preview error: ${stepTag}${previewErr}`);
-    }
-    const wipNote = lane.wipSummary ? sanitizeJobExcerpt(lane.wipSummary, 300) : "";
-    if (wipNote) {
-      evidenceParts.push(`Latest worker note: ${wipNote}`);
-    }
-    const blocker: T.NeedBlockerDetail = {
-      category: "other",
-      laneId: lane.laneId,
-      ...(lane.activeGoalId ? { goalId: lane.activeGoalId } : {}),
-      ...(lane.workerDeviceLabel ? { deviceLabel: lane.workerDeviceLabel } : {}),
-      evidence: evidenceParts.join("\n"),
-      judgeJobsWasted: 0,
-    };
+    const payload = buildLaneStagnationNeedPayload(
+      lane,
+      trigger,
+      noSubmitTurns,
+      identicalPreviewErrorStreak,
+      false,
+    );
     return {
       stage: "block_lane",
       reason: "worker_blocked",
       trigger,
       noSubmitTurns,
       identicalPreviewErrorStreak,
-      summary,
-      scope,
-      blocker,
+      ...payload,
     };
   }
   const hitTeacherTurns =
@@ -839,12 +863,30 @@ export function evaluateLaneStagnationBreaker(
     const trigger: LaneStagnationTrigger = hitTeacherTurns
       ? "no_submit_turns"
       : "identical_preview_error";
+    const hitAdvisory =
+      (hitTeacherTurns &&
+        explicitNoSubmitLimit === undefined &&
+        noSubmitTurns >= STAGE2_ADVISORY_NO_SUBMIT_TURNS) ||
+      (hitTeacherErr &&
+        explicitErrLimit === undefined &&
+        identicalPreviewErrorStreak >= STAGE2_ADVISORY_IDENTICAL_PREVIEW_ERROR_STREAK);
     return {
       stage: "teacher",
       reason: "lane_stagnation",
       trigger,
       noSubmitTurns,
       identicalPreviewErrorStreak,
+      ...(hitAdvisory
+        ? {
+            advisoryNeed: buildLaneStagnationNeedPayload(
+              lane,
+              trigger,
+              noSubmitTurns,
+              identicalPreviewErrorStreak,
+              true,
+            ),
+          }
+        : {}),
     };
   }
   return { stage: "none", noSubmitTurns, identicalPreviewErrorStreak };

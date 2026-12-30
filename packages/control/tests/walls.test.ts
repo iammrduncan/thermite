@@ -9,12 +9,14 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { ThermiteError } from "@thermite/core/errors";
 import type { WallPlugin, WallSelfTestTargets, ZoneSpec } from "@thermite/core/plugin";
+import { buildZoneTools } from "../src/engine/scheduler.ts";
 import {
   assertPublicUrl,
   buildBwrapArgs,
   buildMicrosandboxArgs,
   buildSeatbeltArgs,
   buildSeatbeltProfile,
+  checkpointWorktreeToRef,
   commitTrialChanges,
   createEgressAllowlistProxy,
   createJailedFs,
@@ -1158,6 +1160,189 @@ test("createJailedFs listFiles and searchFiles tolerate single-file paths while 
       () => jfs.searchFiles("alpha", "src/does-not-exist.ts"),
       (err: unknown) => err instanceof ThermiteError && err.code === "NOT_FOUND",
     );
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+test("wall-tools, virtual bash, and buildZoneTools persist executable (100755) file modes into Git drafts while preserving jail & editable_paths confinement", async () => {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-exec-mode-test-"));
+  const upstream = path.join(base, "upstream");
+  const outside = path.join(base, "outside");
+  const mirrorsDir = path.join(base, "mirrors");
+  const worktreesDir = path.join(base, "worktrees");
+  const scratchDir = path.join(base, "scratch");
+  await fs.mkdir(upstream, { recursive: true });
+  await fs.mkdir(outside, { recursive: true });
+  await fs.writeFile(path.join(outside, "secret.sh"), "#!/bin/sh\necho secret\n", "utf8");
+  await fs.chmod(path.join(outside, "secret.sh"), 0o644);
+
+  try {
+    const g = (args: string[], cwd: string) =>
+      execFileP("git", args, {
+        cwd,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      });
+    await g(["init", "-q", "-b", "main"], upstream);
+    await fs.writeFile(path.join(upstream, "README.md"), "# demo\n", "utf8");
+    await fs.writeFile(path.join(upstream, "locked.sh"), "#!/bin/sh\necho locked\n", "utf8");
+    await g(["add", "."], upstream);
+    await g(["commit", "-q", "-m", "initial"], upstream);
+
+    const mgr = createWorktreeManager({ mirrorsDir, worktreesDir });
+    await mgr.ensureBareMirror("repo-exec", upstream);
+    const wt = await mgr.createTrialWorktree({ repoId: "repo-exec", trialId: "t-exec" });
+
+    const zone = await createWallToolsPlugin().createZone({
+      runId: "r-exec",
+      laneId: "lane-1",
+      workspaceDir: wt.worktreeDir,
+      scratchDir,
+      limits: { memoryMb: 128, diskMb: 64, timeoutMs: 5_000 },
+    });
+    const tools = buildZoneTools(zone, ["scripts/**"]);
+    const toolByName = (name: string) => {
+      const t = tools.find((x) => x.name === name);
+      assert.ok(t, `missing tool ${name}`);
+      return t;
+    };
+    const ctx = { callId: "c-exec-1", signal: new AbortController().signal };
+
+    try {
+      // 1. write_file with executable: true creates a 100755 script directly
+      await toolByName("write_file").execute(
+        { path: "scripts/build.sh", content: "#!/bin/sh\necho build\n", executable: true },
+        ctx,
+      );
+      // 2. write_file without executable creates 0644, then virtual-bash `chmod +x` promotes it
+      await toolByName("write_file").execute(
+        { path: "scripts/package.sh", content: "#!/bin/sh\necho pkg\n" },
+        ctx,
+      );
+      const beforeTest = (await toolByName("bash").execute(
+        { command: "[ -x scripts/package.sh ] && echo yes || echo no" },
+        ctx,
+      )) as { exitCode: number | null; stdout: string };
+      assert.equal(beforeTest.exitCode, 0);
+      assert.equal(beforeTest.stdout.trim(), "no");
+
+      const chmodRes = (await toolByName("bash").execute(
+        { command: "chmod +x scripts/package.sh" },
+        ctx,
+      )) as { exitCode: number | null; stderr: string };
+      assert.equal(chmodRes.exitCode, 0, chmodRes.stderr);
+
+      const afterTest = (await toolByName("bash").execute(
+        { command: "[ -x scripts/build.sh ] && test -x scripts/package.sh && echo ok" },
+        ctx,
+      )) as { exitCode: number | null; stdout: string; stderr: string };
+      assert.equal(afterTest.exitCode, 0, afterTest.stderr);
+      assert.equal(afterTest.stdout.trim(), "ok");
+
+      // 3. ls -l accepts single/multiple file arguments and prints POSIX permission bits
+      const lsRes = (await toolByName("bash").execute(
+        { command: "ls -l scripts/build.sh scripts/package.sh" },
+        ctx,
+      )) as { exitCode: number | null; stdout: string; stderr: string };
+      assert.equal(lsRes.exitCode, 0, lsRes.stderr);
+      assert.match(lsRes.stdout, /^-rwx.*scripts\/build\.sh/m);
+      assert.match(lsRes.stdout, /^-rwx.*scripts\/package\.sh/m);
+
+      // 4. Checkpoint worktree to draft ref -> both scripts MUST persist as 100755 in Git tree
+      const cp = await checkpointWorktreeToRef(
+        wt.worktreeDir,
+        "refs/thermite/runs/r-exec/draft/lane-1",
+        { editablePaths: ["scripts/**"], message: "add executable helpers" },
+      );
+      assert.equal(cp.noop, false);
+      const lsTree = (
+        await g(
+          ["ls-tree", "-r", cp.commitRef, "--", "scripts/build.sh", "scripts/package.sh"],
+          wt.worktreeDir,
+        )
+      ).stdout;
+      assert.match(lsTree, /^100755 blob [0-9a-f]+\tscripts\/build\.sh$/m);
+      assert.match(lsTree, /^100755 blob [0-9a-f]+\tscripts\/package\.sh$/m);
+
+      // 5. Re-editing content without `executable` preserves 100755; explicit `executable: false` or `chmod -x` clears it
+      await toolByName("write_file").execute(
+        { path: "scripts/build.sh", content: "#!/bin/sh\necho build-v2\n" },
+        ctx,
+      );
+      assert.equal(
+        ((await fs.stat(path.join(wt.worktreeDir, "scripts/build.sh"))).mode & 0o100) !== 0,
+        true,
+      );
+      await toolByName("write_file").execute(
+        { path: "scripts/build.sh", content: "#!/bin/sh\necho build-v3\n", executable: false },
+        ctx,
+      );
+      assert.equal(
+        ((await fs.stat(path.join(wt.worktreeDir, "scripts/build.sh"))).mode & 0o111) === 0,
+        true,
+      );
+      const octRes = (await toolByName("bash").execute(
+        { command: "chmod 755 scripts/build.sh" },
+        ctx,
+      )) as {
+        exitCode: number | null;
+        stderr: string;
+      };
+      assert.equal(octRes.exitCode, 0, octRes.stderr);
+      assert.equal(
+        (await fs.stat(path.join(wt.worktreeDir, "scripts/build.sh"))).mode & 0o777,
+        0o755,
+      );
+
+      // 6. Jail & safety: chmod rejects escapes, symlinks outside root, metadata paths, setuid, unreadable modes, and directories
+      await fs.symlink(path.join(outside, "secret.sh"), path.join(wt.worktreeDir, "escape.sh"));
+      try {
+        for (const badCmd of [
+          `chmod +x ${path.join(outside, "secret.sh")}`,
+          "chmod +x ../outside/secret.sh",
+          "chmod +x escape.sh",
+          "chmod +x .git/HEAD",
+          "chmod 4755 scripts/build.sh",
+          "chmod 000 scripts/build.sh",
+          "chmod +x scripts",
+        ]) {
+          const r = (await toolByName("bash").execute({ command: badCmd }, ctx)) as {
+            exitCode: number | null;
+          };
+          assert.notEqual(r.exitCode, 0, `expected failure for: ${badCmd}`);
+        }
+        assert.equal((await fs.stat(path.join(outside, "secret.sh"))).mode & 0o111, 0);
+      } finally {
+        await fs.rm(path.join(wt.worktreeDir, "escape.sh"), { force: true });
+      }
+
+      // 7. Out-of-scope editable_paths: write_file rejects upfront; bash chmod on disallowed tracked file is caught at checkpoint
+      await assert.rejects(
+        () =>
+          toolByName("write_file").execute(
+            { path: "locked.sh", content: "#!/bin/sh\n", executable: true },
+            ctx,
+          ),
+        (err: unknown) => err instanceof ThermiteError && err.code === "VALIDATION_ERROR",
+      );
+      await toolByName("bash").execute({ command: "chmod +x locked.sh" }, ctx);
+      await assert.rejects(
+        () =>
+          checkpointWorktreeToRef(wt.worktreeDir, "refs/thermite/runs/r-exec/draft/lane-1", {
+            editablePaths: ["scripts/**"],
+          }),
+        (err: unknown) => err instanceof ThermiteError && err.code === "VALIDATION_ERROR",
+      );
+    } finally {
+      await zone.destroy();
+      await wt.destroy();
+    }
   } finally {
     await fs.rm(base, { recursive: true, force: true });
   }

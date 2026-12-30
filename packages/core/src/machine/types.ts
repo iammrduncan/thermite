@@ -96,6 +96,8 @@ export const STAGE1_NO_SUBMIT_TURNS = 4 as const;
 export const STAGE1_IDENTICAL_PREVIEW_ERROR_STREAK = 3 as const;
 export const STAGE2_NO_SUBMIT_TURNS = 8 as const;
 export const STAGE2_IDENTICAL_PREVIEW_ERROR_STREAK = 6 as const;
+export const STAGE2_ADVISORY_NO_SUBMIT_TURNS = 12 as const;
+export const STAGE2_ADVISORY_IDENTICAL_PREVIEW_ERROR_STREAK = 9 as const;
 export const MAX_PENDING_RESEARCH_REQUESTS = 5 as const;
 export const MAX_RESEARCH_REQUEST_BYTES = 1_024 as const;
 

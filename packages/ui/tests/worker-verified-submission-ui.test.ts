@@ -10,6 +10,7 @@ import type * as AgentThreadMod from "../src/app/AgentThreadView.tsx";
 import type * as ApiMod from "../src/app/api.ts";
 import type * as RunSummaryMod from "../src/app/RunSummaryViews.tsx";
 import type * as RunViewMod from "../src/app/RunView.tsx";
+import type * as RunBreakersMod from "../src/app/run-breakers.ts";
 
 const UI_ROOT = resolve(import.meta.dirname, "..");
 
@@ -17,6 +18,7 @@ describe("Worker-Verified Submission Loop UI contracts (M4 / REQ-115)", () => {
   let vite: ViteDevServer;
   let apiMod: typeof ApiMod;
   let appMod: typeof AppMod;
+  let runBreakersMod: typeof RunBreakersMod;
   let runSummaryMod: typeof RunSummaryMod;
   let runViewMod: typeof RunViewMod;
   let agentThreadMod: typeof AgentThreadMod;
@@ -31,6 +33,9 @@ describe("Worker-Verified Submission Loop UI contracts (M4 / REQ-115)", () => {
     });
     apiMod = (await vite.ssrLoadModule("/src/app/api.ts")) as typeof ApiMod;
     appMod = (await vite.ssrLoadModule("/src/App.tsx")) as typeof AppMod;
+    runBreakersMod = (await vite.ssrLoadModule(
+      "/src/app/run-breakers.ts",
+    )) as typeof RunBreakersMod;
     runSummaryMod = (await vite.ssrLoadModule(
       "/src/app/RunSummaryViews.tsx",
     )) as typeof RunSummaryMod;
@@ -378,6 +383,60 @@ describe("Worker-Verified Submission Loop UI contracts (M4 / REQ-115)", () => {
     );
     assert.match(hcNeedHtml, /category: toolchain_error/);
     assert.doesNotMatch(hcNeedHtml, /Redirect lane to other goal/);
+
+    // Non-blocking advisory worker_blocked Need renders a Non-blocking badge and Acknowledge action
+    const advBlockedNeed: ApiMod.NeedSummary = {
+      needId: "need_wb_adv",
+      runId: "run_goal_wvs",
+      kind: "worker_blocked",
+      advisory: true,
+      summary: "Lane lane-1 stalled on scaffold-and-pin (non-blocking advisory)",
+      status: "open",
+      scope: { laneId: "lane-1", goalId: "scaffold-and-pin" },
+      blocker: {
+        category: "toolchain_error",
+        laneId: "lane-1",
+        goalId: "scaffold-and-pin",
+        evidence: "12 turns without a verified submission",
+        judgeJobsWasted: 0,
+      },
+    };
+    const advNeedHtml = renderToStaticMarkup(
+      createElement(runViewMod.RunNeedCard, {
+        need: advBlockedNeed,
+        note: "",
+        onNoteChange: () => {},
+        onResolve: () => {},
+      }),
+    );
+    assert.match(advNeedHtml, /Non-blocking/);
+    assert.match(advNeedHtml, /Acknowledge/);
+    assert.doesNotMatch(advNeedHtml, /Resolve &amp; resume lane/);
+    assert.match(advNeedHtml, /Redirect lane to other goal/);
+
+    // Breaker summary surfaces open advisory worker_blocked Need without marking run tripped or blocked
+    const advSummary = runBreakersMod.evaluateNoiseBreakers({
+      run: {
+        status: "running",
+        lanes: [{ laneId: "lane-1", status: "active", workingPhase: "working" }],
+      },
+      openNeeds: [advBlockedNeed],
+      events: [],
+    });
+    assert.equal(advSummary.value, "Advisory");
+    assert.equal(advSummary.tripped, false);
+    assert.equal(advSummary.delta, "stalled lane");
+    assert.equal(
+      runBreakersMod.computeBlockedRunIds(
+        [advBlockedNeed],
+        [{ runId: "run_goal_wvs", status: "running" }],
+      ).size,
+      0,
+    );
+    const runStatusBadge = runViewMod.classifyRunNeedStatus("running", [advBlockedNeed]);
+    assert.equal(runStatusBadge.isBlocked, false);
+    assert.equal(runStatusBadge.needsReview, true);
+    assert.equal(runStatusBadge.label, "Running · Needs review");
   });
 
   it("labels all worker submission tools cleanly in AgentThreadView TraceSteps", () => {
