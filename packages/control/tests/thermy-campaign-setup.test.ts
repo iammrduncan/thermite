@@ -167,7 +167,7 @@ describe("Thermy Campaign Setup: RouteContext, Soul, Skills & Manifest", () => {
       /Never call.*thermite_campaigns_create.*thermite_runs_start.*explicitly confirms launch/i,
     );
 
-    assert.match(THERMY_V1_MENTAL_MODEL, /95 `CORE_ACTIONS`/);
+    assert.match(THERMY_V1_MENTAL_MODEL, /96 `CORE_ACTIONS`/);
     assert.match(THERMY_V1_MENTAL_MODEL, /`14` `PLUGIN_UI_SLOTS`/);
     assert.match(THERMY_V1_MENTAL_MODEL, /campaign\.guided/);
 

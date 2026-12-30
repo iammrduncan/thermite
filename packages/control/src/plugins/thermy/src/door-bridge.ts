@@ -802,6 +802,27 @@ function stripSchemaMeta(node: unknown): unknown {
     }
     out[k] = stripSchemaMeta(v);
   }
+  const unionKey = Array.isArray(out.anyOf) ? "anyOf" : Array.isArray(out.oneOf) ? "oneOf" : null;
+  if (unionKey) {
+    const branches = out[unionKey] as unknown[];
+    if (branches.length === 2) {
+      const nullBranch = branches.find(
+        (b): b is Record<string, unknown> =>
+          isPlainObj(b) && b.type === "null" && Object.keys(b).length === 1,
+      );
+      const other = branches.find(
+        (b): b is Record<string, unknown> => b !== nullBranch && isPlainObj(b),
+      );
+      if (nullBranch && other && typeof other.type === "string" && other.type !== "null") {
+        delete out[unionKey];
+        for (const [ok, ov] of Object.entries(other)) {
+          if (ok === "type") continue;
+          if (!(ok in out)) out[ok] = ov;
+        }
+        out.type = [other.type, "null"];
+      }
+    }
+  }
   return out;
 }
 
