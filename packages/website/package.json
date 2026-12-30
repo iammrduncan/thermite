@@ -16,7 +16,7 @@
     "@iammrduncan/magnesium": "*",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "@fontsource-variable/geist": "5.3.1",
+    "@fontsource-variable/geist": "6.0.1",
     "astro": "7.5.3",
     "mermaid": "12.4.1",
     "starlight-links-validator": "0.27.2",

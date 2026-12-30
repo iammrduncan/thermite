@@ -38,8 +38,8 @@
     "typecheck": "tsc -p tsconfig.json"
   },
   "peerDependencies": {
-    "@fontsource-variable/geist": "^5.3.1",
-    "@fontsource-variable/geist-mono": "^5.3.1",
+    "@fontsource-variable/geist": "^6.0.1",
+    "@fontsource-variable/geist-mono": "^6.0.1",
     "@shadcn/react": "^0.3.1",
     "@streamdown/mermaid": "^2.0.0",
     "class-variance-authority": "^0.7.1",
@@ -111,8 +111,8 @@
     }
   },
   "devDependencies": {
-    "@fontsource-variable/geist": "^5.3.1",
-    "@fontsource-variable/geist-mono": "^5.3.1",
+    "@fontsource-variable/geist": "^6.0.1",
+    "@fontsource-variable/geist-mono": "^6.0.1",
     "@shadcn/react": "^0.3.1",
     "@streamdown/mermaid": "^2.0.0",
     "@tailwindcss/vite": "^4.3.3",
@@ -142,6 +142,6 @@
     "vite": "^8.3.5"
   },
   "dependencies": {
-    "chart.js": "^4.6.3"
+    "chart.js": "^4.6.4"
   }
 }
