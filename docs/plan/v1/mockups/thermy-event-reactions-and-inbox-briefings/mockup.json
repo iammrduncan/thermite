@@ -1,0 +1,232 @@
+{
+  "id": "thermy-event-reactions-and-inbox-briefings",
+  "title": "Morning Desk Summary, Event Reactors & STE Inbox Briefings",
+  "summary": "Repeatable Core event reactors powering (1) a cleaned-up Morning Desk Home with Thermy's written ASD-STE100 lab overview (replacing raw underlined link walls with zero duplicate cards), (2) autonomous read-only STE Inbox briefings with collapsed raw alerts and Turn-2 thread continuity, and (3) unified Setup › Thermy › Event reactions controls.",
+  "phaseDoc": "docs/plan/v1/phases/thermy-event-reactions-and-inbox-briefings.md",
+  "baseCommit": "2679f2a67c9735306aca2126aa08c454ae80df6b",
+  "defaultScenario": "active-lab",
+  "tabs": [
+    {
+      "id": "home-morning-desk",
+      "label": "1. Home",
+      "hash": "#/home"
+    },
+    {
+      "id": "inbox-ready",
+      "label": "2. Inbox: Ready",
+      "hash": "#/plugins/inbox?demo=ready"
+    },
+    {
+      "id": "inbox-investigating",
+      "label": "3. Inbox: Live",
+      "hash": "#/plugins/inbox?demo=investigating"
+    },
+    {
+      "id": "inbox-failed",
+      "label": "4. Inbox: Failed",
+      "hash": "#/plugins/inbox?demo=failed"
+    },
+    {
+      "id": "inbox-off",
+      "label": "5. Off / No model",
+      "hash": "#/plugins/inbox?demo=disabled"
+    },
+    {
+      "id": "setup-thermy",
+      "label": "6. Setup › Thermy",
+      "hash": "#/setup/thermy?focus=reactions"
+    }
+  ],
+  "toggles": [
+    {
+      "id": "homeState",
+      "label": "Home",
+      "options": [
+        {
+          "value": "written",
+          "label": "Written"
+        },
+        {
+          "value": "updating",
+          "label": "Updating"
+        },
+        {
+          "value": "fallback",
+          "label": "Fallback"
+        },
+        {
+          "value": "quiet",
+          "label": "Quiet"
+        }
+      ],
+      "defaultValue": "written"
+    },
+    {
+      "id": "inboxLayout",
+      "label": "Inbox",
+      "options": [
+        {
+          "value": "split",
+          "label": "Split"
+        },
+        {
+          "value": "list",
+          "label": "List"
+        }
+      ],
+      "defaultValue": "split"
+    },
+    {
+      "id": "offVariant",
+      "label": "Mode",
+      "options": [
+        {
+          "value": "off",
+          "label": "Off"
+        },
+        {
+          "value": "no-model",
+          "label": "No model"
+        }
+      ],
+      "defaultValue": "off"
+    }
+  ],
+  "notes": [
+    {
+      "tabId": "home-morning-desk",
+      "when": {
+        "offVariant": "no-model"
+      },
+      "title": "Home (Morning Desk) — No Model Provider Configured",
+      "req": "REQ-188 · REQ-192",
+      "surface": "packages/control/src/plugins/thermy/ui/client.mjs (makeHomeSurface)",
+      "slots": [
+        "home.main (#/home)"
+      ],
+      "whatChanges": "When no model provider is configured (0 LLM calls, 0 fxbot boot), Morning Desk renders sleeping Thermy with honest setup guidance linking to Setup › Providers while keeping Active runs and Inbox accessible on the right.",
+      "why": "Preserves zero idle cost and clear first-run direction without noisy error chrome.",
+      "checks": [
+        "Confirm sleeping Thermy avatar, concise setup copy, and single Open Providers CTA.",
+        "Confirm Active runs and Inbox panels remain clean on the right (stacked below at 390px)."
+      ]
+    },
+    {
+      "tabId": "home-morning-desk",
+      "title": "Home (Morning Desk) — Thermy Written Overview (Zero Link Garbage, Zero Duplicate Cards)",
+      "req": "REQ-186 · REQ-192",
+      "surface": "packages/control/src/plugins/thermy/ui/client.mjs (makeHomeSurface)",
+      "slots": [
+        "home.main (#/home)"
+      ],
+      "whatChanges": "Replaces the redundant count header ('3 active runs · 3 open items in Inbox'), canned template sentence, and stacked orange underlined raw need.summary link wall with: (1) a quiet greeting + timestamp + ghost Refresh button, and (2) Thermy's plain-English ASD-STE100 headline and concise 2-paragraph written summary (tool-free event-reactor synthesis, 0 tokens when quiet) directly above the Ignition Composer — adding zero duplicate cards because the right-hand Active runs and plain-English Inbox panels already hold the clickable lists (with Inbox rows upgraded to plain-English briefing headlines + inline 'Explaining…').",
+      "why": "Morning Desk should read like a calm written brief by Thermy, not link garbage or a duplicate copy of the Active runs and Inbox panels sitting right next to it.",
+      "checks": [
+        "Confirm zero redundant count headline, zero orange underlined link walls, and zero duplicate cards in the center column.",
+        "Click Refresh in the Morning Desk header to watch the live Updating -> Written transition.",
+        "Click any plain-English Inbox row in the right side panel to open that exact Inbox briefing.",
+        "Flip the 'Home' toggle in the Mockup Bar across Written, Updating, Fallback (deterministic when auto-write is off), and Quiet."
+      ]
+    },
+    {
+      "tabId": "inbox-ready",
+      "title": "Inbox — Ready Autonomous STE Briefing + Collapsed Raw Alert + Linked Thread",
+      "req": "REQ-189 · REQ-190",
+      "surface": "packages/control/src/plugins/thermy/ui/client.mjs (makeInboxScreen)",
+      "slots": [
+        "nav.item (#/plugins/inbox)"
+      ],
+      "whatChanges": "Replaces the raw technical alert in the primary <article> body with Thermy's autonomous ASD-STE100 plain-English briefing: short headline + 2-sentence summary, 'What is wrong' bullets, condition-first 'What each button does' matching exact action labels, and a concrete recommendation. Adds a quiet 'Briefing ready' M.Status + ghost 'Re-explain' button in the card header, a collapsed 'Investigation steps (6)' disclosure, and a collapsed-by-default 'Original technical alert' hairline disclosure preserving verbatim raw flag + diff excerpt. Turn 1 (autonomous investigation) is filtered out of 'Thread replies (1)' so follow-ups reuse full tool memory without duplicating the briefing.",
+      "why": "Operators open Inbox and immediately understand what passed, why Control paused, and what each button does — without typing 'explain this in plain English' and waiting for 15 tool calls, while losing zero technical evidence.",
+      "checks": [
+        "Confirm the STE briefing renders inside the single <article> card with zero nested bubble cards and zero colored left borders (left accent bar appears strictly on the selected Split list row).",
+        "Expand 'Investigation steps (6)' and 'Original technical alert' to verify verbatim raw flag + diff evidence are preserved.",
+        "Confirm 'Thread replies (1)' shows only the operator follow-up Q&A (no duplicate Turn 1 prompt), and try sending a reply in the composer or clicking 'Re-explain'."
+      ]
+    },
+    {
+      "tabId": "inbox-investigating",
+      "title": "Inbox — Live Investigating Progress (Non-Blocking)",
+      "req": "REQ-187 · REQ-190",
+      "surface": "packages/control/src/plugins/thermy/ui/client.mjs (makeInboxScreen)",
+      "slots": [
+        "nav.item (#/plugins/inbox)"
+      ],
+      "whatChanges": "When an operator opens an Inbox item while Thermy is still investigating, <article> shows a calm uniform-hairline M.Callout (tone='info', static 6px working dot, zero colored left stripe) with live streaming TraceSteps rows and a quiet 'Stop' button. The verbatim 'Original technical alert' stays EXPANDED immediately underneath and all 1-click decision buttons remain enabled (resolving cancels the background investigation automatically via cancelOn). In the Inbox list pane, the row displays a quiet inline 'Explaining…' M.Status with zero pill border.",
+      "why": "Never blocks the operator behind a blank skeleton or locked decision buttons when an event just arrived.",
+      "checks": [
+        "Confirm M.Callout uses a uniform 1px working-edge border (no colored left stripe) and zero infinite pulsing dots.",
+        "Confirm 'Original technical alert' is expanded immediately and 'Resume lane' / 'Override' remain clickable.",
+        "Click 'Stop' to verify graceful cancellation into a retryable state, or resolve the item to verify cancellation on resolve."
+      ]
+    },
+    {
+      "tabId": "inbox-failed",
+      "title": "Inbox — Failed / Timed-Out Briefing Fallback + 1-Click Retry",
+      "req": "REQ-187 · REQ-190",
+      "surface": "packages/control/src/plugins/thermy/ui/client.mjs (makeInboxScreen)",
+      "slots": [
+        "nav.item (#/plugins/inbox)"
+      ],
+      "whatChanges": "When a background briefing hits a provider error, rate limit, or 120s timeout, <article> renders a uniform-hairline M.Callout (tone='needs', zero colored left border) naming the exact cause with a right-aligned 'Retry briefing' button. The full verbatim 'Original technical alert' renders EXPANDED below and all decision buttons remain enabled.",
+      "why": "Honest degradation: transient model failures never conceal the underlying Control alert or stall run triage.",
+      "checks": [
+        "Confirm the failure callout names the concrete cause (HTTP 429 after 2 retries) with a uniform 1px border.",
+        "Click 'Retry briefing' to watch it transition cleanly through Investigating into a ready STE briefing."
+      ]
+    },
+    {
+      "tabId": "inbox-off",
+      "when": {
+        "offVariant": "no-model"
+      },
+      "title": "Inbox — No Model Provider Configured Fallback",
+      "req": "REQ-188 · REQ-190",
+      "surface": "packages/control/src/plugins/thermy/ui/client.mjs (makeInboxScreen)",
+      "slots": [
+        "nav.item (#/plugins/inbox)"
+      ],
+      "whatChanges": "When no enabled model provider is configured (0 LLM calls, 0 fxbot boot), <article> renders the raw technical alert cleanly with a quiet 1-line neutral M.Callout linking directly to Setup › Providers, and disables the header 'Explain' action with an explicit tooltip.",
+      "why": "Maintains zero idle cost and honest actionable guidance without noisy error chrome.",
+      "checks": [
+        "Confirm raw alert and action buttons remain fully visible and usable.",
+        "Confirm the 'Explain' button is disabled with an explanatory tooltip and the neutral callout links to #/setup/providers."
+      ]
+    },
+    {
+      "tabId": "inbox-off",
+      "title": "Inbox — Auto-Briefings Disabled (Zero Banner Noise + Manual Explain)",
+      "req": "REQ-189 · REQ-190",
+      "surface": "packages/control/src/plugins/thermy/ui/client.mjs (makeInboxScreen)",
+      "slots": [
+        "nav.item (#/plugins/inbox)"
+      ],
+      "whatChanges": "When the operator switches automatic Inbox briefings OFF in Setup › Thermy, Inbox cards render the original technical alert cleanly with zero extra banner clutter, while keeping a single quiet ghost 'Explain' button in the card header for manual on-demand STE briefings. Flip 'Mode' in the Mockup Bar to 'No model' to compare the no-provider state.",
+      "why": "Respects operators who prefer opt-in manual briefings without cluttering every Inbox card with nag banners.",
+      "checks": [
+        "Confirm zero warning banner appears when reactions are turned off.",
+        "Click the quiet header 'Explain' button to run an on-demand STE briefing.",
+        "Switch 'Mode' toggle to 'No model' to verify the no-provider neutral callout and disabled button state."
+      ]
+    },
+    {
+      "paths": [
+        "#/setup/thermy"
+      ],
+      "title": "Setup › Thermy › General — Event Reactions Settings Group",
+      "req": "REQ-186 · REQ-188 · REQ-190 · REQ-192",
+      "surface": "packages/control/src/plugins/thermy/ui/client.mjs (makeSetupSection)",
+      "slots": [
+        "setup.section (#/setup/thermy)"
+      ],
+      "whatChanges": "Adds one calm M.Group ('Event reactions') inside Setup › Thermy › General (0 new Setup tabs or UI slots): two master switches ('Auto-explain Inbox items' and 'Auto-write Morning Desk summary', both default ON when a model is configured), one shared 'Briefing effort' M.Select ('Low (recommended)', 'Same as Thermy', 'Medium', 'High' — reusing Thermy's active provider & model), and a collapsed M.Fold ('Trigger rules & limits') holding Inbox per-kind P.Checkbox filters and read-only concurrency, timeout, and Morning Desk debounce bounds.",
+      "why": "Keeps Setup › Thermy calm by default (2 switches + 1 shared effort control + 1 collapsed fold) and avoids adding a separate model picker that would break Turn-1 -> Turn-2 session continuity.",
+      "checks": [
+        "Confirm zero separate provider/model picker exists — only shared 'Briefing effort' M.Select.",
+        "Toggle 'Auto-write Morning Desk summary' OFF, then switch back to Tab 1 (Home) to verify the clean deterministic fallback (still zero link garbage!).",
+        "Expand 'Trigger rules & limits' to inspect per-kind filters and Inbox + Morning Desk bounds at 1440px and 390px in Light and Dark modes."
+      ],
+      "openQuestion": "Confirm default ON for both Inbox briefings and Morning Desk summary with 'Low (recommended)' effort and 15s urgent / 5m routine promotion debounce."
+    }
+  ]
+}
