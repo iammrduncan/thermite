@@ -51,6 +51,7 @@ Complete reference for environment variables, network ports, and filesystem path
 | `THERMITE_RUNNER_WORK_DIR` | *(temp/config work root)* | Root directory for per-job worktrees and scratch directories. |
 | `THERMITE_RUNNER_WALL` | `container` *(Linux)* / `host` *(macOS)* | Runner execution wall (`container` or `host`). |
 | `THERMITE_RUNNER_HEARTBEAT_MS` | *(runner default)* | Positive integer interval in milliseconds between runner heartbeats. |
+| `THERMITE_PLUGINS_DIR` | *(bundled `plugins/`)* | Optional override directory scanned by `thermite-runner` and `thermite join` for runner-capable device, transport, and artifact provider plugins (`availableArtifactProviders`). |
 | `THERMITE_NATS_PREFER_WS` | `0` | Set `1` to prefer `wss://<control>/nats` over direct NATS TCP `:4222`. |
 
 > Note: When a runner executes a CPU-pinned job lease, `thermite-runner` also injects `THERMITE_CPUSET_CPUS` (assigned logical CPU list) and `THERMITE_CPU_PINNED=1` into the job container/process environment alongside pinned thread-count variables (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `RAYON_NUM_THREADS`). See [Campaign YAML reference](campaign-yaml.md#metric-reporting-contract-build-run-check-and-goalsrun).

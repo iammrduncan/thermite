@@ -89,8 +89,9 @@ When `offlineMode: true` is active, external release checks pause (`0` outbound 
 
 Before running `thermite update` or `thermite down`:
 
-1. Pause active runs (`thermite runs pause <runId>`) or wait for active Judge evaluation blocks to finish so measurements are not aborted mid-block.
-2. Runners stay running independently and automatically reconnect to NATS JetStream once Control restarts.
+1. Control persists evaluation continuations for active Judge, Clean-Room, Baseline, and Rejudge jobs and re-attaches to still-running runner jobs (and unread JetStream results) automatically once Control restarts — only ephemeral `worker_preview` jobs cancel on restart.
+2. Pausing active runs (`thermite runs pause <runId>`) before upgrades remains good optional hygiene when you want a completely quiet maintenance window.
+3. Runners stay running independently and automatically reconnect to NATS JetStream once Control restarts.
 
 ### Update a `setup.sh` host stack (`thermite update`)
 

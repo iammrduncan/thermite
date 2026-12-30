@@ -155,6 +155,14 @@ export const JOIN_FLAG_DESCRIPTIONS = {
     description:
       "Optional runner hardware device plugin slug to enable (repeatable, e.g. `device-rocm`, `device-vulkan`).",
   },
+  artifactPlugin: {
+    description:
+      "Optional runner artifact provider plugin slug to enable (repeatable, e.g. `machinelearning-models`).",
+  },
+  noArtifactPlugins: {
+    description:
+      "Opt out of auto-enabling Control's recommended artifact provider plugins during enrollment.",
+  },
   skipService: {
     description:
       "Write `runner.json` and `runner.nk` without generating OS `systemd` or `launchd` service units.",
@@ -231,6 +239,16 @@ export const JOIN_SH_OPTIONS = [
   {
     flag: "`--device-plugin <slug>`",
     description: "Enable a runner device plugin (repeatable, e.g. `device-rocm`, `device-vulkan`).",
+  },
+  {
+    flag: "`--artifact-plugin <slug>`",
+    description:
+      "Enable a runner artifact provider plugin (repeatable, e.g. `machinelearning-models`).",
+  },
+  {
+    flag: "`--no-artifact-plugins`",
+    description:
+      "Do not auto-enable Control's recommended artifact provider plugins during enrollment.",
   },
   {
     flag: "`--upgrade`",

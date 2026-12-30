@@ -113,7 +113,8 @@ Any proposal, phase doc, or PR attempting to reintroduce these v0.x patterns is 
 | **`v1.0.0-alpha.4` UI Responsiveness, Fresh-Load Hydration & Scale Performance** | PG 18 Perf Indexes, Compression/SSE Hub, Progressive Hydration & Virtualization (`phases/ui-responsiveness.md`) | **6** | `REQ-177`–`REQ-182` *(`Implemented` `2026-12-29`)* |
 | **`v1.0.0-alpha.4` Guided Setup Clarity, Honest `base_ref` Pinning & Setup Recovery** | Thermy-First Setup, Fail-Closed `base_ref` & Failed-Setup Handoff (`phases/guided-setup-bootstrap-clarity-and-base-ref.md`) | **3** | `REQ-183`–`REQ-185` *(`Implemented` `2026-12-29`)* |
 | **`v1.0.0-alpha.4` Core Event Reactors, Autonomous STE Inbox Briefings & Morning Desk Summary** | Repeatable `t.registerEventReactor`, ASD-STE100 Inbox & Morning Desk Briefings, API/MCP `thermy:read` Parity & Interactive Tier 3 Mandatory Hold (`phases/thermy-event-reactions-and-inbox-briefings.md`) | **7** | `REQ-186`–`REQ-192` *(`Implemented` `2026-12-30`; awaiting owner human checks)* |
-| **Total Active** | **Goals 1–14 + Core** | **192** | **51 `Verified` (`REQ-013`, `REQ-055`–`REQ-086`, `REQ-089`, `REQ-091`–`REQ-105`, `REQ-124`–`REQ-125`) + 87 `Implemented` (`REQ-087`–`REQ-088`, `REQ-106`–`REQ-123`, `REQ-126`–`REQ-192`) + 52 `Accepted` + 2 `Proposed` (`REQ-046`, `REQ-090`) + 10 `Dropped` (`DROP-01`–`DROP-10`)** |
+| **`v1.0.0-alpha.4` Zero-SSH Runner Artifact Plugins, Two-Phase Runtime Guidance & Thermy Plugin Tool Parity** | Live `machines.set_artifact_plugins`, Join Auto-Wiring, Phase-1 `dockerfile_inline` Guidance & Dynamic Optional Plugin Tools (`phases/runner-artifact-plugins-and-thermy-staging.md`) | **3** | `REQ-193`–`REQ-195` *(`Implemented` `2026-12-30`; awaiting owner human checks)* |
+| **Total Active** | **Goals 1–14 + Core** | **195** | **51 `Verified` (`REQ-013`, `REQ-055`–`REQ-086`, `REQ-089`, `REQ-091`–`REQ-105`, `REQ-124`–`REQ-125`) + 90 `Implemented` (`REQ-087`–`REQ-088`, `REQ-106`–`REQ-123`, `REQ-126`–`REQ-195`) + 52 `Accepted` + 2 `Proposed` (`REQ-046`, `REQ-090`) + 10 `Dropped` (`DROP-01`–`DROP-10`)** |
 
 | Goal | Primary `REQ-NNN` Delivered | Goal | Primary `REQ-NNN` Delivered |
 | --- | --- | --- | --- |
@@ -127,7 +128,7 @@ Any proposal, phase doc, or PR attempting to reintroduce these v0.x patterns is 
 
 ---
 
-## 5. v1 Requirements & User-Stories Ledger (`REQ-001`–`REQ-192`)
+## 5. v1 Requirements & User-Stories Ledger (`REQ-001`–`REQ-195`)
 
 ### 5.1 Onboarding & Developer Experience (`REQ-001`–`REQ-006`)
 *Get a new user from clean machine to first verified champion in `< 3 min` with zero boilerplate, live provider validation, and clear error diagnostics.*
