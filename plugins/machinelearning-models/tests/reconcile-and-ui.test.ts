@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, test } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -8,7 +9,7 @@ import { ThermiteError } from "@thermite/core/errors";
 import { createPluginHost, type PluginSql } from "@thermite/core/plugin";
 import { createGrantFromProfile, type PolicyGrant } from "@thermite/core/policy";
 import { createMachineLearningModelsPlugin } from "../src/index.ts";
-import { organizeModelFiles } from "../ui/index.ts";
+import { organizeModelFiles, registerMachineLearningModelsUi } from "../ui/index.ts";
 
 type Row = Record<string, unknown>;
 type TestSql = PluginSql & {
@@ -500,6 +501,379 @@ describe("machinelearning-models presence reconciliation, warming cleanup & file
       const check = mod.checkPluginUiCss(repoRoot);
       assert.deepEqual(check.missing, []);
       assert.equal(check.ok, true);
+    }
+  });
+
+  test("compute.machine.summary and compute.machine.detail handle disabled provider, 0 MiB formatting, 1-click enable, and merged 409 upgrade callout", async () => {
+    // Minimal deterministic VNode + hooks harness so we can inspect rendered elements AND trigger onClick
+    // without pulling browser/DOM dependencies into plugin tests.
+    type VNode = {
+      type: unknown;
+      props: Record<string, unknown>;
+      children: unknown[];
+    };
+    const isVNode = (v: unknown): v is VNode =>
+      Boolean(v && typeof v === "object" && "type" in v && "props" in v && "children" in v);
+
+    let hookCursor = 0;
+    const hookStates: unknown[] = [];
+    const prevDeps: Array<readonly unknown[] | undefined> = [];
+    const pendingEffects: Array<() => void> = [];
+
+    const FakeReact = {
+      Fragment: Symbol("Fragment"),
+      createElement(type: unknown, props: Record<string, unknown> | null, ...children: unknown[]) {
+        return { type, props: props ?? {}, children: children.flat(Infinity) };
+      },
+      useState<T>(init: T | (() => T)) {
+        const idx = hookCursor++;
+        if (!(idx in hookStates)) {
+          hookStates[idx] = typeof init === "function" ? (init as () => T)() : init;
+        }
+        const setState = (next: T | ((prev: T) => T)) => {
+          hookStates[idx] =
+            typeof next === "function" ? (next as (prev: T) => T)(hookStates[idx] as T) : next;
+        };
+        return [hookStates[idx] as T, setState] as const;
+      },
+      useEffect(fn: () => void, deps?: readonly unknown[]) {
+        const idx = hookCursor++;
+        const old = prevDeps[idx];
+        const changed =
+          !deps || !old || deps.length !== old.length || deps.some((d, i) => !Object.is(d, old[i]));
+        if (changed) {
+          prevDeps[idx] = deps;
+          pendingEffects.push(fn);
+        }
+      },
+    };
+
+    const CalloutSym = Symbol("M.Callout");
+    const CopyIdSym = Symbol("M.CopyId");
+    const ButtonSym = Symbol("P.Button");
+    const slots = new Map<string, (ctx: unknown) => VNode>();
+
+    const dispose = registerMachineLearningModelsUi({
+      React: FakeReact,
+      magnesium: {
+        parts: { Callout: CalloutSym, CopyId: CopyIdSym },
+        primitives: { Button: ButtonSym },
+      },
+      registerTab: () => () => {},
+      registerSlot: (s: { slot: string; render: (ctx: unknown) => VNode }) => {
+        slots.set(s.slot, s.render);
+        return () => {};
+      },
+    });
+
+    const renderComp = (slotName: string, ctx: unknown): VNode => {
+      const render = slots.get(slotName);
+      assert.ok(render, `Missing registered slot ${slotName}`);
+      const el = render(ctx);
+      assert.equal(typeof el.type, "function");
+      hookCursor = 0;
+      pendingEffects.length = 0;
+      const out = (el.type as (p: unknown) => VNode)(el.props);
+      for (const eff of pendingEffects.splice(0)) eff();
+      return out;
+    };
+
+    const resetHooks = () => {
+      hookStates.length = 0;
+      prevDeps.length = 0;
+      pendingEffects.length = 0;
+    };
+
+    const collectAll = (node: unknown, out: VNode[] = []): VNode[] => {
+      if (Array.isArray(node)) {
+        for (const item of node) collectAll(item, out);
+        return out;
+      }
+      if (!isVNode(node)) return out;
+      out.push(node);
+      if (node.props.action) collectAll(node.props.action, out);
+      for (const c of node.children) collectAll(c, out);
+      return out;
+    };
+
+    const textOf = (node: unknown): string => {
+      if (node == null || typeof node === "boolean") return "";
+      if (typeof node === "string" || typeof node === "number") return String(node);
+      if (Array.isArray(node)) return node.map(textOf).join("");
+      if (isVNode(node)) return node.children.map(textOf).join("");
+      return "";
+    };
+
+    const origFetch = globalThis.fetch;
+    try {
+      // 1. compute.machine.summary: Provider off when disabled & 0 artifacts
+      const summaryOff = renderComp("compute.machine.summary", {
+        machine: {
+          machineId: "m_cpu_01",
+          name: "cpu-runner-01",
+          status: "online",
+          runtimeCapabilities: {
+            artifactProviders: [],
+            artifactCacheUsedBytes: 0,
+            artifactCacheLimitBytes: 200 * 1024 ** 3,
+          },
+          artifacts: [],
+        },
+      });
+      assert.equal(summaryOff.type, "span");
+      assert.equal(summaryOff.props.className, "block truncate text-needs");
+      assert.equal(textOf(summaryOff), "Provider off");
+
+      // 2. compute.machine.summary: enabled + 0 B used avoids blank "· / 200 GiB" bug
+      const summaryZeroUsed = renderComp("compute.machine.summary", {
+        machine: {
+          machineId: "m_cpu_01",
+          name: "cpu-runner-01",
+          status: "online",
+          runtimeCapabilities: {
+            artifactProviders: ["machinelearning-models"],
+            artifactCacheUsedBytes: 0,
+            artifactCacheLimitBytes: 200 * 1024 ** 3,
+          },
+          artifacts: [],
+        },
+      });
+      assert.equal(summaryZeroUsed.props.className, "block truncate");
+      assert.equal(textOf(summaryZeroUsed), "0 ML models · 0 MiB / 200 GiB");
+      assert.doesNotMatch(textOf(summaryZeroUsed), /·\s*\//);
+
+      // 3. compute.machine.detail: disabled provider disables Rescan/Prune and shows single Callout (not misleading empty div)
+      resetHooks();
+      let refreshed = 0;
+      const disabledMachine = {
+        machineId: "m_cpu_01",
+        name: "cpu-runner-01",
+        status: "online",
+        runtimeCapabilities: {
+          artifactStorage: "container_volume",
+          artifactProviders: ["other-provider"],
+          artifactPluginsLocked: false,
+          artifactCacheUsedBytes: 0,
+          artifactCacheLimitBytes: 200 * 1024 ** 3,
+        },
+        artifacts: [],
+      };
+      const detailOff = renderComp("compute.machine.detail", {
+        machine: disabledMachine,
+        onRefresh: () => {
+          refreshed += 1;
+        },
+      });
+      const offNodes = collectAll(detailOff);
+      const offText = textOf(detailOff);
+      assert.match(offText, /Provider off on runner/);
+      assert.doesNotMatch(offText, /No ML models cached on/);
+
+      const rescanBtn = offNodes.find((n) => n.type === ButtonSym && textOf(n) === "Rescan");
+      const pruneBtn = offNodes.find((n) => n.type === ButtonSym && textOf(n) === "Prune unused");
+      assert.equal(rescanBtn?.props.disabled, true);
+      assert.equal(pruneBtn?.props.disabled, true);
+
+      const offCallouts = offNodes.filter((n) => n.type === CalloutSym);
+      assert.equal(offCallouts.length, 1, "Must render exactly one disabled-provider callout");
+      assert.equal(offCallouts[0]?.props.tone, "needs");
+      assert.equal(offCallouts[0]?.props.eyebrow, "Runner artifact provider disabled");
+      assert.equal(offCallouts[0]?.props["data-testid"], "ml-provider-disabled-callout");
+
+      const enableBtn = offNodes.find((n) => n.props["data-testid"] === "ml-enable-provider-btn");
+      assert.ok(enableBtn);
+      assert.equal(textOf(enableBtn), "Enable on cpu-runner-01");
+      assert.equal(enableBtn.props.disabled, false);
+
+      // 4. Clicking Enable sends PATCH with union of existing providers + machinelearning-models
+      const requests: Array<{ url: string; method: string; body: unknown }> = [];
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        requests.push({
+          url,
+          method: init?.method ?? "GET",
+          body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+        });
+        return new Response(
+          JSON.stringify({
+            machineId: "m_cpu_01",
+            artifactPlugins: ["other-provider", "machinelearning-models"],
+            updatedAt: "2026-12-30T00:00:00.000Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      const flushAsync = () => new Promise<void>((r) => setImmediate(r));
+
+      (enableBtn.props.onClick as () => void)();
+      await flushAsync();
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0]?.method, "PATCH");
+      assert.equal(requests[0]?.url, "/v1/machines/m_cpu_01/artifact-plugins");
+      assert.deepEqual(requests[0]?.body, {
+        artifactPlugins: ["other-provider", "machinelearning-models"],
+      });
+      assert.equal(refreshed, 1);
+
+      // 5. 409 upgrade required fetches /v1/system/updates when absent from error payload and merges into ONE callout with M.CopyId
+      resetHooks();
+      const upgradeCmd =
+        "curl -fsSL https://usethermite.com/join.sh | sudo sh -s -- --upgrade --version v1.0.0-alpha.4";
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("/artifact-plugins")) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "CONFLICT",
+                message:
+                  'Runner "cpu-runner-01" is an older version; upgrade with join.sh --upgrade.',
+              },
+            }),
+            { status: 409, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === "/v1/system/updates") {
+          return new Response(JSON.stringify({ upgradeCommand: upgradeCmd }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      }) as typeof fetch;
+
+      const beforeUpgrade = renderComp("compute.machine.detail", { machine: disabledMachine });
+      const upBtn = collectAll(beforeUpgrade).find(
+        (n) => n.props["data-testid"] === "ml-enable-provider-btn",
+      );
+      assert.ok(upBtn);
+      (upBtn.props.onClick as () => void)();
+      await flushAsync();
+
+      const afterUpgrade = renderComp("compute.machine.detail", { machine: disabledMachine });
+      const afterUpgradeNodes = collectAll(afterUpgrade);
+      const upgradeCallouts = afterUpgradeNodes.filter((n) => n.type === CalloutSym);
+      assert.equal(
+        upgradeCallouts.length,
+        1,
+        "409 upgrade error must merge into ONE callout (zero duplicate stacked callouts)",
+      );
+      assert.equal(upgradeCallouts[0]?.props.tone, "needs");
+      assert.equal(upgradeCallouts[0]?.props.eyebrow, "Runner upgrade required (409)");
+      assert.equal(upgradeCallouts[0]?.props["data-testid"], "ml-provider-enable-error");
+      assert.equal(upgradeCallouts[0]?.props.action, undefined);
+      const copyNode = afterUpgradeNodes.find((n) => n.type === CopyIdSym);
+      assert.ok(copyNode, "Upgrade callout must render M.CopyId for upgradeCommand");
+      assert.equal(copyNode.props.id, upgradeCmd);
+
+      // 5b. 409 upgrade error returning upgradeCommand in details skips extra /v1/system/updates fetch
+      resetHooks();
+      let updatesCalls = 0;
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "/v1/system/updates") updatesCalls += 1;
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "CONFLICT",
+              message: "Runner requires join.sh --upgrade.",
+              details: { upgradeCommand: upgradeCmd },
+            },
+          }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch;
+      const beforeInlineUpgrade = renderComp("compute.machine.detail", {
+        machine: disabledMachine,
+      });
+      const inlineUpBtn = collectAll(beforeInlineUpgrade).find(
+        (n) => n.props["data-testid"] === "ml-enable-provider-btn",
+      );
+      assert.ok(inlineUpBtn);
+      (inlineUpBtn.props.onClick as () => void)();
+      await flushAsync();
+      assert.equal(updatesCalls, 0);
+      const afterInlineUpgrade = renderComp("compute.machine.detail", { machine: disabledMachine });
+      assert.equal(collectAll(afterInlineUpgrade).filter((n) => n.type === CalloutSym).length, 1);
+      assert.equal(
+        collectAll(afterInlineUpgrade).find((n) => n.type === CopyIdSym)?.props.id,
+        upgradeCmd,
+      );
+
+      // 5c. Non-upgrade enable error (e.g. 409 active jobs) merges into ONE wrong callout and keeps retry button
+      resetHooks();
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            error: { code: "CONFLICT", message: "Active jobs hold mounts." },
+          }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        )) as typeof fetch;
+      const beforeBusyErr = renderComp("compute.machine.detail", { machine: disabledMachine });
+      const busyErrBtn = collectAll(beforeBusyErr).find(
+        (n) => n.props["data-testid"] === "ml-enable-provider-btn",
+      );
+      assert.ok(busyErrBtn);
+      (busyErrBtn.props.onClick as () => void)();
+      await flushAsync();
+      const afterBusyErr = renderComp("compute.machine.detail", { machine: disabledMachine });
+      const busyErrCallouts = collectAll(afterBusyErr).filter((n) => n.type === CalloutSym);
+      assert.equal(busyErrCallouts.length, 1);
+      assert.equal(busyErrCallouts[0]?.props.tone, "wrong");
+      assert.equal(busyErrCallouts[0]?.props.eyebrow, "Could not enable provider");
+      assert.ok(busyErrCallouts[0]?.props.action, "Retry Enable button stays available");
+
+      // 6. Locked host disables Enable button cleanly
+      resetHooks();
+      const lockedDetail = renderComp("compute.machine.detail", {
+        machine: {
+          ...disabledMachine,
+          runtimeCapabilities: {
+            ...disabledMachine.runtimeCapabilities,
+            artifactPluginsLocked: true,
+          },
+        },
+      });
+      const lockedBtn = collectAll(lockedDetail).find(
+        (n) => n.props["data-testid"] === "ml-enable-provider-btn",
+      );
+      assert.equal(lockedBtn?.props.disabled, true);
+      assert.equal(textOf(lockedBtn), "Locked by host");
+
+      // 7. Enabled provider hides disabled callout, enables Rescan, and shows 0 MiB / 200 GiB readout
+      resetHooks();
+      const detailOn = renderComp("compute.machine.detail", {
+        machine: {
+          ...disabledMachine,
+          runtimeCapabilities: {
+            ...disabledMachine.runtimeCapabilities,
+            artifactProviders: ["machinelearning-models"],
+          },
+        },
+      });
+      const onNodes = collectAll(detailOn);
+      assert.equal(
+        onNodes.filter((n) => n.type === CalloutSym).length,
+        0,
+        "Healthy enabled state must render zero callouts",
+      );
+      assert.match(textOf(detailOn), /0 cached · 0 MiB \/ 200 GiB/);
+      assert.match(textOf(detailOn), /No ML models cached on cpu-runner-01 yet/);
+      assert.equal(
+        onNodes.find((n) => n.type === ButtonSym && textOf(n) === "Rescan")?.props.disabled,
+        false,
+      );
+
+      // 8. Source hygiene: zero colored left borders or raw Tailwind palette colors in ui/client.mjs
+      const uiSrc = readFileSync(resolve(import.meta.dirname, "../ui/client.mjs"), "utf8");
+      assert.doesNotMatch(uiSrc, /\bborder-[ls]-(?:needs|wrong|good|working|primary|brand-accent)/);
+    } finally {
+      globalThis.fetch = origFetch;
+      dispose();
     }
   });
 });

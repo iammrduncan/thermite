@@ -180,6 +180,8 @@ describe("machinelearning-models manifest, PGlite store, 9 actions & bootstrap",
     assert.equal(parsed.name, "machinelearning-models");
     const ext = parsed.extensions["com.usethermite"];
     assert.equal(ext.minThermite, "1.0.0");
+    assert.equal(ext.category, "artifacts");
+    assert.deepEqual(ext.provides, ["artifact_provider"]);
     assert.equal(ext.control, "./src/index.ts");
     assert.equal(ext.runner, "./src/runner-adapter.ts");
     assert.equal(ext.uiEntry, "/v1/plugins/machinelearning-models/ui.js");
@@ -339,6 +341,32 @@ describe("machinelearning-models manifest, PGlite store, 9 actions & bootstrap",
         "ml.models.unpin",
         "ml.models.verify",
       ]);
+
+      // Verify REQ-195: read-only actions expose via mcp.readOnly; write/manage actions opt in via thermy.exposed
+      const readOnlyNames = new Set(["ml.models.list", "ml.models.get", "ml.models.resolve"]);
+      const writeManageNames = new Set([
+        "ml.models.pin",
+        "ml.models.unpin",
+        "ml.models.prewarm",
+        "ml.models.verify",
+        "ml.models.prune",
+        "ml.models.scan",
+      ]);
+      for (const action of door.listActions()) {
+        if (!action.name.startsWith("ml.models.")) continue;
+        const thermyMeta = (action as { thermy?: { exposed?: boolean } }).thermy;
+        if (readOnlyNames.has(action.name)) {
+          assert.equal(action.mcp?.readOnly, true, `${action.name} must be mcp.readOnly`);
+          assert.equal(
+            thermyMeta,
+            undefined,
+            `${action.name} does not need explicit thermy opt-in`,
+          );
+        } else if (writeManageNames.has(action.name)) {
+          assert.notEqual(action.mcp?.readOnly, true, `${action.name} must not be mcp.readOnly`);
+          assert.equal(thermyMeta?.exposed, true, `${action.name} must set thermy.exposed = true`);
+        }
+      }
 
       const authOwner = { principalId: "owner", grant: OWNER_GRANT, nowMs: Date.now() };
       const authDelegate = {

@@ -115,6 +115,7 @@ async function apiJson(method, path, body) {
   if (!res.ok) {
     const err = new Error(data?.error?.message || data?.message || `HTTP ${res.status}`);
     err.status = res.status;
+    err.data = data;
     throw err;
   }
   return data;
@@ -1618,18 +1619,26 @@ function makeMachineSummarySlot(rt) {
   const { createElement: h } = rt.React;
   return function MlMachineSummarySlot(ctx) {
     const machine = ctx?.machine;
+    const providers = machine?.runtimeCapabilities?.artifactProviders;
+    const providerEnabled = Array.isArray(providers) && providers.includes(PLUGIN_NAME);
     const mlArtifacts = (machine?.artifacts ?? []).filter(
       (a) => a.provider === PLUGIN_NAME || String(a.name ?? "").startsWith("ml/"),
     );
+    if (!providerEnabled && mlArtifacts.length === 0) {
+      return h(
+        "span",
+        {
+          className: "block truncate text-needs",
+          title: "ML Models runner provider is disabled",
+        },
+        "Provider off",
+      );
+    }
     const used = machine?.runtimeCapabilities?.artifactCacheUsedBytes ?? 0;
     const limit = machine?.runtimeCapabilities?.artifactCacheLimitBytes ?? 0;
     const n = mlArtifacts.length;
-    const usage =
-      limit > 0
-        ? `${formatBytes(used)} / ${formatBytes(limit)}`
-        : used > 0
-          ? formatBytes(used)
-          : "";
+    const usedLabel = used > 0 ? formatBytes(used) : "0 MiB";
+    const usage = limit > 0 ? `${usedLabel} / ${formatBytes(limit)}` : used > 0 ? usedLabel : "";
     const label = `${n} ${n === 1 ? "ML model" : "ML models"}${usage ? ` · ${usage}` : ""}`;
     return h("span", { className: "block truncate", title: label }, label);
   };
@@ -1637,42 +1646,98 @@ function makeMachineSummarySlot(rt) {
 
 function makeMachineDetailSlot(rt) {
   const { h, F, M, div, span, btn } = makeKit(rt);
-  const { useState } = rt.React;
+  const { useState, useEffect } = rt.React;
 
   return function MlMachineDetailSlot(ctx) {
     const machine = ctx?.machine;
     const machineId = machine?.machineId ?? "";
     const machineName = machine?.name || machineId;
-    const storageTarget = machine?.runtimeCapabilities?.artifactStorage ?? "container_volume";
-    const used = machine?.runtimeCapabilities?.artifactCacheUsedBytes ?? 0;
-    const limit = machine?.runtimeCapabilities?.artifactCacheLimitBytes ?? 0;
+    const caps = machine?.runtimeCapabilities;
+    const providers = Array.isArray(caps?.artifactProviders) ? caps.artifactProviders : [];
+    const providerEnabled = providers.includes(PLUGIN_NAME);
+    const locked = Boolean(caps?.artifactPluginsLocked);
+    const machineUnavailable = machine?.status === "offline" || machine?.status === "retired";
+    const storageTarget = caps?.artifactStorage ?? "container_volume";
+    const used = caps?.artifactCacheUsedBytes ?? 0;
+    const limit = caps?.artifactCacheLimitBytes ?? 0;
     const mlArtifacts = (machine?.artifacts ?? []).filter(
       (a) => a.provider === PLUGIN_NAME || String(a.name ?? "").startsWith("ml/"),
     );
     const [busy, setBusy] = useState(false);
     const [msg, setMsg] = useState("");
-    const [err, setErr] = useState("");
+    const [err, setErr] = useState(null);
+
+    useEffect(() => {
+      setErr(null);
+      setMsg("");
+    }, [machineId]);
 
     const runAction = async (label, path, body) => {
       setBusy(true);
-      setErr("");
+      setErr(null);
       setMsg("");
       try {
         await apiJson("POST", path, body);
         setMsg(`${label} queued.`);
         ctx?.onRefresh?.();
       } catch (e) {
-        setErr(errMsg(e));
+        setErr({ kind: "error", message: errMsg(e) });
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const handleEnableOnRunner = async () => {
+      if (!machineId || busy || locked || machineUnavailable) return;
+      setBusy(true);
+      setErr(null);
+      setMsg("");
+      try {
+        const next = [...new Set([...providers, PLUGIN_NAME])];
+        await apiJson("PATCH", `/v1/machines/${encodeURIComponent(machineId)}/artifact-plugins`, {
+          artifactPlugins: next,
+        });
+        setMsg(`Enabled ${PLUGIN_NAME} on ${machineName}.`);
+        ctx?.onRefresh?.();
+      } catch (e) {
+        const text = errMsg(e);
+        const isUpgrade =
+          e?.status === 409 && /upgrade|older version|join\.sh --upgrade/i.test(text);
+        let upgradeCommand =
+          typeof e?.data?.error?.details?.upgradeCommand === "string"
+            ? e.data.error.details.upgradeCommand
+            : typeof e?.data?.upgradeCommand === "string"
+              ? e.data.upgradeCommand
+              : "";
+        if (isUpgrade && !upgradeCommand) {
+          try {
+            const updates = await apiJson("GET", "/v1/system/updates");
+            if (typeof updates?.upgradeCommand === "string" && updates.upgradeCommand) {
+              upgradeCommand = updates.upgradeCommand;
+            }
+          } catch {
+            // Keep upgrade guidance visible even if /v1/system/updates is unreachable.
+          }
+        }
+        setErr({
+          kind: isUpgrade ? "upgrade" : "error",
+          message: text,
+          ...(upgradeCommand ? { upgradeCommand } : {}),
+        });
       } finally {
         setBusy(false);
       }
     };
 
     const goModels = () => ctx?.navigate?.(`#/plugins/${TAB_ID}`);
-    const readout = `${mlArtifacts.length} cached${limit > 0 ? ` · ${formatBytes(used)} / ${formatBytes(limit)}` : ""}`;
+    const usedLabel = used > 0 ? formatBytes(used) : "0 MiB";
+    const readout = providerEnabled
+      ? `${mlArtifacts.length} cached${limit > 0 ? ` · ${usedLabel} / ${formatBytes(limit)}` : ""}`
+      : "Provider off on runner";
 
-    return div(
-      "flex min-w-0 flex-col gap-3",
+    return h(
+      "div",
+      { className: "flex min-w-0 flex-col gap-3", "data-testid": "ml-machine-detail-slot" },
       div(
         "flex flex-wrap items-center justify-between gap-2",
         div(
@@ -1685,130 +1750,185 @@ function makeMachineDetailSlot(rt) {
           btn("Rescan", {
             variant: "ghost",
             size: "xs",
-            disabled: busy || !machineId,
+            disabled: !providerEnabled || busy || !machineId || machineUnavailable,
             onClick: () =>
               void runAction("Scan", `/v1/ml/machines/${encodeURIComponent(machineId)}/scan`, {}),
           }),
           btn("Prune unused", {
             variant: "ghost",
             size: "xs",
-            disabled: busy || !machineId || mlArtifacts.length === 0,
+            disabled:
+              !providerEnabled ||
+              busy ||
+              !machineId ||
+              machineUnavailable ||
+              mlArtifacts.length === 0,
             onClick: () => void runAction("Prune", "/v1/ml/cache/prune", { machineId, all: true }),
           }),
           btn("Open Models", { variant: "outline", size: "xs", onClick: goModels }),
         ),
       ),
-      err && h(M.Callout, { tone: "wrong", eyebrow: "Cache action failed" }, err),
+      providerEnabled &&
+        err &&
+        h(
+          M.Callout,
+          { tone: "wrong", eyebrow: "Cache action failed", "data-testid": "ml-cache-action-error" },
+          err.message,
+        ),
       msg && h("p", { role: "status", className: "text-xs font-medium text-good" }, msg),
-      mlArtifacts.length === 0
-        ? div(
-            "border-y border-border py-4 text-xs text-quiet",
-            "No ML models cached on ",
-            span("font-mono", machineName),
-            " yet. Pre-warm weights from the Models catalog or let a run stage them on demand.",
-          )
-        : h(
-            F,
-            null,
-            div(
-              "hidden md:block",
-              h(
-                "table",
-                {
-                  "aria-label": "Cached ML models on machine",
-                  className: "w-full border-collapse border-y border-border text-left text-xs",
-                },
-                h(
-                  "thead",
-                  { className: "border-b bg-surface-header text-[11.5px] text-quiet" },
-                  h(
-                    "tr",
-                    null,
-                    h("th", { className: "px-3 py-2 font-semibold" }, "Model"),
-                    h("th", { className: "px-3 py-2 font-semibold" }, "Format"),
-                    h("th", { className: "px-3 py-2 font-semibold" }, "Storage"),
-                    h("th", { className: "px-3 py-2 text-right font-semibold" }, "Size"),
-                  ),
-                ),
-                h(
-                  "tbody",
-                  { className: "divide-y divide-border" },
-                  ...mlArtifacts.map((a) => {
-                    const tgt = stgLabel(a.storageTarget ?? a.storage ?? storageTarget);
-                    return h(
-                      "tr",
+      !providerEnabled
+        ? h(
+            M.Callout,
+            {
+              tone: err && err.kind !== "upgrade" ? "wrong" : "needs",
+              eyebrow: err
+                ? err.kind === "upgrade"
+                  ? "Runner upgrade required (409)"
+                  : "Could not enable provider"
+                : "Runner artifact provider disabled",
+              "data-testid": err ? "ml-provider-enable-error" : "ml-provider-disabled-callout",
+              action:
+                err?.kind === "upgrade"
+                  ? undefined
+                  : btn(
+                      busy ? "Enabling…" : locked ? "Locked by host" : `Enable on ${machineName}`,
                       {
-                        key: a.name,
-                        tabIndex: 0,
-                        onClick: goModels,
-                        onKeyDown: (e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            goModels();
-                          }
-                        },
-                        className: ROW_CLS,
+                        size: "xs",
+                        variant: "default",
+                        disabled: busy || locked || !machineId || machineUnavailable,
+                        "data-testid": "ml-enable-provider-btn",
+                        onClick: () => void handleEnableOnRunner(),
                       },
-                      h(
-                        "td",
-                        { className: "px-3 py-2.5 font-mono font-semibold text-foreground" },
-                        a.name,
-                      ),
-                      h(
-                        "td",
-                        { className: "px-3 py-2.5 font-mono text-soft" },
-                        fmtLabel(a.format ?? "unknown"),
-                      ),
-                      h(
-                        "td",
-                        { className: "px-3 py-2.5 text-soft" },
-                        `${tgt} · `,
-                        span(
-                          a.available === false ? "text-needs" : "text-good",
-                          a.available === false ? "Stale" : "Verified",
-                        ),
-                      ),
-                      h(
-                        "td",
-                        {
-                          className:
-                            "px-3 py-2.5 text-right font-mono font-semibold text-foreground tabular-nums",
-                        },
-                        formatBytes(a.sizeBytes ?? 0),
-                      ),
-                    );
-                  }),
+                    ),
+            },
+            err
+              ? div(
+                  "flex flex-col gap-2 text-xs",
+                  span(null, err.message),
+                  err.kind === "upgrade" &&
+                    err.upgradeCommand &&
+                    div(
+                      "rounded-sm border bg-background px-2.5 py-1.5",
+                      h(M.CopyId, { id: err.upgradeCommand, label: "runner upgrade command" }),
+                    ),
+                )
+              : span(
+                  "text-xs text-soft",
+                  span("font-mono text-foreground", machineName),
+                  " does not have ",
+                  span("font-mono text-foreground", PLUGIN_NAME),
+                  " active in its runner artifact providers, so Control cannot stage or pre-warm pinned URL or Hugging Face mounts on this machine yet.",
                 ),
-              ),
-            ),
-            div(
-              "divide-y divide-border border-y border-border md:hidden",
-              ...mlArtifacts.map((a) => {
-                const tgt = stgLabel(a.storageTarget ?? a.storage ?? storageTarget);
-                return h(
-                  "button",
+          )
+        : mlArtifacts.length === 0
+          ? div(
+              "border-y border-border py-4 text-xs text-quiet",
+              "No ML models cached on ",
+              span("font-mono", machineName),
+              " yet. Pre-warm weights from the Models catalog or let a run stage them on demand.",
+            )
+          : h(
+              F,
+              null,
+              div(
+                "hidden md:block",
+                h(
+                  "table",
                   {
-                    key: a.name,
-                    type: "button",
-                    onClick: goModels,
-                    className: `flex w-full flex-col gap-1 py-2.5 text-left ${ROW_CLS}`,
+                    "aria-label": "Cached ML models on machine",
+                    className: "w-full border-collapse border-y border-border text-left text-xs",
                   },
-                  div(
-                    "flex items-center justify-between gap-2 font-mono text-xs",
-                    span("truncate font-semibold text-foreground", a.name),
-                    span(
-                      "shrink-0 font-semibold text-foreground tabular-nums",
-                      formatBytes(a.sizeBytes ?? 0),
+                  h(
+                    "thead",
+                    { className: "border-b bg-surface-header text-[11.5px] text-quiet" },
+                    h(
+                      "tr",
+                      null,
+                      h("th", { className: "px-3 py-2 font-semibold" }, "Model"),
+                      h("th", { className: "px-3 py-2 font-semibold" }, "Format"),
+                      h("th", { className: "px-3 py-2 font-semibold" }, "Storage"),
+                      h("th", { className: "px-3 py-2 text-right font-semibold" }, "Size"),
                     ),
                   ),
-                  div(
-                    "font-mono text-[11px] text-quiet",
-                    `${fmtLabel(a.format ?? "unknown")} · ${tgt} · ${a.available === false ? "Stale" : "Verified"}`,
+                  h(
+                    "tbody",
+                    { className: "divide-y divide-border" },
+                    ...mlArtifacts.map((a) => {
+                      const tgt = stgLabel(a.storageTarget ?? a.storage ?? storageTarget);
+                      return h(
+                        "tr",
+                        {
+                          key: a.name,
+                          tabIndex: 0,
+                          onClick: goModels,
+                          onKeyDown: (e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              goModels();
+                            }
+                          },
+                          className: ROW_CLS,
+                        },
+                        h(
+                          "td",
+                          { className: "px-3 py-2.5 font-mono font-semibold text-foreground" },
+                          a.name,
+                        ),
+                        h(
+                          "td",
+                          { className: "px-3 py-2.5 font-mono text-soft" },
+                          fmtLabel(a.format ?? "unknown"),
+                        ),
+                        h(
+                          "td",
+                          { className: "px-3 py-2.5 text-soft" },
+                          `${tgt} · `,
+                          span(
+                            a.available === false ? "text-needs" : "text-good",
+                            a.available === false ? "Stale" : "Verified",
+                          ),
+                        ),
+                        h(
+                          "td",
+                          {
+                            className:
+                              "px-3 py-2.5 text-right font-mono font-semibold text-foreground tabular-nums",
+                          },
+                          formatBytes(a.sizeBytes ?? 0),
+                        ),
+                      );
+                    }),
                   ),
-                );
-              }),
+                ),
+              ),
+              div(
+                "divide-y divide-border border-y border-border md:hidden",
+                ...mlArtifacts.map((a) => {
+                  const tgt = stgLabel(a.storageTarget ?? a.storage ?? storageTarget);
+                  return h(
+                    "button",
+                    {
+                      key: a.name,
+                      type: "button",
+                      onClick: goModels,
+                      className: `flex w-full flex-col gap-1 py-2.5 text-left ${ROW_CLS}`,
+                    },
+                    div(
+                      "flex items-center justify-between gap-2 font-mono text-xs",
+                      span("truncate font-semibold text-foreground", a.name),
+                      span(
+                        "shrink-0 font-semibold text-foreground tabular-nums",
+                        formatBytes(a.sizeBytes ?? 0),
+                      ),
+                    ),
+                    div(
+                      "font-mono text-[11px] text-quiet",
+                      `${fmtLabel(a.format ?? "unknown")} · ${tgt} · ${a.available === false ? "Stale" : "Verified"}`,
+                    ),
+                  );
+                }),
+              ),
             ),
-          ),
     );
   };
 }

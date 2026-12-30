@@ -685,11 +685,124 @@ const MOCK_PLUGIN_UPDATES: Readonly<
   },
 };
 
+type MockRuntimeCapabilitiesExt = NonNullable<
+  MockControlState["machines"][number]["runtimeCapabilities"]
+> & {
+  availableArtifactProviders?: string[];
+  artifactPluginsLocked?: boolean;
+};
+
 function seedMockWaveBState(state: MockControlState): void {
-  state.machines = state.machines.map((m) => ({
-    ...m,
-    runnerVersion: m.runnerVersion ?? (m.machineId === "m_gpu_b" ? "0.9.9" : state.version),
-  }));
+  const knownArtifactProviders = [
+    ...new Set(state.machines.flatMap((m) => m.runtimeCapabilities?.artifactProviders ?? [])),
+  ];
+  state.machines = state.machines.map((m) => {
+    const baseCaps = m.runtimeCapabilities as MockRuntimeCapabilitiesExt | undefined;
+    const nextCaps: MockRuntimeCapabilitiesExt | undefined = baseCaps
+      ? {
+          ...baseCaps,
+          availableArtifactProviders: baseCaps.availableArtifactProviders ?? [
+            ...new Set([...knownArtifactProviders, ...(baseCaps.artifactProviders ?? [])]),
+          ],
+          artifactPluginsLocked: baseCaps.artifactPluginsLocked ?? false,
+        }
+      : undefined;
+    return {
+      ...m,
+      runnerVersion: m.runnerVersion ?? (m.machineId === "m_gpu_b" ? "0.9.9" : state.version),
+      ...(nextCaps ? { runtimeCapabilities: nextCaps } : {}),
+    };
+  });
+}
+
+const MAX_ARTIFACT_PLUGINS_PER_MACHINE = 16;
+
+function handleSetMachineArtifactPlugins(
+  state: MockControlState,
+  machineId: string,
+  rawPlugins: unknown,
+  nowIso: string,
+): MockRouteResult {
+  const err = (status: number, code: string, message: string): MockRouteResult => ({
+    status,
+    body: { error: { code, message } },
+  });
+  if (!Array.isArray(rawPlugins)) {
+    return err(400, "VALIDATION_ERROR", "artifactPlugins must be an array of plugin slugs.");
+  }
+  if (rawPlugins.length > MAX_ARTIFACT_PLUGINS_PER_MACHINE) {
+    return err(
+      400,
+      "VALIDATION_ERROR",
+      `At most ${MAX_ARTIFACT_PLUGINS_PER_MACHINE} artifact plugins may be configured per machine.`,
+    );
+  }
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawPlugins) {
+    if (typeof item !== "string" || !PLUGIN_NAME_RE.test(item)) {
+      return err(400, "VALIDATION_ERROR", `Invalid artifact plugin slug "${String(item)}".`);
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      normalized.push(item);
+    }
+  }
+  const idx = state.machines.findIndex((m) => m.machineId === machineId);
+  const mach = state.machines[idx];
+  if (!mach) return err(404, "NOT_FOUND", `Machine "${machineId}" not found.`);
+  if (mach.status === "offline" || mach.status === "retired") {
+    return err(
+      409,
+      "CONFLICT",
+      `Machine "${machineId}" is ${mach.status} and cannot update artifact providers.`,
+    );
+  }
+  const caps = mach.runtimeCapabilities as MockRuntimeCapabilitiesExt | undefined;
+  if (caps?.artifactPluginsLocked === true) {
+    return err(
+      403,
+      "FORBIDDEN",
+      `Artifact providers on machine "${machineId}" are locked by runner policy (lockArtifactPlugins: true).`,
+    );
+  }
+  if ((mach.activeJobs?.length ?? 0) > 0) {
+    return err(
+      409,
+      "CONFLICT",
+      `Machine "${machineId}" has active jobs holding mounts; wait for them to finish before changing artifact providers.`,
+    );
+  }
+  const available = [...(caps?.availableArtifactProviders ?? caps?.artifactProviders ?? [])];
+  const availableSet = new Set(available);
+  for (const slug of normalized) {
+    if (!availableSet.has(slug)) {
+      return err(
+        404,
+        "NOT_FOUND",
+        `Artifact provider plugin "${slug}" is not installed on runner "${machineId}".`,
+      );
+    }
+  }
+  const previousArtifactPlugins = [...(caps?.artifactProviders ?? [])];
+  state.machines[idx] = {
+    ...mach,
+    runtimeCapabilities: {
+      ...(caps ?? {}),
+      artifactProviders: normalized,
+      availableArtifactProviders: available,
+      artifactPluginsLocked: Boolean(caps?.artifactPluginsLocked),
+    } as MockRuntimeCapabilitiesExt,
+  };
+  return {
+    body: {
+      machineId,
+      artifactPlugins: normalized,
+      previousArtifactPlugins,
+      availableArtifactProviders: available,
+      updatedAt: nowIso,
+    },
+  };
 }
 
 function buildMockReleasesRegistry(nowIso: string): ReleasesRegistryV1 {
@@ -3014,6 +3127,16 @@ function handleCoreAction(
 function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRouteResult | null {
   const { method, pathname, body, state } = ctx;
   const b = rec(body);
+
+  const setArtPlugs = /^\/v1\/machines\/([^/]+)\/artifact-plugins$/.exec(pathname);
+  if (method === "PATCH" && setArtPlugs?.[1]) {
+    return handleSetMachineArtifactPlugins(
+      state,
+      decodeURIComponent(setArtPlugs[1]),
+      b.artifactPlugins,
+      nowIso,
+    );
+  }
 
   if (method === "GET" && pathname === "/v1/health") {
     return {

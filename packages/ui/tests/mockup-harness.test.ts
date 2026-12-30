@@ -1376,3 +1376,90 @@ test("mock-control campaigns.dry_run passes ThermiteClient Zod output validation
     'Goal campaign has an objective but no "goals" milestones defined',
   ]);
 });
+
+test("mock-control PATCH /v1/machines/:machineId/artifact-plugins validates slugs, guards, and updates capabilities", async () => {
+  const ctrl = createMockControlHandler({ scenario: "active-lab" });
+
+  // Machines with runtimeCapabilities expose availableArtifactProviders cleanly
+  const macRes = await callMock(ctrl, "GET", "/v1/machines/m_mac_01");
+  assert.equal(macRes.status ?? 200, 200);
+  const macCaps = (
+    macRes.body as {
+      runtimeCapabilities?: {
+        artifactProviders?: string[];
+        availableArtifactProviders?: string[];
+        artifactPluginsLocked?: boolean;
+      };
+    }
+  ).runtimeCapabilities;
+  assert.deepEqual(macCaps?.artifactProviders, []);
+  assert.deepEqual(macCaps?.availableArtifactProviders, ["machinelearning-models"]);
+  assert.equal(macCaps?.artifactPluginsLocked, false);
+
+  // Valid toggle ON and OFF
+  const enableRes = await callMock(ctrl, "PATCH", "/v1/machines/m_mac_01/artifact-plugins", {
+    artifactPlugins: ["machinelearning-models", "machinelearning-models"],
+  });
+  assert.equal(enableRes.status ?? 200, 200);
+  assert.deepEqual(
+    (
+      enableRes.body as {
+        artifactPlugins: string[];
+        previousArtifactPlugins: string[];
+        availableArtifactProviders: string[];
+      }
+    ).artifactPlugins,
+    ["machinelearning-models"],
+  );
+  assert.deepEqual(
+    (enableRes.body as { previousArtifactPlugins: string[] }).previousArtifactPlugins,
+    [],
+  );
+
+  // Active jobs on m_gpu_a -> 409 CONFLICT
+  const busyRes = await callMock(ctrl, "PATCH", "/v1/machines/m_gpu_a/artifact-plugins", {
+    artifactPlugins: [],
+  });
+  assert.equal(busyRes.status, 409);
+
+  // Locked machine -> 403 FORBIDDEN
+  const gpuB = ctrl.getState().machines.find((m) => m.machineId === "m_gpu_b");
+  assert.ok(gpuB?.runtimeCapabilities);
+  (gpuB.runtimeCapabilities as { artifactPluginsLocked?: boolean }).artifactPluginsLocked = true;
+  const lockedRes = await callMock(ctrl, "PATCH", "/v1/machines/m_gpu_b/artifact-plugins", {
+    artifactPlugins: [],
+  });
+  assert.equal(lockedRes.status, 403);
+
+  // Invalid slug -> 400 VALIDATION_ERROR; uninstalled plugin -> 404 NOT_FOUND
+  const badSlug = await callMock(ctrl, "PATCH", "/v1/machines/m_mac_01/artifact-plugins", {
+    artifactPlugins: ["Bad_Slug!"],
+  });
+  assert.equal(badSlug.status, 400);
+  const notInstalled = await callMock(ctrl, "PATCH", "/v1/machines/m_mac_01/artifact-plugins", {
+    artifactPlugins: ["artifact-s3"],
+  });
+  assert.equal(notInstalled.status, 404);
+
+  // Offline / retired machine -> 409 CONFLICT
+  const degradedCtrl = createMockControlHandler({ scenario: "attention-needed" });
+  const offlineRes = await callMock(
+    degradedCtrl,
+    "PATCH",
+    "/v1/machines/m_gpu_a/artifact-plugins",
+    {
+      artifactPlugins: [],
+    },
+  );
+  assert.equal(offlineRes.status, 409);
+  const macTarget = degradedCtrl.getState().machines.find((m) => m.machineId === "m_mac_01");
+  assert.ok(macTarget);
+  (macTarget as { status: string }).status = "retired";
+  const retiredRes = await callMock(
+    degradedCtrl,
+    "PATCH",
+    "/v1/machines/m_mac_01/artifact-plugins",
+    { artifactPlugins: [] },
+  );
+  assert.equal(retiredRes.status, 409);
+});

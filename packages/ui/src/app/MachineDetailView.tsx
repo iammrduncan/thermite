@@ -287,6 +287,143 @@ export function MachineRunnerUpdateCallout({
   );
 }
 
+export type ArtifactProviderErrorState = Readonly<{
+  kind: "conflict" | "forbidden" | "upgrade" | "not_found" | "error";
+  message: string;
+}>;
+
+export function computeNextArtifactProviders(
+  current: readonly string[],
+  slug: string,
+  enable: boolean,
+): string[] {
+  return enable ? [...new Set([...current, slug])] : current.filter((item) => item !== slug);
+}
+
+export function classifyArtifactProviderError(e: unknown): ArtifactProviderErrorState {
+  if (isThermiteError(e) && e.code === "FORBIDDEN") {
+    return { kind: "forbidden", message: e.message };
+  }
+  if (isThermiteError(e) && e.code === "NOT_FOUND") {
+    return { kind: "not_found", message: e.message };
+  }
+  if (isThermiteError(e) && e.code === "CONFLICT") {
+    const needsUpgrade = /upgrade|older version|join\.sh --upgrade/i.test(e.message);
+    return { kind: needsUpgrade ? "upgrade" : "conflict", message: e.message };
+  }
+  return { kind: "error", message: Api.errMsg(e) };
+}
+
+export function MachineArtifactProvidersRows({
+  availableArtifactProviders,
+  artifactProviders,
+  artifactPluginsLocked,
+  machineStatus,
+  providerBusySlug,
+  onToggle,
+}: {
+  availableArtifactProviders: readonly string[];
+  artifactProviders: readonly string[];
+  artifactPluginsLocked: boolean;
+  machineStatus: Api.MachineSummary["status"];
+  providerBusySlug: string | null;
+  onToggle: (slug: string, enable: boolean) => void;
+}) {
+  const slugs = [...new Set([...availableArtifactProviders, ...artifactProviders])].sort();
+  if (slugs.length === 0) return null;
+  const providersDisabled =
+    Boolean(providerBusySlug) ||
+    artifactPluginsLocked ||
+    machineStatus === "offline" ||
+    machineStatus === "retired";
+  return (
+    <div
+      data-testid="machine-artifact-providers"
+      className="flex flex-col divide-y divide-border/50 px-3.5 text-xs"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 py-2">
+        <span className="font-semibold text-foreground">Artifact providers</span>
+        {artifactPluginsLocked ? (
+          <span
+            data-testid="artifact-providers-locked-badge"
+            className="inline-flex items-center gap-1 font-mono text-[11px] font-medium text-needs"
+          >
+            <LockIcon className="size-3" aria-hidden="true" />
+            Locked by host
+          </span>
+        ) : (
+          <span className="font-mono text-[11px] text-quiet">Live runner config · no restart</span>
+        )}
+      </div>
+      {slugs.map((slug) => {
+        const enabled = artifactProviders.includes(slug);
+        const busy = providerBusySlug === slug;
+        return (
+          <div
+            key={slug}
+            data-testid={`artifact-provider-row-${slug}`}
+            className="flex min-w-0 flex-wrap items-center justify-between gap-2 py-2.5"
+          >
+            <div className="flex min-w-0 flex-wrap items-baseline gap-2">
+              <span className="font-mono text-xs font-medium text-foreground">{slug}</span>
+              <span className="text-[11.5px] text-quiet">
+                {busy
+                  ? "Updating runner…"
+                  : enabled
+                    ? "Active · stages :ro mounts"
+                    : "Installed on runner · off"}
+              </span>
+            </div>
+            <P.Switch
+              checked={enabled}
+              disabled={providersDisabled}
+              aria-label={`Enable artifact provider ${slug}`}
+              data-testid={`artifact-provider-toggle-${slug}`}
+              onCheckedChange={(checked) => onToggle(slug, checked)}
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export function MachineArtifactProvidersErrorCallout({
+  error,
+  upgradeCommand,
+}: {
+  error: ArtifactProviderErrorState | null;
+  upgradeCommand?: string | null;
+}) {
+  if (!error) return null;
+  return (
+    <M.Callout
+      tone={error.kind === "error" || error.kind === "not_found" ? "wrong" : "needs"}
+      eyebrow={
+        error.kind === "conflict"
+          ? "Active jobs hold artifact mounts (409)"
+          : error.kind === "upgrade"
+            ? "Runner upgrade required (409)"
+            : error.kind === "forbidden"
+              ? "Artifact providers locked on host (403)"
+              : error.kind === "not_found"
+                ? "Plugin not installed on runner (404)"
+                : "Could not update artifact providers"
+      }
+      data-testid="artifact-providers-error"
+    >
+      <div className="flex flex-col gap-2 text-xs">
+        <span>{error.message}</span>
+        {error.kind === "upgrade" && upgradeCommand && (
+          <div className="rounded-sm border bg-background px-2.5 py-1.5">
+            <M.CopyId id={upgradeCommand} label="runner upgrade command" />
+          </div>
+        )}
+      </div>
+    </M.Callout>
+  );
+}
+
 export function MachineDetailView({
   machineId,
   client,
@@ -304,6 +441,8 @@ export function MachineDetailView({
     message: string;
   } | null>(null);
   const [storageBusy, setStorageBusy] = useState(false);
+  const [providerBusySlug, setProviderBusySlug] = useState<string | null>(null);
+  const [providerErr, setProviderErr] = useState<ArtifactProviderErrorState | null>(null);
   const [pruneBusy, setPruneBusy] = useState(false);
   const [reverifyBusy, setReverifyBusy] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
@@ -320,18 +459,23 @@ export function MachineDetailView({
     [],
   );
 
+  useEffect(() => {
+    void machineId;
+    setProviderErr(null);
+  }, [machineId]);
+
   const view = useAsync(async (signal) => {
     const [listRes, detailRes, runsRes] = await Promise.all([
       Api.listMachines(client, {}, { signal }).catch(() => ({
         machines: [] as Api.MachineSummary[],
       })),
-      client.call("machines.get", { machineId }, { signal }).catch(() => null),
+      Api.getMachineWithArtifactProviders(machineId, client, { signal }).catch(() => null),
       Api.listRuns(client, { archived: false, includeCost: false }, { signal }).catch(() => ({
         runs: [] as Api.RunSummary[],
       })),
     ]);
     const fromList = listRes.machines.find((m) => m.machineId === machineId) ?? null;
-    const machine = (detailRes as Api.MachineSummary | null) ?? fromList;
+    const machine = (detailRes as Api.MachineSummaryWithArtifactProviders | null) ?? fromList;
     return {
       machine,
       machines: listRes.machines,
@@ -394,6 +538,28 @@ export function MachineDetailView({
       }
     } finally {
       setStorageBusy(false);
+    }
+  };
+
+  const handleToggleArtifactProvider = async (slug: string, enable: boolean) => {
+    if (!machine || providerBusySlug) return;
+    const current = machine.runtimeCapabilities?.artifactProviders ?? [];
+    const next = computeNextArtifactProviders(current, slug, enable);
+    setProviderBusySlug(slug);
+    setProviderErr(null);
+    setNotice("");
+    try {
+      await Api.setMachineArtifactPlugins(machine.machineId, next, client);
+      setNotice(
+        enable
+          ? `Artifact provider "${slug}" enabled on ${machine.name}.`
+          : `Artifact provider "${slug}" disabled on ${machine.name}.`,
+      );
+      await view.refresh();
+    } catch (e) {
+      setProviderErr(classifyArtifactProviderError(e));
+    } finally {
+      setProviderBusySlug(null);
     }
   };
 
@@ -552,7 +718,15 @@ export function MachineDetailView({
     caps.artifactCacheLimitBytes > 0
       ? caps.artifactCacheLimitBytes
       : 0;
+  const capsExt = caps as
+    | (NonNullable<typeof caps> & {
+        availableArtifactProviders?: readonly string[];
+        artifactPluginsLocked?: boolean;
+      })
+    | undefined;
   const artifactProviders = caps?.artifactProviders ?? [];
+  const availableArtifactProviders = capsExt?.availableArtifactProviders ?? [];
+  const artifactPluginsLocked = Boolean(capsExt?.artifactPluginsLocked);
   const artifacts = machine.artifacts ?? [];
   const availableArtifactsCount = artifacts.filter((a) => a.available).length;
 
@@ -1048,7 +1222,7 @@ export function MachineDetailView({
             )}
 
             <M.HairlineList>
-              <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
                 <div className="flex flex-wrap items-center gap-3">
                   <span className="font-semibold text-foreground">OCI container image cache</span>
                   <M.UtilBar
@@ -1075,7 +1249,7 @@ export function MachineDetailView({
                 </P.Button>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
                 <div className="flex flex-wrap items-center gap-3">
                   <span className="font-semibold text-foreground">Artifact cache &amp; mounts</span>
                   {artifactCacheLimit > 0 ? (
@@ -1101,7 +1275,21 @@ export function MachineDetailView({
                     : "SHA-256 verified · :ro mounts"}
                 </span>
               </div>
+
+              <MachineArtifactProvidersRows
+                availableArtifactProviders={availableArtifactProviders}
+                artifactProviders={artifactProviders}
+                artifactPluginsLocked={artifactPluginsLocked}
+                machineStatus={machine.status}
+                providerBusySlug={providerBusySlug}
+                onToggle={(slug, checked) => void handleToggleArtifactProvider(slug, checked)}
+              />
             </M.HairlineList>
+
+            <MachineArtifactProvidersErrorCallout
+              error={providerErr}
+              upgradeCommand={runnerUpdate?.upgradeCommand ?? updatesView.data?.upgradeCommand}
+            />
           </section>
 
           {/* Section 4: compute.machine.detail plugin slots (seamless editorial siblings; 0 DOM nodes when empty) */}

@@ -6,6 +6,8 @@
   "extensions": {
     "com.usethermite": {
       "minThermite": "1.0.0",
+      "category": "artifacts",
+      "provides": ["artifact_provider"],
       "defaultEnabled": false,
       "control": "./src/index.ts",
       "runner": "./src/runner-adapter.ts",
