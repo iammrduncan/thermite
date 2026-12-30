@@ -33,6 +33,110 @@ export const THERMY_LLM_BRIDGE_HOST = "thermy-bridge.thermite.internal" as const
 export const THERMY_LLM_BRIDGE_ORIGIN = `https://${THERMY_LLM_BRIDGE_HOST}` as const;
 export const THERMY_MANAGED_SENTINEL_KEY = "thermite-managed-in-memory" as const;
 
+export type ThermyTurnPurpose =
+  "thermy" | "thermy_compact" | "thermy_inbox_briefing" | "thermy_home_briefing";
+
+export type ThermyTurnOverride = Readonly<{
+  effort?: string;
+  purpose: ThermyTurnPurpose;
+}>;
+
+const THERMY_TURN_NONCE_RE = /[ \t]*\[thermy-turn:([A-Za-z0-9_-]{8,64})\][ \t]*/g;
+
+export function formatThermyTurnNonceMarker(nonce: string): string {
+  return `[thermy-turn:${nonce}]`;
+}
+
+/**
+ * Extracts and strips ephemeral `[thermy-turn:<nonce>]` markers strictly from `system` /
+ * `developer` messages in a chat request body (never scanning user/tool content so untrusted
+ * payloads cannot forge turn overrides).
+ */
+export function extractAndStripThermyTurnNonce(parsedReqBody: Record<string, unknown>): {
+  nonce?: string;
+  stripped: boolean;
+} {
+  let nonce: string | undefined;
+  let stripped = false;
+
+  const stripText = (raw: string): string => {
+    THERMY_TURN_NONCE_RE.lastIndex = 0;
+    let foundHere = false;
+    const replaced = raw.replace(THERMY_TURN_NONCE_RE, (_match, captured: string) => {
+      foundHere = true;
+      if (!nonce && captured) nonce = captured;
+      return "";
+    });
+    if (!foundHere) return raw;
+    stripped = true;
+    return replaced.replace(/\n{3,}/g, "\n\n").trim();
+  };
+
+  if (typeof parsedReqBody.instructions === "string") {
+    const next = stripText(parsedReqBody.instructions);
+    if (next !== parsedReqBody.instructions) {
+      parsedReqBody.instructions = next;
+    }
+  }
+  if (typeof parsedReqBody.system === "string") {
+    const next = stripText(parsedReqBody.system);
+    if (next !== parsedReqBody.system) {
+      parsedReqBody.system = next;
+    }
+  } else if (Array.isArray(parsedReqBody.system)) {
+    for (const rawPart of parsedReqBody.system) {
+      const part = asObj(rawPart);
+      if (part?.type !== "text" || typeof part.text !== "string") continue;
+      const next = stripText(part.text);
+      if (next !== part.text) {
+        part.text = next;
+      }
+    }
+  }
+
+  const messages = parsedReqBody.messages;
+  if (Array.isArray(messages)) {
+    for (const rawMsg of messages) {
+      const msg = asObj(rawMsg);
+      if (!msg) continue;
+      const role = asStr(msg.role);
+      if (role !== "system" && role !== "developer") continue;
+      if (typeof msg.content === "string") {
+        const next = stripText(msg.content);
+        if (next !== msg.content) {
+          msg.content = next;
+        }
+      } else if (Array.isArray(msg.content)) {
+        for (const rawPart of msg.content) {
+          const part = asObj(rawPart);
+          if (part?.type !== "text" || typeof part.text !== "string") continue;
+          const next = stripText(part.text);
+          if (next !== part.text) {
+            part.text = next;
+          }
+        }
+      }
+    }
+  }
+
+  return { ...(nonce ? { nonce } : {}), stripped };
+}
+
+export function modelSupportsReasoningEffort(
+  modelId: string,
+  cachedModels?: readonly ProviderModelInfo[],
+): boolean {
+  const cached = cachedModels?.find((m) => m.id === modelId);
+  if (cached?.supportsReasoning === true) return true;
+  if (cached?.supportsReasoning === false) return false;
+  if (cached?.supportedEfforts && cached.supportedEfforts.length > 0) return true;
+  const family = resolveModelFamilyMetadata(modelId);
+  if (family) {
+    return family.supportedEfforts.some((e) => e !== "default" && e !== "off");
+  }
+  return false;
+}
+
 const DAY_MS = 86_400_000;
 const MAX_CACHED_ANTH_SHIMS = 64;
 const MAX_THERMY_RESPONSE_CAPTURE_BYTES = 128 * 1024;
@@ -60,6 +164,7 @@ export type ThermyLlmBridgeOptions = Readonly<{
   resolveHost?: ResolveProviderHost;
   isOfflineMode?: () => boolean | Promise<boolean>;
   getEffort?: () => string | undefined | Promise<string | undefined>;
+  resolveTurnOverride?: (nonce: string) => ThermyTurnOverride | undefined;
   getDailySpendCapUsd?: () => number | null | undefined | Promise<number | null | undefined>;
   getDailySpendUsd?: (dayStartMs: number) => Promise<number>;
   now?: () => number;
@@ -1025,16 +1130,59 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
       parsedReqBody && typeof parsedReqBody.model === "string" && parsedReqBody.model.trim()
         ? parsedReqBody.model.trim()
         : extractModelId(init);
+    const nonceInfo = parsedReqBody
+      ? extractAndStripThermyTurnNonce(parsedReqBody)
+      : { nonce: undefined, stripped: false };
+    const turnOverride = nonceInfo.nonce ? opts.resolveTurnOverride?.(nonceInfo.nonce) : undefined;
     const isToolFreeCompaction =
       parsedReqBody !== null &&
       Array.isArray(parsedReqBody.messages) &&
       (!Array.isArray(parsedReqBody.tools) || parsedReqBody.tools.length === 0);
     const wireEffort = asStr(parsedReqBody?.reasoning_effort).trim() || undefined;
     const configuredEffort = (await opts.getEffort?.())?.trim() || undefined;
-    const resolvedEffort = isToolFreeCompaction
-      ? (wireEffort ?? "low")
-      : (wireEffort ?? configuredEffort);
-    const telemetryPurpose = isToolFreeCompaction ? "thermy_compact" : "thermy";
+    const overrideEffort = turnOverride?.effort?.trim() || undefined;
+    const resolvedEffort = turnOverride
+      ? overrideEffort && overrideEffort !== "default"
+        ? overrideEffort
+        : configuredEffort
+      : isToolFreeCompaction
+        ? (wireEffort ?? "low")
+        : (wireEffort ?? configuredEffort);
+    const telemetryPurpose: ThermyTurnPurpose =
+      turnOverride?.purpose ?? (isToolFreeCompaction ? "thermy_compact" : "thermy");
+
+    let reqBodyModified = nonceInfo.stripped;
+    if (
+      parsedReqBody &&
+      typeof parsedReqBody.reasoning_effort === "string" &&
+      !parsedReqBody.reasoning_effort.trim()
+    ) {
+      delete parsedReqBody.reasoning_effort;
+      reqBodyModified = true;
+    }
+    const isStandardOpenAiChat =
+      provider.apiShape !== "anthropic_messages" &&
+      !isResponsesProvider(provider) &&
+      CHAT_COMPLETIONS_PATH_RE.test(bridge.suffix);
+    if (
+      parsedReqBody &&
+      isStandardOpenAiChat &&
+      turnOverride &&
+      resolvedEffort &&
+      resolvedEffort !== "default" &&
+      resolvedEffort !== "off" &&
+      !parsedReqBody.reasoning_effort
+    ) {
+      const cachedModels = opts.providerModelCache?.peekModels(provider.id);
+      if (modelSupportsReasoningEffort(modelId, cachedModels)) {
+        parsedReqBody.reasoning_effort = resolvedEffort;
+        reqBodyModified = true;
+      }
+    }
+    const effectiveInit: RequestInit =
+      parsedReqBody && reqBodyModified
+        ? { ...init, body: JSON.stringify(parsedReqBody) }
+        : { ...init };
 
     const startedAtMs = now();
     const requestId = `thermy_${randomUUID().slice(0, 16)}`;
@@ -1107,6 +1255,7 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
         // and apply real auth headers inside the inner transport so OAuth Bearer is never rewritten to x-api-key.
         const shim = getAnthShim(provider.id, resolvedEffort);
         const shimHeaders = buildBaseHeaders(false);
+        if (reqBodyModified) shimHeaders.delete("content-length");
         const targetUrl = `${realBase}${bridge.suffix}`;
         const transport: AnthTransport = async (u, i) => {
           const finalHeaders = new Headers(i.headers);
@@ -1126,7 +1275,7 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
           return safeProviderFetch(u, { ...i, headers: finalHeaders }, allowHttpLan);
         };
         return anthTransportStore.run({ transport }, () =>
-          shim(targetUrl, { ...init, headers: shimHeaders }),
+          shim(targetUrl, { ...effectiveInit, headers: shimHeaders }),
         );
       }
 
@@ -1145,7 +1294,7 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
           const respUrl = `${realBase}/responses`;
           const upstream = await safeProviderFetch(
             respUrl,
-            { ...init, method: "POST", headers, body: JSON.stringify(translatedBody) },
+            { ...effectiveInit, method: "POST", headers, body: JSON.stringify(translatedBody) },
             allowHttpLan,
           );
           if (!upstream.ok) return upstream;
@@ -1164,8 +1313,9 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
       }
 
       const headers = buildBaseHeaders(true);
+      if (reqBodyModified) headers.delete("content-length");
       const targetUrl = `${realBase}${bridge.suffix}`;
-      return safeProviderFetch(targetUrl, { ...init, headers }, allowHttpLan);
+      return safeProviderFetch(targetUrl, { ...effectiveInit, headers }, allowHttpLan);
     };
 
     const emitTelemetry = (params: {

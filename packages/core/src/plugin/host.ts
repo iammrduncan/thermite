@@ -32,6 +32,12 @@ import {
   parsePluginManifest,
   SEMVER_RE,
 } from "./manifest.ts";
+import {
+  type EventReactorHandle,
+  type EventReactorSpec,
+  type NormalizedEventReactorSpec,
+  normalizeEventReactorSpec,
+} from "./reactors.ts";
 import type * as T from "./types.ts";
 import type * as W from "./wall.ts";
 
@@ -66,12 +72,24 @@ type RegFn = (plugin: string, bindings: readonly A.PluginActionBinding[]) => voi
 type VerG = (g: PolicyGrant) => boolean;
 type O1 = { thermiteVersion: string; breaks?: readonly PluginBreakRule[]; localUrl?: string };
 type O2 = { callAction: CallFn; registerPluginActions?: RegFn };
+export type PluginHostEventReactorBridge = Readonly<{
+  register(
+    pluginName: string,
+    spec: NormalizedEventReactorSpec,
+    pluginSignal: AbortSignal,
+  ): EventReactorHandle;
+  drainPlugin?(pluginName: string, opts?: Readonly<{ graceMs?: number }>): Promise<void>;
+}>;
 type O3 = {
   unregisterPluginActions?: (p: string) => void;
   verifyGrant?: VerG;
   isOfflineMode?: () => Promise<boolean> | boolean;
   isAllowNonAirGappedWorkers?: () => Promise<boolean> | boolean;
   withHookTimeout?: PluginHookTimeoutRunner;
+  eventReactors?: PluginHostEventReactorBridge;
+  onEventError?: (
+    info: Readonly<{ pluginName: string; eventType: DomainEvent["type"]; error: unknown }>,
+  ) => void;
   dispatchMachineArtifactOp?: (
     pluginName: string,
     req: T.MachineArtifactOpRequest,
@@ -262,7 +280,12 @@ export function createPluginHost(opts: PluginHostOptions) {
   const localUrl = opts.localUrl ?? "http://127.0.0.1:8800";
   const loaded = new Map<string, Loaded>();
   const kbIndexed: ((ev: K.KbItemIndexedEvent) => Promise<void>)[] = [];
-  const eventSubs: { filter: DomainEvent["type"] | "*"; handler: EvFn }[] = [];
+  const eventSubs: {
+    pluginName: string;
+    filter: DomainEvent["type"] | "*";
+    handler: EvFn;
+    log: (...p: unknown[]) => void;
+  }[] = [];
   const hookRegistry = createPluginHookRegistry();
   const resourceLeaseProviders = new Set<{
     readonly pluginName: string;
@@ -285,6 +308,7 @@ export function createPluginHost(opts: PluginHostOptions) {
     bootstrapExtensions: new Map<string, T.BootstrapExtension>(),
     agentExtensions: new Map<string, AgentRoleExtension>(),
     hiddenInputGenerators: new Map<string, T.HiddenInputGenerator>(),
+    eventReactors: new Map<string, NormalizedEventReactorSpec>(),
   };
   const drop = (name: string, undo: (() => void)[]) => {
     for (const fn of undo.reverse()) fn();
@@ -351,7 +375,13 @@ export function createPluginHost(opts: PluginHostOptions) {
             ? [{ name: m.name, version: m.version, needs, api: a }]
             : [];
         }),
-      onEvent: (filter, handler) => push(eventSubs, { filter, handler: handler as EvFn }),
+      onEvent: (filter, handler) =>
+        push(eventSubs, {
+          pluginName: name,
+          filter,
+          handler: handler as EvFn,
+          log: spec.log ?? (() => {}),
+        }),
       registerActions: (bindings) => {
         const batch = new Set<string>();
         for (const b of bindings) {
@@ -473,6 +503,40 @@ export function createPluginHost(opts: PluginHostOptions) {
         rec.undo.push(unregister);
         return unregister;
       },
+      registerEventReactor: (reactorSpec: EventReactorSpec): EventReactorHandle => {
+        if (rec.controller.signal.aborted) throw err("FORBIDDEN", `Plugin "${name}" unloaded`);
+        const normalized = normalizeEventReactorSpec(reactorSpec, name);
+        if (reg.eventReactors.has(normalized.qualifiedId)) {
+          throw err("CONFLICT", `EventReactor "${normalized.qualifiedId}" exists`);
+        }
+        reg.eventReactors.set(normalized.qualifiedId, normalized);
+        let rawHandle: EventReactorHandle;
+        try {
+          rawHandle = opts.eventReactors
+            ? opts.eventReactors.register(name, normalized, rec.controller.signal)
+            : Object.freeze({
+                dispose: () => {},
+                cancelByKey: async () => {},
+                resetCircuit: () => {},
+              });
+        } catch (e) {
+          reg.eventReactors.delete(normalized.qualifiedId);
+          throw e;
+        }
+        let disposed = false;
+        const dispose = () => {
+          if (disposed) return;
+          disposed = true;
+          reg.eventReactors.delete(normalized.qualifiedId);
+          rawHandle.dispose();
+        };
+        rec.undo.push(dispose);
+        return Object.freeze({
+          dispose,
+          cancelByKey: (key: string) => rawHandle.cancelByKey(key),
+          resetCircuit: () => rawHandle.resetCircuit(),
+        });
+      },
       isOfflineMode: async () => Boolean(await opts.isOfflineMode?.()),
       dispatchMachineArtifactOp: async (req) => {
         if (rec.controller.signal.aborted) throw err("FORBIDDEN", `Plugin "${name}" unloaded`);
@@ -496,6 +560,9 @@ export function createPluginHost(opts: PluginHostOptions) {
       if (typeof done === "function") rec.cleanup = done;
     } catch (e) {
       rec.controller.abort(e);
+      if (opts.eventReactors?.drainPlugin) {
+        await opts.eventReactors.drainPlugin(name, { graceMs: 3_000 }).catch(() => {});
+      }
       drop(name, rec.undo);
       throw e;
     }
@@ -507,6 +574,9 @@ export function createPluginHost(opts: PluginHostOptions) {
     if (!rec) throw err("NOT_FOUND", `Plugin "${name}" not loaded`);
     rec.controller.abort("plugin unloaded");
     try {
+      if (opts.eventReactors?.drainPlugin) {
+        await opts.eventReactors.drainPlugin(name, { graceMs: 3_000 });
+      }
       await rec.cleanup?.();
     } finally {
       drop(name, rec.undo);
@@ -520,8 +590,23 @@ export function createPluginHost(opts: PluginHostOptions) {
     getProvidedApi: <U = Record<string, unknown>>(name: string) =>
       (loaded.get(name)?.api as U | null) ?? null,
     emitEvent: async (ev: DomainEvent) => {
-      for (const s of [...eventSubs])
-        if (s.filter === "*" || s.filter === ev.type) await s.handler(ev);
+      for (const s of [...eventSubs]) {
+        if (s.filter !== "*" && s.filter !== ev.type) continue;
+        try {
+          await s.handler(ev);
+        } catch (error) {
+          try {
+            if (opts.onEventError) {
+              opts.onEventError({ pluginName: s.pluginName, eventType: ev.type, error });
+            } else {
+              const msg = error instanceof Error ? error.message : String(error);
+              s.log(`onEvent(${ev.type}) error: ${msg}`);
+            }
+          } catch {
+            // Never allow error-sink failure to starve sibling subscribers.
+          }
+        }
+      }
     },
     emitKbItemIndexed: async (ev: K.KbItemIndexedEvent) => {
       for (const fn of [...kbIndexed]) await fn(ev);

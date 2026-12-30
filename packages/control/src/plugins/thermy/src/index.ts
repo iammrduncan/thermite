@@ -6,6 +6,7 @@ import { parseCampaignYaml } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
 import type { ControlState, NeedResolution, NeedState, RunState } from "@thermite/core/machine";
 import * as P from "@thermite/core/plugin";
+import { evaluatePolicy, type PolicyGrant } from "@thermite/core/policy";
 import type { ProviderModelCache } from "../../../providers/cache.ts";
 import { getProviderCatalogEntry } from "../../../providers/catalog.ts";
 import type { ProviderAuthCoordinator } from "../../../providers/refresh.ts";
@@ -19,7 +20,10 @@ import {
   createStubThermyBackend,
   isIsolatedOverlayScope,
   type ThermyBackend,
+  type ThermyBriefingEffort,
+  type ThermyBriefingStatus,
   type ThermyConfig,
+  type ThermyHomeBriefingStatus,
   type ThermyPermissionMode,
   type ThermyRouteContext,
   type ThermyScopeKind,
@@ -36,6 +40,16 @@ import {
   type FxbotSessionMetaRecord,
   isPlaceholderThermyTitle,
 } from "./fxbot-backend.ts";
+import { createHomeBriefingController, type HomeBriefingTimingOverrides } from "./home-briefing.ts";
+import {
+  createInboxBriefingController,
+  extractNeedEvidence,
+  type InboxBriefingRow,
+  type InboxBriefingTimingOverrides,
+  parseBriefingStepsJson,
+  projectInboxBriefingRow,
+  type ThermyInboxBriefingProjection,
+} from "./inbox-briefing.ts";
 import { BUNDLED_THERMY_SKILL_SLUGS } from "./skills.ts";
 import { DEFAULT_THERMY_SOUL } from "./soul.ts";
 
@@ -44,6 +58,8 @@ export * from "./backend.ts";
 export * from "./docs-index.ts";
 export * from "./door-bridge.ts";
 export * from "./fxbot-backend.ts";
+export * from "./home-briefing.ts";
+export * from "./inbox-briefing.ts";
 export * from "./llm-bridge.ts";
 export * from "./skills.ts";
 export * from "./soul.ts";
@@ -59,6 +75,10 @@ const OVERLAY_SQL = readFileSync(
 );
 const PAGE_SCOPE_SQL = readFileSync(
   new URL("../migrations/003_page_overlay_scope.sql", import.meta.url),
+  "utf8",
+);
+const INBOX_BRIEFINGS_SQL = readFileSync(
+  new URL("../migrations/004_inbox_briefings.sql", import.meta.url),
   "utf8",
 );
 const UI_CLIENT_URL = new URL("../ui/client.mjs", import.meta.url);
@@ -96,12 +116,15 @@ export type ThermyPluginOptions = Readonly<{
   resolveHost?: ResolveProviderHost;
   now?: () => number;
   streamKeepaliveMs?: number;
+  inboxBriefingTimings?: InboxBriefingTimingOverrides;
+  homeBriefingTimings?: HomeBriefingTimingOverrides;
 }>;
 
 export type ThermyProvidedApi = Readonly<{
   manifest: P.PluginManifest;
   backend: ThermyBackend;
   doorBridge: ThermyDoorBridge | null;
+  waitForBackgroundBriefings?: () => Promise<void>;
 }>;
 
 type InboxStateRow = {
@@ -130,7 +153,37 @@ type ConfigRow = {
   compact_provider_id: string | null;
   compact_model: string | null;
   meta_json: Record<string, unknown> | string | null;
+  auto_brief_inbox: boolean | null;
+  auto_brief_home: boolean | null;
+  auto_brief_effort: string | null;
+  auto_brief_kinds: unknown;
 };
+
+function parseAutoBriefEffort(raw: unknown): ThermyBriefingEffort {
+  if (raw === "default" || raw === "low" || raw === "medium" || raw === "high") {
+    return raw;
+  }
+  return "low";
+}
+
+function parseAutoBriefKinds(raw: unknown): string[] {
+  let list: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      list = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  const out: string[] = [];
+  for (const item of list) {
+    if (typeof item === "string" && item.trim() && !out.includes(item.trim())) {
+      out.push(item.trim().slice(0, 64));
+    }
+  }
+  return out.slice(0, 32);
+}
 
 export function resolveThermyOwnerPrincipal(
   principalId?: string,
@@ -266,21 +319,61 @@ function resolveRunCampaignName(
   return fallbackId;
 }
 
+function stripMarkdownSnippet(md: string): string {
+  const plain = md
+    .replace(/^#{1,6}\s+.*$/gm, "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[`*_~>#]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const firstSentence = plain.split(/(?<=[.!?])\s+/)[0] ?? plain;
+  return firstSentence.length > 140 ? `${firstSentence.slice(0, 139).trimEnd()}…` : firstSentence;
+}
+
+function isNeedAuthorizedForGrant(
+  grant: PolicyGrant | undefined,
+  principalId: string,
+  need: NeedState,
+  run: RunState | undefined,
+  nowMs: number,
+): boolean {
+  if (!grant?.scope) return true;
+  return evaluatePolicy(
+    grant,
+    {
+      principalId,
+      capability: "runs:read",
+      runId: need.runId,
+      ...(run?.campaignId ? { campaignId: run.campaignId } : {}),
+    },
+    nowMs,
+  ).ok;
+}
+
 function buildInboxItemsFromState(
   state: ControlState | undefined,
   overlays: ReadonlyMap<string, InboxStateRow>,
   campaignNames?: ReadonlyMap<string, string>,
+  extra?: {
+    grant?: PolicyGrant;
+    principalId?: string;
+    nowMs?: number;
+    ownBriefings?: ReadonlyMap<string, InboxBriefingRow>;
+    ownerFallbackBriefings?: ReadonlyMap<string, InboxBriefingRow>;
+  },
 ) {
   if (!state) return [];
   const items: Array<{
     id: string;
     needId: string;
+    needKind: string;
     runId: string;
     campaignName: string;
     kindLabel: string;
     subject: string;
     preview: string;
     body: string;
+    rawSummary: string;
     evidenceLabel?: string;
     evidenceCode?: string;
     footnote: string;
@@ -292,26 +385,57 @@ function buildInboxItemsFromState(
     resolvedLabel?: string;
     actions: Array<{ resolution: NeedResolution; label: string; primary?: boolean }>;
     sessionId?: string;
+    briefing?: ThermyInboxBriefingProjection;
   }> = [];
+
+  const principalId = extra?.principalId ?? "owner";
+  const nowMs = extra?.nowMs ?? Date.now();
 
   for (const need of Object.values(state.needs)) {
     const run = state.runs[need.runId];
+    if (!isNeedAuthorizedForGrant(extra?.grant, principalId, need, run, nowMs)) {
+      continue;
+    }
     const campaignName = resolveRunCampaignName(run, need.runId, campaignNames);
     const id = need.needId;
     const ov = overlays.get(id);
     const isResolved = need.status !== "open";
-    const summary = need.summary || `${needKindLabel(need.kind)} on ${campaignName}`;
+    const rawSummary = need.summary || `${needKindLabel(need.kind)} on ${campaignName}`;
     const createdAt = new Date(need.openedAt).toISOString();
+
+    const ownBrief = extra?.ownBriefings?.get(id);
+    const fallbackBrief = extra?.ownerFallbackBriefings?.get(id);
+    const chosenBrief = ownBrief ?? fallbackBrief;
+    const isOwnBrief = Boolean(ownBrief);
+    const briefing = projectInboxBriefingRow(chosenBrief, {
+      includePrivateSession: isOwnBrief,
+    });
+    const isReadyBrief = Boolean(
+      briefing?.status === "ready" && briefing.headline && briefing.bodyMarkdown,
+    );
+    const subject = isReadyBrief && briefing?.headline ? briefing.headline : rawSummary;
+    const body = isReadyBrief && briefing?.bodyMarkdown ? briefing.bodyMarkdown : rawSummary;
+    const preview =
+      isReadyBrief && briefing?.bodyMarkdown
+        ? stripMarkdownSnippet(briefing.bodyMarkdown) || subject.slice(0, 140)
+        : rawSummary.slice(0, 140);
+    const evidence = extractNeedEvidence(need, state);
+    const callerSessionId =
+      ov?.session_id ?? (isOwnBrief ? ownBrief?.session_id : null) ?? undefined;
 
     items.push({
       id,
       needId: need.needId,
+      needKind: need.kind,
       runId: need.runId,
       campaignName,
       kindLabel: needKindLabel(need.kind),
-      subject: summary,
-      preview: summary.slice(0, 140),
-      body: summary,
+      subject,
+      preview,
+      body,
+      rawSummary,
+      ...(evidence.evidenceLabel ? { evidenceLabel: evidence.evidenceLabel } : {}),
+      ...(evidence.evidenceCode ? { evidenceCode: evidence.evidenceCode } : {}),
       footnote: `${campaignName} · ${need.runId}`,
       createdAt,
       unread: ov ? Boolean(ov.unread) : !isResolved,
@@ -320,7 +444,8 @@ function buildInboxItemsFromState(
       status: isResolved ? "resolved" : "open",
       ...(isResolved && need.resolution ? { resolvedLabel: String(need.resolution) } : {}),
       actions: defaultInboxActions(need),
-      ...(ov?.session_id ? { sessionId: ov.session_id } : {}),
+      ...(callerSessionId ? { sessionId: callerSessionId } : {}),
+      ...(briefing ? { briefing } : {}),
     });
   }
 
@@ -333,11 +458,18 @@ function buildInboxRouteContext(
   state: ControlState | undefined,
   overlays: ReadonlyMap<string, InboxStateRow>,
   campaignNames?: ReadonlyMap<string, string>,
+  extra?: {
+    grant?: PolicyGrant;
+    principalId?: string;
+    nowMs?: number;
+    ownBriefings?: ReadonlyMap<string, InboxBriefingRow>;
+    ownerFallbackBriefings?: ReadonlyMap<string, InboxBriefingRow>;
+  },
 ): {
   matchedItem?: ReturnType<typeof buildInboxItemsFromState>[number];
   routeContext: ThermyRouteContext;
 } {
-  const matchedItem = buildInboxItemsFromState(state, overlays, campaignNames).find(
+  const matchedItem = buildInboxItemsFromState(state, overlays, campaignNames, extra).find(
     (i) => i.id === itemId,
   );
   const need = state?.needs[itemId];
@@ -358,7 +490,13 @@ function buildInboxRouteContext(
     ...(attemptId ? [`Attempt: ${attemptId}`] : []),
     ...(laneId ? [`Lane: ${laneId}`] : []),
     ...(goalId ? [`Goal: ${goalId}`] : []),
+    ...(matchedItem?.briefing?.status === "ready" && matchedItem.briefing.headline
+      ? [`STE Briefing Headline: ${matchedItem.briefing.headline}`]
+      : []),
     ...(matchedItem?.body ? [`Summary: ${matchedItem.body}`] : []),
+    ...(matchedItem?.rawSummary && matchedItem.rawSummary !== matchedItem.body
+      ? [`Original Alert: ${matchedItem.rawSummary}`]
+      : []),
     ...(actionsList ? [`Available Inbox buttons: ${actionsList}`] : []),
   ];
   const routeContext: ThermyRouteContext = {
@@ -370,7 +508,7 @@ function buildInboxRouteContext(
     ...(runId ? { runId } : {}),
     ...(campaignId ? { campaignId } : {}),
     ...(campaignName ? { campaignName } : {}),
-    screenSummary: summaryParts.join("\n").slice(0, 2_000),
+    screenSummary: summaryParts.join("\n").slice(0, 2_500),
     view: {
       surface: "inbox",
       itemId,
@@ -388,6 +526,7 @@ function buildInboxRouteContext(
             campaignName: matchedItem.campaignName,
             subject: matchedItem.subject,
             body: matchedItem.body,
+            rawSummary: matchedItem.rawSummary,
             status: matchedItem.status,
           }
         : {}),
@@ -408,98 +547,6 @@ function buildInboxRouteContext(
   };
 }
 
-function buildBriefing(
-  state: ControlState | undefined,
-  unreadInboxCount: number,
-  pendingAsksCount: number,
-  nowMs: number,
-  campaignNames?: ReadonlyMap<string, string>,
-) {
-  const runs: RunState[] = state ? Object.values(state.runs) : [];
-  const activeRuns = runs.filter(
-    (r) =>
-      !r.archivedAt &&
-      (r.status === "running" ||
-        r.status === "bootstrapping" ||
-        r.status === "awaiting_confirmation" ||
-        r.status === "paused"),
-  );
-  const openNeeds: NeedState[] = state
-    ? Object.values(state.needs).filter((n) => n.status === "open")
-    : [];
-
-  const highlights: Array<{
-    kind: "run" | "need" | "promotion" | "breaker" | "inbox";
-    id: string;
-    title: string;
-    detail: string;
-    href?: string;
-  }> = [];
-
-  for (const need of openNeeds.slice(0, 4)) {
-    const run = state?.runs[need.runId];
-    const campaignName = resolveRunCampaignName(run, need.runId, campaignNames);
-    const kind =
-      need.kind === "approval" || need.kind === "audit_hold"
-        ? "promotion"
-        : need.kind === "infra_paused" || need.kind === "build_loop" || need.kind === "goal_stalled"
-          ? "breaker"
-          : "need";
-    highlights.push({
-      kind,
-      id: need.needId,
-      title: need.summary || `${needKindLabel(need.kind)} on ${campaignName}`,
-      detail: `${campaignName} · ${needKindLabel(need.kind)}`,
-      href: "#/plugins/inbox",
-    });
-  }
-  for (const run of activeRuns.slice(0, 3)) {
-    const campaignName = resolveRunCampaignName(run, run.runId, campaignNames);
-    highlights.push({
-      kind: "run",
-      id: run.runId,
-      title: campaignName,
-      detail: `Status: ${run.status}`,
-      href: `#/runs/${encodeURIComponent(run.runId)}`,
-    });
-  }
-
-  const headline =
-    activeRuns.length === 0 && openNeeds.length === 0
-      ? "All quiet across your lab."
-      : `${activeRuns.length} active ${activeRuns.length === 1 ? "run" : "runs"} · ${openNeeds.length} open ${openNeeds.length === 1 ? "item" : "items"} in Inbox`;
-
-  const summaryParts: string[] = [];
-  if (activeRuns.length > 0) {
-    summaryParts.push(
-      `${activeRuns.length} ${activeRuns.length === 1 ? "campaign is" : "campaigns are"} active.`,
-    );
-  } else {
-    summaryParts.push("No campaigns are currently running.");
-  }
-  if (openNeeds.length > 0) {
-    summaryParts.push(
-      `${openNeeds.length} ${openNeeds.length === 1 ? "decision waits" : "decisions wait"} in your Inbox.`,
-    );
-  }
-  if (pendingAsksCount > 0) {
-    summaryParts.push(
-      `${pendingAsksCount} Thermy permission ${pendingAsksCount === 1 ? "card is" : "cards are"} waiting.`,
-    );
-  }
-
-  return {
-    generatedAt: new Date(nowMs).toISOString(),
-    headline,
-    summary: summaryParts.join(" "),
-    activeRunsCount: activeRuns.length,
-    openNeedsCount: openNeeds.length,
-    unreadInboxCount,
-    pendingAsksCount,
-    highlights,
-  };
-}
-
 export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
   manifest: P.PluginManifest;
   setup: P.PluginSetup;
@@ -509,7 +556,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
     const sql = t.sql;
 
     if (sql.unsafe) {
-      for (const migrationSql of [INIT_SQL, OVERLAY_SQL, PAGE_SCOPE_SQL]) {
+      for (const migrationSql of [INIT_SQL, OVERLAY_SQL, PAGE_SCOPE_SQL, INBOX_BRIEFINGS_SQL]) {
         for (const stmt of migrationSql.split(/;\s*\n/)) {
           const trimmed = stmt.trim();
           if (trimmed) await sql.unsafe(trimmed);
@@ -529,7 +576,8 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         SELECT owner_principal_id, provider_id, model, effort, instructions,
                daily_spend_cap_usd, permission_mode, reviewer_provider, reviewer_model, reviewer_effort,
                soul_override, idle_compact_minutes, idle_compact_tokens,
-               compact_provider_id, compact_model, meta_json
+               compact_provider_id, compact_model, meta_json,
+               auto_brief_inbox, auto_brief_home, auto_brief_effort, auto_brief_kinds
         FROM config
         WHERE owner_principal_id = ${ownerPrincipalId}
       `;
@@ -983,6 +1031,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       explicit?: ThermyConfig,
     ): Promise<{
       hasEnabledProviders: boolean | null;
+      chosenProviderAuthKind?: string;
       config: ThermyConfig;
       degradedReason?: string;
     }> => {
@@ -1017,6 +1066,22 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
           : (cfg?.compact_provider_id ?? null);
       const compactModel =
         explicit?.compactModel !== undefined ? explicit.compactModel : (cfg?.compact_model ?? null);
+      const autoBriefInbox =
+        explicit?.autoBriefInbox !== undefined
+          ? explicit.autoBriefInbox
+          : (cfg?.auto_brief_inbox ?? true);
+      const autoBriefHome =
+        explicit?.autoBriefHome !== undefined
+          ? explicit.autoBriefHome
+          : (cfg?.auto_brief_home ?? true);
+      const autoBriefEffort =
+        explicit?.autoBriefEffort !== undefined
+          ? explicit.autoBriefEffort
+          : parseAutoBriefEffort(cfg?.auto_brief_effort);
+      const autoBriefKinds =
+        explicit?.autoBriefKinds !== undefined
+          ? [...explicit.autoBriefKinds]
+          : parseAutoBriefKinds(cfg?.auto_brief_kinds);
 
       const commonFields = {
         effort,
@@ -1027,6 +1092,10 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         idleCompactTokens,
         compactProvider,
         compactModel,
+        autoBriefInbox,
+        autoBriefHome,
+        autoBriefEffort,
+        autoBriefKinds,
       };
 
       if (providers !== null) {
@@ -1058,6 +1127,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         }
         return {
           hasEnabledProviders: true,
+          ...(chosenProvider?.authKind ? { chosenProviderAuthKind: chosenProvider.authKind } : {}),
           config: {
             ...(providerId ? { providerId } : {}),
             ...(model ? { model } : {}),
@@ -1126,6 +1196,10 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         idleCompactTokens: cfg.idleCompactTokens ?? DEFAULT_IDLE_COMPACT_TOKENS,
         compactProvider: cfg.compactProvider ?? null,
         compactModel: cfg.compactModel ?? null,
+        autoBriefInbox: cfg.autoBriefInbox ?? true,
+        autoBriefHome: cfg.autoBriefHome ?? true,
+        autoBriefEffort: cfg.autoBriefEffort ?? "low",
+        autoBriefKinds: cfg.autoBriefKinds ? [...cfg.autoBriefKinds] : [],
         defaultSoul: DEFAULT_THERMY_SOUL,
         effectiveSoulSource,
         soulCustomized,
@@ -1298,6 +1372,177 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       };
     };
 
+    // Open SSE stream registry for scope-checked "inbox" and unscoped "briefing" live pushes (0 extra sockets).
+    const openStreams = new Set<{
+      ownerPrincipalId: string;
+      grant?: PolicyGrant;
+      writeEvent: (event: string, data: Record<string, unknown>) => void;
+    }>();
+
+    const emitInboxStreamEvent = (ev: {
+      itemId: string;
+      runId: string;
+      campaignId?: string;
+      kind: "opened" | "briefing_updated" | "resolved";
+      status?: ThermyBriefingStatus;
+      ownerPrincipalId: string;
+      sessionId?: string;
+      updatedAt: string;
+    }) => {
+      const nowMs = now();
+      for (const stream of openStreams) {
+        if (ev.ownerPrincipalId !== "owner" && stream.ownerPrincipalId !== ev.ownerPrincipalId) {
+          continue;
+        }
+        if (stream.grant?.scope) {
+          const decision = evaluatePolicy(
+            stream.grant,
+            {
+              principalId: stream.ownerPrincipalId,
+              capability: "runs:read",
+              runId: ev.runId,
+              ...(ev.campaignId ? { campaignId: ev.campaignId } : {}),
+            },
+            nowMs,
+          );
+          if (!decision.ok) continue;
+        }
+        stream.writeEvent("inbox", {
+          itemId: ev.itemId,
+          runId: ev.runId,
+          kind: ev.kind,
+          ...(ev.status ? { status: ev.status } : {}),
+          ...(ev.sessionId && stream.ownerPrincipalId === ev.ownerPrincipalId
+            ? { sessionId: ev.sessionId }
+            : {}),
+          updatedAt: ev.updatedAt,
+        });
+      }
+    };
+
+    const emitBriefingStreamEvent = (ev: {
+      status: ThermyHomeBriefingStatus;
+      updatedAt: string;
+    }) => {
+      for (const stream of openStreams) {
+        if (stream.grant?.scope) continue;
+        stream.writeEvent("briefing", {
+          status: ev.status,
+          updatedAt: ev.updatedAt,
+        });
+      }
+    };
+
+    const checkDailySpendCapReached = async (ownerPrincipalId: string): Promise<boolean> => {
+      const row = await loadConfigRow(ownerPrincipalId);
+      const capUsd = row?.daily_spend_cap_usd;
+      if (typeof capUsd !== "number" || !Number.isFinite(capUsd) || capUsd < 0) return false;
+      if (!opts.getDailySpendUsd) return false;
+      const dayStartMs = Math.floor(now() / 86_400_000) * 86_400_000;
+      const spent = await opts.getDailySpendUsd(dayStartMs).catch(() => 0);
+      return spent >= capUsd;
+    };
+
+    let homeBriefingControllerRef: ReturnType<typeof createHomeBriefingController> | null = null;
+
+    const inboxBriefingController = createInboxBriefingController({
+      sql,
+      backend,
+      getState: () => opts.getState?.(),
+      getCampaignName: async (run, fallbackId) =>
+        resolveRunCampaignName(run, fallbackId, await getCampaignNamesCached()),
+      getActionsForNeed: defaultInboxActions,
+      getNeedKindLabel: needKindLabel,
+      loadConfig: async (ownerPrincipalId) => {
+        const row = await loadConfigRow(ownerPrincipalId);
+        return {
+          autoBriefInbox: row?.auto_brief_inbox ?? true,
+          autoBriefEffort: parseAutoBriefEffort(row?.auto_brief_effort),
+          autoBriefKinds: parseAutoBriefKinds(row?.auto_brief_kinds),
+          ...(row?.model ? { model: row.model } : {}),
+        };
+      },
+      resolveProviderCheck: async (ownerPrincipalId) => {
+        const resolved = await resolveEffectiveProviderConfig(ownerPrincipalId);
+        return {
+          hasEnabledProviders: resolved.hasEnabledProviders,
+          ...(resolved.chosenProviderAuthKind ? { authKind: resolved.chosenProviderAuthKind } : {}),
+          ...(resolved.config.model ? { model: resolved.config.model } : {}),
+        };
+      },
+      ensureBackendConfigSynced: (ownerPrincipalId) => ensureBackendConfigSynced(ownerPrincipalId),
+      isOfflineMode: refreshOfflineMode,
+      isDailySpendCapReached: () => checkDailySpendCapReached("owner"),
+      emitInboxStreamEvent,
+      onBriefingReady: (itemId) => {
+        homeBriefingControllerRef?.notifyInboxBriefingReady(itemId);
+      },
+      now,
+      log: (m) => t.log(m),
+      ...(opts.inboxBriefingTimings ? { timings: opts.inboxBriefingTimings } : {}),
+    });
+
+    const homeBriefingController = createHomeBriefingController({
+      sql,
+      backend,
+      getState: () => opts.getState?.(),
+      getCampaignNames: getCampaignNamesCached,
+      getNeedKindLabel: needKindLabel,
+      loadConfig: async (ownerPrincipalId) => {
+        const row = await loadConfigRow(ownerPrincipalId);
+        return {
+          autoBriefHome: row?.auto_brief_home ?? true,
+          autoBriefEffort: parseAutoBriefEffort(row?.auto_brief_effort),
+          ...(row?.model ? { model: row.model } : {}),
+        };
+      },
+      resolveProviderCheck: async (ownerPrincipalId) => {
+        const resolved = await resolveEffectiveProviderConfig(ownerPrincipalId);
+        return {
+          hasEnabledProviders: resolved.hasEnabledProviders,
+          ...(resolved.chosenProviderAuthKind ? { authKind: resolved.chosenProviderAuthKind } : {}),
+          ...(resolved.config.model ? { model: resolved.config.model } : {}),
+        };
+      },
+      ensureBackendConfigSynced: (ownerPrincipalId) => ensureBackendConfigSynced(ownerPrincipalId),
+      isOfflineMode: refreshOfflineMode,
+      isDailySpendCapReached: () => checkDailySpendCapReached("owner"),
+      loadOwnerInboxBriefings: async () =>
+        (await inboxBriefingController.loadBriefingsForCaller("owner")).own,
+      emitBriefingStreamEvent,
+      now,
+      log: (m) => t.log(m),
+      ...(opts.homeBriefingTimings ? { timings: opts.homeBriefingTimings } : {}),
+    });
+    homeBriefingControllerRef = homeBriefingController;
+
+    // Mark any pre-restart active inbox/home briefing rows cleanly BEFORE starting event reactors.
+    await inboxBriefingController.cleanupRestartOrphans().catch((err) => {
+      t.log(`thermy inbox orphan cleanup warning: ${String(err)}`);
+    });
+    await homeBriefingController.cleanupRestartOrphans().catch((err) => {
+      t.log(`thermy home orphan cleanup warning: ${String(err)}`);
+    });
+
+    inboxBriefingController.registerReactor(t);
+    homeBriefingController.registerReactor(t);
+
+    t.onEvent("need.resolved", (ev) => {
+      const state = opts.getState?.();
+      const need = state?.needs[ev.needId];
+      const runId = ev.runId ?? need?.runId ?? "";
+      if (!runId) return;
+      const run = state?.runs[runId];
+      emitInboxStreamEvent({
+        itemId: ev.needId,
+        runId,
+        ...(run?.campaignId ? { campaignId: run.campaignId } : {}),
+        kind: "resolved",
+        ownerPrincipalId: "owner",
+        updatedAt: new Date(now()).toISOString(),
+      });
+    });
+
     // Cleanup returned from PluginSetup is invoked on plugin unload.
 
     // 1. Bounded public UI asset route
@@ -1333,10 +1578,19 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             let closed = false;
             let keepalive: ReturnType<typeof setInterval> | null = null;
             let unsub: (() => void) | null = null;
+            let streamEntry: {
+              ownerPrincipalId: string;
+              grant?: PolicyGrant;
+              writeEvent: (event: string, data: Record<string, unknown>) => void;
+            } | null = null;
 
             const cleanup = () => {
               if (closed) return;
               closed = true;
+              if (streamEntry) {
+                openStreams.delete(streamEntry);
+                streamEntry = null;
+              }
               if (keepalive) {
                 clearInterval(keepalive);
                 keepalive = null;
@@ -1364,6 +1618,13 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
                 cleanup();
               }
             };
+
+            streamEntry = {
+              ownerPrincipalId,
+              ...(req.grant ? { grant: req.grant } : {}),
+              writeEvent,
+            };
+            openStreams.add(streamEntry);
 
             writeEvent("ready", {
               backend: backend.kind,
@@ -1929,7 +2190,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       { auth: { capability: "thermy:chat" } },
     );
 
-    // Register all 23 explicit thermy.* actions (ZERO wildcard proxies!)
+    // Register all 26 explicit thermy.* actions (ZERO wildcard proxies!)
     t.registerActions([
       definePluginAction(THERMY_PLUGIN_ACTIONS.status, async (_input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
@@ -1942,7 +2203,11 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             backend.getPermissions(owner),
             loadInboxOverlays(owner),
           ]);
-          const inboxItems = buildInboxItemsFromState(opts.getState?.(), overlays);
+          const inboxItems = buildInboxItemsFromState(opts.getState?.(), overlays, undefined, {
+            grant: ctx.grant,
+            principalId: ctx.actor.principalId,
+            nowMs: now(),
+          });
           const unreadInboxCount = inboxItems.filter(
             (i) => i.status === "open" && i.unread && !i.archived,
           ).length;
@@ -1984,22 +2249,42 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       definePluginAction(THERMY_PLUGIN_ACTIONS.briefing_get, async (_input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
         const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
-        const [perms, overlays, campaignNames] = await Promise.all([
+        const [perms, overlays, briefings, campaignNames] = await Promise.all([
           backend.getPermissions(owner),
           loadInboxOverlays(owner),
+          inboxBriefingController.loadBriefingsForCaller(owner),
           getCampaignNamesCached(),
         ]);
-        const inboxItems = buildInboxItemsFromState(opts.getState?.(), overlays, campaignNames);
+        const inboxItems = buildInboxItemsFromState(opts.getState?.(), overlays, campaignNames, {
+          grant: ctx.grant,
+          principalId: ctx.actor.principalId,
+          nowMs: now(),
+          ownBriefings: briefings.own,
+          ownerFallbackBriefings: briefings.ownerFallback,
+        });
         const unreadInboxCount = inboxItems.filter(
           (i) => i.status === "open" && i.unread && !i.archived,
         ).length;
         const pendingAsksCount = perms.asks.filter((a) => a.state === "open").length;
-        return buildBriefing(
-          opts.getState?.(),
+        return homeBriefingController.getBriefing({
+          ownerPrincipalId: owner,
+          grant: ctx.grant,
           unreadInboxCount,
           pendingAsksCount,
-          now(),
-          campaignNames,
+          inboxBriefings: briefings.ownerFallback,
+        });
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.briefing_refresh, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        if (ctx.grant.scope) {
+          throw new ThermiteError(
+            "FORBIDDEN",
+            "Scoped tokens cannot trigger lab-wide Morning Desk summary refresh.",
+          );
+        }
+        return withOwnerContext("owner", () =>
+          homeBriefingController.refreshManual({ force: input.force === true }),
         );
       }),
 
@@ -2330,6 +2615,10 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
               idleCompactTokens: DEFAULT_IDLE_COMPACT_TOKENS,
               compactProvider: null,
               compactModel: null,
+              autoBriefInbox: true,
+              autoBriefHome: true,
+              autoBriefEffort: "low",
+              autoBriefKinds: [],
             }
           : {
               ...(row.provider_id ? { providerId: row.provider_id } : {}),
@@ -2342,6 +2631,10 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
               idleCompactTokens: row.idle_compact_tokens ?? DEFAULT_IDLE_COMPACT_TOKENS,
               compactProvider: row.compact_provider_id ?? null,
               compactModel: row.compact_model ?? null,
+              autoBriefInbox: row.auto_brief_inbox ?? true,
+              autoBriefHome: row.auto_brief_home ?? true,
+              autoBriefEffort: parseAutoBriefEffort(row.auto_brief_effort),
+              autoBriefKinds: parseAutoBriefKinds(row.auto_brief_kinds),
             };
         return buildConfigOutput(cfg);
       }),
@@ -2415,15 +2708,33 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
               DEFAULT_IDLE_COMPACT_TOKENS,
             compactProvider: nextCompactProvider,
             compactModel: nextCompactModel,
+            autoBriefInbox:
+              input.autoBriefInbox !== undefined
+                ? input.autoBriefInbox
+                : (existing?.auto_brief_inbox ?? true),
+            autoBriefHome:
+              input.autoBriefHome !== undefined
+                ? input.autoBriefHome
+                : (existing?.auto_brief_home ?? true),
+            autoBriefEffort:
+              input.autoBriefEffort !== undefined
+                ? input.autoBriefEffort
+                : parseAutoBriefEffort(existing?.auto_brief_effort),
+            autoBriefKinds:
+              input.autoBriefKinds !== undefined
+                ? [...new Set(input.autoBriefKinds.map((k) => k.trim()).filter(Boolean))]
+                : parseAutoBriefKinds(existing?.auto_brief_kinds),
           };
           lastSyncedConfigSig.delete(owner);
           const resolved = await resolveEffectiveProviderConfig(owner, draft);
           const next = resolved.config;
+          const autoBriefKindsJson = JSON.stringify(next.autoBriefKinds ?? []);
           await sql`
             INSERT INTO config (
               owner_principal_id, provider_id, model, effort, instructions, daily_spend_cap_usd,
               soul_override, idle_compact_minutes, idle_compact_tokens,
-              compact_provider_id, compact_model, updated_at
+              compact_provider_id, compact_model,
+              auto_brief_inbox, auto_brief_home, auto_brief_effort, auto_brief_kinds, updated_at
             )
             VALUES (
               ${owner}, ${next.providerId ?? null}, ${next.model ?? null},
@@ -2431,7 +2742,9 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
               ${next.soulOverride ?? null},
               ${next.idleCompactMinutes ?? DEFAULT_IDLE_COMPACT_MINUTES},
               ${next.idleCompactTokens ?? DEFAULT_IDLE_COMPACT_TOKENS},
-              ${next.compactProvider ?? null}, ${next.compactModel ?? null}, NOW()
+              ${next.compactProvider ?? null}, ${next.compactModel ?? null},
+              ${next.autoBriefInbox ?? true}, ${next.autoBriefHome ?? true},
+              ${next.autoBriefEffort ?? "low"}, ${autoBriefKindsJson}::jsonb, NOW()
             )
             ON CONFLICT (owner_principal_id) DO UPDATE SET
               provider_id = EXCLUDED.provider_id,
@@ -2444,8 +2757,14 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
               idle_compact_tokens = EXCLUDED.idle_compact_tokens,
               compact_provider_id = EXCLUDED.compact_provider_id,
               compact_model = EXCLUDED.compact_model,
+              auto_brief_inbox = EXCLUDED.auto_brief_inbox,
+              auto_brief_home = EXCLUDED.auto_brief_home,
+              auto_brief_effort = EXCLUDED.auto_brief_effort,
+              auto_brief_kinds = EXCLUDED.auto_brief_kinds,
               updated_at = NOW()
           `;
+          inboxBriefingController.resetCircuit();
+          homeBriefingController.resetCircuit();
           await ensureBackendConfigSynced(owner, next);
           return buildConfigOutput(next);
         });
@@ -2454,11 +2773,18 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       definePluginAction(THERMY_PLUGIN_ACTIONS.inbox_list, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
         const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
-        const [overlays, campaignNames] = await Promise.all([
+        const [overlays, briefings, campaignNames] = await Promise.all([
           loadInboxOverlays(owner),
+          inboxBriefingController.loadBriefingsForCaller(owner),
           getCampaignNamesCached(),
         ]);
-        const allItems = buildInboxItemsFromState(opts.getState?.(), overlays, campaignNames);
+        const allItems = buildInboxItemsFromState(opts.getState?.(), overlays, campaignNames, {
+          grant: ctx.grant,
+          principalId: ctx.actor.principalId,
+          nowMs: now(),
+          ownBriefings: briefings.own,
+          ownerFallbackBriefings: briefings.ownerFallback,
+        });
         const unreadCount = allItems.filter(
           (i) => i.status === "open" && i.unread && !i.archived,
         ).length;
@@ -2478,6 +2804,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             (item) =>
               !query ||
               item.subject.toLowerCase().includes(query) ||
+              item.rawSummary.toLowerCase().includes(query) ||
               item.campaignName.toLowerCase().includes(query) ||
               item.body.toLowerCase().includes(query),
           )
@@ -2488,6 +2815,118 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
           unreadCount,
           totalCount: allItems.length,
         };
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.inbox_get, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const state = opts.getState?.();
+        const need = state?.needs[input.itemId];
+        if (!need) {
+          if (ctx.grant.scope) {
+            throw new ThermiteError("FORBIDDEN", "Policy scope denied for inbox item.");
+          }
+          throw new ThermiteError("NOT_FOUND", `Inbox item "${input.itemId}" not found.`);
+        }
+        const run = state?.runs[need.runId];
+        if (ctx.grant.scope) {
+          const scopeDecision = evaluatePolicy(
+            ctx.grant,
+            {
+              principalId: ctx.actor.principalId,
+              capability: "runs:read",
+              runId: need.runId,
+              ...(run?.campaignId ? { campaignId: run.campaignId } : {}),
+            },
+            now(),
+          );
+          if (!scopeDecision.ok) {
+            throw new ThermiteError("FORBIDDEN", scopeDecision.reason);
+          }
+        }
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
+        const [overlays, briefLookup, campaignNames] = await Promise.all([
+          loadInboxOverlays(owner),
+          inboxBriefingController.loadBriefingRow(owner, input.itemId),
+          getCampaignNamesCached(),
+        ]);
+        const ownBriefings = new Map<string, InboxBriefingRow>();
+        const ownerFallbackBriefings = new Map<string, InboxBriefingRow>();
+        if (briefLookup.row) {
+          if (briefLookup.isOwn) ownBriefings.set(input.itemId, briefLookup.row);
+          else ownerFallbackBriefings.set(input.itemId, briefLookup.row);
+        }
+        const item = buildInboxItemsFromState(state, overlays, campaignNames, {
+          grant: ctx.grant,
+          principalId: ctx.actor.principalId,
+          nowMs: now(),
+          ownBriefings,
+          ownerFallbackBriefings,
+        }).find((i) => i.id === input.itemId);
+        if (!item) {
+          throw new ThermiteError("NOT_FOUND", `Inbox item "${input.itemId}" not found.`);
+        }
+
+        const investigationSteps = parseBriefingStepsJson(briefLookup.row?.steps_json);
+        let replies: Array<{
+          id: string;
+          userText?: string;
+          reply?: string;
+          createdAt?: string;
+        }> = [];
+        if (item.sessionId) {
+          const sess = await backend.getSession(owner, item.sessionId).catch(() => null);
+          if (sess) {
+            const excludeTurnId = briefLookup.isOwn
+              ? (briefLookup.row?.turn_id ?? undefined)
+              : undefined;
+            replies = sess.turns
+              .filter((turn) => !excludeTurnId || turn.id !== excludeTurnId)
+              .map((turn) => ({
+                id: turn.id,
+                ...(turn.userText !== undefined ? { userText: turn.userText } : {}),
+                ...(turn.reply !== undefined ? { reply: turn.reply } : {}),
+                ...(turn.createdAt !== undefined ? { createdAt: turn.createdAt } : {}),
+              }));
+          }
+        }
+        return { item, investigationSteps, replies };
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.inbox_briefing_refresh, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const state = opts.getState?.();
+        const need = state?.needs[input.itemId];
+        if (!need) {
+          if (ctx.grant.scope) {
+            throw new ThermiteError("FORBIDDEN", "Policy scope denied for inbox item.");
+          }
+          throw new ThermiteError("NOT_FOUND", `Inbox item "${input.itemId}" not found.`);
+        }
+        const run = state?.runs[need.runId];
+        if (ctx.grant.scope) {
+          const scopeDecision = evaluatePolicy(
+            ctx.grant,
+            {
+              principalId: ctx.actor.principalId,
+              capability: "runs:read",
+              runId: need.runId,
+              ...(run?.campaignId ? { campaignId: run.campaignId } : {}),
+            },
+            now(),
+          );
+          if (!scopeDecision.ok) {
+            throw new ThermiteError("FORBIDDEN", scopeDecision.reason);
+          }
+        }
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
+        return withOwnerContext(owner, () =>
+          inboxBriefingController.refreshItemBriefing({
+            ownerPrincipalId: owner,
+            itemId: input.itemId,
+            force: input.force === true,
+            ...(owner !== "owner" || ctx.grant.scope ? { callerGrant: ctx.grant } : {}),
+          }),
+        );
       }),
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.inbox_update, async (input, ctx) => {
@@ -2514,82 +2953,113 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.inbox_reply, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
+        const state = opts.getState?.();
+        const need = state?.needs[input.itemId];
+        if (need && ctx.grant.scope) {
+          const run = state?.runs[need.runId];
+          const scopeDecision = evaluatePolicy(
+            ctx.grant,
+            {
+              principalId: ctx.actor.principalId,
+              capability: "runs:read",
+              runId: need.runId,
+              ...(run?.campaignId ? { campaignId: run.campaignId } : {}),
+            },
+            now(),
+          );
+          if (!scopeDecision.ok) {
+            throw new ThermiteError("FORBIDDEN", scopeDecision.reason);
+          }
+        }
         const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         return withOwnerContext(owner, async () => {
-          await ensureBackendConfigSynced(owner);
-          const [overlays, campaignNames] = await Promise.all([
-            loadInboxOverlays(owner),
-            getCampaignNamesCached(),
-          ]);
-          const prev = overlays.get(input.itemId);
-          const { matchedItem, routeContext } = buildInboxRouteContext(
-            input.itemId,
-            opts.getState?.(),
-            overlays,
-            campaignNames,
-          );
-          const sessionTitle = matchedItem
-            ? `Inbox: ${matchedItem.kindLabel} · ${matchedItem.campaignName}`.slice(0, 80)
-            : `Inbox: ${input.itemId}`;
-          let sessionId = prev?.session_id ?? undefined;
-          if (!sessionId) {
-            const created = await backend.newSession(owner, {
-              title: sessionTitle,
-              inboxItemId: input.itemId,
+          // Cancel any queued/in-flight Turn-1 briefing BEFORE entering the item mutex to avoid
+          // deadlock and prevent steer:true from joining a cancelling Turn 1.
+          await inboxBriefingController.supersedeForReply(owner, input.itemId);
+          return inboxBriefingController.withInboxItemLock(owner, input.itemId, async () => {
+            await ensureBackendConfigSynced(owner);
+            const [overlays, briefings, campaignNames] = await Promise.all([
+              loadInboxOverlays(owner),
+              inboxBriefingController.loadBriefingsForCaller(owner),
+              getCampaignNamesCached(),
+            ]);
+            const prev = overlays.get(input.itemId);
+            const { matchedItem, routeContext } = buildInboxRouteContext(
+              input.itemId,
+              opts.getState?.(),
+              overlays,
+              campaignNames,
+              {
+                grant: ctx.grant,
+                principalId: ctx.actor.principalId,
+                nowMs: now(),
+                ownBriefings: briefings.own,
+                ownerFallbackBriefings: briefings.ownerFallback,
+              },
+            );
+            const sessionTitle = matchedItem
+              ? `Inbox: ${matchedItem.kindLabel} · ${matchedItem.campaignName}`.slice(0, 80)
+              : `Inbox: ${input.itemId}`;
+            let sessionId = prev?.session_id ?? undefined;
+            if (!sessionId) {
+              const created = await backend.newSession(owner, {
+                title: sessionTitle,
+                inboxItemId: input.itemId,
+                scopeKind: "inbox",
+                scopeId: input.itemId,
+                ...(routeContext.runId ? { runId: routeContext.runId } : {}),
+              });
+              sessionId = created.sessionId;
+            }
+            const sent = await backend.send({
+              ownerPrincipalId: owner,
+              callerGrant: ctx.grant,
+              sessionId,
               scopeKind: "inbox",
               scopeId: input.itemId,
               ...(routeContext.runId ? { runId: routeContext.runId } : {}),
+              text: input.text,
+              shown: input.text,
+              ...(input.files !== undefined ? { files: input.files } : {}),
+              routeContext,
             });
-            sessionId = created.sessionId;
-          }
-          const sent = await backend.send({
-            ownerPrincipalId: owner,
-            callerGrant: ctx.grant,
-            sessionId,
-            scopeKind: "inbox",
-            scopeId: input.itemId,
-            ...(routeContext.runId ? { runId: routeContext.runId } : {}),
-            text: input.text,
-            shown: input.text,
-            ...(input.files !== undefined ? { files: input.files } : {}),
-            routeContext,
-          });
-          ensureDoorBridge()?.setScreenContext(
-            { sessionId: sent.sessionId, messageId: sent.messageId },
-            routeContext,
-          );
-          if (backend.kind === "stub") {
-            if (sessionId && sessionId !== sent.sessionId && !sent.movedFromSessionId) {
-              await sql`
-                DELETE FROM session_owners
-                WHERE session_id = ${sessionId} AND owner_principal_id = ${owner}
-              `;
+            ensureDoorBridge()?.setScreenContext(
+              { sessionId: sent.sessionId, messageId: sent.messageId },
+              routeContext,
+            );
+            if (backend.kind === "stub") {
+              if (sessionId && sessionId !== sent.sessionId && !sent.movedFromSessionId) {
+                await sql`
+                  DELETE FROM session_owners
+                  WHERE session_id = ${sessionId} AND owner_principal_id = ${owner}
+                `;
+              }
+              await upsertSessionOwnerRow({
+                sessionId: sent.sessionId,
+                ownerPrincipalId: owner,
+                title: sessionTitle,
+                inboxItemId: input.itemId,
+                scopeKind: "inbox",
+                scopeId: input.itemId,
+                runId: routeContext.runId ?? null,
+                compactedFrom: null,
+                supersedeExistingActive: true,
+              });
             }
-            await upsertSessionOwnerRow({
+            await sql`
+              INSERT INTO inbox_state (item_id, owner_principal_id, unread, starred, archived, session_id, updated_at)
+              VALUES (${input.itemId}, ${owner}, FALSE, ${prev?.starred ?? false}, ${prev?.archived ?? false}, ${sent.sessionId}, NOW())
+              ON CONFLICT (owner_principal_id, item_id) DO UPDATE SET
+                unread = FALSE,
+                session_id = EXCLUDED.session_id,
+                updated_at = NOW()
+            `;
+            return {
+              itemId: input.itemId,
               sessionId: sent.sessionId,
-              ownerPrincipalId: owner,
-              title: sessionTitle,
-              inboxItemId: input.itemId,
-              scopeKind: "inbox",
-              scopeId: input.itemId,
-              runId: routeContext.runId ?? null,
-              compactedFrom: null,
-              supersedeExistingActive: true,
-            });
-          }
-          await sql`
-            INSERT INTO inbox_state (item_id, owner_principal_id, unread, starred, archived, session_id, updated_at)
-            VALUES (${input.itemId}, ${owner}, FALSE, ${prev?.starred ?? false}, ${prev?.archived ?? false}, ${sent.sessionId}, NOW())
-            ON CONFLICT (owner_principal_id, item_id) DO UPDATE SET
-              unread = FALSE,
-              session_id = EXCLUDED.session_id,
-              updated_at = NOW()
-          `;
-          return {
-            itemId: input.itemId,
-            sessionId: sent.sessionId,
-            messageId: sent.messageId,
-          };
+              messageId: sent.messageId,
+            };
+          });
         });
       }),
 
@@ -2652,10 +3122,22 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       manifest: THERMY_PLUGIN_MANIFEST,
       backend,
       doorBridge: ensureDoorBridge(),
+      waitForBackgroundBriefings: async () => {
+        await Promise.all([
+          inboxBriefingController.waitForIdle(),
+          homeBriefingController.waitForIdle(),
+        ]);
+      },
     };
     t.provide(provided);
 
     return async () => {
+      await inboxBriefingController.dispose().catch((err) => {
+        t.log(`thermy inbox briefing dispose warning: ${String(err)}`);
+      });
+      await homeBriefingController.dispose().catch((err) => {
+        t.log(`thermy home briefing dispose warning: ${String(err)}`);
+      });
       await backend.close({ timeoutMs: 10_000 }).catch((err) => {
         t.log(`thermy close warning: ${err instanceof Error ? err.message : String(err)}`);
       });

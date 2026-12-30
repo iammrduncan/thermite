@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { ThermiteError } from "@thermite/core/errors";
-import type { PolicyGrant } from "@thermite/core/policy";
+import type { Capability, PolicyGrant } from "@thermite/core/policy";
 import type { ThermyDoorBridge } from "./door-bridge.ts";
 import {
   listThermySkillPluginItems,
@@ -11,6 +11,58 @@ import {
 export type ThermyPermissionMode = "ask" | "auto" | "yolo";
 export type ThermyPermissionAnswer = "once" | "always" | "deny" | "dismiss";
 export type ThermyScopeKind = "general" | "campaign" | "inbox" | "page";
+export type ThermyBriefingStatus =
+  "none" | "queued" | "investigating" | "ready" | "failed" | "skipped";
+export type ThermyBriefingEffort = "default" | "low" | "medium" | "high";
+export type ThermyHomeBriefingSource = "thermy" | "deterministic";
+export type ThermyHomeBriefingStatus = "ready" | "updating" | "fallback" | "failed";
+
+export type ThermyInvestigationStep = Readonly<{
+  tool: string;
+  summary: string;
+  ok: boolean;
+  durationMs?: number;
+}>;
+
+export type ThermyAutonomousInboxTurnInput = Readonly<{
+  ownerPrincipalId: string;
+  itemId: string;
+  runId: string;
+  sessionTitle: string;
+  existingSessionId?: string;
+  promptText: string;
+  shownText?: string;
+  effort?: string;
+  readOnlyGrant: PolicyGrant;
+  signal: AbortSignal;
+  onSessionReady?: (sessionId: string, messageId: string) => void | Promise<void>;
+}>;
+
+export type ThermyAutonomousInboxTurnResult = Readonly<{
+  sessionId: string;
+  turnId: string;
+  reply: string;
+  steps: readonly ThermyInvestigationStep[];
+  toolStepsCount: number;
+  cancelled?: boolean;
+  error?: string;
+  model?: string;
+}>;
+
+export type ThermyHomeSummaryAskInput = Readonly<{
+  ownerPrincipalId: string;
+  instructions: string;
+  text: string;
+  effort?: string;
+  maxOutputTokens?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}>;
+
+export type ThermyHomeSummaryAskResult = Readonly<{
+  text: string;
+  model?: string;
+}>;
 
 export function isIsolatedOverlayScope(scopeKind?: ThermyScopeKind | null): boolean {
   return scopeKind === "campaign" || scopeKind === "inbox" || scopeKind === "page";
@@ -195,6 +247,7 @@ export type ThermyPermissionAsk = Readonly<{
   reason?: string;
   input: Readonly<Record<string, unknown>>;
   state: "open" | "expired" | "allowed" | "always" | "denied";
+  mandatoryHold?: boolean;
   createdAt?: string;
 }>;
 
@@ -225,6 +278,10 @@ export type ThermyConfig = Readonly<{
   idleCompactTokens?: number;
   compactProvider?: string | null;
   compactModel?: string | null;
+  autoBriefInbox?: boolean;
+  autoBriefHome?: boolean;
+  autoBriefEffort?: ThermyBriefingEffort;
+  autoBriefKinds?: readonly string[];
 }>;
 
 export type ThermyMemoryItem = Readonly<{
@@ -355,7 +412,9 @@ export type ThermyStreamEvent = Readonly<{
     | "error"
     | "ping"
     | "session_moved"
-    | "ui_command";
+    | "ui_command"
+    | "inbox"
+    | "briefing";
   data: Readonly<Record<string, unknown>>;
 }>;
 
@@ -523,6 +582,11 @@ export type ThermyBackend = Readonly<{
     commandId: string,
     command: Readonly<Record<string, unknown>>,
   ): boolean;
+  runAutonomousInboxBriefing?(
+    input: ThermyAutonomousInboxTurnInput,
+  ): Promise<ThermyAutonomousInboxTurnResult>;
+  askAutonomousHomeSummary?(input: ThermyHomeSummaryAskInput): Promise<ThermyHomeSummaryAskResult>;
+  cancelInboxSessionTurn?(ownerPrincipalId: string, sessionId: string): Promise<void>;
   subscribe(
     ownerPrincipalId: string,
     sessionId: string | undefined,
@@ -639,6 +703,13 @@ export type StubThermyBackendOptions = Readonly<{
   degradedReason?: string;
   doorBridge?: ThermyDoorBridge;
   initialPages?: readonly StubThermyInitialPage[];
+  initialAsks?: readonly (ThermyPermissionAsk & { ownerPrincipalId?: string })[];
+  onAutonomousInboxBriefing?: (
+    input: ThermyAutonomousInboxTurnInput,
+  ) => Promise<Partial<ThermyAutonomousInboxTurnResult> & { reply: string }>;
+  onAutonomousHomeSummary?: (
+    input: ThermyHomeSummaryAskInput,
+  ) => Promise<ThermyHomeSummaryAskResult>;
 }>;
 
 /**
@@ -689,6 +760,12 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
   const sessions = new Map<string, StoredSession>();
   const activeByOwner = new Map<string, string>();
   const asks = new Map<string, ThermyPermissionAsk & { ownerPrincipalId: string }>();
+  for (const seedAsk of opts?.initialAsks ?? []) {
+    asks.set(seedAsk.id, {
+      ...seedAsk,
+      ownerPrincipalId: seedAsk.ownerPrincipalId ?? "owner",
+    });
+  }
   const rules = new Map<string, ThermyPermissionRule & { ownerPrincipalId: string }>();
   const memories = new Map<string, ThermyMemoryItem & { ownerPrincipalId: string }>();
   const library = new Map<string, StoredLibrary>();
@@ -1129,20 +1206,44 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
       if (!existing || existing.ownerPrincipalId !== ownerPrincipalId) {
         throw new ThermiteError("NOT_FOUND", `Permission ask "${askId}" not found.`);
       }
+      let isMandatoryHold = Boolean(existing.mandatoryHold);
+      let requiredCapability: Capability | undefined;
       if ((answer === "once" || answer === "always") && opts?.doorBridge) {
-        opts.doorBridge.assertCanApproveTool(existing.tool, callerGrant, now());
+        const policy = await opts.doorBridge.resolveAskApprovalPolicy({
+          tool: existing.tool,
+          input: existing.input,
+          callerGrant,
+          nowMs: now(),
+          ...(existing.mandatoryHold !== undefined
+            ? { cachedMandatoryHold: existing.mandatoryHold }
+            : {}),
+        });
+        isMandatoryHold = isMandatoryHold || policy.mandatoryHold;
+        requiredCapability = policy.requiredCapability;
+        opts.doorBridge.assertCanApproveTool(
+          existing.tool,
+          callerGrant,
+          now(),
+          requiredCapability ? { requiredCapability } : undefined,
+        );
       }
+      const effectiveAnswer: ThermyPermissionAnswer =
+        isMandatoryHold && answer === "always" ? "once" : answer;
       const nextState =
-        answer === "deny"
+        effectiveAnswer === "deny"
           ? "denied"
-          : answer === "always"
+          : effectiveAnswer === "always"
             ? "always"
-            : answer === "once"
+            : effectiveAnswer === "once"
               ? "allowed"
               : "denied";
-      asks.set(askId, { ...existing, state: nextState });
+      asks.set(askId, {
+        ...existing,
+        ...(isMandatoryHold ? { mandatoryHold: true } : {}),
+        state: nextState,
+      });
       let savedRule = false;
-      if (answer === "always") {
+      if (effectiveAnswer === "always") {
         const ruleId = `rule_${randomUUID().slice(0, 10)}`;
         rules.set(ruleId, {
           id: ruleId,
@@ -1155,14 +1256,18 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
       emit(ownerPrincipalId, existing.sessionId, {
         event: "permission",
         data: {
-          ask: { ...existing, state: nextState },
+          ask: {
+            ...existing,
+            ...(isMandatoryHold ? { mandatoryHold: true } : {}),
+            state: nextState,
+          },
           sessionId: existing.sessionId,
           askId,
-          answer,
+          answer: effectiveAnswer,
           state: nextState,
         },
       });
-      return { ok: true, askId, answer, savedRule };
+      return { ok: true, askId, answer: effectiveAnswer, savedRule };
     },
 
     async setPermissionMode(input) {
@@ -1571,6 +1676,131 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
         }
       }
       return delivered;
+    },
+
+    async runAutonomousInboxBriefing(input) {
+      const session = ensureSession(input.ownerPrincipalId, input.existingSessionId, {
+        scopeKind: "inbox",
+        scopeId: input.itemId,
+        runId: input.runId,
+        title: input.sessionTitle,
+      });
+      const turnId = `msg_${randomUUID().slice(0, 12)}`;
+      if (opts?.doorBridge) {
+        opts.doorBridge.bindAutonomousTurnGrant(turnId, input.readOnlyGrant);
+      }
+      try {
+        await input.onSessionReady?.(session.id, turnId);
+        if (input.signal.aborted) {
+          return {
+            sessionId: session.id,
+            turnId,
+            reply: "",
+            steps: [],
+            toolStepsCount: 0,
+            cancelled: true,
+          };
+        }
+        const custom = opts?.onAutonomousInboxBriefing
+          ? await opts.onAutonomousInboxBriefing(input)
+          : null;
+        if (input.signal.aborted || custom?.cancelled) {
+          return {
+            sessionId: custom?.sessionId ?? session.id,
+            turnId: custom?.turnId ?? turnId,
+            reply: custom?.reply ?? "",
+            steps: custom?.steps ?? [],
+            toolStepsCount: custom?.toolStepsCount ?? custom?.steps?.length ?? 0,
+            cancelled: true,
+          };
+        }
+        const reply =
+          custom?.reply ??
+          [
+            `# ${input.sessionTitle}`,
+            "",
+            "Control paused this item and requested an operator decision. Review the summary below before choosing an action.",
+            "",
+            "### What is wrong",
+            "",
+            `- Control opened item \`${input.itemId}\` on run \`${input.runId}\`.`,
+            "",
+            "### What each button does",
+            "",
+            "- Use the action buttons below to resolve or dismiss this item.",
+            "",
+            "### Recommendation",
+            "",
+            "Review the original technical alert and pick the matching action button.",
+          ].join("\n");
+        const steps: readonly ThermyInvestigationStep[] = custom?.steps ?? [
+          {
+            tool: "runs_get",
+            summary: `Checked run ${input.runId}`,
+            ok: true,
+            durationMs: 12,
+          },
+          {
+            tool: "needs_list",
+            summary: `Checked open needs for ${input.runId}`,
+            ok: true,
+            durationMs: 9,
+          },
+        ];
+        const finalTurnId = custom?.turnId ?? turnId;
+        const turn: ThermyChatTurn = {
+          id: finalTurnId,
+          userText: input.shownText ?? "Autonomous STE briefing",
+          steps: steps.map((st, idx) => ({
+            type: "tool",
+            id: `stub_step_${idx}`,
+            name: st.tool,
+            done: true,
+            ...(st.ok ? {} : { error: true }),
+            output: st.summary,
+            ...(st.durationMs !== undefined ? { durationMs: st.durationMs } : {}),
+          })),
+          reply,
+          done: true,
+          ...(custom?.error ? { error: custom.error } : {}),
+          createdAt: iso(),
+        };
+        session.turns.push(turn);
+        session.updatedAt = iso();
+        emit(input.ownerPrincipalId, session.id, {
+          event: "turn",
+          data: { sessionId: session.id, turn },
+        });
+        return {
+          sessionId: custom?.sessionId ?? session.id,
+          turnId: finalTurnId,
+          reply,
+          steps,
+          toolStepsCount: custom?.toolStepsCount ?? steps.length,
+          ...(custom?.error ? { error: custom.error } : {}),
+          ...(custom?.model ? { model: custom.model } : { model: "stub-model" }),
+        };
+      } finally {
+        opts?.doorBridge?.clearTurnGrant({ messageId: turnId, sessionId: session.id });
+      }
+    },
+
+    async askAutonomousHomeSummary(input) {
+      if (opts?.onAutonomousHomeSummary) {
+        return opts.onAutonomousHomeSummary(input);
+      }
+      return {
+        text: JSON.stringify({
+          headline: "Active lab summary ready",
+          narrative:
+            "Active campaigns are running steadily. Check Inbox on the right if any holds need your decision.",
+        }),
+        model: "stub-model",
+      };
+    },
+
+    async cancelInboxSessionTurn() {
+      // Deterministic stub runs synchronously without pending async turns.
     },
 
     subscribe(ownerPrincipalId, sessionId, listener, signal, clientId) {

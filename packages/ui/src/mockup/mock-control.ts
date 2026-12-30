@@ -3205,42 +3205,91 @@ function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRout
     const openNeeds = state.needs.filter((n) => n.status === "open");
     const defaultProvider = state.providers.find((p) => p.enabled !== false);
     const ready = Boolean(defaultProvider);
+    const activeModel =
+      state.thermyConfig.model || defaultProvider?.defaultModel || "claude-sonnet-4-6";
+    const activeBriefEffort = state.thermyConfig.autoBriefEffort || "low";
     const inboxItems = openNeeds.map((n, idx) => {
       const run = state.runs[n.runId];
       const campName = run?.campaignName ?? n.runId;
       const summary = n.summary || `${campName}: ${n.kind.replace(/_/g, " ")}`;
+      const kindLabel =
+        n.kind === "audit_hold"
+          ? "Audit hold"
+          : n.kind === "research_oscillation"
+            ? "Oscillation"
+            : n.kind === "build_loop"
+              ? "Build loop"
+              : n.kind === "infra_paused"
+                ? "Infra paused"
+                : n.kind.replace(/_/g, " ");
+      const actions =
+        n.kind === "audit_hold"
+          ? [
+              { resolution: "approve", label: "Override hold & allow attempt", primary: true },
+              { resolution: "decline", label: "Decline attempt & continue" },
+            ]
+          : n.kind === "research_oscillation"
+            ? [
+                { resolution: "resume", label: "Keep researching", primary: true },
+                { resolution: "dismiss", label: "Accept grade & settle" },
+              ]
+            : [{ resolution: "resume", label: "Resume run", primary: true }];
+      const steHeadline =
+        n.kind === "audit_hold"
+          ? `Candidate passed checks, but the Auditor flagged a diff on ${campName}`
+          : `${kindLabel} paused ${campName} and needs review`;
+      const steBody =
+        n.kind === "audit_hold"
+          ? `The candidate on **${campName}** cleared deterministic checks, but the Auditor paused promotion for human review.\n\n### What is wrong\n\n- ${summary}\n\n### What each button does\n\n- If you click **Override hold & allow attempt**, Control clears the hold and releases the candidate for promotion.\n- If you click **Decline attempt & continue**, Control rejects the candidate and resumes the lane.\n\n### Recommendation\n\nReview the diff excerpt below, then choose **Override hold & allow attempt** or **Decline attempt & continue**.`
+          : `Control paused **${campName}** after a ${kindLabel.toLowerCase()} trigger.\n\n### What is wrong\n\n- ${summary}\n\n### What each button does\n\n- If you click **${actions[0]?.label ?? "Resume run"}**, Control clears this hold and resumes work.`;
+      const itemId = `inbox_${n.needId}`;
+      const sessionId = `sess_inbox_${n.needId}`;
+      const turnId = `turn_brief_${n.needId}`;
+      const briefing = ready
+        ? {
+            status: "ready" as const,
+            headline: steHeadline,
+            bodyMarkdown: steBody,
+            sessionId,
+            turnId,
+            toolStepsCount: 4,
+            durationMs: 3100,
+            model: activeModel,
+            effort: activeBriefEffort,
+            updatedAt: new Date(nowMs - (idx + 1) * 18 * 60_000).toISOString(),
+          }
+        : {
+            status: "skipped" as const,
+            skipReason: "no_provider",
+            updatedAt: nowIso,
+          };
       return {
-        id: `inbox_${n.needId}`,
+        id: itemId,
         needId: n.needId,
+        needKind: n.kind,
         runId: n.runId,
         campaignName: campName,
-        kindLabel:
-          n.kind === "audit_hold"
-            ? "Audit hold"
-            : n.kind === "research_oscillation"
-              ? "Oscillation"
-              : n.kind.replace(/_/g, " "),
-        subject: summary,
+        kindLabel,
+        subject: ready ? steHeadline : summary,
         preview: summary.slice(0, 140),
-        body: summary,
+        body: ready ? steBody : summary,
+        rawSummary: summary,
+        ...(n.kind === "audit_hold"
+          ? {
+              evidenceLabel: `Flagged diff excerpt · ${campName}`,
+              evidenceCode:
+                "@@ -139,4 +139,6 @@\n-  float acc = prev + a_val * b_val;\n+  // Keep FP32 accumulation below 1e-3 tol\n+  float acc = __fmaf_rn(a_val, b_val, prev);",
+            }
+          : {}),
         footnote: `${campName} · ${n.kind}`,
         createdAt: new Date(nowMs - (idx + 1) * 18 * 60_000).toISOString(),
         unread: true,
         starred: idx === 0,
         archived: false,
         status: "open",
-        actions:
-          n.kind === "audit_hold"
-            ? [
-                { resolution: "approve", label: "Override hold & allow attempt", primary: true },
-                { resolution: "decline", label: "Decline attempt & continue" },
-              ]
-            : n.kind === "research_oscillation"
-              ? [
-                  { resolution: "resume", label: "Keep researching", primary: true },
-                  { resolution: "dismiss", label: "Accept grade & settle" },
-                ]
-              : [{ resolution: "resume", label: "Resume run", primary: true }],
+        ...(ready ? { sessionId } : {}),
+        actions,
+        briefing,
       };
     });
     const baseSessions =
@@ -3317,41 +3366,73 @@ function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRout
       };
     }
     if (method === "GET" && sub === "briefing") {
+      const isQuiet = state.scenario === "fresh-install";
+      const useThermyBrief = !isQuiet && ready && state.thermyConfig.autoBriefHome;
+      const headline = isQuiet
+        ? "All quiet across your lab."
+        : useThermyBrief
+          ? openNeeds.length > 0
+            ? "One audit hold needs review; matmul is climbing"
+            : "All active campaigns are progressing cleanly"
+          : openNeeds.length > 0
+            ? `${openNeeds.length} ${openNeeds.length === 1 ? "decision waits" : "decisions wait"} in Inbox`
+            : "Campaigns are running steadily";
+      const narrative = isQuiet
+        ? "No campaigns are running and your Inbox is clear. Describe what you want to optimize below, or start a new campaign."
+        : useThermyBrief
+          ? "Overnight, **matmul-cpu** improved +66.7% vs baseline down to **6.12 ms**, and **cuda-kernel-port** cleared 3 of 4 campaign goals. **kv-cache-quant-survey** completed two research rounds cleanly.\n\nStart in Inbox with the Auditor hold on **cuda-kernel-port** — deterministic tests and accuracy bounds passed cleanly."
+          : "`matmul-cpu`, `cuda-kernel-port`, and `kv-cache-quant-survey` are active across your online machines. Open any item in the panels on the right or click **Refresh** for a written brief.";
       return {
         body: {
           generatedAt: nowIso,
-          headline:
-            state.scenario === "fresh-install"
-              ? "Your workspace is ready — connect a provider or launch your first campaign."
-              : openNeeds.length > 0
-                ? `${activeRuns.length} active runs · ${openNeeds.length} item${openNeeds.length === 1 ? "" : "s"} waiting in Inbox.`
-                : `${activeRuns.length} active runs making steady progress.`,
-          summary:
-            state.scenario === "fresh-install"
-              ? "Ask Thermy anything about setting up a campaign, attaching runners, or picking a template."
-              : "matmul-cpu improved +66.7% vs baseline on CPU; cuda-kernel-port cleared 3/4 goals and has an audit hold ready for review.",
+          headline,
+          summary: narrative,
+          narrative,
+          source: useThermyBrief ? "thermy" : "deterministic",
+          status: useThermyBrief ? "ready" : "fallback",
+          ...(useThermyBrief
+            ? {
+                updatedAt: new Date(nowMs - 2 * 60_000).toISOString(),
+                model: activeModel,
+                effort: activeBriefEffort,
+              }
+            : {}),
+          stale: false,
           activeRunsCount: activeRuns.length,
           openNeedsCount: openNeeds.length,
           unreadInboxCount: inboxItems.length,
           pendingAsksCount: 0,
           highlights: [
-            ...openNeeds.slice(0, 2).map((n) => ({
+            ...inboxItems.slice(0, 2).map((it) => ({
               kind: "need" as const,
-              id: n.needId,
-              title: n.summary,
-              detail: `${state.runs[n.runId]?.campaignName ?? n.runId} · ${n.kind.replace(/_/g, " ")}`,
-              href: "#/plugins/inbox",
+              id: it.id,
+              title: it.subject.slice(0, 90),
+              detail: `${it.campaignName} · ${it.kindLabel}`,
+              href: `#/plugins/inbox?item=${encodeURIComponent(it.id)}`,
             })),
             ...activeRuns.slice(0, 2).map((r) => ({
               kind: "run" as const,
               id: r.runId,
-              title: r.campaignName ?? r.runId,
+              title: (r.campaignName ?? r.runId).slice(0, 90),
               detail: `${r.mode} · ${r.status}`,
               href: `#/runs/${encodeURIComponent(r.runId)}`,
             })),
           ],
         },
       };
+    }
+    if (method === "POST" && sub === "briefing/refresh") {
+      if (!ready) {
+        return {
+          body: { status: "fallback", alreadyRunning: false, skippedReason: "no_provider" },
+        };
+      }
+      if (state.scenario === "fresh-install") {
+        return {
+          body: { status: "fallback", alreadyRunning: false, skippedReason: "quiet_lab" },
+        };
+      }
+      return { body: { status: "ready", alreadyRunning: false } };
     }
     if (method === "GET" && sub === "sessions") {
       return {
@@ -3400,7 +3481,68 @@ function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRout
       };
     }
     if (method === "GET" && sub === "inbox") {
-      return { body: { items: inboxItems, unreadCount: inboxItems.length } };
+      return {
+        body: { items: inboxItems, unreadCount: inboxItems.length, totalCount: inboxItems.length },
+      };
+    }
+    if (method === "GET" && sub.startsWith("inbox/")) {
+      const rest = sub.slice("inbox/".length);
+      if (rest && !rest.includes("/")) {
+        const itemId = decodeURIComponent(rest);
+        const found = inboxItems.find((it) => it.id === itemId || it.needId === itemId);
+        if (!found) {
+          return {
+            status: 404,
+            body: { error: { code: "NOT_FOUND", message: `Inbox item "${itemId}" not found.` } },
+          };
+        }
+        return {
+          body: {
+            item: found,
+            investigationSteps:
+              found.briefing.status === "ready"
+                ? [
+                    {
+                      tool: "runs_get",
+                      summary: `Checked run ${found.runId}`,
+                      ok: true,
+                      durationMs: 36,
+                    },
+                    {
+                      tool: "needs_list",
+                      summary: `Read open hold ${found.needId}`,
+                      ok: true,
+                      durationMs: 22,
+                    },
+                    {
+                      tool: "attempts_diff",
+                      summary: `Inspected diff for ${found.campaignName}`,
+                      ok: true,
+                      durationMs: 61,
+                    },
+                    {
+                      tool: "attempts_logs",
+                      summary: "Verified deterministic check outputs",
+                      ok: true,
+                      durationMs: 48,
+                    },
+                  ]
+                : [],
+            replies: [],
+          },
+        };
+      }
+    }
+    if (method === "POST" && sub.startsWith("inbox/") && sub.endsWith("/briefing/refresh")) {
+      const itemId = decodeURIComponent(sub.slice("inbox/".length, -"/briefing/refresh".length));
+      return {
+        body: {
+          itemId,
+          status: ready ? "ready" : "skipped",
+          ...(ready ? { sessionId: `sess_inbox_${itemId}` } : {}),
+          alreadyRunning: false,
+        },
+      };
     }
     if (method === "POST" && sub === "inbox/update") {
       return { body: { ok: true, items: inboxItems } };
@@ -3426,16 +3568,20 @@ function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRout
         body: {
           ...(defaultProvider
             ? {
-                providerId: defaultProvider.id,
-                model: defaultProvider.defaultModel || "claude-sonnet-4-6",
-                effort: "medium",
+                providerId: state.thermyConfig.providerId || defaultProvider.id,
+                model: activeModel,
+                effort: state.thermyConfig.effort,
               }
             : {}),
-          instructions: "",
-          dailySpendCapUsd: null,
-          soulOverride: null,
-          idleCompactMinutes: 30,
-          idleCompactTokens: 30_000,
+          instructions: state.thermyConfig.instructions,
+          dailySpendCapUsd: state.thermyConfig.dailySpendCapUsd,
+          soulOverride: state.thermyConfig.soulOverride,
+          idleCompactMinutes: state.thermyConfig.idleCompactMinutes,
+          idleCompactTokens: state.thermyConfig.idleCompactTokens,
+          autoBriefInbox: state.thermyConfig.autoBriefInbox,
+          autoBriefHome: state.thermyConfig.autoBriefHome,
+          autoBriefEffort: state.thermyConfig.autoBriefEffort,
+          autoBriefKinds: state.thermyConfig.autoBriefKinds,
           effectiveSoulSource: "default",
           soulCustomized: false,
           bundledSkillsCount: 7,
@@ -3444,7 +3590,48 @@ function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRout
       };
     }
     if (method === "PATCH" && sub === "config") {
-      return { body: { ...b } };
+      if (typeof b.providerId === "string") state.thermyConfig.providerId = b.providerId;
+      if (typeof b.model === "string") state.thermyConfig.model = b.model;
+      if (
+        b.effort === "default" ||
+        b.effort === "low" ||
+        b.effort === "medium" ||
+        b.effort === "high"
+      ) {
+        state.thermyConfig.effort = b.effort;
+      }
+      if (typeof b.instructions === "string") state.thermyConfig.instructions = b.instructions;
+      if (typeof b.idleCompactMinutes === "number") {
+        state.thermyConfig.idleCompactMinutes = b.idleCompactMinutes;
+      }
+      if (typeof b.idleCompactTokens === "number") {
+        state.thermyConfig.idleCompactTokens = b.idleCompactTokens;
+      }
+      if (typeof b.autoBriefInbox === "boolean") {
+        state.thermyConfig.autoBriefInbox = b.autoBriefInbox;
+      }
+      if (typeof b.autoBriefHome === "boolean") {
+        state.thermyConfig.autoBriefHome = b.autoBriefHome;
+      }
+      if (
+        b.autoBriefEffort === "default" ||
+        b.autoBriefEffort === "low" ||
+        b.autoBriefEffort === "medium" ||
+        b.autoBriefEffort === "high"
+      ) {
+        state.thermyConfig.autoBriefEffort = b.autoBriefEffort;
+      }
+      if (Array.isArray(b.autoBriefKinds)) {
+        state.thermyConfig.autoBriefKinds = b.autoBriefKinds.filter(
+          (k): k is string => typeof k === "string" && k.length > 0,
+        );
+      }
+      return {
+        body: {
+          ...state.thermyConfig,
+          ...b,
+        },
+      };
     }
     if (method === "GET" && sub === "memories") {
       return { body: { memories: [] } };

@@ -35,6 +35,7 @@ export const POLICY_PROFILES: Readonly<Record<PolicyProfileName, readonly Capabi
     "terminal:input",
     "dashboards:*",
     "notebooks:*",
+    "thermy:read",
     "plugin:*",
   ],
   owner: ["*"],

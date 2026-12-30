@@ -55,7 +55,7 @@ const PROFILE_META = [
     label: "`autonomous_delegate`",
     scope: "Full campaign delegation",
     notes:
-      "End-to-end campaign operations (including promotions, needs, settings, terminal, and plugins) excluding `tokens:manage` and `plugins:manage`.",
+      "End-to-end campaign operations (including promotions, needs, settings, terminal, read-only Thermy, and plugins) excluding `tokens:manage`, `plugins:manage`, and `thermy:{chat,approve,manage}`.",
   },
   {
     key: "owner",

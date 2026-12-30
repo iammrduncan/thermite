@@ -53,7 +53,7 @@
       "slug": "use-thermy-and-pages",
       "aliases": ["review-an-attempt"],
       "title": "Use Thermy and Pages",
-      "description": "Work with Thermy across Morning Desk Home, Gmail-style Inbox, the ⌘J contextual overlay, bundled $skill playbooks, slash commands, Thermy Pages, Soul override, and permission modes.",
+      "description": "Work with Thermy across Morning Desk Home written summaries, autonomous STE Inbox briefings, the ⌘J contextual overlay, bundled $skill playbooks, slash commands, Thermy Pages, Event reactions, Soul override, and permission modes.",
       "section": "How-to",
       "repoPath": "docs/how-to/use-thermy-and-pages.md",
       "format": "markdown",
@@ -307,7 +307,7 @@
     {
       "slug": "plugin-api-and-slots",
       "title": "Plugin API, Manifest Schema, and UI Slots Reference",
-      "description": "Reference for plugin.json, all PLUGIN_UI_SLOTS, PluginApi methods and lifecycle hooks, endpoint auth policies, and theme CSS sanitizer rules.",
+      "description": "Reference for plugin.json, all PLUGIN_UI_SLOTS, PluginApi methods, lifecycle hooks, durable event reactors, endpoint auth policies, and theme CSS sanitizer rules.",
       "section": "Reference",
       "repoPath": "docs/reference/plugin-api-and-slots.md",
       "format": "markdown",

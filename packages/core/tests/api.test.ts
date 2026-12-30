@@ -9,6 +9,7 @@ import {
   assertPluginCapability,
   CampaignDraftSaveInputSchema,
   CORE_ACTIONS,
+  CORE_READ_ACTION_NAMES,
   type CoreActionHandlers,
   type CoreActionName,
   cliCommandPath,
@@ -19,6 +20,7 @@ import {
   definePluginAction,
   getCoreAction,
   isCoreApiResourceGroup,
+  isCoreReadActionName,
   MAX_CAMPAIGN_DRAFT_YAML_BYTES,
   mcpToolName,
   PLUGIN_SLUG_RE,
@@ -1188,6 +1190,24 @@ describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
     assert.equal(logsQuerySchema.required, undefined);
     const llmListSchema = actionToJsonSchema(getCoreAction("llm_requests.list"));
     assert.equal(llmListSchema.required, undefined);
+
+    // CoreReadActionName parity: exact match with mcp.readOnly === true excluding tokens:manage
+    const expectedReadNames = CORE_ACTIONS.filter(
+      (def) => def.mcp?.readOnly === true && def.capability !== "tokens:manage",
+    ).map((def) => def.name);
+    assert.deepEqual([...CORE_READ_ACTION_NAMES], expectedReadNames);
+    assert.equal(isCoreReadActionName("tokens.list"), false);
+    assert.equal(isCoreReadActionName("runs.close"), false);
+    assert.equal(isCoreReadActionName("machines.list"), true);
+    assert.equal(isCoreReadActionName("machines.get"), true);
+
+    // machines.list and machines.get defer scope evaluation to handler (roScoped)
+    const machinesListDef = getCoreAction("machines.list");
+    const machinesGetDef = getCoreAction("machines.get");
+    assert.equal(machinesListDef.deferScopeToHandler, true);
+    assert.equal(machinesListDef.mcp?.readOnly, true);
+    assert.equal(machinesGetDef.deferScopeToHandler, true);
+    assert.equal(machinesGetDef.mcp?.readOnly, true);
   });
 
   it("allows partial campaigns.drafts_save updates without injecting default mode/entry/yaml and keeps YAML byte-size validation", () => {

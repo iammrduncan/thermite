@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { createFxbot, type Fxbot } from "@iammrduncan/fxbot-sdk";
 import { applyLine, type Turn as FxClientTurn } from "@iammrduncan/fxbot-sdk/client";
 import { ThermiteError } from "@thermite/core/errors";
-import type { PolicyGrant } from "@thermite/core/policy";
+import type { Capability, PolicyGrant } from "@thermite/core/policy";
 import type { SecretsStore } from "../../../secrets.ts";
 import {
   DEFAULT_ALLOWLISTED_PLUGIN_CATALOG,
@@ -17,12 +17,17 @@ import {
   PAGE_SHELL_DEFAULT_CSP,
   paginateThermyTurns,
   THERMY_DEFAULT_ENABLED_BOT_PLUGINS,
+  type ThermyAutonomousInboxTurnInput,
+  type ThermyAutonomousInboxTurnResult,
   type ThermyBackend,
   type ThermyBotPluginItem,
   type ThermyChatStep,
   type ThermyChatTurn,
   type ThermyConfig,
   type ThermyGetSessionOptions,
+  type ThermyHomeSummaryAskInput,
+  type ThermyHomeSummaryAskResult,
+  type ThermyInvestigationStep,
   type ThermyLibraryFile,
   type ThermyLibraryItem,
   type ThermyMemoryItem,
@@ -30,6 +35,7 @@ import {
   type ThermyPageDetail,
   type ThermyPageHtmlAsset,
   type ThermyPageSavedOpInput,
+  type ThermyPermissionAnswer,
   type ThermyPermissionAsk,
   type ThermyPermissionMode,
   type ThermyPermissionRule,
@@ -38,13 +44,19 @@ import {
   type ThermyStreamEvent,
 } from "./backend.ts";
 import { createThermyDocsIndex, type ThermyDocsIndex } from "./docs-index.ts";
-import { type ThermyDoorBridge, validateThermyMcpUrl } from "./door-bridge.ts";
+import {
+  THERMY_ALWAYS_MANDATORY_HOLD_ACTIONS,
+  type ThermyDoorBridge,
+  validateThermyMcpUrl,
+} from "./door-bridge.ts";
 import {
   buildThermyProviderBaseUrl,
   createThermyLlmFetch,
   extractThermyProviderIdFromBaseUrl,
+  formatThermyTurnNonceMarker,
   THERMY_MANAGED_SENTINEL_KEY,
   type ThermyLlmBridgeOptions,
+  type ThermyTurnOverride,
 } from "./llm-bridge.ts";
 import {
   BUNDLED_THERMY_SKILL_SLUGS,
@@ -611,7 +623,7 @@ export function formatThermyRouteContextPrefix(routeContext?: ThermyRouteContext
     );
   } else if (routeContext.surface === "inbox") {
     hints.push(
-      "Inbox thread for an open need; inspect run/attempt/need evidence first, then give (1) verdict & real impact, (2) numbered options mapped to the available Inbox buttons with tradeoffs, and (3) a clear recommendation asking how to proceed",
+      "Inbox thread for an open need; write in plain Simplified Technical English building on Turn-1 briefing evidence when present, and present numbered options mapped to the available Inbox buttons",
     );
   } else if (routeContext.surface === "corner" || runId) {
     hints.push(
@@ -1230,10 +1242,32 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
   let externalSoulEnabledCache = false;
   let closed = false;
 
+  type StoredAskMeta = {
+    sessionId: string;
+    tool: string;
+    botId: string;
+    input?: Record<string, unknown>;
+    mandatoryHold?: boolean;
+    requiredCapability?: Capability;
+    reason?: string;
+  };
+  type TurnEndPayload = {
+    reply: string;
+    error?: string;
+    cancelled?: boolean;
+  };
+
   const ownerProfileIds = new Map<string, string>();
   const profileOwnerIds = new Map<string, string>();
   const ownerSoulOverrideCache = new Map<string, string | null>();
-  const askMeta = new Map<string, { sessionId: string; tool: string; botId: string }>();
+  const askMeta = new Map<string, StoredAskMeta>();
+  const turnOverridesByNonce = new Map<string, ThermyTurnOverride>();
+  const activeAutonomousNoncesBySession = new Map<string, string>();
+  const activeAutonomousMessageMeta = new Map<string, { sessionId: string; nonce: string }>();
+  const pendingTurnEnds = new Map<
+    string,
+    { sessionId: string; resolve: (res: TurnEndPayload) => void }
+  >();
   const pendingSessions = new Map<string, PendingSessionRecord>();
   const pendingSessionHandoffs = new Map<string, string>();
   const pendingUploads = new Map<string, StoredPendingUpload>();
@@ -1406,14 +1440,39 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
     const sessionId = String(card.session ?? "");
     const tool = String(card.tool ?? "");
     const botId = String(card.bot ?? "");
-    askMeta.set(id, { sessionId, tool, botId });
+    const parsedInput = parseCardActionInput(card.action);
+    const holdMeta = opts.doorBridge.findMandatoryHoldMeta({
+      ...(card.turn ? { messageId: String(card.turn) } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      tool,
+      input: parsedInput,
+    });
+    const actionDef = opts.doorBridge.getActionForTool(tool);
+    const isAlwaysHold = Boolean(
+      actionDef && THERMY_ALWAYS_MANDATORY_HOLD_ACTIONS.has(actionDef.name),
+    );
+    const mandatoryHold = Boolean(holdMeta || isAlwaysHold);
+    const reason =
+      (typeof card.reason === "string" && card.reason.trim()) || holdMeta?.reason || undefined;
+    const requiredCapability =
+      holdMeta?.requiredCapability ?? (isAlwaysHold ? "compute:manage" : undefined);
+    askMeta.set(id, {
+      sessionId,
+      tool,
+      botId,
+      input: parsedInput,
+      ...(mandatoryHold ? { mandatoryHold: true } : {}),
+      ...(requiredCapability ? { requiredCapability } : {}),
+      ...(reason ? { reason } : {}),
+    });
     const ask: ThermyPermissionAsk = {
       id,
       sessionId,
       tool,
-      ...(card.reason ? { reason: String(card.reason) } : {}),
-      input: parseCardActionInput(card.action),
+      ...(reason ? { reason } : {}),
+      input: parsedInput,
       state: mapPermissionState(card.state),
+      ...(mandatoryHold ? { mandatoryHold: true } : {}),
       ...(card.at ? { createdAt: String(card.at) } : { createdAt: iso() }),
     };
     const ownerPrincipalId = (botId && profileOwnerIds.get(botId)) || "owner";
@@ -1834,6 +1893,8 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       const derivedKey = opts.secrets.deriveSubkey("plugin:thermy:fxbot");
       const llmFetch = createThermyLlmFetch({
         ...opts.llmBridge,
+        resolveTurnOverride: (nonce) =>
+          turnOverridesByNonce.get(nonce) ?? opts.llmBridge.resolveTurnOverride?.(nonce),
         ...(opts.isOfflineMode ? { isOfflineMode: opts.isOfflineMode } : {}),
       });
       const permDirs = resolvePermissionsPluginDir();
@@ -1852,10 +1913,16 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
             existingInstructions?: readonly string[];
           }) => {
             const owner = (ctx.bot && profileOwnerIds.get(ctx.bot)) || "owner";
-            return composeThermyRuntimeInstructions({
+            const activeNonce = ctx.session
+              ? activeAutonomousNoncesBySession.get(ctx.session)
+              : undefined;
+            const marker = activeNonce ? formatThermyTurnNonceMarker(activeNonce) : "";
+            const markerReserve = marker ? Buffer.byteLength(`\n\n${marker}`, "utf8") : 0;
+            const base = composeThermyRuntimeInstructions({
               ...(ctx.existingInstructions
                 ? { existingInstructions: ctx.existingInstructions }
                 : {}),
+              ...(markerReserve > 0 ? { maxTotalBytes: 60_000 - markerReserve } : {}),
               soulOverride: ownerSoulOverrideCache.get(owner) ?? null,
               externalSoulEnabled: externalSoulEnabledCache,
               offlineMode: Boolean(opts.isOfflineMode?.()),
@@ -1863,6 +1930,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
               hasScreenNavigation: true,
               hasDocsTools: true,
             });
+            return marker ? (base ? `${base}\n\n${marker}` : marker) : base;
           },
           onAttached(handle: FxbotBridgeHandle) {
             bridgeHandle = handle;
@@ -1871,7 +1939,33 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
             bridgeHandle = null;
           },
           onPermissionCard: handlePermissionCard,
-          onTurnEnd(ev: { bot?: string; session?: string; messageId?: string; reply?: string }) {
+          onTurnEnd(ev: {
+            bot?: string;
+            session?: string;
+            messageId?: string;
+            reply?: string;
+            error?: string;
+            cancelled?: boolean;
+          }) {
+            if (ev.messageId) {
+              const autoMeta = activeAutonomousMessageMeta.get(ev.messageId);
+              if (autoMeta) {
+                activeAutonomousMessageMeta.delete(ev.messageId);
+                if (activeAutonomousNoncesBySession.get(autoMeta.sessionId) === autoMeta.nonce) {
+                  activeAutonomousNoncesBySession.delete(autoMeta.sessionId);
+                }
+                turnOverridesByNonce.delete(autoMeta.nonce);
+              }
+              const waiter = pendingTurnEnds.get(ev.messageId);
+              if (waiter) {
+                pendingTurnEnds.delete(ev.messageId);
+                waiter.resolve({
+                  reply: typeof ev.reply === "string" ? ev.reply : "",
+                  ...(typeof ev.error === "string" && ev.error ? { error: ev.error } : {}),
+                  ...(ev.cancelled === true ? { cancelled: true } : {}),
+                });
+              }
+            }
             if (ev.session) {
               activeScopedTurns.delete(ev.session);
               if (typeof ev.reply === "string" && ev.reply.length > 0) {
@@ -3535,12 +3629,73 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       for (const c of liveCards) {
         const cid = String(c.id);
         liveById.set(cid, c);
-        askMeta.set(cid, {
-          sessionId: String(c.session ?? ""),
-          tool: String(c.tool),
-          botId: String(c.bot ?? profileId),
-        });
       }
+
+      const enrichAskRecord = async (params: {
+        id: string;
+        sessionId: string;
+        tool: string;
+        botId: string;
+        input: Record<string, unknown>;
+        turnId?: string;
+        rawReason?: string;
+        state: ThermyPermissionAsk["state"];
+        createdAt?: string;
+      }): Promise<ThermyPermissionAsk> => {
+        const cached = askMeta.get(params.id);
+        const holdMeta = opts.doorBridge.findMandatoryHoldMeta({
+          ...(params.turnId ? { messageId: params.turnId } : {}),
+          ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+          tool: params.tool,
+          input: params.input,
+        });
+        const policy = await opts.doorBridge.resolveAskApprovalPolicy({
+          tool: params.tool,
+          input: params.input,
+          nowMs: now(),
+          ...(cached?.mandatoryHold !== undefined
+            ? { cachedMandatoryHold: cached.mandatoryHold }
+            : holdMeta
+              ? { cachedMandatoryHold: true }
+              : {}),
+          ...(cached?.requiredCapability
+            ? { cachedRequiredCapability: cached.requiredCapability }
+            : holdMeta?.requiredCapability
+              ? { cachedRequiredCapability: holdMeta.requiredCapability }
+              : {}),
+          ...(cached?.reason
+            ? { cachedReason: cached.reason }
+            : holdMeta?.reason
+              ? { cachedReason: holdMeta.reason }
+              : {}),
+        });
+        const mandatoryHold = Boolean(policy.mandatoryHold || holdMeta || cached?.mandatoryHold);
+        const reason =
+          params.rawReason?.trim() ||
+          holdMeta?.reason ||
+          cached?.reason ||
+          policy.reason ||
+          undefined;
+        askMeta.set(params.id, {
+          sessionId: params.sessionId,
+          tool: params.tool,
+          botId: params.botId,
+          input: params.input,
+          ...(mandatoryHold ? { mandatoryHold: true } : {}),
+          ...(policy.requiredCapability ? { requiredCapability: policy.requiredCapability } : {}),
+          ...(reason ? { reason } : {}),
+        });
+        return {
+          id: params.id,
+          sessionId: params.sessionId,
+          tool: params.tool,
+          ...(reason ? { reason } : {}),
+          input: params.input,
+          state: params.state,
+          ...(mandatoryHold ? { mandatoryHold: true } : {}),
+          ...(params.createdAt ? { createdAt: params.createdAt } : {}),
+        };
+      };
 
       const asksById = new Map<string, ThermyPermissionAsk>();
       for (const a of rawAsks) {
@@ -3549,29 +3704,35 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         const cached = askMeta.get(id);
         const sessionId = String(live?.session ?? a.session ?? cached?.sessionId ?? "");
         const tool = String(a.tool || live?.tool || "");
-        askMeta.set(id, { sessionId, tool, botId: profileId });
-        asksById.set(id, {
+        const input =
+          a.input && typeof a.input === "object" ? a.input : parseCardActionInput(live?.action);
+        const enriched = await enrichAskRecord({
           id,
           sessionId,
           tool,
-          ...(a.reason || live?.reason ? { reason: String(a.reason ?? live?.reason) } : {}),
-          input:
-            a.input && typeof a.input === "object" ? a.input : parseCardActionInput(live?.action),
+          botId: profileId,
+          input,
+          ...(live?.turn ? { turnId: String(live.turn) } : {}),
+          ...(a.reason || live?.reason ? { rawReason: String(a.reason ?? live?.reason) } : {}),
           state: (a.state === "expired" ? "expired" : "open") as ThermyPermissionAsk["state"],
           ...(a.at ? { createdAt: String(a.at) } : {}),
         });
+        asksById.set(id, enriched);
       }
       for (const [id, live] of liveById) {
         if (asksById.has(id)) continue;
-        asksById.set(id, {
+        const enriched = await enrichAskRecord({
           id,
           sessionId: String(live.session ?? ""),
           tool: String(live.tool),
-          ...(live.reason ? { reason: String(live.reason) } : {}),
+          botId: String(live.bot ?? profileId),
           input: parseCardActionInput(live.action),
+          ...(live.turn ? { turnId: String(live.turn) } : {}),
+          ...(live.reason ? { rawReason: String(live.reason) } : {}),
           state: mapPermissionState(live.state),
           ...(live.at ? { createdAt: String(live.at) } : {}),
         });
+        asksById.set(id, enriched);
       }
 
       const rawRules = Array.isArray(botData.rules) ? botData.rules : [];
@@ -3605,13 +3766,22 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
     async resolvePermission({ ownerPrincipalId, callerGrant, askId, answer, note }) {
       const { fx, profileId } = await ensureProfile(ownerPrincipalId);
 
-      // Look up the ask's actual sessionId and tool name to enforce callerGrant ∩ thermyGrant.
+      // Look up the ask's actual sessionId, tool name, and input to enforce callerGrant ∩ thermyGrant
+      // + restart-safe Decision #5A mandatory per-call hold and runs:edit_judge capability checks.
       let target = askMeta.get(askId);
-      if (!target || target.botId !== profileId) {
+      if (!target || target.botId !== profileId || target.input === undefined) {
         const snap = await this.getPermissions(ownerPrincipalId);
         const found = snap.asks.find((a) => a.id === askId);
         if (found) {
-          target = { sessionId: found.sessionId, tool: found.tool, botId: profileId };
+          const refreshed = askMeta.get(askId);
+          target = refreshed ?? {
+            sessionId: found.sessionId,
+            tool: found.tool,
+            botId: profileId,
+            input: { ...found.input },
+            ...(found.mandatoryHold ? { mandatoryHold: true } : {}),
+            ...(found.reason ? { reason: found.reason } : {}),
+          };
           askMeta.set(askId, target);
         }
       }
@@ -3619,9 +3789,31 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         throw new ThermiteError("NOT_FOUND", `Permission ask "${askId}" not found.`);
       }
 
+      const approvalPolicy = await opts.doorBridge.resolveAskApprovalPolicy({
+        tool: target.tool,
+        ...(target.input ? { input: target.input } : {}),
+        callerGrant,
+        nowMs: now(),
+        ...(target.mandatoryHold !== undefined
+          ? { cachedMandatoryHold: target.mandatoryHold }
+          : {}),
+        ...(target.requiredCapability
+          ? { cachedRequiredCapability: target.requiredCapability }
+          : {}),
+        ...(target.reason ? { cachedReason: target.reason } : {}),
+      });
+      const isMandatoryHold = Boolean(target.mandatoryHold || approvalPolicy.mandatoryHold);
+
       if (answer === "once" || answer === "always") {
-        // Deny approving or persisting a rule for any tool outside callerGrant ∩ thermyGrant.
-        opts.doorBridge.assertCanApproveTool(target.tool, callerGrant, now());
+        // Deny approving or persisting a rule for any tool/tier outside callerGrant ∩ thermyGrant.
+        opts.doorBridge.assertCanApproveTool(
+          target.tool,
+          callerGrant,
+          now(),
+          approvalPolicy.requiredCapability
+            ? { requiredCapability: approvalPolicy.requiredCapability }
+            : undefined,
+        );
         // Bind the ask's actual sessionId (not blindly profile.sessionId) for resumption.
         opts.doorBridge.bindTurnGrant(
           {
@@ -3632,8 +3824,12 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         );
       }
 
+      // Mandatory per-call hold asks never persist an "always" allow rule (downgrade to "once").
+      const effectiveAnswer: ThermyPermissionAnswer =
+        isMandatoryHold && answer === "always" ? "once" : answer;
+
       const res = await handlePermissions(fx, "POST", `/asks/${encodeURIComponent(askId)}`, {
-        answer,
+        answer: effectiveAnswer,
         ...(note ? { note } : {}),
       });
       const body = await parseJsonSafe<{ ok?: boolean; saved?: boolean; error?: string }>(res, {});
@@ -3644,9 +3840,9 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         );
       }
       const nextState: ThermyPermissionAsk["state"] =
-        answer === "deny" || answer === "dismiss"
+        effectiveAnswer === "deny" || effectiveAnswer === "dismiss"
           ? "denied"
-          : answer === "always"
+          : effectiveAnswer === "always"
             ? "always"
             : "allowed";
       emit(ownerPrincipalId, target.sessionId || undefined, {
@@ -3656,20 +3852,23 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
             id: askId,
             sessionId: target.sessionId,
             tool: target.tool,
-            input: {},
+            input: target.input ?? {},
+            ...(isMandatoryHold ? { mandatoryHold: true } : {}),
+            ...(target.reason ? { reason: target.reason } : {}),
             state: nextState,
           },
           sessionId: target.sessionId,
           askId,
-          answer,
+          answer: effectiveAnswer,
           state: nextState,
         },
       });
+      const savedRule = !isMandatoryHold && Boolean(body.saved || effectiveAnswer === "always");
       return {
         ok: true,
         askId,
-        answer,
-        ...(body.saved || answer === "always" ? { savedRule: true } : {}),
+        answer: effectiveAnswer,
+        ...(savedRule ? { savedRule: true } : {}),
       };
     },
 
@@ -4365,6 +4564,279 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       return delivered;
     },
 
+    async runAutonomousInboxBriefing(
+      input: ThermyAutonomousInboxTurnInput,
+    ): Promise<ThermyAutonomousInboxTurnResult> {
+      const { fx, profileId } = await ensureProfile(input.ownerPrincipalId);
+      if (!bridgeHandle?.chats?.newSession || !bridgeHandle?.chats?.send) {
+        throw new ThermiteError("INTERNAL", "Thermy inbox session bridge is unavailable.");
+      }
+      const profile = await fx.profiles.get(profileId).catch(() => null);
+      let sessionId = input.existingSessionId;
+      let isBrandNew = false;
+      if (!sessionId && opts.sessionStore) {
+        const active = await opts.sessionStore
+          .getActiveScopedSession(input.ownerPrincipalId, "inbox", input.itemId)
+          .catch(() => null);
+        if (active?.sessionId) {
+          sessionId = active.sessionId;
+        }
+      }
+      if (!sessionId) {
+        sessionId = await bridgeHandle.chats.newSession(profileId, {
+          label: input.sessionTitle.slice(0, 80),
+        });
+        isBrandNew = true;
+        if (opts.sessionStore) {
+          await opts.sessionStore
+            .upsertSessionMeta({
+              sessionId,
+              ownerPrincipalId: input.ownerPrincipalId,
+              title: input.sessionTitle.slice(0, 80),
+              inboxItemId: input.itemId,
+              scopeKind: "inbox",
+              scopeId: input.itemId,
+              runId: input.runId,
+              compactedFrom: null,
+              handoff: null,
+              supersedeExistingActive: true,
+            })
+            .catch(() => undefined);
+        }
+        pendingSessions.set(sessionId, {
+          id: sessionId,
+          ownerPrincipalId: input.ownerPrincipalId,
+          title: input.sessionTitle.slice(0, 80),
+          updatedAt: iso(),
+          inboxItemId: input.itemId,
+          scopeKind: "inbox",
+          scopeId: input.itemId,
+          runId: input.runId,
+          createdAtMs: now(),
+          approxTextBytes: 0,
+          isFxPluginSession: true,
+        });
+      }
+
+      const messageId = `msg_${randomUUID().slice(0, 12)}`;
+      const nonce = randomUUID();
+      turnOverridesByNonce.set(nonce, {
+        ...(input.effort ? { effort: input.effort } : {}),
+        purpose: "thermy_inbox_briefing",
+      });
+      activeAutonomousNoncesBySession.set(sessionId, nonce);
+      activeAutonomousMessageMeta.set(messageId, { sessionId, nonce });
+      opts.doorBridge.bindAutonomousTurnGrant(messageId, input.readOnlyGrant);
+
+      let resolveTurnEnd!: (res: TurnEndPayload) => void;
+      const turnEndPromise = new Promise<TurnEndPayload>((r) => {
+        resolveTurnEnd = r;
+      });
+      pendingTurnEnds.set(messageId, { sessionId, resolve: resolveTurnEnd });
+
+      let cancelRequested = false;
+      const onAbort = () => {
+        cancelRequested = true;
+        const cancelTarget = sessionId;
+        if (cancelTarget && bridgeHandle?.chats?.cancel) {
+          void bridgeHandle.chats.cancel(profileId, cancelTarget).catch(() => undefined);
+        } else if (cancelTarget) {
+          void fx.profiles.stop(profileId, cancelTarget).catch(() => undefined);
+        }
+        // Bounded safety net in case turn.end never arrives after abort.
+        const fallbackTimer = setTimeout(() => {
+          const waiter = pendingTurnEnds.get(messageId);
+          if (waiter) {
+            pendingTurnEnds.delete(messageId);
+            waiter.resolve({ reply: "", cancelled: true });
+          }
+        }, 3_000);
+        fallbackTimer.unref?.();
+      };
+
+      if (input.signal.aborted) {
+        onAbort();
+      } else {
+        input.signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      try {
+        await input.onSessionReady?.(sessionId, messageId);
+        if (input.signal.aborted) {
+          return {
+            sessionId,
+            turnId: messageId,
+            reply: "",
+            steps: [],
+            toolStepsCount: 0,
+            cancelled: true,
+          };
+        }
+
+        const preSendCursor = isBrandNew
+          ? 0
+          : bridgeHandle.chats.end
+            ? await bridgeHandle.chats.end(profileId, sessionId).catch(() => 0)
+            : await fx.sessionEnd(profileId, sessionId).catch(() => 0);
+        ensureLiveSessionPump(input.ownerPrincipalId, sessionId, preSendCursor);
+        activeScopedTurns.add(sessionId);
+
+        const sendRes = await bridgeHandle.chats.send(profileId, {
+          session: sessionId,
+          text: input.promptText,
+          shown: input.shownText ?? "Autonomous STE briefing",
+          label: "System",
+          steer: false,
+          messageId,
+        });
+        const resolvedSessionId =
+          typeof sendRes.sessionId === "string" && sendRes.sessionId
+            ? sendRes.sessionId
+            : sessionId;
+        if (resolvedSessionId !== sessionId) {
+          activeAutonomousNoncesBySession.delete(sessionId);
+          activeAutonomousNoncesBySession.set(resolvedSessionId, nonce);
+          activeAutonomousMessageMeta.set(messageId, { sessionId: resolvedSessionId, nonce });
+          sessionId = resolvedSessionId;
+        }
+
+        const endResult = await turnEndPromise;
+        let steps: ThermyInvestigationStep[] = [];
+        try {
+          const endCursor = bridgeHandle.chats.end
+            ? await bridgeHandle.chats.end(profileId, sessionId).catch(() => 0)
+            : await fx.sessionEnd(profileId, sessionId).catch(() => 0);
+          if (endCursor > 0) {
+            const stream = bridgeHandle.chats.stream
+              ? await bridgeHandle.chats.stream(profileId, sessionId, 0)
+              : await fx.sessionStream(profileId, sessionId, 0);
+            const rawTurns = await drainFxbotStreamToTurns(stream, endCursor);
+            const matchedTurn = rawTurns.find((t) => t.messageId === messageId);
+            if (matchedTurn) {
+              const mapped = mapFxbotTurnToThermyTurn(matchedTurn);
+              steps = (mapped.steps ?? [])
+                .filter((s): s is Extract<ThermyChatStep, { type: "tool" }> => s.type === "tool")
+                .slice(0, 30)
+                .map((s) => {
+                  const cleanTool = s.name.replace(/^thermite_/, "");
+                  const rawSummary =
+                    s.inputPreview?.trim() ||
+                    (s.input && typeof s.input === "object"
+                      ? JSON.stringify(s.input).slice(0, 140)
+                      : "") ||
+                    (s.output ? s.output.slice(0, 140) : "") ||
+                    `Called ${cleanTool}`;
+                  return {
+                    tool: cleanTool,
+                    summary: rawSummary.replace(/\s+/g, " ").trim().slice(0, 200),
+                    ok: s.error !== true,
+                    ...(s.durationMs !== undefined ? { durationMs: s.durationMs } : {}),
+                  };
+                });
+            }
+          }
+        } catch {
+          // Best-effort extraction of bounded Turn-1 investigation steps.
+        }
+
+        return {
+          sessionId,
+          turnId: messageId,
+          reply: endResult.reply,
+          steps,
+          toolStepsCount: steps.length,
+          ...(endResult.cancelled || cancelRequested ? { cancelled: true } : {}),
+          ...(endResult.error ? { error: endResult.error } : {}),
+          ...(profile?.model ? { model: profile.model } : {}),
+        };
+      } finally {
+        input.signal.removeEventListener("abort", onAbort);
+        pendingTurnEnds.delete(messageId);
+        activeAutonomousMessageMeta.delete(messageId);
+        if (activeAutonomousNoncesBySession.get(sessionId) === nonce) {
+          activeAutonomousNoncesBySession.delete(sessionId);
+        }
+        turnOverridesByNonce.delete(nonce);
+        activeScopedTurns.delete(sessionId);
+        opts.doorBridge.clearTurnGrant({ messageId, sessionId, botId: profileId });
+      }
+    },
+
+    async askAutonomousHomeSummary(
+      input: ThermyHomeSummaryAskInput,
+    ): Promise<ThermyHomeSummaryAskResult> {
+      const { fx, profileId } = await ensureProfile(input.ownerPrincipalId);
+      if (!bridgeHandle?.models?.ask) {
+        throw new ThermiteError("INTERNAL", "Thermy models.ask bridge is unavailable.");
+      }
+      const nonce = randomUUID();
+      turnOverridesByNonce.set(nonce, {
+        ...(input.effort ? { effort: input.effort } : {}),
+        purpose: "thermy_home_briefing",
+      });
+      const taggedInstructions = `${input.instructions.trim()}\n\n${formatThermyTurnNonceMarker(nonce)}`;
+      try {
+        const text = await bridgeHandle.models.ask(profileId, {
+          instructions: taggedInstructions,
+          text: input.text,
+          effort: "",
+          maxOutputTokens: input.maxOutputTokens ?? 500,
+          timeoutMs: input.timeoutMs ?? 30_000,
+        });
+        const profile = await fx.profiles.get(profileId).catch(() => null);
+        return {
+          text,
+          ...(profile?.model ? { model: profile.model } : {}),
+        };
+      } finally {
+        turnOverridesByNonce.delete(nonce);
+      }
+    },
+
+    async cancelInboxSessionTurn(ownerPrincipalId: string, sessionId: string): Promise<void> {
+      if (!sessionId || !fxInstance) return;
+      const { fx, profileId } = await ensureProfile(ownerPrincipalId);
+      const waiters: Array<Promise<void>> = [];
+      for (const [mid, entry] of pendingTurnEnds.entries()) {
+        if (entry.sessionId !== sessionId) continue;
+        const origResolve = entry.resolve;
+        waiters.push(
+          new Promise<void>((done) => {
+            entry.resolve = (payload) => {
+              origResolve(payload);
+              done();
+            };
+          }),
+        );
+        // Ensure a bounded wait even if fxbot already finished the turn.
+        const guard = setTimeout(() => {
+          const cur = pendingTurnEnds.get(mid);
+          if (cur) {
+            pendingTurnEnds.delete(mid);
+            cur.resolve({ reply: "", cancelled: true });
+          }
+        }, 3_000);
+        guard.unref?.();
+      }
+      if (bridgeHandle?.chats?.cancel) {
+        await bridgeHandle.chats.cancel(profileId, sessionId).catch(async () => {
+          await fx.profiles.stop(profileId, sessionId).catch(() => undefined);
+        });
+      } else {
+        await fx.profiles.stop(profileId, sessionId).catch(() => undefined);
+      }
+      activeScopedTurns.delete(sessionId);
+      if (waiters.length > 0) {
+        await Promise.race([
+          Promise.all(waiters),
+          new Promise<void>((r) => {
+            const t = setTimeout(r, 3_000);
+            t.unref?.();
+          }),
+        ]);
+      }
+    },
+
     subscribe(ownerPrincipalId, sessionId, listener, signal, clientId) {
       const entry = {
         ownerPrincipalId,
@@ -4415,6 +4887,13 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       subscribers.clear();
       activeScopedTurns.clear();
       pendingSessionHandoffs.clear();
+      turnOverridesByNonce.clear();
+      activeAutonomousNoncesBySession.clear();
+      activeAutonomousMessageMeta.clear();
+      for (const [mid, waiter] of pendingTurnEnds) {
+        pendingTurnEnds.delete(mid);
+        waiter.resolve({ reply: "", cancelled: true });
+      }
       opts.doorBridge.clearAllGrants();
       const fx = fxInstance ?? (fxPromise ? await fxPromise.catch(() => null) : null);
       fxInstance = null;

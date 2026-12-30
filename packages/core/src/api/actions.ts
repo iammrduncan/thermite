@@ -5254,7 +5254,7 @@ export const CORE_ACTIONS = [
     nrO,
     "Resolves an open operator Need (such as an audit hold, build loop, worker blocker, or research question proposal) with approve, decline, override, resume, or dismiss and an optional note.",
   ),
-  ro("machines.list", "GET /machines|compute:read|List enrolled machines.", mlI, mlO),
+  roScoped("machines.list", "GET /machines|compute:read|List enrolled machines.", mlI, mlO),
   roNoStore(
     "machines.local_host_get",
     "GET /machines/local-host|compute:read|Inspect local host hardware, runner status, and device constraints.",
@@ -5267,7 +5267,7 @@ export const CORE_ACTIONS = [
     lhCfgI,
     lhCfgO,
   ),
-  ro("machines.get", `GET ${MP}|compute:read|Get machine details.`, mId, Mach),
+  roScoped("machines.get", `GET ${MP}|compute:read|Get machine details.`, mId, Mach),
   tok(
     "machines.token_create",
     "POST /machines/tokens|compute:manage|Mint join token.",
@@ -5523,6 +5523,55 @@ export const CORE_ACTIONS = [
 
 export type CoreActionDef = (typeof CORE_ACTIONS)[number];
 export type CoreActionName = CoreActionDef["name"];
+export const CORE_READ_ACTION_NAMES = [
+  "campaigns.list",
+  "campaigns.validate",
+  "campaigns.dry_run",
+  "campaigns.inspect_repo",
+  "campaigns.drafts_list",
+  "campaigns.drafts_get",
+  "events.list",
+  "logs.query",
+  "logs.facets",
+  "logs.context",
+  "llm_requests.list",
+  "llm_requests.get",
+  "runs.list",
+  "runs.get",
+  "runs.get_campaign",
+  "ideas.list",
+  "runs.bootstrap_log",
+  "attempts.list",
+  "attempts.diff",
+  "attempts.logs",
+  "attempts.artifacts",
+  "attempts.artifact_get",
+  "needs.list",
+  "machines.list",
+  "machines.local_host_get",
+  "machines.get",
+  "kb.collections_list",
+  "kb.tree",
+  "kb.search",
+  "kb.item_get",
+  "kb.grants_list",
+  "settings.get",
+  "providers.list",
+  "providers.catalog",
+  "providers.models",
+  "plugins.list",
+  "samples.matmul_cpu",
+  "templates.list",
+  "templates.get",
+  "system.updates",
+  "explorer.views_list",
+  "analytics.query",
+] as const satisfies readonly CoreActionName[];
+export type CoreReadActionName = (typeof CORE_READ_ACTION_NAMES)[number];
+export const CORE_READ_ACTION_NAME_SET: ReadonlySet<string> = new Set(CORE_READ_ACTION_NAMES);
+export function isCoreReadActionName(name: string): name is CoreReadActionName {
+  return CORE_READ_ACTION_NAME_SET.has(name);
+}
 export type ActionByName<K extends CoreActionName> = Extract<CoreActionDef, { readonly name: K }>;
 export type InputOf<K extends CoreActionName> = z.input<ActionByName<K>["input"]>;
 export type OutputOf<K extends CoreActionName> = z.output<ActionByName<K>["output"]>;

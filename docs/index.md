@@ -40,7 +40,7 @@ Task-focused guides for running campaigns, working with Thermy, and operating yo
 - [Create a campaign](how-to/create-a-campaign.md) — draft, dry-run validate, and launch a campaign from the Web UI (Thermy guided, Template + Thermy, or Full Manual) or CLI, including the metric-reporting contract and spend caps.
 - [Steer and edit a run](how-to/steer-and-edit-a-run.md) — monitor `Live trace`, steer lanes live or with persistent rules, apply tiered in-place config edits, switch models mid-run, and recover paused runs.
 - [Review attempts, Ideas Queue, and holds](how-to/review-attempts-ideas-and-holds.md) — read diffs, durable logs, artifacts, and `Results`; manage `Inspector › Queue`; resolve all 11 Need kinds and Auditor holds; and rejudge or invalidate verdicts.
-- [Use Thermy and Pages](how-to/use-thermy-and-pages.md) — work from Morning Desk Home, Gmail-style Inbox, the `⌘J` contextual overlay, bundled `$skill` playbooks, slash commands, and versioned Thermy Pages.
+- [Use Thermy and Pages](how-to/use-thermy-and-pages.md) — work from Morning Desk Home written summaries, Gmail-style Inbox with autonomous STE briefings, the `⌘J` contextual overlay, Event reactions, bundled `$skill` playbooks, slash commands, and versioned Thermy Pages.
 - [Connect Git and deliver champions](how-to/connect-git-and-deliver-champions.md) — configure SSH deploy keys and HTTPS PATs for GitHub, GitLab Enterprise, and Gitea, deliver PRs/tags, apply `thermite pull` bundles, and follow non-AI Postgres and RAG PR walkthroughs.
 
 ### Compute and models
@@ -74,7 +74,7 @@ Exact schemas, endpoints, environment variables, and machine-readable contracts.
 - [API, MCP, and CLI reference](reference/api-mcp-cli.md) — generated registry of every Core and bundled plugin action, `PolicyGrant` coverage matrix, special endpoints, and ergonomic CLI commands.
 - [Campaign YAML reference](reference/campaign-yaml.md) — complete `thermite.yaml` fields, modes, runtime options, and mutability tiers.
 - [Configuration and environment](reference/configuration-and-env.md) — Control, runner, CLI, NATS, P2P, and Compose environment variables, ports, and paths.
-- [Plugin API and UI slots](reference/plugin-api-and-slots.md) — `plugin.json` manifest contract, `PluginApi` hooks, auth annotations, CSS sanitizer rules, and named UI slots.
+- [Plugin API and UI slots](reference/plugin-api-and-slots.md) — `plugin.json` manifest contract, `PluginApi` lifecycle hooks and durable event reactors, auth annotations, CSS sanitizer rules, and named UI slots.
 - [Docs for AI assistants](reference/docs-for-ai.md) — `/llms.txt`, `/llms-full.txt`, static OpenAPI and catalog JSONs, `agent-setup.txt`, and Thermy's offline docs index.
 - [Plugins directory](../plugins/README.md) · [Worked examples](/examples/) · [Changelog](changelog.md)
 

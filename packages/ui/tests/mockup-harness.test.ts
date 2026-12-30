@@ -1173,6 +1173,94 @@ test("bundled Control plugins stay in sync with mockup harness (scenarios, serve
       `Expected mock-control GET ${path} to return 200 (got ${res.status})`,
     );
   }
+
+  // Verify M3 Thermy Morning Desk & Inbox Briefing routes and config fields stay synced.
+  const briefingRes = await callMock(ctrl, "GET", "/v1/plugins/thermy/briefing");
+  const briefingBody = briefingRes.body as {
+    source?: string;
+    status?: string;
+    narrative?: string;
+  };
+  assert.equal(briefingBody.source, "thermy");
+  assert.equal(briefingBody.status, "ready");
+  assert.ok(typeof briefingBody.narrative === "string" && briefingBody.narrative.length > 0);
+
+  const briefRefreshRes = await callMock(ctrl, "POST", "/v1/plugins/thermy/briefing/refresh", {
+    force: true,
+  });
+  assert.equal(briefRefreshRes.status ?? 200, 200);
+  assert.equal((briefRefreshRes.body as { status?: string }).status, "ready");
+
+  const inboxListRes = await callMock(ctrl, "GET", "/v1/plugins/thermy/inbox");
+  const inboxItems = (
+    inboxListRes.body as {
+      items?: Array<{
+        id: string;
+        rawSummary?: string;
+        needKind?: string;
+        briefing?: { status?: string; headline?: string; bodyMarkdown?: string };
+      }>;
+    }
+  ).items;
+  assert.ok(Array.isArray(inboxItems) && inboxItems.length > 0);
+  const firstItem = inboxItems[0];
+  assert.ok(firstItem);
+  assert.ok(firstItem.rawSummary);
+  assert.ok(firstItem.needKind);
+  assert.equal(firstItem.briefing?.status, "ready");
+
+  const inboxGetRes = await callMock(
+    ctrl,
+    "GET",
+    `/v1/plugins/thermy/inbox/${encodeURIComponent(firstItem.id)}`,
+  );
+  assert.equal(inboxGetRes.status ?? 200, 200);
+  const inboxGetBody = inboxGetRes.body as {
+    item?: { id?: string };
+    investigationSteps?: Array<{ tool: string; ok: boolean }>;
+    replies?: unknown[];
+  };
+  assert.equal(inboxGetBody.item?.id, firstItem.id);
+  assert.ok(Array.isArray(inboxGetBody.investigationSteps));
+  assert.ok(Array.isArray(inboxGetBody.replies));
+
+  const inboxRefreshRes = await callMock(
+    ctrl,
+    "POST",
+    `/v1/plugins/thermy/inbox/${encodeURIComponent(firstItem.id)}/briefing/refresh`,
+    { force: true },
+  );
+  assert.equal(inboxRefreshRes.status ?? 200, 200);
+  assert.equal((inboxRefreshRes.body as { itemId?: string }).itemId, firstItem.id);
+
+  const cfgRes = await callMock(ctrl, "GET", "/v1/plugins/thermy/config");
+  const cfgBody = cfgRes.body as {
+    autoBriefInbox?: boolean;
+    autoBriefHome?: boolean;
+    autoBriefEffort?: string;
+    autoBriefKinds?: string[];
+  };
+  assert.equal(cfgBody.autoBriefInbox, true);
+  assert.equal(cfgBody.autoBriefHome, true);
+  assert.equal(cfgBody.autoBriefEffort, "low");
+  assert.deepEqual(cfgBody.autoBriefKinds, []);
+
+  await callMock(ctrl, "PATCH", "/v1/plugins/thermy/config", {
+    autoBriefHome: false,
+    autoBriefEffort: "high",
+  });
+  const cfgAfter = (await callMock(ctrl, "GET", "/v1/plugins/thermy/config")).body as {
+    autoBriefHome?: boolean;
+    autoBriefEffort?: string;
+  };
+  assert.equal(cfgAfter.autoBriefHome, false);
+  assert.equal(cfgAfter.autoBriefEffort, "high");
+  const fallbackBriefing = (await callMock(ctrl, "GET", "/v1/plugins/thermy/briefing")).body as {
+    source?: string;
+    status?: string;
+  };
+  assert.equal(fallbackBriefing.source, "deterministic");
+  assert.equal(fallbackBriefing.status, "fallback");
 });
 
 test("mock-control campaigns.dry_run passes ThermiteClient Zod output validation with and without repoUrl", async () => {

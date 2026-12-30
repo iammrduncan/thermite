@@ -92,7 +92,12 @@ Export a factory returning `{ manifest, setup }`. Inside `setup(t)`, wire isolat
 ```ts
 import { readFileSync } from "node:fs";
 import { defineAction, definePluginAction } from "@thermite/core/api";
-import { type PluginApi, type PluginSetup, parsePluginManifest } from "@thermite/core/plugin";
+import {
+  EventReactorSkipError,
+  type PluginApi,
+  type PluginSetup,
+  parsePluginManifest,
+} from "@thermite/core/plugin";
 import { z } from "zod";
 
 const manifest = parsePluginManifest(
@@ -154,8 +159,52 @@ export function createMyExtensionPlugin(): { manifest: typeof manifest; setup: P
       { priority: 100, timeoutMs: 5_000 },
     );
 
-    // Return cleanup callback executed on plugin unload
+    // 5. Optional durable async event reactor (post-commit, restart-safe cursor, read-only Door)
+    await t.sql`
+      CREATE TABLE IF NOT EXISTS event_cursors (
+        reactor_id TEXT PRIMARY KEY,
+        last_seq BIGINT NOT NULL
+      )
+    `;
+    const reactor = t.registerEventReactor({
+      id: "need-watcher",
+      events: ["need.opened"],
+      key: (stored) => (stored.event.type === "need.opened" ? `need:${stored.event.needId}` : `ev:${stored.seq}`),
+      cancelKeys: (stored) =>
+        stored.event.type === "need.opened"
+          ? [`need:${stored.event.needId}`, `run:${stored.event.runId}`]
+          : [`ev:${stored.seq}`],
+      cancelOn: {
+        events: ["need.resolved"],
+        keys: (stored) => (stored.event.type === "need.resolved" ? [`need:${stored.event.needId}`] : []),
+      },
+      cursor: {
+        initialPosition: "latest",
+        load: async () => {
+          const [row] = await t.sql<{ last_seq: string }>`
+            SELECT last_seq::text FROM event_cursors WHERE reactor_id = 'need-watcher'
+          `;
+          return row ? Number(row.last_seq) : null;
+        },
+        save: async (seq) => {
+          await t.sql`
+            INSERT INTO event_cursors (reactor_id, last_seq) VALUES ('need-watcher', ${seq})
+            ON CONFLICT (reactor_id) DO UPDATE SET last_seq = EXCLUDED.last_seq
+          `;
+        },
+      },
+      handle: async (stored, ctx) => {
+        if (stored.event.type !== "need.opened") throw new EventReactorSkipError("irrelevant");
+        if (await ctx.isOfflineMode()) throw new EventReactorSkipError("offline_mode");
+        // Strictly read-only, event-runId-scoped, audited in thermite_audit
+        const run = await ctx.callReadAction("runs.get", { runId: stored.event.runId });
+        t.log(`Observed ${stored.event.kind} on run ${run.runId}`);
+      },
+    });
+
+    // Return cleanup callback executed on plugin unload (Control drains reactors before cleanup)
     return () => {
+      reactor.dispose();
       disposeHook();
     };
   };
@@ -168,6 +217,7 @@ export function createMyExtensionPlugin(): { manifest: typeof manifest; setup: P
 
 - **Isolated SQL (`PluginSql`):** `t.sql` confines `search_path` to `plugin_<name>` (hyphens replaced with underscores, e.g., `plugin_my_extension`). Never touch core tables directly or add core migrations.
 - **Mandatory `auth` on `t.route()` and `t.socket()`:** Every raw route and WebSocket must pass `{ auth: "public" | "authenticated" | "owner" | { capability: "..." } }`. Unannotated endpoints fail closed with `403`, and non-public WebSockets enforce same-origin `Origin` checks. Internal `run_worker` and `run_advisor` principals are always denied (`403`).
+- **Durable async event reactors (`t.registerEventReactor`):** Choose the right observation seam for your plugin: use `t.onEvent` for volatile fire-and-forget live notifications, `t.registerHook` for inline synchronous lifecycle interception, and `t.registerEventReactor(spec)` for durable post-commit async background reactions with paginated `thermite_events` cursor catch-up, multi-key `cancelOn`, retry and circuit-breaker backoff, causal loop protection, and read-only event-`runId`-scoped `ctx.callReadAction(...)`. External plugins calling `t.registerEventReactor` should declare `"minThermite": "1.0.0-alpha.4"` in `plugin.json`.
 - **Custom campaign modes (`t.registerCampaign`):** Register a `CampaignPlugin` with a unique `mode` (`CAMPAIGN_MODE_RE`) and a read-only `summarizeRun(ctx)` returning `{ summary, metrics?, items? }`. Control clamps sizes and fault-isolates render errors; zero-JS campaign plugins automatically render via `<GenericRunSummaryFallback>`.
 - **Browser UI slots:** Serve a zero-bare-import browser ESM module at `/v1/plugins/<name>/ui.js` and mount into declared `uiSlots` via `window.__THERMITE_PLUGIN_RUNTIME__`. Each slot renders inside `PluginErrorBoundary`.
 

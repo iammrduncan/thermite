@@ -148,8 +148,11 @@ describe("Thermy policy profiles, plugin:* exclusion, and self-approval defense"
     assert.equal(opManage.ok, false);
     if (!opManage.ok) assert.equal(opManage.code, "FORBIDDEN");
 
-    // autonomous_delegate: NEVER receives thermy:* via plugin:* (still keeps dashboards:* & notebooks:*)
-    for (const cap of ["thermy:read", "thermy:chat", "thermy:approve", "thermy:manage"] as const) {
+    // autonomous_delegate: receives explicit thermy:read for API/MCP read parity while NEVER
+    // receiving thermy:{chat,approve,manage} (and plugin:* still excludes thermy)
+    assert.equal(POLICY_PROFILES.autonomous_delegate.includes("thermy:read"), true);
+    assert.equal(evalCap(delegate, "thermy:read").ok, true);
+    for (const cap of ["thermy:chat", "thermy:approve", "thermy:manage"] as const) {
       const res = evalCap(delegate, cap);
       assert.equal(res.ok, false, `autonomous_delegate must NOT receive ${cap}`);
       if (!res.ok) assert.equal(res.code, "FORBIDDEN");

@@ -1,9 +1,19 @@
 import { createHash, randomUUID } from "node:crypto";
-import { type ActionDef, type DoorExecutor, sanitizeJsonSchema } from "@thermite/core/api";
 import {
+  type ActionDef,
+  type CampaignManifestPatch,
+  type DoorExecutor,
+  sanitizeJsonSchema,
+} from "@thermite/core/api";
+import {
+  applyCampaignManifestPatch,
   type CampaignManifest,
+  classifyCampaignDiff,
   explainTeacherBootstrap,
   parseCampaignYaml,
+  parseSimpleYaml,
+  patchCampaignYamlTopLevel,
+  stableJson,
 } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
 import {
@@ -46,6 +56,7 @@ export const THERMY_UNTRUSTED_DATA_NOTICE =
 export const THERMY_BASE_CAPABILITIES: readonly Capability[] = [
   "runs:read",
   "runs:write",
+  "runs:edit_judge",
   "runs:close",
   "attempts:rejudge",
   "attempts:invalidate",
@@ -61,6 +72,18 @@ export const THERMY_BASE_CAPABILITIES: readonly Capability[] = [
   "web:read",
   "web:search",
 ] as const;
+
+export const THERMY_ALWAYS_MANDATORY_HOLD_ACTIONS: ReadonlySet<string> = new Set([
+  "machines.token_create",
+  "machines.local_host_configure",
+]);
+
+const AUTONOMOUS_DOCS_TOOLS: ReadonlySet<string> = new Set([
+  "thermite_docs_search",
+  "thermite_docs_read",
+]);
+
+const MAX_MANDATORY_HOLD_META = 512;
 
 /**
  * Non-LLM-friendly protocol/binary/UI-only actions excluded from Thermy's tool list.
@@ -307,7 +330,25 @@ export type ThermyUiCommandDispatcher = (
   command: Readonly<Record<string, unknown>>,
 ) => boolean;
 
-export type ThermyPreflightResult = Readonly<{ ok: true }> | Readonly<{ ok: false; block: string }>;
+export type ThermyPreflightResult =
+  | Readonly<{
+      ok: true;
+      mandatoryHold?: true;
+      mandatoryHoldReason?: string;
+      requiredCapability?: Capability;
+    }>
+  | Readonly<{ ok: false; block: string }>;
+
+export type ThermyMandatoryHoldMeta = Readonly<{
+  key: string;
+  messageId?: string;
+  callId?: string;
+  sessionId?: string;
+  tool: string;
+  reason: string;
+  requiredCapability: Capability;
+  input: Readonly<Record<string, unknown>>;
+}>;
 
 export function createThermyBaseGrant(
   capabilities: readonly Capability[] = THERMY_BASE_CAPABILITIES,
@@ -443,6 +484,7 @@ export function intersectPolicyGrants(
 export type ThermyToolCallContext = Readonly<{
   sessionId?: string;
   messageId?: string;
+  callId?: string;
   botId?: string;
 }>;
 
@@ -494,6 +536,11 @@ export type ThermyDoorBridge = Readonly<{
   bindSessionGrant(sessionId: string, callerGrant: PolicyGrant): void;
   clearSessionGrant(sessionId: string): void;
   bindTurnGrant(ctx: ThermyToolCallContext, callerGrant: PolicyGrant): void;
+  bindAutonomousTurnGrant(messageId: string, readOnlyGrant: PolicyGrant): void;
+  isAutonomousReadOnlyTurn(messageId?: string): boolean;
+  isToolAllowedForAutonomousTurn(
+    toolName: string,
+  ): { allowed: true } | { allowed: false; reason: string };
   clearTurnGrant(ctx: ThermyToolCallContext): void;
   bindTurnClient(ctx: ThermyToolCallContext, ownerPrincipalId: string, clientId: string): void;
   resolveTurnClient(
@@ -536,12 +583,37 @@ export type ThermyDoorBridge = Readonly<{
   hasAction(actionName: string): boolean;
   getEffectiveGrant(callerGrant: PolicyGrant): PolicyGrant;
   getActionForTool(toolName: string): ActionDef | null;
+  findMandatoryHoldMeta(query: {
+    messageId?: string;
+    callId?: string;
+    sessionId?: string;
+    tool: string;
+    input?: Readonly<Record<string, unknown>>;
+  }): ThermyMandatoryHoldMeta | null;
+  resolveAskApprovalPolicy(params: {
+    tool: string;
+    input?: Readonly<Record<string, unknown>>;
+    callerGrant?: PolicyGrant;
+    nowMs?: number;
+    cachedMandatoryHold?: boolean;
+    cachedRequiredCapability?: Capability;
+    cachedReason?: string;
+  }): Promise<{
+    mandatoryHold: boolean;
+    requiredCapability?: Capability;
+    reason?: string;
+  }>;
   preflightTool(
     toolName: string,
     rawInput: unknown,
     call: ThermyToolCallContext,
-  ): ThermyPreflightResult;
-  assertCanApproveTool(toolName: string, callerGrant: PolicyGrant, nowMs?: number): void;
+  ): Promise<ThermyPreflightResult>;
+  assertCanApproveTool(
+    toolName: string,
+    callerGrant: PolicyGrant,
+    nowMs?: number,
+    approveOpts?: { requiredCapability?: Capability },
+  ): void;
   executeAction(
     actionName: string,
     rawInput: unknown,
@@ -1369,6 +1441,8 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
   const baseGrant = opts.thermyGrant ?? createThermyBaseGrant();
   const sessionGrants = new Map<string, PolicyGrant>();
   const messageGrants = new Map<string, PolicyGrant>();
+  const autonomousMessageIds = new Set<string>();
+  const mandatoryHoldCalls = new Map<string, ThermyMandatoryHoldMeta>();
   const botGrants = new Map<string, PolicyGrant>();
   const sessionScreens = new Map<string, ThermyScreenSnapshot>();
   const messageScreens = new Map<string, ThermyScreenSnapshot>();
@@ -1398,6 +1472,9 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
     intersectPolicyGrants(callerGrant, baseGrant, opts.resolveInstalledPluginPrefixes?.());
 
   const resolveBoundGrant = (ctx: ThermyToolCallContext): PolicyGrant | undefined => {
+    if (ctx.messageId && autonomousMessageIds.has(ctx.messageId)) {
+      return messageGrants.get(ctx.messageId);
+    }
     if (ctx.messageId) {
       const byMsg = messageGrants.get(ctx.messageId);
       if (byMsg) return byMsg;
@@ -1416,6 +1493,9 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
   const resolveTurnClient = (
     ctx: ThermyToolCallContext,
   ): { ownerPrincipalId: string; clientId: string } | null => {
+    if (ctx.messageId && autonomousMessageIds.has(ctx.messageId)) {
+      return null;
+    }
     if (ctx.messageId) {
       const byMsg = messageClients.get(ctx.messageId);
       if (byMsg) return byMsg;
@@ -1448,6 +1528,9 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
   };
 
   const getScreenContext = (ctx: ThermyToolCallContext): ThermyScreenSnapshot | null => {
+    if (ctx.messageId && autonomousMessageIds.has(ctx.messageId)) {
+      return null;
+    }
     const boundScreen =
       (ctx.messageId ? messageScreens.get(ctx.messageId) : undefined) ??
       (ctx.sessionId ? sessionScreens.get(ctx.sessionId) : undefined) ??
@@ -1471,11 +1554,352 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
     return boundScreen;
   };
 
-  const preflightTool = (
+  const isAutonomousReadOnlyTurn = (messageId?: string): boolean =>
+    Boolean(messageId && autonomousMessageIds.has(messageId));
+
+  const isToolAllowedForAutonomousTurn = (
+    toolName: string,
+  ): { allowed: true } | { allowed: false; reason: string } => {
+    const trimmed = toolName.trim();
+    if (!trimmed) {
+      return {
+        allowed: false,
+        reason: "Empty tool name is blocked during autonomous read-only background briefings.",
+      };
+    }
+    if (AUTONOMOUS_DOCS_TOOLS.has(trimmed)) {
+      return { allowed: true };
+    }
+    if (!trimmed.startsWith(TOOL_PREFIX)) {
+      return {
+        allowed: false,
+        reason: `Tool "${trimmed}" is blocked during autonomous read-only background briefings (strict positive allowlist).`,
+      };
+    }
+    const action = getActionForTool(trimmed);
+    if (!action) {
+      return {
+        allowed: false,
+        reason: `Tool "${trimmed}" is blocked during autonomous read-only background briefings (UI/non-Door tool).`,
+      };
+    }
+    if (
+      action.mcp?.readOnly !== true ||
+      action.name.startsWith("web.") ||
+      action.name.startsWith("thermy.") ||
+      action.capability === "tokens:manage" ||
+      !isExposed(action)
+    ) {
+      return {
+        allowed: false,
+        reason: `Action "${action.name}" is blocked during autonomous read-only background briefings.`,
+      };
+    }
+    return { allowed: true };
+  };
+
+  const recordMandatoryHoldMeta = (meta: ThermyMandatoryHoldMeta): void => {
+    mandatoryHoldCalls.delete(meta.key);
+    mandatoryHoldCalls.set(meta.key, meta);
+    while (mandatoryHoldCalls.size > MAX_MANDATORY_HOLD_META) {
+      const oldest = mandatoryHoldCalls.keys().next().value;
+      if (!oldest) break;
+      mandatoryHoldCalls.delete(oldest);
+    }
+  };
+
+  const findMandatoryHoldMeta = (query: {
+    messageId?: string;
+    callId?: string;
+    sessionId?: string;
+    tool: string;
+    input?: Readonly<Record<string, unknown>>;
+  }): ThermyMandatoryHoldMeta | null => {
+    if (query.messageId && query.callId) {
+      const direct = mandatoryHoldCalls.get(`${query.messageId}:${query.callId}`);
+      if (direct) return direct;
+    }
+    const normalizedTool = query.tool.trim();
+    const targetInputJson = query.input ? stableJson(query.input) : null;
+    const entries = [...mandatoryHoldCalls.values()].reverse();
+    if (query.messageId) {
+      if (targetInputJson) {
+        const exact = entries.find(
+          (m) =>
+            m.messageId === query.messageId &&
+            m.tool === normalizedTool &&
+            stableJson(m.input) === targetInputJson,
+        );
+        if (exact) return exact;
+      }
+      const byTurnTool = entries.find(
+        (m) => m.messageId === query.messageId && m.tool === normalizedTool,
+      );
+      if (byTurnTool) return byTurnTool;
+    }
+    if (query.sessionId) {
+      if (targetInputJson) {
+        const exactSession = entries.find(
+          (m) =>
+            m.sessionId === query.sessionId &&
+            m.tool === normalizedTool &&
+            stableJson(m.input) === targetInputJson,
+        );
+        if (exactSession) return exactSession;
+      }
+      const bySessionTool = entries.find(
+        (m) => m.sessionId === query.sessionId && m.tool === normalizedTool,
+      );
+      if (bySessionTool) return bySessionTool;
+    }
+    return null;
+  };
+
+  const classifyUpdateCampaignMandatoryHold = async (
+    rawInput: Readonly<Record<string, unknown>> | undefined,
+    effectiveGrant: PolicyGrant,
+    nowMs: number,
+  ): Promise<{
+    mandatoryHold: boolean;
+    requiredCapability?: Capability;
+    reason?: string;
+  }> => {
+    if (!rawInput) {
+      return {
+        mandatoryHold: true,
+        requiredCapability: "runs:edit_judge",
+        reason:
+          "Unable to inspect campaign update input; requiring explicit per-call approval (runs:edit_judge).",
+      };
+    }
+    if (rawInput.dryRun === true) {
+      return { mandatoryHold: false };
+    }
+    const runId = typeof rawInput.runId === "string" ? rawInput.runId.trim() : "";
+    if (!runId || !opts.door.getAction("runs.get_campaign")) {
+      return {
+        mandatoryHold: true,
+        requiredCapability: "runs:edit_judge",
+        reason:
+          "Unable to verify campaign edit tier (runs.get_campaign unavailable); requiring explicit per-call approval (runs:edit_judge).",
+      };
+    }
+    try {
+      const currentRaw = await opts.door.execute(
+        "runs.get_campaign",
+        { runId, includeHistory: false },
+        {
+          principalId: THERMY_AGENT_PRINCIPAL_ID,
+          grant: effectiveGrant,
+          nowMs,
+        },
+      );
+      const currentObj = isPlainObj(currentRaw) ? currentRaw : null;
+      const curYaml = typeof currentObj?.yaml === "string" ? currentObj.yaml : "";
+      if (!curYaml.trim()) {
+        return {
+          mandatoryHold: true,
+          requiredCapability: "runs:edit_judge",
+          reason:
+            "Current campaign YAML is unavailable to classify edit tier; requiring explicit per-call approval (runs:edit_judge).",
+        };
+      }
+      const curParsed = parseCampaignYaml(curYaml);
+      const curRawObj = parseSimpleYaml(curYaml);
+      if (!curParsed.valid || !curParsed.manifest) {
+        return {
+          mandatoryHold: true,
+          requiredCapability: "runs:edit_judge",
+          reason:
+            "Current campaign YAML could not be parsed to classify edit tier; requiring explicit per-call approval (runs:edit_judge).",
+        };
+      }
+
+      let nextManifest: CampaignManifest;
+      let nextRawObj: Record<string, unknown>;
+      if (typeof rawInput.yaml === "string") {
+        nextRawObj = parseSimpleYaml(rawInput.yaml);
+        const nextParsed = parseCampaignYaml(rawInput.yaml, { strict: true });
+        if (!nextParsed.valid || !nextParsed.manifest) {
+          return {
+            mandatoryHold: true,
+            requiredCapability: "runs:edit_judge",
+            reason:
+              "Candidate campaign YAML could not be parsed to classify edit tier; requiring explicit per-call approval (runs:edit_judge).",
+          };
+        }
+        nextManifest = nextParsed.manifest;
+      } else if (isPlainObj(rawInput.patch)) {
+        const patchedManifest = applyCampaignManifestPatch(
+          curParsed.manifest,
+          rawInput.patch as CampaignManifestPatch,
+        );
+        const preDiff = classifyCampaignDiff(curParsed.manifest, patchedManifest, {
+          prevRaw: curRawObj,
+        });
+        const topKeys = [...new Set([...preDiff.changedFields, ...Object.keys(rawInput.patch)])];
+        const nextYaml = patchCampaignYamlTopLevel(curYaml, topKeys, patchedManifest);
+        nextRawObj = parseSimpleYaml(nextYaml);
+        const reParsed = parseCampaignYaml(nextYaml, { strict: true });
+        if (!reParsed.valid || !reParsed.manifest) {
+          return {
+            mandatoryHold: true,
+            requiredCapability: "runs:edit_judge",
+            reason:
+              "Patched campaign YAML could not be parsed to classify edit tier; requiring explicit per-call approval (runs:edit_judge).",
+          };
+        }
+        nextManifest = reParsed.manifest;
+      } else {
+        return {
+          mandatoryHold: true,
+          requiredCapability: "runs:edit_judge",
+          reason:
+            "Campaign update lacks yaml or patch payload; requiring explicit per-call approval (runs:edit_judge).",
+        };
+      }
+
+      const classification = classifyCampaignDiff(curParsed.manifest, nextManifest, {
+        prevRaw: curRawObj,
+        nextRaw: nextRawObj,
+      });
+      if (classification.tier === "judge") {
+        const fields = classification.judgeFields.slice(0, 6).join(", ");
+        return {
+          mandatoryHold: true,
+          requiredCapability: "runs:edit_judge",
+          reason: `Tier 3 judge/evaluation contract edit${fields ? ` (${fields})` : ""} requires explicit per-call approval (runs:edit_judge).`,
+        };
+      }
+      return { mandatoryHold: false };
+    } catch {
+      return {
+        mandatoryHold: true,
+        requiredCapability: "runs:edit_judge",
+        reason:
+          "Failed to classify campaign edit tier; failing closed to explicit per-call approval (runs:edit_judge).",
+      };
+    }
+  };
+
+  const classifyActionMandatoryHold = async (
+    action: ActionDef,
+    parsedInput: Readonly<Record<string, unknown>> | undefined,
+    effectiveGrant: PolicyGrant,
+    nowMs: number,
+  ): Promise<{
+    mandatoryHold: boolean;
+    requiredCapability?: Capability;
+    reason?: string;
+  }> => {
+    if (action.name === "machines.token_create") {
+      return {
+        mandatoryHold: true,
+        requiredCapability: "compute:manage",
+        reason:
+          "Creating a runner join token emits raw enrollment credentials and requires explicit per-call human approval.",
+      };
+    }
+    if (action.name === "machines.local_host_configure") {
+      return {
+        mandatoryHold: true,
+        requiredCapability: "compute:manage",
+        reason:
+          "Configuring the local host runner or execution wall mode requires explicit per-call human approval.",
+      };
+    }
+    if (action.name === "runs.update_campaign") {
+      return classifyUpdateCampaignMandatoryHold(parsedInput, effectiveGrant, nowMs);
+    }
+    return { mandatoryHold: false };
+  };
+
+  const resolveAskApprovalPolicy = async (params: {
+    tool: string;
+    input?: Readonly<Record<string, unknown>>;
+    callerGrant?: PolicyGrant;
+    nowMs?: number;
+    cachedMandatoryHold?: boolean;
+    cachedRequiredCapability?: Capability;
+    cachedReason?: string;
+  }): Promise<{
+    mandatoryHold: boolean;
+    requiredCapability?: Capability;
+    reason?: string;
+  }> => {
+    const action = getActionForTool(params.tool);
+    if (!action) {
+      return {
+        mandatoryHold: Boolean(params.cachedMandatoryHold),
+        ...(params.cachedRequiredCapability
+          ? { requiredCapability: params.cachedRequiredCapability }
+          : {}),
+        ...(params.cachedReason ? { reason: params.cachedReason } : {}),
+      };
+    }
+    if (action.name === "machines.token_create") {
+      return {
+        mandatoryHold: true,
+        requiredCapability: "compute:manage",
+        reason:
+          params.cachedReason ??
+          "Creating a runner join token emits raw enrollment credentials and requires explicit per-call human approval.",
+      };
+    }
+    if (action.name === "machines.local_host_configure") {
+      return {
+        mandatoryHold: true,
+        requiredCapability: "compute:manage",
+        reason:
+          params.cachedReason ??
+          "Configuring the local host runner or execution wall mode requires explicit per-call human approval.",
+      };
+    }
+    if (action.name === "runs.update_campaign") {
+      if (params.input?.dryRun === true) {
+        return { mandatoryHold: false };
+      }
+      if (params.cachedMandatoryHold !== undefined) {
+        return {
+          mandatoryHold: params.cachedMandatoryHold,
+          ...(params.cachedRequiredCapability
+            ? { requiredCapability: params.cachedRequiredCapability }
+            : params.cachedMandatoryHold
+              ? { requiredCapability: "runs:edit_judge" }
+              : {}),
+          ...(params.cachedReason ? { reason: params.cachedReason } : {}),
+        };
+      }
+      const effectiveGrant = params.callerGrant ? getEffectiveGrant(params.callerGrant) : baseGrant;
+      return classifyUpdateCampaignMandatoryHold(
+        params.input,
+        effectiveGrant,
+        params.nowMs ?? now(),
+      );
+    }
+    return {
+      mandatoryHold: Boolean(params.cachedMandatoryHold),
+      ...(params.cachedRequiredCapability
+        ? { requiredCapability: params.cachedRequiredCapability }
+        : {}),
+      ...(params.cachedReason ? { reason: params.cachedReason } : {}),
+    };
+  };
+
+  const preflightTool = async (
     toolName: string,
     rawInput: unknown,
     call: ThermyToolCallContext,
-  ): ThermyPreflightResult => {
+  ): Promise<ThermyPreflightResult> => {
+    if (isAutonomousReadOnlyTurn(call.messageId)) {
+      const allowed = isToolAllowedForAutonomousTurn(toolName);
+      if (!allowed.allowed) {
+        return { ok: false, block: allowed.reason };
+      }
+      if (AUTONOMOUS_DOCS_TOOLS.has(toolName.trim())) {
+        return { ok: true };
+      }
+    }
     const action = getActionForTool(toolName);
     if (!action) {
       return { ok: true };
@@ -1567,6 +1991,54 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
       };
     }
 
+    const parsedInputObj = isPlainObj(parsed.data) ? parsed.data : inputWithDefaults;
+    const hold = await classifyActionMandatoryHold(action, parsedInputObj, effectiveGrant, nowMs);
+    if (hold.mandatoryHold) {
+      const reqCap = hold.requiredCapability ?? action.capability;
+      const reqCapDecision = checkPolicyAccess(effectiveGrant, reqCap, nowMs, mOpts);
+      if (!reqCapDecision.ok) {
+        return {
+          ok: false,
+          block: `Policy denied "${action.name}" (${reqCap}): ${reqCapDecision.reason}`,
+        };
+      }
+      const reqScopeDecision = evaluatePolicy(
+        grantForPreflight,
+        {
+          principalId: THERMY_AGENT_PRINCIPAL_ID,
+          capability: reqCap,
+          ...scope,
+        },
+        nowMs,
+        mOpts,
+      );
+      if (!reqScopeDecision.ok) {
+        return {
+          ok: false,
+          block: `Policy scope denied "${action.name}" (${reqCap}): ${reqScopeDecision.reason}`,
+        };
+      }
+      const reason =
+        hold.reason ?? `Action "${action.name}" requires explicit per-call human approval.`;
+      const key = `${call.messageId ?? ""}:${call.callId ?? randomUUID()}`;
+      recordMandatoryHoldMeta({
+        key,
+        ...(call.messageId ? { messageId: call.messageId } : {}),
+        ...(call.callId ? { callId: call.callId } : {}),
+        ...(call.sessionId ? { sessionId: call.sessionId } : {}),
+        tool: toolName.trim(),
+        reason,
+        requiredCapability: reqCap,
+        input: parsedInputObj,
+      });
+      return {
+        ok: true,
+        mandatoryHold: true,
+        mandatoryHoldReason: reason,
+        requiredCapability: reqCap,
+      };
+    }
+
     return { ok: true };
   };
 
@@ -1574,6 +2046,7 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
     toolName: string,
     callerGrant: PolicyGrant,
     nowMs: number = now(),
+    approveOpts?: { requiredCapability?: Capability },
   ): void => {
     const installedPluginPrefixes = opts.resolveInstalledPluginPrefixes?.();
     const mOpts = installedPluginPrefixes ? { installedPluginPrefixes } : undefined;
@@ -1596,6 +2069,20 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
           "FORBIDDEN",
           `Caller grant cannot approve tool "${toolName}" (${action.capability}): ${decision.reason}`,
         );
+      }
+      if (approveOpts?.requiredCapability && approveOpts.requiredCapability !== action.capability) {
+        const extraDecision = checkPolicyAccess(
+          effectiveGrant,
+          approveOpts.requiredCapability,
+          nowMs,
+          mOpts,
+        );
+        if (!extraDecision.ok) {
+          throw new ThermiteError(
+            "FORBIDDEN",
+            `Caller grant cannot approve tool "${toolName}" (${approveOpts.requiredCapability}): ${extraDecision.reason}`,
+          );
+        }
       }
       return;
     }
@@ -1662,6 +2149,7 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
     },
     bindTurnGrant(ctx, callerGrant) {
       if (ctx.messageId) {
+        autonomousMessageIds.delete(ctx.messageId);
         messageGrants.set(ctx.messageId, callerGrant);
       }
       if (ctx.sessionId) {
@@ -1687,7 +2175,18 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
         }
       }
     },
+    bindAutonomousTurnGrant(messageId, readOnlyGrant) {
+      if (!messageId) return;
+      autonomousMessageIds.add(messageId);
+      messageGrants.set(messageId, readOnlyGrant);
+    },
+    isAutonomousReadOnlyTurn,
+    isToolAllowedForAutonomousTurn,
     clearTurnGrant(ctx) {
+      if (ctx.messageId && autonomousMessageIds.delete(ctx.messageId)) {
+        messageGrants.delete(ctx.messageId);
+        return;
+      }
       if (ctx.messageId) {
         messageGrants.delete(ctx.messageId);
         messageClients.delete(ctx.messageId);
@@ -1743,6 +2242,8 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
     clearAllGrants() {
       sessionGrants.clear();
       messageGrants.clear();
+      autonomousMessageIds.clear();
+      mandatoryHoldCalls.clear();
       botGrants.clear();
       sessionScreens.clear();
       messageScreens.clear();
@@ -2251,6 +2752,8 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
     },
     getEffectiveGrant,
     getActionForTool,
+    findMandatoryHoldMeta,
+    resolveAskApprovalPolicy,
     preflightTool,
     assertCanApproveTool,
     executeAction,

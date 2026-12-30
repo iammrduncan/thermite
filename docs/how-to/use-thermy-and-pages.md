@@ -1,6 +1,6 @@
 ---
 title: Use Thermy and Pages
-description: Work with Thermy across Morning Desk Home, Gmail-style Inbox, the ⌘J contextual overlay, bundled $skill playbooks, slash commands, Thermy Pages, Soul override, and permission modes.
+description: Work with Thermy across Morning Desk Home written summaries, autonomous STE Inbox briefings, the ⌘J contextual overlay, bundled $skill playbooks, slash commands, Thermy Pages, Event reactions, Soul override, and permission modes.
 diataxis: how-to
 ---
 
@@ -10,7 +10,7 @@ diataxis: how-to
 
 ## Work from Morning Desk Home and the Workbench
 
-- **Morning Desk Home (`#/home`):** Opens with a zero-token deterministic briefing summarizing active runs, open needs, unread Inbox items, and pending permission asks alongside a Blue Flame Thermy composer. Asking about a failing attempt or stalled run triggers read-only tool calls immediately before Thermy replies.
+- **Morning Desk Home (`#/home`):** Opens with a plain-English ASD-STE100 written lab summary maintained automatically by Thermy (`thermy:home-briefing` event reactor, `thermy.briefing_get`) directly above the Blue Flame Ignition Composer, alongside the right-hand **Active runs** and plain-English **Inbox** panels. When the lab is quiet (`0` active runs, open Needs, recent 24h runs, or offline machines), Morning Desk skips model calls (`0` tokens) and displays `"All quiet across your lab."`. When **Auto-write Morning Desk summary** is off or no provider is configured, it renders a factual deterministic overview. Click **Refresh** (`thermy.briefing_refresh`) to regenerate the written summary immediately. Submitting a prompt from Morning Desk forwards the active summary in `routeContext.screenSummary` when lifting into `#/plugins/thermy`.
 - **Full-screen Workbench (`#/plugins/thermy`):** Use the Workbench for multi-turn campaign authoring, cross-run reviews, KB searches, and managing Thermy's **Library** and **Memories** tabs. For guided campaign creation, open **Campaigns › New campaign** (`#/campaigns/new?path=guided`) to work in an isolated `campaign_setup` session paired with a live Draft and Preflight pane — Thermy acts as the setup builder (rejecting `runtime.bootstrap: true`, finishing incomplete drafts via **Ask Thermy to finish setup** / **Finish setup with Thermy**, carrying `parentRunId`/`parentHandoffRef` lineage from parent runs, and serving as the primary **Fix setup with Thermy** recovery path if a setup run fails) — and use **Resume in Campaign Studio** in the Workbench header to jump back to any linked draft.
 - **Image paste and file attachments:** Across Home, Workbench, the `⌘J` / `Ctrl+J` overlay, Inbox, and Guided Campaign Studio, paste screenshots from your clipboard, drag and drop files, or click the attach button to include images and text files (up to `5 MiB` per upload, up to 16 files per turn; JPEG aliases normalize automatically).
 
@@ -30,10 +30,11 @@ diataxis: how-to
 
 Open **Inbox** (`#/plugins/inbox`) to handle `needs` escalations, promotion approvals, audit holds, and breaker pauses in one queue:
 
-1. Filter items with **Inbox**, **Starred**, **Done**, or **All**, or search by campaign or run ID.
-2. Select an item to read the structured evidence, diff/code excerpt, and explicit resolution buttons (for example **Override hold & allow attempt** or **Decline attempt & continue** on an `audit_hold`, **Allow attempt (skip audit)** on an `audit_timeout`, **Approve attempt** / **Decline attempt** on an `approval`, or **Resume** / **Dismiss**).
-3. Resolve the hold directly with one click, or reply inline (`thermy.inbox_reply`, with optional image/file attachments). Replies stream live over SSE with **Stop** and error feedback, and Thermy grounds its advice in the item's available buttons with concrete numbered options and a clear recommendation.
-4. Batch-archive, star, or mark items read/unread from the list toolbar.
+1. **Read Thermy's autonomous STE briefing:** When Control opens a new `need.opened` hold or pause and a provider is configured with **Auto-explain Inbox items** enabled, Thermy automatically investigates the affected run read-only in Turn 1 of that item's linked `inbox` session (`thermy:inbox-briefing` event reactor). Each ready briefing uses Simplified Technical English (ASD-STE100 rules) in a fixed structure: a plain-English headline and summary, **What is wrong** (or **What happened**), **What each button does** explaining every exact button label, and a **Recommendation**.
+2. **Inspect underlying evidence without losing raw truth:** Expand **Investigation steps (N)** to inspect Turn-1 read-only tool calls, or expand **Original technical alert** to view the untouched verbatim `rawSummary`, `evidenceCode`, and `footnote`. Right-hand Home **Inbox** rows show plain-English briefing headlines (or inline **Explaining…**) and open directly to `#/plugins/inbox?item=<id>`.
+3. **Decide immediately or refresh manually:** Resolution buttons (for example **Override hold & allow attempt** or **Decline attempt & continue** on an `audit_hold`, **Allow attempt (skip audit)** on an `audit_timeout`, **Approve attempt** / **Decline attempt** on an `approval`, or **Resume** / **Dismiss**) stay enabled in every state, including while a briefing is **Investigating** or **Failed**. Resolving or replying cancels any in-flight Turn-1 briefing cleanly. Click **Explain** (on pre-existing items or when auto-explain is off), **Re-explain** (on ready briefings), or **Retry briefing** (on failed briefings) — backed by `thermy.inbox_briefing_refresh` — or click **Stop** while investigating (`thermy.stop`).
+4. **Continue in linked Thread replies:** Turn 1 is filtered out of **Thread replies** so follow-up Q&A stays clean. Replying inline (`thermy.inbox_reply`, with optional image/file attachments) continues the same linked session so Thermy retains full memory of the diffs, logs, and events it already inspected.
+5. **Filter, organize, and query over API/MCP/CLI:** Filter items with **Inbox**, **Starred**, **Done**, or **All**, search by campaign or run ID, and batch-archive, star, or mark items read/unread from the list toolbar. External automation and MCP clients holding `thermy:read` (including `viewer`, `operator`, `autonomous_delegate`, and `owner` tokens) can read the same Morning Desk summary, full STE Inbox briefings, verbatim alerts, and Turn-1 `investigationSteps` via `thermy.briefing_get`, `thermy.inbox_list`, and `thermy.inbox_get` (private cross-principal threads remain isolated).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/thermy-inbox-dark.webp" />
@@ -101,6 +102,17 @@ When Thermy saves a report, comparison table, or interactive visualization, it r
 3. **Switch or restore versions:** Use the version selector (`v1`, `v2 (latest)`, …) in the viewer toolbar to inspect earlier revisions, and click **Restore v`<n>`** to promote an older version back to latest.
 4. **Approve updated page data:** When Thermy pushes updated structured data to an interactive HTML page, the viewer shows a banner (**"Thermy sent updated data for this page. Allow this version to read it?"**). Click **Allow** to release the snapshot to that specific page version.
 
+## Configure Event reactions
+
+Open **Setup › Thermy › General › Event reactions** (or call `thermite plugin thermy config-update`) to control how Thermy reacts automatically to persisted Control events:
+
+- **Auto-explain Inbox items** (`autoBriefInbox`, default on): automatically investigate new open Needs read-only and write ASD-STE100 Inbox briefings.
+- **Auto-write Morning Desk summary** (`autoBriefHome`, default on): automatically keep the Morning Desk Home summary updated as runs, promotions, and Needs change (debounced and cooldown-bounded; `0` tokens when quiet).
+- **Briefing effort** (`autoBriefEffort`, default **`Low (recommended)`**): shared reasoning effort (`Low (recommended)`, `Same as Thermy`, `Medium`, or `High`) used for both Inbox and Morning Desk briefings. Briefings reuse Thermy's configured provider and model so Inbox follow-up replies stay in the same session without a second model picker.
+- **Trigger rules & limits** *(collapsed disclosure)*: filter which Inbox Need kinds auto-explain (`autoBriefKinds`; leave empty for all actionable kinds) and inspect active concurrency, timeout, cooldown, and spend-guard limits.
+
+When no model provider is configured, or when `dailySpendCapUsd` is reached, Event reactions skip model calls cleanly (`0` tokens) and show deterministic/raw views. Under `offlineMode`, local `local_http` providers remain eligible for briefings while cloud providers are skipped automatically.
+
 ## Customize Thermy Soul and instructions
 
 Open **Setup › Thermy › General** to configure Thermy's model, thinking effort, optional daily spend cap, and persona:
@@ -117,9 +129,19 @@ Thermy runs inside the intersection of your `PolicyGrant` and Thermy's own grant
 
 | Mode | Behavior |
 | --- | --- |
-| **`Ask`** *(default)* | Prompts with an inline approval card (**Once**, **Always**, **Deny**, or **Dismiss**) before any mutating tool call. |
+| **`Ask`** *(default)* | Prompts with an inline approval card (**Allow once**, **Always allow `<tool>`**, or **Deny**) before any mutating tool call. |
 | **`Auto`** | A separate reviewer model checks proposed mutations against your request and asks you only when uncertain. |
-| **`Yolo`** | Executes any action permitted by `callerGrant ∩ thermyGrant` without interactive confirmation. |
+| **`Yolo`** | Executes routine actions permitted by `callerGrant ∩ thermyGrant` without interactive confirmation, except mandatory per-call holds listed below. |
+
+### Mandatory per-call human holds
+
+Interactive Thermy sessions (Workbench, `⌘J` overlay, Home, and Inbox replies) enforce a **mandatory per-call human approval hold** on three high-impact operations:
+
+- **Tier 3 judge/evaluation edits** (`runs.update_campaign` changing `goals`, `build`/`run`/`check`, `score`, `guards`, `cases`, `runtime.*`, or `judge.*`, which also require `runs:edit_judge` on the caller's grant — allowed for `owner` or custom grants combining `runs:edit_judge` with `thermy:{chat,approve}`, denied `403` for default `operator`)
+- **Runner join token minting** (`machines.token_create`)
+- **Local host runner configuration** (`machines.local_host_configure`)
+
+These calls always display an inline approval card offering only **Allow once** and **Deny** (**Always allow** is never offered and cannot be saved), even when permission mode is **`Auto`** or **`Yolo`**. Autonomous background event reactions are strictly read-only and never invoke mutating tools or open approval cards.
 
 Review or delete saved **Always** allow rules under **Setup › Thermy** or via the CLI:
 

@@ -11,7 +11,7 @@ Research tools bloat quickly when every hardware vendor, cloud provider, identit
 Default placement for any optional capability in Thermite is a plugin rather than Core. Core holds strictly three things:
 
 1. **What every campaign run needs:** the Sans-I/O state machine and circuit breakers, statistical judging, worktree/wall isolation, PostgreSQL 18 event record, NATS JetStream bus, single `CORE_ACTIONS` Door, and the Magnesium Web UI / Portal.
-2. **What plugins plug into:** `PluginApi`, `PluginHost`, `PLUGIN_UI_SLOTS`, `KbPluginHooks`, `CampaignPlugin`, `JudgePlugin`, `DevicePlugin`, `ComputePlugin`, `WallPlugin`, `AuthPlugin`, `RuntimeArtifactProvider`, and `t.registerHook`.
+2. **What plugins plug into:** `PluginApi`, `PluginHost`, `PLUGIN_UI_SLOTS`, `KbPluginHooks`, `CampaignPlugin`, `JudgePlugin`, `DevicePlugin`, `ComputePlugin`, `WallPlugin`, `AuthPlugin`, `RuntimeArtifactProvider`, `t.registerHook`, and `t.registerEventReactor`.
 3. **Bundled default-on core capabilities:** `git-sync`, `nats`, `dashboards`, `notebooks`, `thermy`, and `web` — all implemented on `PluginApi` themselves so plugin seams stay battle-tested by Thermite's own features.
 
 ### Zero idle cost when disabled

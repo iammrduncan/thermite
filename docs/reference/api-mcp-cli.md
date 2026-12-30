@@ -10,9 +10,9 @@ Thermite v1 defines one typed action surface across `packages/core/src/api/actio
 | --- | --- |
 | Schema / Core version | `1.0.0-alpha.3` |
 | Core actions (`CORE_ACTIONS`) | **95** |
-| Bundled Control plugin actions (6 default-on plugins) | **56** |
-| Total default-on actions | **151** |
-| MCP tool coverage | **151 / 151 (100%)** |
+| Bundled Control plugin actions (6 default-on plugins) | **59** |
+| Total default-on actions | **154** |
+| MCP tool coverage | **154 / 154 (100%)** |
 | Special non-MCP endpoints | **33** |
 | First-class ergonomic CLI commands | **20** |
 | Host wrapper lifecycle commands | **4** |
@@ -23,15 +23,15 @@ Every Core and bundled plugin action checks a single capability through `@thermi
 
 | Profile / Principal | Kind | Allowed Actions | Coverage | Summary |
 | --- | --- | --- | --- | --- |
-| `viewer` | Read-only token | **57 / 151** | 38% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
-| `operator` | Day-to-day operator | **115 / 151** | 76% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
-| `autonomous_delegate` | Full campaign delegation | **122 / 151** | 81% | End-to-end campaign operations (including promotions, needs, settings, terminal, and plugins) excluding `tokens:manage` and `plugins:manage`. |
-| `owner` | Full control (`*`) | **151 / 151** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
-| `run_worker` | Internal agent (blocked) | **0 / 151** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
-| `run_advisor` | Internal agent (blocked) | **0 / 151** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
+| `viewer` | Read-only token | **58 / 154** | 38% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
+| `operator` | Day-to-day operator | **118 / 154** | 77% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
+| `autonomous_delegate` | Full campaign delegation | **133 / 154** | 86% | End-to-end campaign operations (including promotions, needs, settings, terminal, read-only Thermy, and plugins) excluding `tokens:manage`, `plugins:manage`, and `thermy:{chat,approve,manage}`. |
+| `owner` | Full control (`*`) | **154 / 154** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
+| `run_worker` | Internal agent (blocked) | **0 / 154** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
+| `run_advisor` | Internal agent (blocked) | **0 / 154** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
 
 <details>
-<summary>Per-action PolicyGrant matrix (151 actions across 4 profiles + 2 blocked internal principals)</summary>
+<summary>Per-action PolicyGrant matrix (154 actions across 4 profiles + 2 blocked internal principals)</summary>
 
 | Action | Capability | `viewer` | `operator` | `autonomous_delegate` | `owner` | `run_worker` | `run_advisor` |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -130,28 +130,31 @@ Every Core and bundled plugin action checks a single capability through `@thermi
 | `explorer.views_save` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `explorer.views_delete` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `analytics.query` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
-| `thermy.status` | `thermy:read` | Yes | Yes | — | Yes | — | — |
-| `thermy.briefing_get` | `thermy:read` | Yes | Yes | — | Yes | — | — |
-| `thermy.sessions_list` | `thermy:read` | Yes | Yes | — | Yes | — | — |
-| `thermy.session_get` | `thermy:read` | Yes | Yes | — | Yes | — | — |
+| `thermy.status` | `thermy:read` | Yes | Yes | Yes | Yes | — | — |
+| `thermy.briefing_get` | `thermy:read` | Yes | Yes | Yes | Yes | — | — |
+| `thermy.briefing_refresh` | `thermy:chat` | — | Yes | — | Yes | — | — |
+| `thermy.sessions_list` | `thermy:read` | Yes | Yes | Yes | Yes | — | — |
+| `thermy.session_get` | `thermy:read` | Yes | Yes | Yes | Yes | — | — |
 | `thermy.send` | `thermy:chat` | — | Yes | — | Yes | — | — |
 | `thermy.stop` | `thermy:chat` | — | Yes | — | Yes | — | — |
 | `thermy.new_session` | `thermy:chat` | — | Yes | — | Yes | — | — |
-| `thermy.permissions_get` | `thermy:read` | Yes | Yes | — | Yes | — | — |
+| `thermy.permissions_get` | `thermy:read` | Yes | Yes | Yes | Yes | — | — |
 | `thermy.permissions_resolve` | `thermy:approve` | — | Yes | — | Yes | — | — |
 | `thermy.permissions_set_mode` | `thermy:manage` | — | — | — | Yes | — | — |
 | `thermy.permissions_rule_delete` | `thermy:manage` | — | — | — | Yes | — | — |
-| `thermy.config_get` | `thermy:read` | Yes | Yes | — | Yes | — | — |
+| `thermy.config_get` | `thermy:read` | Yes | Yes | Yes | Yes | — | — |
 | `thermy.config_update` | `thermy:manage` | — | — | — | Yes | — | — |
-| `thermy.inbox_list` | `thermy:read` | Yes | Yes | — | Yes | — | — |
+| `thermy.inbox_list` | `thermy:read` | Yes | Yes | Yes | Yes | — | — |
+| `thermy.inbox_get` | `thermy:read` | Yes | Yes | Yes | Yes | — | — |
+| `thermy.inbox_briefing_refresh` | `thermy:chat` | — | Yes | — | Yes | — | — |
 | `thermy.inbox_update` | `thermy:chat` | — | Yes | — | Yes | — | — |
 | `thermy.inbox_reply` | `thermy:chat` | — | Yes | — | Yes | — | — |
-| `thermy.memories_list` | `thermy:read` | Yes | Yes | — | Yes | — | — |
+| `thermy.memories_list` | `thermy:read` | Yes | Yes | Yes | Yes | — | — |
 | `thermy.memories_add` | `thermy:manage` | — | — | — | Yes | — | — |
 | `thermy.memories_delete` | `thermy:manage` | — | — | — | Yes | — | — |
-| `thermy.library_list` | `thermy:read` | Yes | Yes | — | Yes | — | — |
+| `thermy.library_list` | `thermy:read` | Yes | Yes | Yes | Yes | — | — |
 | `thermy.library_delete` | `thermy:manage` | — | — | — | Yes | — | — |
-| `thermy.bot_plugins_list` | `thermy:read` | Yes | Yes | — | Yes | — | — |
+| `thermy.bot_plugins_list` | `thermy:read` | Yes | Yes | Yes | Yes | — | — |
 | `thermy.bot_plugins_set_enabled` | `thermy:manage` | — | — | — | Yes | — | — |
 | `notebooks.list` | `notebooks:read` | Yes | Yes | Yes | Yes | — | — |
 | `notebooks.get` | `notebooks:read` | Yes | Yes | Yes | Yes | — | — |
@@ -435,18 +438,19 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | --- | --- | --- | --- | --- | --- |
 | **`system.updates`**<br>Check Control release, runner version drift, and plugin updates. | `GET /v1/system/updates` | `system_updates` | `thermite system updates` | `settings:read`<br>read-only | `refresh` (boolean, optional) — Bypass cached release and plugin feeds and check upstream registries live. |
 
-## Bundled Plugin Actions (56)
+## Bundled Plugin Actions (59)
 
 The six bundled default-on Control plugins register their actions through `PluginApi.registerActions` using the same Zod schemas and `PolicyGrant` enforcement as Core actions. Invoke them over REST (`/v1/plugins/...`), policy-filtered MCP (`POST /mcp`), or CLI (`thermite plugin <group> <subcommand>`).
 
 ### `thermy`
 
-*23 actions.*
+*26 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
 | **`thermy.status`**<br>Return Thermy copilot health, active model, permission mode, and unread counts. | `GET /v1/plugins/thermy/status` | `thermy_status` | `thermite plugin thermy status` | `thermy:read`<br>read-only | _None_ |
-| **`thermy.briefing_get`**<br>Build a deterministic zero-token morning brief from runs, needs, and inbox. | `GET /v1/plugins/thermy/briefing` | `thermy_briefing_get` | `thermite plugin thermy briefing` | `thermy:read`<br>read-only | _None_ |
+| **`thermy.briefing_get`**<br>Return Thermy's Morning Desk lab overview (Thermy-written STE summary when ready, or clean deterministic overview). | `GET /v1/plugins/thermy/briefing` | `thermy_briefing_get` | `thermite plugin thermy briefing` | `thermy:read`<br>read-only | _None_ |
+| **`thermy.briefing_refresh`**<br>Regenerate Thermy's Morning Desk written lab summary immediately. | `POST /v1/plugins/thermy/briefing/refresh` | `thermy_briefing_refresh` | `thermite plugin thermy briefing-refresh` | `thermy:chat`<br>idempotent | `force` (boolean, optional) — When true, regenerate even when the lab state fingerprint has not changed. |
 | **`thermy.sessions_list`**<br>List durable Thermy chat sessions owned by the caller. | `GET /v1/plugins/thermy/sessions` | `thermy_sessions_list` | `thermite plugin thermy sessions` | `thermy:read`<br>read-only | `limit` (integer, optional) — Maximum number of sessions to return (1-100).<br>`before` (string, optional) — Opaque pagination cursor returning sessions older than this marker.<br>`scopeKind` (`general` \| `campaign` \| `inbox` \| `page`, optional) — Filter sessions by scope kind.<br>`scopeId` (string, optional) — Filter sessions matching this scope identifier (e.g. campaignId or itemId).<br>`includeSuperseded` (boolean, optional) — Include older sessions superseded by compaction. |
 | **`thermy.session_get`**<br>Inspect a single Thermy chat session and its turns. | `GET /v1/plugins/thermy/sessions/:sessionId` | `thermy_session_get` | `thermite plugin thermy session` | `thermy:read`<br>read-only | `sessionId` (string, required) — Identifier of the Thermy session to fetch.<br>`limit` (integer, optional) — Maximum number of most-recent turns to return (1-200).<br>`beforeTurnId` (string, optional) — Pagination cursor returning turns strictly older than this turn ID. |
 | **`thermy.send`**<br>Send a chat turn to Thermy with optional page routeContext and attachments. | `POST /v1/plugins/thermy/send` | `thermy_send` | `thermite plugin thermy send` | `thermy:chat`<br>mutating | `text` (string, required) — Prompt text or slash command to send to Thermy.<br>`shown` (string, optional) — Optional shorter display text recorded in the UI transcript.<br>`sessionId` (string, optional) — Target Thermy session ID (creates or resumes current session when omitted).<br>`scopeKind` (`general` \| `campaign` \| `inbox` \| `page`, optional) — Scope kind for routing or creating the session.<br>`scopeId` (string, optional) — Scope identifier paired with scopeKind (e.g. campaignId or inbox item ID).<br>`clientId` (string, optional) — Browser client identifier for deduplicating streaming updates.<br>`files` (object[], optional) — Optional file attachments (up to 16) included with the message.<br>`routeContext` (object, optional) — Active Control UI route and screen context for grounding Thermy's response. |
@@ -456,9 +460,11 @@ The six bundled default-on Control plugins register their actions through `Plugi
 | **`thermy.permissions_resolve`**<br>Resolve a pending Thermy permission ask card (once, always, deny, or dismiss). | `POST /v1/plugins/thermy/permissions/asks/:askId/resolve` | `thermy_permissions_resolve` | `thermite plugin thermy permissions-resolve` | `thermy:approve`<br>mutating | `askId` (string, required) — Pending permission ask identifier to resolve.<br>`answer` (`once` \| `always` \| `deny` \| `dismiss`, required) — Decision for a pending Thermy tool permission ask.<br>`note` (string, optional) — Optional operator note attached to the permission decision. |
 | **`thermy.permissions_set_mode`**<br>Update Thermy permission mode (ask, auto, yolo) and optional reviewer model. | `PATCH /v1/plugins/thermy/permissions/mode` | `thermy_permissions_set_mode` | `thermite plugin thermy permissions-mode` | `thermy:manage`<br>idempotent | `mode` (`ask` \| `auto` \| `yolo`, optional) — New tool approval mode to apply.<br>`reviewerProvider` (string, optional) — Provider ID for the automated reviewer used in auto mode.<br>`reviewerModel` (string, optional) — Model ID for the automated reviewer used in auto mode.<br>`reviewerEffort` (string, optional) — Reasoning effort level for the automated reviewer. |
 | **`thermy.permissions_rule_delete`**<br>Delete a saved Thermy always-allow permission rule. | `DELETE /v1/plugins/thermy/permissions/rules/:ruleId` | `thermy_permissions_rule_delete` | `thermite plugin thermy permissions-rule-delete` | `thermy:manage`<br>idempotent, destructive | `ruleId` (string, required) — Identifier of the saved allow rule to delete. |
-| **`thermy.config_get`**<br>Get Thermy model, thinking effort, instructions, soul, compaction, and daily spend cap. | `GET /v1/plugins/thermy/config` | `thermy_config_get` | `thermite plugin thermy config` | `thermy:read`<br>read-only | _None_ |
-| **`thermy.config_update`**<br>Update Thermy model, thinking effort, instructions, soul, compaction, or daily spend cap. | `PATCH /v1/plugins/thermy/config` | `thermy_config_update` | `thermite plugin thermy config-update` | `thermy:manage`<br>idempotent | `providerId` (string, optional) — Configured LLM provider ID for Thermy.<br>`model` (string, optional) — Model ID used by Thermy for chat turns.<br>`effort` (string, optional) — Reasoning effort level passed to the model (e.g. low, medium, high).<br>`instructions` (string, optional) — Custom system instructions appended to Thermy's prompt.<br>`dailySpendCapUsd` (number \| null, optional) — Optional daily spend cap in USD for Thermy (null removes the cap).<br>`soulOverride` (string \| null, optional) — Custom persona override text (null restores the default soul).<br>`idleCompactMinutes` (integer, optional) — Idle timeout in minutes before auto-compacting sessions (0 disables; 5-1440).<br>`idleCompactTokens` (integer, optional) — Minimum estimated session tokens before idle compaction runs.<br>`compactProvider` (string \| null, optional) — Provider ID for session compaction (null uses Thermy's main provider).<br>`compactModel` (string \| null, optional) — Model ID for session compaction (null uses Thermy's main model). |
+| **`thermy.config_get`**<br>Get Thermy model, thinking effort, instructions, soul, compaction, event reactions, and daily spend cap. | `GET /v1/plugins/thermy/config` | `thermy_config_get` | `thermite plugin thermy config` | `thermy:read`<br>read-only | _None_ |
+| **`thermy.config_update`**<br>Update Thermy model, thinking effort, instructions, soul, compaction, event reactions, or daily spend cap. | `PATCH /v1/plugins/thermy/config` | `thermy_config_update` | `thermite plugin thermy config-update` | `thermy:manage`<br>idempotent | `providerId` (string, optional) — Configured LLM provider ID for Thermy.<br>`model` (string, optional) — Model ID used by Thermy for chat turns.<br>`effort` (string, optional) — Reasoning effort level passed to the model (e.g. low, medium, high).<br>`instructions` (string, optional) — Custom system instructions appended to Thermy's prompt.<br>`dailySpendCapUsd` (number \| null, optional) — Optional daily spend cap in USD for Thermy (null removes the cap).<br>`soulOverride` (string \| null, optional) — Custom persona override text (null restores the default soul).<br>`idleCompactMinutes` (integer, optional) — Idle timeout in minutes before auto-compacting sessions (0 disables; 5-1440).<br>`idleCompactTokens` (integer, optional) — Minimum estimated session tokens before idle compaction runs.<br>`compactProvider` (string \| null, optional) — Provider ID for session compaction (null uses Thermy's main provider).<br>`compactModel` (string \| null, optional) — Model ID for session compaction (null uses Thermy's main model).<br>`autoBriefInbox` (boolean, optional) — Automatically investigate new open Inbox items and generate STE briefings.<br>`autoBriefHome` (boolean, optional) — Automatically keep the Morning Desk Home overview written by Thermy as lab state changes.<br>`autoBriefEffort` (`default` \| `low` \| `medium` \| `high`, optional) — Reasoning effort used for autonomous Inbox and Morning Desk briefings.<br>`autoBriefKinds` (string[], optional) — Need kinds eligible for autonomous briefings (empty/omitted defaults to all actionable kinds). |
 | **`thermy.inbox_list`**<br>List Gmail-style Inbox items (needs, alerts, and run escalations). | `GET /v1/plugins/thermy/inbox` | `thermy_inbox_list` | `thermite plugin thermy inbox` | `thermy:read`<br>read-only | `filter` (`inbox` \| `starred` \| `done` \| `all`, optional) — Inbox folder filter to apply.<br>`query` (string, optional) — Substring filter matched against item subjects, campaigns, and bodies.<br>`limit` (integer, optional) — Maximum number of Inbox items to return (1-200). |
+| **`thermy.inbox_get`**<br>Retrieve a single Inbox item in full, including its STE briefing, verbatim raw alert, Turn-1 investigation steps, and caller-owned replies. | `GET /v1/plugins/thermy/inbox/:itemId` | `thermy_inbox_get` | `thermite plugin thermy inbox-get` | `thermy:read`<br>read-only | `itemId` (string, required) — Inbox item / Need ID to retrieve in full. |
+| **`thermy.inbox_briefing_refresh`**<br>Generate or re-run Thermy's autonomous STE briefing for an Inbox item. | `POST /v1/plugins/thermy/inbox/:itemId/briefing/refresh` | `thermy_inbox_briefing_refresh` | `thermite plugin thermy inbox-briefing-refresh` | `thermy:chat`<br>idempotent | `itemId` (string, required) — Inbox item / Need ID to brief.<br>`force` (boolean, optional) — When true, re-run briefing even if already ready. |
 | **`thermy.inbox_update`**<br>Batch update read, starred, or archived flags on Inbox items. | `POST /v1/plugins/thermy/inbox/update` | `thermy_inbox_update` | `thermite plugin thermy inbox-update` | `thermy:chat`<br>idempotent | `ids` (string[], required) — Inbox item IDs to update (1-200).<br>`unread` (boolean, optional) — Mark matching items as unread (true) or read (false).<br>`starred` (boolean, optional) — Star (true) or unstar (false) matching items.<br>`archived` (boolean, optional) — Archive (true) or unarchive (false) matching items. |
 | **`thermy.inbox_reply`**<br>Reply to an Inbox item, spawning or continuing a linked Thermy chat session. | `POST /v1/plugins/thermy/inbox/:itemId/reply` | `thermy_inbox_reply` | `thermite plugin thermy inbox-reply` | `thermy:chat`<br>mutating | `itemId` (string, required) — Inbox item identifier to reply to.<br>`text` (string, required) — Reply message sent to Thermy in the linked session.<br>`files` (object[], optional) — Optional file attachments (up to 16) included with the message. |
 | **`thermy.memories_list`**<br>List or search persistent Thermy memories. | `GET /v1/plugins/thermy/memories` | `thermy_memories_list` | `thermite plugin thermy memories` | `thermy:read`<br>read-only | `query` (string, optional) — Optional search query filtering persistent memories by text.<br>`limit` (integer, optional) — Maximum number of memories to return (1-200). |
@@ -579,7 +585,7 @@ The Control server exposes 33 non-MCP HTTP/WebSocket endpoints for unauthenticat
 
 ## First-Class Ergonomic CLI & Host Commands (20 CLI + 4 Host)
 
-In addition to auto-generating commands for all 151 default-on actions (95 Core + 56 Bundled Plugins), the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
+In addition to auto-generating commands for all 154 default-on actions (95 Core + 59 Bundled Plugins), the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
 
 | Command | Usage | Layer | Purpose |
 | --- | --- | --- | --- |

@@ -2402,6 +2402,51 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     });
     check(v.ok, "VALIDATION_ERROR", v.errors.join(" "));
   };
+  const resolveAllowedMachineIdsForScope = (
+    grant: PolicyGrant,
+    actor: ActorRef,
+    callerKind: PrincipalKind | InternalPrincipalKind | undefined,
+    nowMs: number,
+  ): ReadonlySet<S> | null => {
+    if (!grant.scope?.runIds && !grant.scope?.campaignIds) return null;
+    const state = st();
+    const stateIdx = getControlStateIndex(state);
+    const allowed = new Set<S>();
+    for (const run of Object.values(state.runs)) {
+      const dec = evaluatePolicy(
+        grant,
+        {
+          capability: "compute:read",
+          principalId: actor.principalId,
+          ...(callerKind ? { callerKind } : {}),
+          runId: run.runId,
+          campaignId: run.campaignId,
+        },
+        nowMs,
+      );
+      if (!dec.ok) continue;
+      for (const alloc of M.getMachineAllocations(run.config.resources)) {
+        if (alloc.machineId) allowed.add(alloc.machineId);
+      }
+      for (const job of stateIdx.jobsByRun.get(run.runId) ?? []) {
+        if (job.machineId) allowed.add(job.machineId);
+      }
+      if (run.runtimePrepare?.machineId) allowed.add(run.runtimePrepare.machineId);
+      for (const mid of run.pendingArtifactSync?.requiredMachineIds ?? []) {
+        if (mid) allowed.add(mid);
+      }
+      for (const mid of run.pendingArtifactSync?.readyMachineIds ?? []) {
+        if (mid) allowed.add(mid);
+      }
+      for (const lane of Object.values(run.lanes)) {
+        if (lane.lastPreview?.machineId) allowed.add(lane.lastPreview.machineId);
+      }
+      for (const wb of Object.values(run.workerBaselines ?? {})) {
+        if (wb.machineId) allowed.add(wb.machineId);
+      }
+    }
+    return allowed;
+  };
   const resolveEffectiveCampaignScope = (grant: PolicyGrant): readonly S[] | undefined => {
     const gCamps = grant.scope?.campaignIds;
     const gRuns = grant.scope?.runIds;
@@ -3578,7 +3623,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     for (const w of probe.warnings ?? []) {
       if (!gitWarnings.includes(w)) gitWarnings.push(w);
     }
-    let ok = probe.readable && !probe.blockedByRequireRemotePush;
+    const ok = probe.readable && !probe.blockedByRequireRemotePush;
     if (!ok && probe.error && !errors.includes(probe.error)) {
       errors.push(probe.error);
     }
@@ -6906,9 +6951,20 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       });
       return { needId, resolution, resolvedAt: iso(nowMs) };
     },
-    "machines.list": async ({ status }) => {
+    "machines.list": async ({ status }, { grant, actor, auth, nowMs }) => {
+      const allowedMachineIds = resolveAllowedMachineIdsForScope(
+        grant,
+        actor,
+        auth.callerKind,
+        nowMs,
+      );
       const rows = await q`SELECT * FROM thermite_machines ORDER BY enrolled_at ASC`;
-      return { machines: rows.map(mapM).filter((m) => !status || m.status === status) };
+      return {
+        machines: rows
+          .filter((r) => !allowedMachineIds || allowedMachineIds.has(str(r.machine_id)))
+          .map(mapM)
+          .filter((m) => !status || m.status === status),
+      };
     },
     "machines.local_host_get": async (_i, { grant, actor, nowMs }) => {
       const canManage = evaluatePolicy(
@@ -6968,7 +7024,16 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         devices: res.devices ? [...res.devices] : null,
       };
     },
-    "machines.get": async ({ machineId }) => {
+    "machines.get": async ({ machineId }, { grant, actor, auth, nowMs }) => {
+      const allowedMachineIds = resolveAllowedMachineIdsForScope(
+        grant,
+        actor,
+        auth.callerKind,
+        nowMs,
+      );
+      if (allowedMachineIds && !allowedMachineIds.has(machineId)) {
+        fail("FORBIDDEN", `Machine "${machineId}" is outside grant scope.`);
+      }
       const [r] = await q`SELECT * FROM thermite_machines WHERE machine_id=${machineId}`;
       return mapM(must(r, `Machine "${machineId}" not found.`));
     },

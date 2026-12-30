@@ -184,6 +184,20 @@ export interface MockControlState {
       maxLlmPayloadBytes: number;
     };
   };
+  thermyConfig: {
+    providerId?: string;
+    model?: string;
+    effort: "default" | "low" | "medium" | "high";
+    instructions: string;
+    dailySpendCapUsd: number | null;
+    soulOverride: string | null;
+    idleCompactMinutes: number;
+    idleCompactTokens: number;
+    autoBriefInbox: boolean;
+    autoBriefHome: boolean;
+    autoBriefEffort: "default" | "low" | "medium" | "high";
+    autoBriefKinds: string[];
+  };
   nextSeq: number;
 }
 
@@ -949,6 +963,18 @@ export function createMockState(
       settings: {
         ...defaultSettings(),
         onboarding: { completed: true, step: 3 },
+      },
+      thermyConfig: {
+        effort: "medium",
+        instructions: "",
+        dailySpendCapUsd: null,
+        soulOverride: null,
+        idleCompactMinutes: 30,
+        idleCompactTokens: 30_000,
+        autoBriefInbox: true,
+        autoBriefHome: true,
+        autoBriefEffort: "low",
+        autoBriefKinds: [],
       },
       nextSeq: 1,
     };
@@ -2321,6 +2347,18 @@ export function createMockState(
       },
     ],
     settings: defaultSettings(),
+    thermyConfig: {
+      effort: "medium",
+      instructions: "",
+      dailySpendCapUsd: null,
+      soulOverride: null,
+      idleCompactMinutes: 30,
+      idleCompactTokens: 30_000,
+      autoBriefInbox: true,
+      autoBriefHome: true,
+      autoBriefEffort: "low",
+      autoBriefKinds: [],
+    },
     nextSeq: 200,
   };
 }

@@ -1,6 +1,6 @@
 ---
 title: Plugin API, manifest schema, and UI slots reference
-description: Reference for plugin.json, all PLUGIN_UI_SLOTS, PluginApi methods and lifecycle hooks, endpoint auth policies, and theme CSS sanitizer rules.
+description: Reference for plugin.json, all PLUGIN_UI_SLOTS, PluginApi methods, lifecycle hooks, durable event reactors, endpoint auth policies, and theme CSS sanitizer rules.
 diataxis: reference
 ---
 
@@ -73,7 +73,7 @@ Defined in `packages/core/src/plugin/types.ts`. `setup(t)` may return an optiona
 | `t.provide(api)` | `void` | Publish a typed in-process API object for dependent plugins. |
 | `t.need<T>(name)` | `T \| null` | Look up a dependency plugin's provided API. |
 | `t.dependents()` | `readonly Dep[]` | Inspect loaded plugins that depend on this plugin (used for capability checks such as `dashboards.editable`). |
-| `t.onEvent(filter, fn)` | `void` | Subscribe to a specific `DomainEvent["type"]` or `"*"`. |
+| `t.onEvent(filter, fn)` | `void` | Volatile, fire-and-forget live listener for a `DomainEvent["type"]` or `"*"` (errors isolated per subscriber). |
 | `t.callAction(name, input, grant?)` | `Promise<Output>` | Invoke a registered core action in-process. |
 | `t.isOfflineMode()` | `Promise<boolean>` | Returns whether Control is running in `offlineMode`. |
 | `t.dispatchMachineArtifactOp(req)` | `Promise<MachineArtifactOpResult>` | Dispatch `prewarm`, `verify`, `prune`, `scan`, or `set_storage_target` ops to a runner. |
@@ -86,6 +86,7 @@ Defined in `packages/core/src/plugin/types.ts`. `setup(t)` may return an optiona
 | `t.route(method, path, handler, opts)` | Mount a raw HTTP route under `/v1/plugins/<name>`. **Requires explicit `opts.auth`.** |
 | `t.socket(path, handler, opts)` | Mount a WebSocket handler under `/v1/plugins/<name>`. **Requires explicit `opts.auth`.** |
 | `t.registerHook(event, handler, opts?)` | Subscribe to a typed lifecycle hook; returns a dispose function. |
+| `t.registerEventReactor(spec)` | Register a durable post-commit async consumer of persisted `DomainEvent`s; returns an `EventReactorHandle`. |
 | `t.registerCampaign(plugin)` | Register a custom campaign mode (`mode` matching `CAMPAIGN_MODE_RE`) with read-only `summarizeRun(ctx)`. |
 | `t.registerJudge(plugin)` | Register a custom `JudgePlugin` (`statistical`, `deterministic`, `llm`, or `decision_s1`). |
 | `t.registerHarness(plugin)` | Register an agent `HarnessPlugin`. |
@@ -110,6 +111,43 @@ Defined in `packages/core/src/plugin/hooks.ts`. Hooks execute in ascending `prio
 | `teacher.before_round` | `{ runId, mode, reason, targetId?, focusTopic?, pendingRequests }` | `{ skip?, skipReason?, extraPrompt? }` |
 | `teacher.after_round` | `{ runId, mode, reason, sessionId?, directiveCount, summary? }` | `undefined` (observer only) |
 | `worker.research_requested` | `{ runId, laneId, attemptId?, request }` | `{ suppressTrigger?, topicOverride?, extraPrompt? }` |
+
+## Event reactors (`t.registerEventReactor`)
+
+Defined in `packages/core/src/plugin/reactors.ts` and hosted by `packages/control/src/record/event-reactors.ts`. External plugins using `t.registerEventReactor` require `minThermite: "1.0.0-alpha.4"`. When no plugin registers a reactor, Control pays zero timers, zero SQL queries, and zero allocations.
+
+### Choosing an observation seam
+
+| Seam | Execution & delivery | Restart catch-up | Cancellation & backoff | Door access |
+| --- | --- | --- | --- | --- |
+| `t.onEvent(filter, fn)` | Volatile fire-and-forget live listener (per-subscriber error isolation) | None | None | Caller-supplied only |
+| `t.registerHook(event, fn, opts?)` | Inline fail-open lifecycle interception (priority ASC, `5,000` ms default timeout) | N/A | Timeout only | Hook input payload only |
+| `t.registerEventReactor(spec)` | Post-commit, non-blocking, bounded-concurrency async consumer over persisted `StoredEvent`s | Paginated `thermite_events` cursor (`seq > cursor`) | Multi-key `cancelOn`, `cancelByKey`, exponential retry, circuit breaker | `ctx.callReadAction` (read-only, event-`runId`-scoped, audited) |
+
+### `EventReactorSpec` fields and bounds
+
+| Field | Type | Default / Bounds | Behavior |
+| --- | --- | --- | --- |
+| `id` | `string` | Required (`/^[a-z][a-z0-9_-]{0,63}$/`, optional `"<plugin>:"` prefix) | Unique reactor ID per plugin, canonicalized to `qualifiedId = "<plugin>:<localId>"`. |
+| `events` | `readonly PersistedEventType[] \| "*"` | Required | Persisted domain event types to consume. Ephemeral events (`machine.heartbeat`, `clock.tick`) are rejected with `VALIDATION_ERROR`. |
+| `filter` | `(stored: StoredEvent) => boolean` | Optional | Synchronous pre-enqueue predicate; returning `false` settles `stored.seq` immediately. |
+| `key` | `(stored: StoredEvent) => string` | `ev:<seq>` | Deduplication key for queued work. |
+| `cancelKeys` | `(stored: StoredEvent) => readonly string[]` | `[key(stored)]` | Multi-tag cancellation keys indexed for `cancelOn` and `cancelByKey` (for example `["need:<id>", "run:<id>"]`). |
+| `cancelOn` | `{ events: readonly PersistedEventType[]; keys: (stored) => readonly string[] }` | Optional | Cancels queued, catch-up, and in-flight entries sharing any returned key and aborts their `AbortSignal`. |
+| `concurrency` | `number` | Default `1` (`1..4`) | Maximum concurrent `handle()` executions for this reactor. |
+| `maxQueueSize` | `number` | Default `64` (`1..256`) | In-memory queue bound. Cursor-backed reactors spill excess events to `thermite_events` (`watermark <= spilledFromSeq - 1`) and drain in ascending `seq` order once queue length drops to `<= floor(maxQueueSize / 2)`. |
+| `timeoutMs` | `number` | Default `120_000` (`1_000..600_000`) | Per-attempt execution timeout triggering `ctx.signal` abort. |
+| `maxRetries` | `number` | Default `2` (`0..5`) | Retry count for non-skip, non-cancelled errors (`retryBaseMs` default `2_000`, clamped `1..300_000`, exponential backoff capped at `900_000` ms). |
+| `failureThreshold` | `number` | Default `3` (`1..20`) | Consecutive failures required to open the circuit breaker (`cooldownMs` default `60_000`, clamped `1..900_000`, exponential up to `15` min). |
+| `cursor` | `EventReactorCursor` | Optional | `{ load(), save(seq), initialPosition?: "latest" \| "beginning" (default "latest"), catchUpBatchSize?: 1..500 (default 100) }`. Watermark advances strictly to the highest contiguous settled `seq`. |
+| `handle` | `(stored: StoredEvent, ctx: EventReactorContext) => Promise<void>` | Required | Async handler. Throwing `EventReactorSkipError(reason)` settles the event cleanly without retrying or tripping the circuit breaker. |
+
+### `EventReactorContext` and `EventReactorHandle`
+
+- **`EventReactorContext`:** `{ signal: AbortSignal, delivery: "live" | "catchup", attempt: number, headSeq: number, isOfflineMode(): Promise<boolean>, callReadAction(action, input): Promise<Output> }`.
+  - `ctx.callReadAction` validates at runtime that `action` is in `CoreReadActionName` (`mcp.readOnly === true` with capability in `runs:read`, `compute:read`, `kb:read`, `dashboards:read`, `notebooks:read`; excludes `tokens:manage`, `thermy:*`, and all writes), attaches `scope: { runIds: [ev.runId] }` (plus `campaignIds` when known, including scoped `machines.{list,get}`), and records every execution in `thermite_audit` under `principalId: "reactor:<plugin>"`.
+- **`EventReactorHandle`:** `{ dispose(): void, cancelByKey(key: string): Promise<void>, resetCircuit(): void }`.
+- **Loop guard & drain lifecycle:** Control suppresses self-re-delivery (`originReactor`) and deliveries past `MAX_REACTION_DEPTH = 2` while exiting reactor `AsyncLocalStorage` before invoking `effectRouter.execute` so spawned run loops never inherit stale causal metadata. On runtime `PluginHost.unload(name)`, Control aborts and drains that plugin's reactors (`3,000` ms grace) **before** calling `cleanup()`; on Control shutdown, Control drains all reactors (`5,000` ms grace) **before** unloading plugins and closing PostgreSQL.
 
 ## Endpoint `auth` policies (`t.route` and `t.socket`)
 

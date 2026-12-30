@@ -446,17 +446,64 @@ export default async function setup(fx) {
     });
   }
 
-  // Zod + Policy preflight BEFORE permissions queues an ask card or invokes auto reviewer.
-  fx.on("tool.before", (ev) => {
-    if (!ev || typeof ev.tool !== "string" || !ev.tool.startsWith("thermite_")) return;
-    if (typeof handoff.doorBridge.preflightTool !== "function") return;
-    const check = handoff.doorBridge.preflightTool(ev.tool, ev.input, {
+  // Strict positive tool allowlist for autonomous background turns + async Zod/Policy preflight
+  // & Decision #5A mandatory per-call hold BEFORE permissions queues an ask card or runs auto reviewer.
+  fx.on("tool.before", async (ev) => {
+    if (!ev || typeof ev.tool !== "string") return;
+    const callCtx = {
       sessionId: ev.session,
       messageId: ev.messageId,
+      callId: ev.callId,
       botId: ev.bot,
-    });
+    };
+
+    if (
+      typeof handoff.doorBridge.isAutonomousReadOnlyTurn === "function" &&
+      handoff.doorBridge.isAutonomousReadOnlyTurn(ev.messageId)
+    ) {
+      const allowed =
+        typeof handoff.doorBridge.isToolAllowedForAutonomousTurn === "function"
+          ? handoff.doorBridge.isToolAllowedForAutonomousTurn(ev.tool)
+          : {
+              allowed: false,
+              reason: "Autonomous read-only tool allowlist is unavailable.",
+            };
+      if (!allowed.allowed) {
+        return {
+          block:
+            allowed.reason ||
+            `Tool "${ev.tool}" is blocked during autonomous read-only background briefings.`,
+        };
+      }
+    }
+
+    if (!ev.tool.startsWith("thermite_")) return;
+    if (typeof handoff.doorBridge.preflightTool !== "function") return;
+    const check = await handoff.doorBridge.preflightTool(ev.tool, ev.input, callCtx);
     if (check && check.ok === false && typeof check.block === "string") {
       return { block: check.block };
+    }
+    if (check && check.ok === true && check.mandatoryHold) {
+      const perms = fx.need("permissions");
+      const holdReason =
+        typeof check.mandatoryHoldReason === "string" && check.mandatoryHoldReason.trim()
+          ? check.mandatoryHoldReason.trim()
+          : `Tool "${ev.tool}" requires explicit per-call human approval.`;
+      if (!perms || typeof perms.hold !== "function") {
+        return {
+          block: `${holdReason} (permissions approval gate unavailable).`,
+        };
+      }
+      return {
+        wait: ({ input } = {}) =>
+          perms.hold(
+            {
+              ...ev,
+              ...(input !== undefined ? { input } : {}),
+            },
+            holdReason,
+          ),
+      };
     }
   });
 
@@ -499,7 +546,14 @@ export default async function setup(fx) {
   });
 
   fx.on("turn.end", (ev) => {
-    handoff.onTurnEnd?.(ev);
+    handoff.onTurnEnd?.({
+      bot: ev?.bot,
+      session: ev?.session,
+      messageId: ev?.messageId,
+      reply: ev?.reply,
+      ...(ev?.error !== undefined ? { error: ev.error } : {}),
+      ...(ev?.cancelled !== undefined ? { cancelled: ev.cancelled } : {}),
+    });
   });
 
   let unsubPerms = null;

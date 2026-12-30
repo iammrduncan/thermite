@@ -47,7 +47,7 @@ Thermite splits operator assistance, candidate authoring, strategic advice, and 
 
 | Role | Job | Can edit repo code? | Can judge or promote? | Where it runs |
 | --- | --- | --- | --- | --- |
-| **Thermy** | Built-in operator copilot across Home, Inbox, `⌘J`, and Campaign Setup; inspects live runs, answers docs questions offline, drafts manifests, and opens UI screens under `callerGrant ∩ thermyGrant`. | No | No *(cannot self-approve actions)* | Control (`thermy` bundled plugin) |
+| **Thermy** | Built-in operator copilot across Home, Inbox, `⌘J`, and Campaign Setup; runs read-only background event reactors for ASD-STE100 Inbox and Morning Desk briefings, inspects live runs, answers docs questions offline, drafts manifests, and commits interactive edits under `callerGrant ∩ thermyGrant` with mandatory per-call holds on Tier 3 judge and machine-token operations. | No | No *(cannot self-approve actions)* | Control (`thermy` bundled plugin) |
 | **Worker** | Proposes code edits (within `editable_paths`) or research findings in an isolated lane worktree, runs previews, and submits attempts; structurally blocked (`403`) from Control Door. | Yes (`editable_paths` only) | No | Control harness + runner wall |
 | **Teacher** | Strategic advisor triggered periodically, on demand, or on worker research requests/stagnation; consults KB/web and writes directives or `research/*.md` notes without touching candidate files. | No | No | Control advisor loop |
 | **Judge** | Independent deterministic/statistical evaluator (plus read-only **Auditor** / **Reviewer**) running read-only snapshots, held-out suites, A/A calibration, and interleaved A/B + B/A blocks. | No | **Yes** *(sole authority on verdicts & promotion)* | Control + isolated runner wall |
@@ -78,6 +78,16 @@ Thermite uses **PostgreSQL 18** (`postgres.js`, with `pgvector` available for se
 - External side effects (NATS job dispatch, live events) are published **only after** the corresponding PostgreSQL transaction commits.
 - Nothing is silently overwritten: candidate commits are preserved before measurement, and corrections append invalidation records with downstream propagation rather than mutating history.
 - **Goal verification pipeline, single honest frontier & restart re-attachment:** In `goal` mode, Control maintains one shared, audit-gated run frontier (plus per-lane WIP drafts) so un-audited, `held`, or `declined` attempts never claim `met` status or poison carry-forward, while passing deterministic+review work at `all_det_pass` accumulates review refinements without rolling back. When all public deterministic goals pass, verification runs **Incremental Judge → Scoped Reviewer → Uncached Clean-Room → Auditor**, skipping expensive Clean-Room sweeps when Reviewer flags a blocking in-scope defect. Across Control restarts, non-preview Judge, Clean-Room, and Baseline jobs persist an evaluation continuation descriptor inside the event log so Control re-attaches to still-running runner jobs (or unread JetStream results) instead of cancelling long GPU evaluations.
+
+### Post-commit plugin event reactors (`t.registerEventReactor`)
+
+Plugins that need durable, restart-safe background automation subscribe to persisted `thermite_events` through Core's `PluginApi.registerEventReactor(spec)` (`packages/core/src/plugin/reactors.ts` and `packages/control/src/record/event-reactors.ts`) instead of rolling ad-hoc polling loops or `LISTEN/NOTIFY` listeners:
+
+- **Committed log as source of truth:** Control notifies reactors asynchronously after PostgreSQL commits (`persistPg`), so `ControlRecord.dispatch` never blocks on slow plugin I/O. Across restarts, each reactor pages `thermite_events` from its own cursor stored inside `plugin_<name>` with a pure Sans-I/O contiguous watermark and bounded-RAM spillover.
+- **Built-in cancellation, backoff, and loop safety:** Reactors declare multi-key `cancelOn` rules (for example cancelling an in-flight Inbox briefing when `need.resolved` or a terminal `run.status_changed` commits), retry with exponential backoff and a circuit breaker, isolate causal loops (`originReactor` self-suppression plus `MAX_REACTION_DEPTH = 2` with non-leaking ALS exit), and drain gracefully before plugin unload or Control shutdown.
+- **Read-only Door seam and zero idle cost:** Background handlers inspect runs, attempts, and scoped machines strictly through read-only event-`runId`-scoped `ctx.callReadAction(...)` (audited in `thermite_audit`). When no plugin registers a reactor, the notification hook performs a single empty-set check with zero timers or SQL queries.
+
+**The trade-off:** Event reactors are eventually consistent and strictly read-only at the Core seam rather than transactional hooks inside `reduce()`. Keeping them outside the state-machine transaction preserves deterministic replay and keeps slow LLM or webhook I/O from ever stalling scheduling or judging.
 
 ## Single Action Surface (`CORE_ACTIONS`)
 

@@ -603,39 +603,39 @@ describe("Thermy Context Backend: DoorBridge diet, preflight & output framing", 
 
       // 1. Invalid Zod input blocked with exact field error
       bridge.bindTurnGrant({ sessionId: "s1", messageId: "m1", botId: "b1" }, ownerGrant);
-      const badZod = toolBefore({
+      const badZod = (await toolBefore({
         tool: "thermite_promotions_approve",
         input: { runId: "run_allowed", extraTypoKey: true },
         session: "s1",
         messageId: "m1",
         bot: "b1",
-      }) as { block?: string } | undefined;
+      })) as { block?: string } | undefined;
       assert.ok(badZod?.block?.includes("Invalid input for promotions.approve"));
 
       // 2. Unauthorized capability (operator lacks promotions:approve) blocked BEFORE ask card
       bridge.bindTurnGrant({ sessionId: "s2", messageId: "m2", botId: "b1" }, operatorGrant);
-      const badCap = toolBefore({
+      const badCap = (await toolBefore({
         tool: "thermite_promotions_approve",
         input: { runId: "run_allowed", attemptId: "att_1" },
         session: "s2",
         messageId: "m2",
         bot: "b1",
-      }) as { block?: string } | undefined;
+      })) as { block?: string } | undefined;
       assert.ok(badCap?.block?.includes("Policy denied"));
 
       // 3. Out-of-scope runId blocked BEFORE ask card
       bridge.bindTurnGrant({ sessionId: "s3", messageId: "m3", botId: "b1" }, scopedOwner);
-      const badScope = toolBefore({
+      const badScope = (await toolBefore({
         tool: "thermite_promotions_approve",
         input: { runId: "run_forbidden", attemptId: "att_1" },
         session: "s3",
         messageId: "m3",
         bot: "b1",
-      }) as { block?: string } | undefined;
+      })) as { block?: string } | undefined;
       assert.ok(badScope?.block?.includes("Policy scope denied"));
 
       // 4. Valid authorized call passes through (undefined -> lets permissions decide)
-      const okRes = toolBefore({
+      const okRes = await toolBefore({
         tool: "thermite_promotions_approve",
         input: { runId: "run_allowed", attemptId: "att_1" },
         session: "s3",
@@ -1657,7 +1657,7 @@ describe("Thermy Context Review Hardening: nullable schemas, screen_read scope, 
     );
 
     // preflightTool enforces deferScopeToHandler scope IDs (campaignIds on runs.list & collectionIds on kb.item_write) & offlineMode on web.*
-    const runOutOfScope = bridge.preflightTool(
+    const runOutOfScope = await bridge.preflightTool(
       "thermite_runs_list",
       { campaignId: "camp_beta" },
       { sessionId: "s_sr", messageId: "m_sr", botId: "b_sr" },
@@ -1673,7 +1673,7 @@ describe("Thermy Context Review Hardening: nullable schemas, screen_read scope, 
       scope: { collectionIds: ["col_alpha"] },
     });
     bridge.bindTurnGrant({ sessionId: "s_col", messageId: "m_col", botId: "b_col" }, colOnlyGrant);
-    const kbOutOfScope = bridge.preflightTool(
+    const kbOutOfScope = await bridge.preflightTool(
       "thermite_kb_item_write",
       { collectionId: "col_other", path: "notes/x.md", title: "X", content: "hi" },
       { sessionId: "s_col", messageId: "m_col", botId: "b_col" },
@@ -1682,7 +1682,7 @@ describe("Thermy Context Review Hardening: nullable schemas, screen_read scope, 
     assert.match(kbOutOfScope.ok ? "" : kbOutOfScope.block, /Policy scope denied/i);
 
     offline = true;
-    const webOffline = bridge.preflightTool(
+    const webOffline = await bridge.preflightTool(
       "thermite_web_search",
       { query: "thermite" },
       { sessionId: "s_sr", messageId: "m_sr", botId: "b_sr" },

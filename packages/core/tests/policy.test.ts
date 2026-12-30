@@ -271,6 +271,7 @@ describe("built-in policy profiles & evaluatePolicy", () => {
       "notebooks:read",
       "notebooks:write",
       "notebooks:execute",
+      "thermy:read",
     ] as const) {
       const res = check(delegate, cap);
       assert.equal(res.ok, true, `autonomous_delegate should allow ${cap}`);
@@ -289,7 +290,13 @@ describe("built-in policy profiles & evaluatePolicy", () => {
       }
     }
 
-    for (const cap of ["plugins:manage", "tokens:manage"] as const) {
+    for (const cap of [
+      "plugins:manage",
+      "tokens:manage",
+      "thermy:chat",
+      "thermy:approve",
+      "thermy:manage",
+    ] as const) {
       const res = check(delegate, cap);
       assert.equal(res.ok, false, `autonomous_delegate must deny ${cap} by default`);
       if (!res.ok) assert.equal(res.code, "FORBIDDEN");

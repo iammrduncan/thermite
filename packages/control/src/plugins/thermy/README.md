@@ -20,7 +20,8 @@ Thermite Control's embedded AI research copilot (**Blue Flame**) providing Morni
 Configure Thermy interactively in **Setup › Thermy** (`#/setup/thermy`) or via `thermy.config_update` and `thermy.permissions_set_mode`:
 
 - **Model & thinking effort:** Select any connected provider/model and effort level (`low`, `medium`, `high`).
-- **Permission mode (`ask` | `auto` | `yolo`):** Read-only Control tools run immediately; state-mutating tools ask for interactive approval in `ask` mode (default), route through a reviewer model in `auto` mode, or execute directly in `yolo` mode (always within the caller's intersected grant).
+- **Permission mode (`ask` | `auto` | `yolo`):** Read-only Control tools run immediately; state-mutating tools ask for interactive approval in `ask` mode (default), route through a reviewer model in `auto` mode, or execute directly in `yolo` mode (always within `callerGrant ∩ thermyGrant`). Tier 3 `runs.update_campaign` judge edits (`runs:edit_judge`), `machines.token_create`, and `machines.local_host_configure` always enforce a mandatory per-call human hold (**Allow once** / **Deny** only — never bypassed by `yolo`, `auto`, or **Always allow**).
+- **Event reactions (`Setup › Thermy › General › Event reactions`):** Toggle **Auto-explain Inbox items** (`autoBriefInbox`, default `true`), **Auto-write Morning Desk summary** (`autoBriefHome`, default `true`), shared **Briefing effort** (`autoBriefEffort`, default `low`, reusing Thermy's configured provider and model), and optional per-Need-kind trigger filters (`autoBriefKinds`). When no provider is configured or the lab is quiet, reactions skip model calls (`0` tokens).
 - **Soul & custom instructions:** Override the default Blue Flame persona, append lab instructions, configure idle thread compaction (`idleCompactMinutes`, `idleCompactTokens`), and set a daily spend cap.
 - **Playbooks & extensions:** Toggle the seven bundled `$skill` playbooks and allowlisted assistant extensions (`routines`, `pages`, `mermaid`, and opt-in `soul`, `vault`, `dreams`, `subagents`).
 
@@ -28,8 +29,8 @@ Configure Thermy interactively in **Setup › Thermy** (`#/setup/thermy`) or via
 
 ### Control UI surfaces
 
-- **Morning Desk Home (`#/home`):** Zero-token deterministic lab briefing across active runs, open needs, and pending asks, paired with an inline Thermy composer.
-- **Inbox (`#/plugins/inbox`):** Gmail-style triage for open run escalations (`needs`) with explicit resolution actions, live-streamed inline replies (including image/file attachments), and button-aware decision guidance.
+- **Morning Desk Home (`#/home`):** Thermy-written ASD-STE100 plain-English lab summary maintained automatically by the `thermy:home-briefing` event reactor (debounced/cooldown-bounded with a quiet-lab `0`-token bypass and deterministic fallback when off or unconfigured), paired with a ghost **Refresh** button (`thermy.briefing_refresh`), inline Ignition Composer (passing the active summary in `routeContext.screenSummary`), and right-hand **Active runs** and plain-English **Inbox** panels.
+- **Inbox (`#/plugins/inbox`):** Gmail-style triage for open run escalations (`needs`) with autonomous Turn-1 ASD-STE100 briefings (`thermy:inbox-briefing` event reactor), **Explain** / **Re-explain** / **Retry briefing** controls (`thermy.inbox_briefing_refresh`), collapsed **Investigation steps** and verbatim **Original technical alert** disclosures, always-enabled resolution buttons, and linked follow-up replies (Turn 1 filtered out of **Thread replies** so Turn 2+ reuses the exact investigation memory).
 - **Workbench (`#/plugins/thermy`):** Full chat workspace with clipboard image paste and drag-and-drop attachments across all chat surfaces, **Thermy Pages** (Markdown notes and sandboxed interactive HTML artifacts), persistent **Memories**, uploaded **Library** files, and a 1-click **Resume in Campaign Studio** header button on linked campaign setup threads.
 - **`⌘J` Contextual Overlay:** Route-aware side panel that keeps separate threads per campaign and per screen while reading the active screen snapshot.
 - **Campaign Setup Studio (`#/campaigns/new`):** Guided repository inspection and live `thermite.yaml` draft/dry-run authoring inside an isolated `campaign_setup` page session. When Thermy is enabled, it acts as the active setup builder — finishing incomplete drafts (**Ask Thermy to finish setup** / **Finish setup with Thermy**), rejecting `runtime.bootstrap: true`, forwarding optional `parentRunId`/`parentHandoffRef` lineage from parent runs, and serving as the primary **Fix setup with Thermy** recovery flow if a setup run fails. Browsing creates zero database rows; once you edit or send a message, Control persists the draft (`thermite_campaign_drafts`) so you can leave and resume from Step 1 or Workbench.
@@ -62,26 +63,32 @@ thermite thermy status --json
 thermite thermy send --text "Summarize the latest promoted attempt" \
   --scope-kind campaign --scope-id cmp_demo --json
 
-# List open Inbox items
+# List open Inbox items (and inspect one full STE briefing + investigation steps)
 thermite thermy inbox-list --filter inbox --json
+thermite thermy inbox-get --item-id <needId> --json
 ```
+
+External REST, CLI, and MCP agents using `viewer`, `operator`, `autonomous_delegate` (which includes explicit `thermy:read` while keeping `thermy:{chat,approve,manage}` excluded; pre-alpha.4 tokens are immutable and need rotation or `thermy:read` added), or `owner` grants can read Morning Desk summaries (`thermy.briefing_get`) and full Inbox briefings (`thermy.inbox_list`, `thermy.inbox_get`) on equal footing with Thermy.
 
 | Action | HTTP route | Capability | Summary |
 | --- | --- | --- | --- |
 | [`thermy.status`](/api/thermy/status/) | `GET /v1/plugins/thermy/status` | `thermy:read` | Backend health, active model, permission mode, unread counts, and slash commands. |
-| [`thermy.briefing_get`](/api/thermy/briefing-get/) | `GET /v1/plugins/thermy/briefing` | `thermy:read` | Zero-token morning brief across active runs, open needs, inbox, and pending asks. |
+| [`thermy.briefing_get`](/api/thermy/briefing-get/) | `GET /v1/plugins/thermy/briefing` | `thermy:read` | Morning Desk lab summary (Thermy-written ASD-STE100 narrative for unscoped callers; scope-filtered deterministic overview for scoped grants). |
+| [`thermy.briefing_refresh`](/api/thermy/briefing-refresh/) | `POST /v1/plugins/thermy/briefing/refresh` | `thermy:chat` | Regenerate Thermy's Morning Desk written lab summary immediately (unscoped callers only). |
 | [`thermy.sessions_list`](/api/thermy/sessions-list/) | `GET /v1/plugins/thermy/sessions` | `thermy:read` | List caller-owned durable sessions (`general`, `campaign`, `inbox`, `page`). |
 | [`thermy.session_get`](/api/thermy/session-get/) | `GET /v1/plugins/thermy/sessions/:sessionId` | `thermy:read` | Inspect one session and its turns. |
 | [`thermy.send`](/api/thermy/send/) | `POST /v1/plugins/thermy/send` | `thermy:chat` | Send a turn with optional route context, attachments, or slash commands. |
 | [`thermy.stop`](/api/thermy/stop/) | `POST /v1/plugins/thermy/stop` | `thermy:chat` | Cancel an active turn. |
 | [`thermy.new_session`](/api/thermy/new-session/) | `POST /v1/plugins/thermy/sessions/new` | `thermy:chat` | Start a new scoped session. |
 | [`thermy.permissions_get`](/api/thermy/permissions-get/) | `GET /v1/plugins/thermy/permissions` | `thermy:read` | Inspect permission mode, reviewer model, pending asks, and saved allow rules. |
-| [`thermy.permissions_resolve`](/api/thermy/permissions-resolve/) | `POST /v1/plugins/thermy/permissions/asks/:askId/resolve` | `thermy:approve` | Resolve a pending ask (`once`, `always`, `deny`, or `dismiss`). |
+| [`thermy.permissions_resolve`](/api/thermy/permissions-resolve/) | `POST /v1/plugins/thermy/permissions/asks/:askId/resolve` | `thermy:approve` | Resolve a pending ask (`once`, `always`, `deny`, or `dismiss`; mandatory-hold asks downgrade `always` to `once`). |
 | [`thermy.permissions_set_mode`](/api/thermy/permissions-set-mode/) | `PATCH /v1/plugins/thermy/permissions/mode` | `thermy:manage` | Set permission mode (`ask`, `auto`, `yolo`) and optional `auto` reviewer model. |
 | [`thermy.permissions_rule_delete`](/api/thermy/permissions-rule-delete/) | `DELETE /v1/plugins/thermy/permissions/rules/:ruleId` | `thermy:manage` | Remove a saved always-allow rule. |
-| [`thermy.config_get`](/api/thermy/config-get/) | `GET /v1/plugins/thermy/config` | `thermy:read` | Read model, effort, instructions, Soul override, compaction, and spend cap. |
-| [`thermy.config_update`](/api/thermy/config-update/) | `PATCH /v1/plugins/thermy/config` | `thermy:manage` | Update model, effort, instructions, Soul override, compaction, or daily spend cap. |
-| [`thermy.inbox_list`](/api/thermy/inbox-list/) | `GET /v1/plugins/thermy/inbox` | `thermy:read` | List Inbox items (`inbox`, `starred`, `done`, `all`) with search filter. |
+| [`thermy.config_get`](/api/thermy/config-get/) | `GET /v1/plugins/thermy/config` | `thermy:read` | Read model, effort, instructions, Soul override, compaction, event reactions, and spend cap. |
+| [`thermy.config_update`](/api/thermy/config-update/) | `PATCH /v1/plugins/thermy/config` | `thermy:manage` | Update model, effort, instructions, Soul override, compaction, event reactions, or daily spend cap. |
+| [`thermy.inbox_list`](/api/thermy/inbox-list/) | `GET /v1/plugins/thermy/inbox` | `thermy:read` | List Inbox items (`inbox`, `starred`, `done`, `all`) with STE briefings, verbatim `rawSummary`, and search filter. |
+| [`thermy.inbox_get`](/api/thermy/inbox-get/) | `GET /v1/plugins/thermy/inbox/:itemId` | `thermy:read` | Retrieve one Inbox item in full with STE briefing, verbatim alert, Turn-1 `investigationSteps`, and caller-owned replies. |
+| [`thermy.inbox_briefing_refresh`](/api/thermy/inbox-briefing-refresh/) | `POST /v1/plugins/thermy/inbox/:itemId/briefing/refresh` | `thermy:chat` | Generate or re-run Thermy's autonomous STE briefing for an Inbox item. |
 | [`thermy.inbox_update`](/api/thermy/inbox-update/) | `POST /v1/plugins/thermy/inbox/update` | `thermy:chat` | Batch mark Inbox items unread, starred, or archived. |
 | [`thermy.inbox_reply`](/api/thermy/inbox-reply/) | `POST /v1/plugins/thermy/inbox/:itemId/reply` | `thermy:chat` | Reply to an Inbox item inside a linked session. |
 | [`thermy.memories_list`](/api/thermy/memories-list/) | `GET /v1/plugins/thermy/memories` | `thermy:read` | List or search persistent memories. |
@@ -94,7 +101,9 @@ thermite thermy inbox-list --filter inbox --json
 
 ## Security & isolation
 
-- **Confused-deputy protection (`callerGrant ∩ thermyGrant`):** Every tool Thermy invokes through Control's Door is intersected with the caller's grant and strictly excludes `*`, `plugin:*`, `thermy:*`, `tokens:manage`, `settings:write`, `plugins:manage`, and `terminal:input`. `agent:thermy`, `run_worker`, and `run_advisor` are barred (`403 FORBIDDEN`) from every `thermy.*` action and route so Thermy can never self-approve or escalate privileges.
+- **Two-tier capability boundary (`callerGrant ∩ thermyGrant` & read-only background wall):**
+  - *Autonomous background reactions:* Inbox briefings execute under a synthesized `messageId`-bound, `runId`-scoped read-only grant with a strict positive tool allowlist across all tool names (`thermite_docs_{search,read}` and read-only non-`web.*`, non-`thermy.*`, non-`tokens:manage` Door actions; zero writes, zero `memory_*`/`library_*`/`chat_history`/`skill`/`thermite_screen_*`/`fxbot`-plugin/MCP/`web_*` calls, zero `ask` cards even in `yolo`/`ask` mode) and `<untrusted_event_data>` framing. Morning Desk synthesis runs strictly tool-free (`models.ask`).
+  - *Interactive chats:* Every interactive tool call executes under `callerGrant ∩ thermyGrant` (excluding `*`, `plugin:*`, `thermy:*`, `tokens:manage`, `settings:write`, `plugins:manage`, `terminal:input`, and owner-session credential routes). Tier 3 `runs.update_campaign` judge edits (`runs:edit_judge`), `machines.token_create`, and `machines.local_host_configure` enforce a fail-closed mandatory per-call human `perms.hold()` (**Allow once** / **Deny** only). `agent:thermy`, `run_worker`, and `run_advisor` are barred (`403 FORBIDDEN`) from every `thermy.*` action and route so Thermy can never self-approve or escalate privileges.
 - **Sandboxed Pages & safe Library uploads:** Interactive HTML Thermy Pages render inside a strict `sandbox allow-scripts` frame with `default-src 'none'` CSP (`frame-ancestors 'self'`, zero outbound network requests). Uploaded HTML files in Library are served as `text/plain` with `nosniff`.
 - **Offline documentation & zero-network mode:** Thermy's documentation tools (`thermite_docs_search` / `thermite_docs_read`) search a local in-memory BM25 index built from Thermite's shipped product docs with zero network calls. When `offlineMode` is active, outbound web tools are disabled automatically.
 - **Database isolation & backup:** Plugin tables live in the isolated `plugin_thermy` schema inside Control's database, while the assistant runtime uses a separate least-privilege `thermy_fxbot` database (`THERMITE_THERMY_DATABASE_URL`). `thermite backup` and `thermite restore` back up and restore both databases together.

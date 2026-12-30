@@ -31,7 +31,7 @@ Control registers six default-on bundled plugins through `PluginApi` (with plugi
 | [`git-sync`](src/plugins/git-sync/README.md) | Champion Git auto-sync (`push`, `tag`, GitHub/GitLab/Gitea `pr`) and incremental pull bundles. |
 | [`nats`](src/plugins/nats/README.md) | On-demand NATS/JetStream telemetry (`$SYS` / HTTP `:8222` fallback) and restart-persistent stream retention overrides in `plugin_nats`. |
 | [`notebooks`](src/plugins/notebooks/README.md) | Remote Jupyter kernels over NATS with standard Jupyter Server REST/WebSocket API, embedded Notebook 7 UI, and VS Code remote kernel support. |
-| [`thermy`](src/plugins/thermy/README.md) | In-process `@iammrduncan/fxbot-sdk` AI research copilot (Morning Desk Home, Gmail-style Inbox, Workbench, `⌘J` overlay, Thermy Pages, `$skill` playbooks, manifest-backed offline docs index, `ask`/`auto`/`yolo` permissions; disableable via `THERMITE_DISABLE_THERMY=1` / `--no-thermy`). |
+| [`thermy`](src/plugins/thermy/README.md) | In-process `@iammrduncan/fxbot-sdk` AI research copilot (Morning Desk Home written summaries, Gmail-style Inbox with autonomous ASD-STE100 briefings, Workbench, `⌘J` overlay, Thermy Pages, `$skill` playbooks, manifest-backed offline docs index, `ask`/`auto`/`yolo` permissions with mandatory per-call holds; disableable via `THERMITE_DISABLE_THERMY=1` / `--no-thermy`). |
 | [`web`](src/plugins/web/README.md) | Privacy-strict web search, SSRF-safe Markdown fetch, multi-source research, optional external `firecrawl-local` sidecar, and Teacher research loop hooks. |
 
 ## Exports & layout
@@ -43,7 +43,7 @@ Control registers six default-on bundled plugins through `PluginApi` (with plugi
 | [`src/bin.ts`](src/bin.ts) | CLI entrypoint (`thermite-control`, `--init-nats-config`, `--mint-local-join-token`, `SIGINT`/`SIGTERM` shutdown) |
 | [`src/runtime.ts`](src/runtime.ts) | Full daemon boot (`bootControlRuntime`), NATS auth bootstrap (`initNatsAuthConfig`), plugin wiring, run coordinator loops |
 | [`src/server.ts`](src/server.ts) | HTTP server composition (`createControlServer`), Git HTTP, REST/MCP, `/nats` proxy, plugin WebSockets |
-| [`src/record/`](src/record/index.ts) | PostgreSQL 18 client (`pg.ts`), schema `MIGRATIONS` (`migrations.ts`), single-writer `createControlRecord` (`writer.ts`), exhaustive `effect-router.ts`, `attempt-artifacts.ts` |
+| [`src/record/`](src/record/index.ts) | PostgreSQL 18 client (`pg.ts`), schema `MIGRATIONS` (`migrations.ts`), single-writer `createControlRecord` (`writer.ts`), exhaustive `effect-router.ts`, durable post-commit plugin `event-reactors.ts`, `attempt-artifacts.ts` |
 | [`src/door/`](src/door/index.ts) | Core action handlers (`handlers.ts`), HTTP router (`rest.ts`), JSON-RPC 2.0 MCP (`mcp.ts`), OpenAPI/catalog (`portal.ts`), local-host & run-data helpers |
 | [`src/engine/`](src/engine/index.ts) | Campaign execution (`scheduler.ts`), advisors (`advisors.ts`), statistical judge (`judge.ts`, `stats.ts`), research archiving/citations (`research.ts`), bootstrap, recovery, KB bridge |
 | [`src/campaigns/`](src/campaigns/index.ts) | `thermite.yaml` parser, host-proportional limits, `createJudgeSnapshot` (`yaml.ts`), mode progress projection (`progress.ts`), `matmul-cpu` sample (`matmul-sample.ts`) |

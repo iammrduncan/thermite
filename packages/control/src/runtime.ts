@@ -84,6 +84,7 @@ import {
   resolvePoolCpuSet,
   resolvePoolPrecedence,
   resolveRunModelSpec,
+  type StoredEvent,
   sanitizeJobError,
   sanitizeJobExcerpt,
   selectNextIdea,
@@ -278,6 +279,11 @@ import {
   type ProviderModelCache,
   type ProviderStore,
 } from "./providers/index.ts";
+import {
+  createEventReactorHost,
+  type EventReactorHost,
+  type ReactorCausalMeta,
+} from "./record/event-reactors.ts";
 import {
   type CloseablePluginSql,
   type ControlRecord,
@@ -2376,6 +2382,7 @@ export async function bootControlRuntime(
   let server: ControlServer | null = null;
   let rootScopeRef: TaskScope | null = null;
   let realPluginHost: PluginHost | null = null;
+  let reactorHostRef: EventReactorHost | null = null;
   let logIngestRef: LogIngestWriter | null = null;
   let llmStoreRef: LlmExchangeStore | null = null;
   const loadedPluginOrder: string[] = [];
@@ -2679,6 +2686,7 @@ export async function bootControlRuntime(
     let closed = false;
     let doorRef: DoorExecutor | null = null;
     let recordRef: ControlRecord | null = null;
+    let currentEffectCausalMeta: ReactorCausalMeta | undefined;
     const pluginHostProxy = new Proxy({} as PluginHost, {
       get(_target, prop) {
         if (!realPluginHost) throw new ThermiteError("INTERNAL", "PluginHost not initialized.");
@@ -9463,10 +9471,8 @@ export async function bootControlRuntime(
         },
       );
     };
-    const onPersistedEvents = async (
-      events: readonly { readonly event: Parameters<ControlRecord["dispatch"]>[0] }[],
-      postState: ControlState,
-    ) => {
+    const onPersistedEvents = async (events: readonly StoredEvent[], postState: ControlState) => {
+      const causalMeta = currentEffectCausalMeta;
       for (const { event: ev } of events) {
         if (ev.type === "run.created") {
           if (ev.campaignYaml) {
@@ -9932,19 +9938,24 @@ export async function bootControlRuntime(
             }
           }
         }
-        if (realPluginHost && !closed) {
+      }
+      if (!closed) {
+        reactorHostRef?.notifyPersisted(events, postState.seq, causalMeta);
+        if (realPluginHost) {
           const host = realPluginHost;
-          void rootScope.spawn(
-            `plugin-event:${ev.type}`,
-            async () => {
-              await host.emitEvent(ev);
-            },
-            {
-              onError: (err) => {
-                if (!closed) log(`plugin event error (${ev.type}): ${errMsg(err)}`);
+          for (const { event: ev } of events) {
+            void rootScope.spawn(
+              `plugin-event:${ev.type}`,
+              async () => {
+                await host.emitEvent(ev);
               },
-            },
-          );
+              {
+                onError: (err) => {
+                  if (!closed) log(`plugin event error (${ev.type}): ${errMsg(err)}`);
+                },
+              },
+            );
+          }
         }
       }
     };
@@ -11630,7 +11641,7 @@ export async function bootControlRuntime(
         fileMode: 0o644,
       },
       now: () => clock.now(),
-      executeEffect: (ef, st) => {
+      executeEffect: async (ef, st, causalMeta) => {
         if (
           inBusHeartbeat === 0 &&
           ef.kind === "notify_live" &&
@@ -11644,7 +11655,12 @@ export async function bootControlRuntime(
           scheduleAutoRecoverNoMachineRuns(st);
           scheduleAutoRecoverInfraPausedRuns(st);
         }
-        return effectRouter.execute(ef, st);
+        currentEffectCausalMeta = ef.kind === "persist_pg" ? causalMeta : undefined;
+        try {
+          await effectRouter.execute(ef, st);
+        } finally {
+          currentEffectCausalMeta = undefined;
+        }
       },
       normalizeJobResult,
       onRunConfigUpdated: () => undefined,
@@ -11865,12 +11881,27 @@ export async function bootControlRuntime(
       if (!webApi) return false;
       return Boolean(await webApi.isAllowNonAirGappedWorkers().catch(() => false));
     };
+    const controlRecord = server.record;
+    const reactorHost = createEventReactorHost({
+      sql,
+      getState: () => controlRecord.getState(),
+      getDoor: () => doorRef,
+      isOfflineMode,
+      clock,
+      shutdownSignal: rootScope.signal,
+      log,
+    });
+    reactorHostRef = reactorHost;
     const rawPluginHost = createPluginHost({
       thermiteVersion: THERMITE_VERSION.replace(/-.+$/, ""),
       localUrl: serverUrl,
       isOfflineMode,
       isAllowNonAirGappedWorkers,
       withHookTimeout,
+      eventReactors: reactorHost.pluginHostBridge,
+      onEventError: ({ pluginName, eventType, error }) => {
+        if (!closed) log(`plugin ${pluginName} onEvent(${eventType}) error: ${errMsg(error)}`);
+      },
       verifyGrant: (g) => activeCallerGrants.has(g),
       callAction: async <N extends CoreActionName>(
         name: N,
@@ -12436,6 +12467,9 @@ export async function bootControlRuntime(
           await Promise.allSettled([...pendingResumes]);
           pendingResumes.clear();
           for (const sid of [...harnessDeltaBuffers.keys()]) flushHarnessDelta(sid);
+          if (reactorHostRef) {
+            await reactorHostRef.drain({ graceMs: 5_000 }).catch(() => {});
+          }
           await unloadAllPlugins();
           await server?.close();
           await logIngestWriter.close().catch(() => {});
@@ -12466,6 +12500,7 @@ export async function bootControlRuntime(
     };
   } catch (err) {
     await rootScopeRef?.close("boot_error").catch(() => {});
+    if (reactorHostRef) await reactorHostRef.drain({ graceMs: 3_000 }).catch(() => {});
     await unloadAllPlugins().catch(() => {});
     if (server) await server.close().catch(() => {});
     if (logIngestRef) await logIngestRef.close().catch(() => {});

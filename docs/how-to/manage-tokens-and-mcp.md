@@ -16,7 +16,7 @@ Every REST (`/v1/*`), MCP (`POST /mcp`), and CLI request evaluates a single capa
 | --- | --- | --- | --- |
 | **`viewer`** | `operator_token` / `ci_token` | `runs:read`, `compute:read`, `settings:read`, `kb:read`, `dashboards:read`, `notebooks:read`, `thermy:read` | All mutating actions, NATS & web plugins. |
 | **`operator`** | `operator_token` | All `viewer` capabilities plus `runs:write`, `attempts:rejudge`, `compute:manage`, `kb:write`, `dashboards:write`, `notebooks:{write,execute}`, `thermy:{chat,approve}` | `runs:edit_judge`, `runs:close`, `attempts:invalidate`, `promotions:approve`, `needs:resolve`, `settings:write`, `tokens:manage`, `plugins:manage`. |
-| **`autonomous_delegate`** | `delegated_agent` | `runs:*`, `attempts:*`, `promotions:approve`, `needs:resolve`, `compute:*`, `kb:*`, `settings:*`, `terminal:input`, `dashboards:*`, `notebooks:*`, `plugin:*` | `tokens:manage`, `plugins:manage`, `thermy:*`, and all owner-session credential routes. |
+| **`autonomous_delegate`** | `delegated_agent` | `runs:*`, `attempts:*`, `promotions:approve`, `needs:resolve`, `compute:*`, `kb:*`, `settings:*`, `terminal:input`, `dashboards:*`, `notebooks:*`, `thermy:read`, `plugin:*` | `tokens:manage`, `plugins:manage`, `thermy:{chat,approve,manage}`, and all owner-session credential routes. |
 | **`owner`** | `owner_session` / `operator_token` | `*` (all Door actions) | Interactive owner-session credential routes still reject Bearer tokens (see [Understand the owner-session credential boundary](#understand-the-owner-session-credential-boundary)). |
 
 Internal campaign agents (`run_worker` and `run_advisor`) are structurally denied (`403 FORBIDDEN`) across every Door, REST, MCP, and plugin endpoint regardless of grant.
@@ -84,7 +84,7 @@ thermite status --json
 
 ## 4. Connect external MCP clients to `POST /mcp`
 
-Thermite Control exposes a built-in **Streamable HTTP MCP** server at `POST /mcp` (JSON-RPC 2.0, `protocolVersion: "2025-03-26"`). Every `tools/list` response is **policy-filtered** for the caller's token: a `viewer` token only sees read-only tools, while an `autonomous_delegate` token sees campaign, attempt, need, promotion, compute, KB, and plugin tools (and never sees `tokens_*` or `plugins_install`).
+Thermite Control exposes a built-in **Streamable HTTP MCP** server at `POST /mcp` (JSON-RPC 2.0, `protocolVersion: "2025-03-26"`). Every `tools/list` response is **policy-filtered** for the caller's token: a `viewer` token only sees read-only tools, while an `autonomous_delegate` token sees campaign, attempt, need, promotion, compute, KB, read-only Thermy (including `thermy_briefing_get`, `thermy_inbox_list`, and `thermy_inbox_get`), and plugin tools (and never sees `tokens_*`, `plugins_install`, or mutating `thermy_*` chat/approval/manage actions). Because minted bearer tokens are immutable, pre-alpha.4 `autonomous_delegate` tokens must be rotated (or minted with `thermy:read`) to expose the read-only Thermy tools.
 
 If Control runs on a remote Linux host bound to `127.0.0.1:8800`, either open an SSH tunnel (`ssh -N -L 8800:127.0.0.1:8800 <user>@<host>`) or connect through your HTTPS reverse proxy (`https://control.example.com/mcp`).
 

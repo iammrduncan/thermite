@@ -192,6 +192,12 @@ export const ThermyPermissionAskSchema = z.object({
   state: z
     .enum(["open", "expired", "allowed", "always", "denied"])
     .describe("Current resolution state of the ask."),
+  mandatoryHold: z
+    .boolean()
+    .optional()
+    .describe(
+      "True when this ask requires explicit per-call human approval (cannot be bypassed by yolo, auto, or Always allow).",
+    ),
   createdAt: z.string().optional().describe("ISO-8601 timestamp when the ask was created."),
 });
 
@@ -201,6 +207,95 @@ export const ThermyPermissionRuleSchema = z.object({
   input: z.string().optional().describe("Optional input pattern matched by the rule."),
   addedAt: z.string().describe("ISO-8601 timestamp when the rule was saved."),
 });
+
+export const ThermyBriefingStatusSchema = z
+  .enum(["none", "queued", "investigating", "ready", "failed", "skipped"])
+  .describe("Lifecycle state of Thermy's autonomous Inbox briefing.");
+
+export const ThermyBriefingEffortSchema = z
+  .enum(["default", "low", "medium", "high"])
+  .describe(
+    "Reasoning effort used for autonomous Inbox and Morning Desk briefings (default uses Thermy's main effort).",
+  );
+
+export const ThermyHomeBriefingSourceSchema = z
+  .enum(["thermy", "deterministic"])
+  .describe(
+    "Whether this Morning Desk overview was written by Thermy or generated deterministically.",
+  );
+
+export const ThermyHomeBriefingStatusSchema = z
+  .enum(["ready", "updating", "fallback", "failed"])
+  .describe("Current Morning Desk written briefing lifecycle state.");
+
+export const ThermyInboxBriefingSchema = z
+  .object({
+    status: ThermyBriefingStatusSchema,
+    headline: z
+      .string()
+      .optional()
+      .describe("Plain-English STE headline (<= 12 words) when ready."),
+    bodyMarkdown: z
+      .string()
+      .optional()
+      .describe("Structured 5-part STE Markdown briefing when ready."),
+    sessionId: z
+      .string()
+      .optional()
+      .describe(
+        "Caller-owned linked Thermy inbox session ID (omitted across distinct principals).",
+      ),
+    turnId: z.string().optional().describe("Turn 1 message ID filtered out of Thread replies."),
+    toolStepsCount: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe("Count of read-only tool calls executed during Turn 1."),
+    durationMs: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe("Wall-clock duration of the briefing investigation in milliseconds."),
+    model: z.string().optional().describe("Model identifier that generated this briefing."),
+    effort: z.string().optional().describe("Reasoning effort level used for this briefing."),
+    error: z.string().optional().describe("Concise redacted error message when status is failed."),
+    skipReason: z
+      .string()
+      .optional()
+      .describe(
+        "Machine reason when skipped (no_provider, offline_mode, spend_cap, disabled, superseded_by_reply, need_resolved, already_briefed).",
+      ),
+    updatedAt: z
+      .string()
+      .optional()
+      .describe("ISO-8601 timestamp of the latest briefing state change."),
+  })
+  .describe("Autonomous STE briefing metadata and content attached to an Inbox item.");
+
+export const ThermyInboxInvestigationStepSchema = z
+  .object({
+    tool: z.string().describe("Read-only tool name called during Turn-1 investigation."),
+    summary: z.string().describe("Concise sanitized summary of what the tool checked."),
+    ok: z.boolean().describe("True when the tool call succeeded."),
+    durationMs: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe("Tool execution duration in milliseconds."),
+  })
+  .describe("Bounded summary of a Turn-1 read-only investigation tool step.");
+
+export const ThermyInboxReplySummarySchema = z
+  .object({
+    id: z.string().describe("Follow-up turn identifier."),
+    userText: z.string().optional().describe("Operator follow-up prompt text."),
+    reply: z.string().optional().describe("Thermy follow-up reply text."),
+    createdAt: z.string().optional().describe("ISO-8601 timestamp when the turn was created."),
+  })
+  .describe("Follow-up reply turn in an Inbox thread (excluding Turn-1 briefing).");
 
 export const ThermyConfigSchema = z
   .object({
@@ -255,8 +350,30 @@ export const ThermyConfigSchema = z
       .nullable()
       .optional()
       .describe("Model ID for session compaction (null uses Thermy's main model)."),
+    autoBriefInbox: z
+      .boolean()
+      .optional()
+      .describe("Automatically investigate new open Inbox items and generate STE briefings."),
+    autoBriefHome: z
+      .boolean()
+      .optional()
+      .describe(
+        "Automatically keep the Morning Desk Home overview written by Thermy as lab state changes.",
+      ),
+    autoBriefEffort: ThermyBriefingEffortSchema.optional().describe(
+      "Reasoning effort used for autonomous Inbox and Morning Desk briefings.",
+    ),
+    autoBriefKinds: z
+      .array(z.string().min(1).max(64).describe("NeedKind identifier eligible for auto-briefing."))
+      .max(32)
+      .optional()
+      .describe(
+        "Need kinds eligible for autonomous briefings (empty/omitted defaults to all actionable kinds).",
+      ),
   })
-  .describe("Thermy model, instructions, persona, compaction, and spend configuration.");
+  .describe(
+    "Thermy model, instructions, persona, compaction, event reactions, and spend configuration.",
+  );
 
 export const ThermyConfigGetOutputSchema = ThermyConfigSchema.extend({
   defaultSoul: z.string().optional().describe("Built-in default Thermy persona prompt text."),
@@ -296,25 +413,46 @@ export const ThermyInboxActionSchema = z.object({
 });
 
 export const ThermyInboxItemSchema = z.object({
-  id: z.string(),
-  needId: z.string(),
-  runId: z.string(),
-  campaignName: z.string(),
-  kindLabel: z.string(),
-  subject: z.string(),
-  preview: z.string(),
-  body: z.string(),
-  evidenceLabel: z.string().optional(),
-  evidenceCode: z.string().optional(),
-  footnote: z.string(),
-  createdAt: z.string(),
-  unread: z.boolean(),
-  starred: z.boolean(),
-  archived: z.boolean(),
-  status: z.enum(["open", "resolved"]),
-  resolvedLabel: z.string().optional(),
-  actions: z.array(ThermyInboxActionSchema),
-  sessionId: z.string().optional(),
+  id: z.string().describe("Unique Inbox item identifier (matches needId)."),
+  needId: z.string().describe("Underlying Need identifier."),
+  needKind: z
+    .string()
+    .describe("Underlying NeedKind identifier (e.g. audit_hold, build_loop, infra_paused)."),
+  runId: z.string().describe("Associated run identifier."),
+  campaignName: z.string().describe("Human-readable campaign name for the run."),
+  kindLabel: z.string().describe("Human-readable category label for the Need."),
+  subject: z
+    .string()
+    .describe("Plain-English STE headline when briefed, or verbatim Need summary."),
+  preview: z.string().describe("Short one-line preview shown in Inbox lists."),
+  body: z.string().describe("STE briefing Markdown when ready, or verbatim Need summary."),
+  rawSummary: z
+    .string()
+    .describe(
+      "Verbatim machine-generated Need summary preserved for the Original technical alert fold.",
+    ),
+  evidenceLabel: z.string().optional().describe("Label for attached technical evidence snippet."),
+  evidenceCode: z
+    .string()
+    .optional()
+    .describe("Verbatim technical evidence excerpt (blocker, proposal, or attempt diagnostic)."),
+  footnote: z.string().describe("Contextual campaign and run footnote."),
+  createdAt: z.string().describe("ISO-8601 timestamp when the Need opened."),
+  unread: z.boolean().describe("True when the item is unread for this caller."),
+  starred: z.boolean().describe("True when the item is starred for this caller."),
+  archived: z.boolean().describe("True when the item is archived for this caller."),
+  status: z
+    .enum(["open", "resolved"])
+    .describe("Current Need lifecycle status (open or resolved)."),
+  resolvedLabel: z.string().optional().describe("Resolution outcome label once resolved."),
+  actions: z.array(ThermyInboxActionSchema).describe("Available 1-click decision actions."),
+  sessionId: z
+    .string()
+    .optional()
+    .describe("Caller-owned linked Thermy inbox session ID (omitted across distinct principals)."),
+  briefing: ThermyInboxBriefingSchema.optional().describe(
+    "Autonomous STE briefing state and content for this Inbox item.",
+  ),
 });
 
 export const ThermyMemoryItemSchema = z.object({
@@ -427,7 +565,8 @@ export const THERMY_PLUGIN_ACTIONS = {
 
   briefing_get: defineAction({
     name: "thermy.briefing_get",
-    summary: "Build a deterministic zero-token morning brief from runs, needs, and inbox.",
+    summary:
+      "Return Thermy's Morning Desk lab overview (Thermy-written STE summary when ready, or clean deterministic overview).",
     capability: "thermy:read",
     idempotent: true,
     deferScopeToHandler: true,
@@ -437,8 +576,34 @@ export const THERMY_PLUGIN_ACTIONS = {
     input: EmptyInput,
     output: z.object({
       generatedAt: z.string().describe("ISO-8601 timestamp when the briefing was generated."),
-      headline: z.string().describe("One-line status headline summarizing workspace state."),
+      source: ThermyHomeBriefingSourceSchema,
+      status: ThermyHomeBriefingStatusSchema,
+      headline: z.string().describe("Plain-English status headline summarizing workspace state."),
       summary: z.string().describe("Short narrative overview of runs, needs, and inbox state."),
+      narrative: z
+        .string()
+        .describe(
+          "Plain-English 1-2 paragraph ASD-STE100 written lab summary (zero raw markdown links, URLs, or duplicate card lists).",
+        ),
+      updatedAt: z
+        .string()
+        .optional()
+        .describe("ISO-8601 timestamp when Thermy last generated the written summary."),
+      model: z
+        .string()
+        .optional()
+        .describe("Model identifier that generated the Morning Desk summary."),
+      effort: z.string().optional().describe("Reasoning effort used for the Morning Desk summary."),
+      error: z
+        .string()
+        .optional()
+        .describe("Concise redacted error message when status is failed."),
+      stale: z
+        .boolean()
+        .optional()
+        .describe(
+          "True when lab state changed after the cached narrative was written and a refresh is queued.",
+        ),
       activeRunsCount: z.number().int().nonnegative().describe("Count of currently active runs."),
       openNeedsCount: z
         .number()
@@ -454,6 +619,34 @@ export const THERMY_PLUGIN_ACTIONS = {
       highlights: z
         .array(ThermyBriefingHighlightSchema)
         .describe("Ordered list of notable run, need, promotion, breaker, and inbox highlights."),
+    }),
+  }),
+
+  briefing_refresh: defineAction({
+    name: "thermy.briefing_refresh",
+    summary: "Regenerate Thermy's Morning Desk written lab summary immediately.",
+    capability: "thermy:chat",
+    idempotent: true,
+    deferScopeToHandler: true,
+    http: { method: "POST", path: "/v1/plugins/thermy/briefing/refresh", cacheControl: "no-store" },
+    cli: { path: "thermite plugin thermy briefing-refresh" },
+    input: z.object({
+      force: z
+        .boolean()
+        .optional()
+        .describe("When true, regenerate even when the lab state fingerprint has not changed."),
+    }),
+    output: z.object({
+      status: ThermyHomeBriefingStatusSchema,
+      alreadyRunning: z
+        .boolean()
+        .describe("True when a Morning Desk refresh was already in flight."),
+      skippedReason: z
+        .string()
+        .optional()
+        .describe(
+          "Reason when skipped without calling the model (quiet_lab, no_provider, offline_mode, spend_cap, unchanged).",
+        ),
     }),
   }),
 
@@ -766,7 +959,7 @@ export const THERMY_PLUGIN_ACTIONS = {
   config_get: defineAction({
     name: "thermy.config_get",
     summary:
-      "Get Thermy model, thinking effort, instructions, soul, compaction, and daily spend cap.",
+      "Get Thermy model, thinking effort, instructions, soul, compaction, event reactions, and daily spend cap.",
     capability: "thermy:read",
     idempotent: true,
     deferScopeToHandler: true,
@@ -780,7 +973,7 @@ export const THERMY_PLUGIN_ACTIONS = {
   config_update: defineAction({
     name: "thermy.config_update",
     summary:
-      "Update Thermy model, thinking effort, instructions, soul, compaction, or daily spend cap.",
+      "Update Thermy model, thinking effort, instructions, soul, compaction, event reactions, or daily spend cap.",
     capability: "thermy:manage",
     idempotent: true,
     deferScopeToHandler: true,
@@ -818,6 +1011,60 @@ export const THERMY_PLUGIN_ACTIONS = {
       items: z.array(ThermyInboxItemSchema).describe("Matching Inbox items."),
       unreadCount: z.number().int().nonnegative().describe("Total unread Inbox items."),
       totalCount: z.number().int().nonnegative().describe("Total Inbox items matching the filter."),
+    }),
+  }),
+
+  inbox_get: defineAction({
+    name: "thermy.inbox_get",
+    summary:
+      "Retrieve a single Inbox item in full, including its STE briefing, verbatim raw alert, Turn-1 investigation steps, and caller-owned replies.",
+    capability: "thermy:read",
+    idempotent: true,
+    deferScopeToHandler: true,
+    http: { method: "GET", path: "/v1/plugins/thermy/inbox/:itemId", cacheControl: "no-store" },
+    mcp: { readOnly: true },
+    cli: { path: "thermite plugin thermy inbox-get" },
+    input: z.object({
+      itemId: z.string().min(1).max(128).describe("Inbox item / Need ID to retrieve in full."),
+    }),
+    output: z.object({
+      item: ThermyInboxItemSchema.describe(
+        "Full Inbox item including STE briefing, rawSummary, evidence, and actions.",
+      ),
+      investigationSteps: z
+        .array(ThermyInboxInvestigationStepSchema)
+        .describe("Bounded summary of Turn-1 investigation tool steps stored with the briefing."),
+      replies: z
+        .array(ThermyInboxReplySummarySchema)
+        .describe(
+          "Follow-up thread replies visible to the calling principal (Turn-1 briefing turn filtered out; private cross-principal sessions omitted).",
+        ),
+    }),
+  }),
+
+  inbox_briefing_refresh: defineAction({
+    name: "thermy.inbox_briefing_refresh",
+    summary: "Generate or re-run Thermy's autonomous STE briefing for an Inbox item.",
+    capability: "thermy:chat",
+    idempotent: true,
+    deferScopeToHandler: true,
+    http: {
+      method: "POST",
+      path: "/v1/plugins/thermy/inbox/:itemId/briefing/refresh",
+      cacheControl: "no-store",
+    },
+    cli: { path: "thermite plugin thermy inbox-briefing-refresh" },
+    input: z.object({
+      itemId: z.string().min(1).max(128).describe("Inbox item / Need ID to brief."),
+      force: z.boolean().optional().describe("When true, re-run briefing even if already ready."),
+    }),
+    output: z.object({
+      itemId: z.string().describe("Target Inbox item ID."),
+      status: ThermyBriefingStatusSchema,
+      sessionId: z.string().optional().describe("Caller-owned linked inbox session ID."),
+      alreadyRunning: z
+        .boolean()
+        .describe("True when an active briefing investigation was already in flight."),
     }),
   }),
 

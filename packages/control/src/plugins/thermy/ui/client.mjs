@@ -33,7 +33,8 @@ const PERMISSION_MODES = [
   {
     value: "yolo",
     label: "Yolo",
-    about: "Runs every action in Thermy's grant without asking.",
+    about:
+      "Runs every action in Thermy's grant without asking, except Tier 3 judge edits (which still require per-call approval).",
   },
 ];
 
@@ -43,6 +44,121 @@ const EFFORT_OPTIONS = [
   { value: "medium", label: "Medium" },
   { value: "high", label: "High" },
 ];
+
+const AUTO_BRIEF_EFFORT_OPTIONS = [
+  { value: "low", label: "Low (recommended)" },
+  { value: "default", label: "Same as Thermy" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+];
+
+const REACTION_KIND_GROUPS = [
+  {
+    id: "audit",
+    label: "Audit holds & timeouts",
+    kinds: ["audit_hold", "audit_timeout"],
+  },
+  {
+    id: "approval",
+    label: "Promotion approvals",
+    kinds: ["approval"],
+  },
+  {
+    id: "breakers",
+    label: "Circuit breakers & infra crashes",
+    kinds: ["build_loop", "goal_stalled", "worker_blocked", "infra_paused"],
+  },
+  {
+    id: "research",
+    label: "Research pauses & question proposals",
+    kinds: ["research_oscillation", "research_question_proposal"],
+  },
+  {
+    id: "other",
+    label: "Planner failures & custom alerts",
+    kinds: ["planner_failed", "custom"],
+  },
+];
+
+const ALL_REACTION_NEED_KINDS = REACTION_KIND_GROUPS.flatMap((g) => g.kinds);
+
+function isReactionGroupEnabled(autoBriefKinds, group) {
+  if (!Array.isArray(autoBriefKinds) || autoBriefKinds.length === 0) return true;
+  return group.kinds.some((k) => autoBriefKinds.includes(k));
+}
+
+function computeNextAutoBriefKinds(autoBriefKinds, group, nextEnabled) {
+  const base =
+    !Array.isArray(autoBriefKinds) || autoBriefKinds.length === 0
+      ? new Set(ALL_REACTION_NEED_KINDS)
+      : new Set(autoBriefKinds);
+  for (const k of group.kinds) {
+    if (nextEnabled) base.add(k);
+    else base.delete(k);
+  }
+  if (base.size === 0) return { empty: true, kinds: [] };
+  if (ALL_REACTION_NEED_KINDS.every((k) => base.has(k))) return { empty: false, kinds: [] };
+  return { empty: false, kinds: Array.from(base) };
+}
+
+function parseInboxItemQuery(query) {
+  const raw =
+    typeof query === "string" && query
+      ? query
+      : typeof window !== "undefined"
+        ? (window.location.hash.split("?")[1] ?? "")
+        : "";
+  if (!raw) return "";
+  try {
+    return (new URLSearchParams(raw).get("item") || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+function formatBriefingDuration(durationMs) {
+  const ms = Number(durationMs);
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function normalizeInvestigationSteps(detailSteps, turnSteps) {
+  if (Array.isArray(turnSteps) && turnSteps.length > 0) {
+    return turnSteps.map((s, idx) => normalizeTraceStep(s, idx)).filter(Boolean);
+  }
+  if (!Array.isArray(detailSteps) || detailSteps.length === 0) return [];
+  return detailSteps
+    .filter((s) => s && typeof s === "object")
+    .map((s, idx) => ({
+      type: "tool",
+      id: `inv_${idx}_${String(s.tool || "tool")}`,
+      name: String(s.tool || "tool"),
+      done: true,
+      ...(s.ok === false ? { error: true } : {}),
+      ...(s.summary ? { output: String(s.summary) } : {}),
+      ...(typeof s.durationMs === "number" && Number.isFinite(s.durationMs)
+        ? { durationMs: s.durationMs }
+        : {}),
+    }));
+}
+
+function resolveInboxRowHeadline(item) {
+  if (item?.briefing?.status === "ready" && item.briefing.headline) {
+    return item.briefing.headline;
+  }
+  const subj = String(item?.subject || "").trim();
+  const raw = String(item?.rawSummary || "").trim();
+  if (subj && subj.length <= 96 && (!raw || subj !== raw)) {
+    return subj;
+  }
+  if (subj && subj.length <= 96) {
+    return subj;
+  }
+  const kind = item?.kindLabel || "Alert";
+  const camp = item?.campaignName || item?.runId || "run";
+  return `${kind} on ${camp}`;
+}
 
 const REVIEWER_EFFORT_OPTIONS = [
   { value: "low", label: "Low" },
@@ -290,6 +406,18 @@ const BASE_THERMY_TOOL_LABELS = {
     done: "Listed runs",
     failed: "Could not list runs",
   },
+  runs_get_campaign: {
+    doing: "Reading campaign config",
+    done: "Read campaign config",
+    failed: "Could not read campaign",
+    gist: (i) => i?.runId,
+  },
+  needs_list: {
+    doing: "Reading open holds",
+    done: "Read open holds",
+    failed: "Could not read holds",
+    gist: (i) => i?.runId,
+  },
   attempts_list: {
     doing: "Reading recent attempts",
     done: "Read recent attempts",
@@ -302,10 +430,46 @@ const BASE_THERMY_TOOL_LABELS = {
     failed: "Could not read diff",
     gist: (i) => i?.attemptId,
   },
+  attempts_logs: {
+    doing: "Reading attempt logs",
+    done: "Read attempt logs",
+    failed: "Could not read logs",
+    gist: (i) => i?.attemptId,
+  },
+  events_list: {
+    doing: "Checking run events",
+    done: "Checked run events",
+    failed: "Could not read events",
+    gist: (i) => i?.type ?? i?.runId,
+  },
+  logs_query: {
+    doing: "Querying run logs",
+    done: "Queried run logs",
+    failed: "Could not query logs",
+    gist: (i) => i?.runId ?? i?.q,
+  },
   machines_list: {
     doing: "Checking machines",
     done: "Checked machines",
     failed: "Could not check machines",
+  },
+  machines_get: {
+    doing: "Checking runner health",
+    done: "Checked runner health",
+    failed: "Could not check runner",
+    gist: (i) => i?.machineId,
+  },
+  ideas_list: {
+    doing: "Checking research ideas",
+    done: "Checked research ideas",
+    failed: "Could not read ideas",
+    gist: (i) => i?.runId,
+  },
+  llm_requests_list: {
+    doing: "Checking model requests",
+    done: "Checked model requests",
+    failed: "Could not read requests",
+    gist: (i) => i?.runId,
   },
   campaigns_dry_run: {
     doing: "Validating campaign",
@@ -1305,6 +1469,8 @@ export function createThermyApi(rt) {
   return {
     status: () => callThermy(rt, "GET", "/v1/plugins/thermy/status"),
     briefingGet: () => callThermy(rt, "GET", "/v1/plugins/thermy/briefing"),
+    briefingRefresh: (input) =>
+      callThermy(rt, "POST", "/v1/plugins/thermy/briefing/refresh", input ?? {}),
     sessionsList: (params) => callThermy(rt, "GET", "/v1/plugins/thermy/sessions", params),
     sessionGet: (sessionId, params) =>
       callThermy(rt, "GET", `/v1/plugins/thermy/sessions/${encodeURIComponent(sessionId)}`, params),
@@ -1330,6 +1496,15 @@ export function createThermyApi(rt) {
     configGet: () => callThermy(rt, "GET", "/v1/plugins/thermy/config"),
     configUpdate: (input) => callThermy(rt, "PATCH", "/v1/plugins/thermy/config", input),
     inboxList: (params) => callThermy(rt, "GET", "/v1/plugins/thermy/inbox", params),
+    inboxGet: (itemId) =>
+      callThermy(rt, "GET", `/v1/plugins/thermy/inbox/${encodeURIComponent(itemId)}`),
+    inboxBriefingRefresh: (itemId, input) =>
+      callThermy(
+        rt,
+        "POST",
+        `/v1/plugins/thermy/inbox/${encodeURIComponent(itemId)}/briefing/refresh`,
+        { itemId, ...(input ?? {}) },
+      ),
     inboxUpdate: (input) => callThermy(rt, "POST", "/v1/plugins/thermy/inbox/update", input),
     inboxReply: (itemId, text, files) =>
       callThermy(rt, "POST", `/v1/plugins/thermy/inbox/${encodeURIComponent(itemId)}/reply`, {
@@ -1677,6 +1852,7 @@ const ICONS = {
     ),
   download: (h, cls = "size-3.5") =>
     svgIcon(h, ["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "m7 10 5 5 5-5", "M12 15V3"], cls),
+  loaderCircle: (h, cls = "size-3.5") => svgIcon(h, ["M21 12a9 9 0 1 1-6.219-8.56"], cls),
 };
 
 // =============================================================================
@@ -1716,6 +1892,7 @@ export function createThermyStore(rt) {
     clientId,
     booted: false,
     briefingLoaded: false,
+    briefingRefreshing: false,
     providersLoaded: false,
     bootError: "",
     status: null,
@@ -1752,11 +1929,17 @@ export function createThermyStore(rt) {
       effectiveSoulSource: "default",
       idleCompactMinutes: 30,
       idleCompactTokens: 30000,
+      autoBriefInbox: true,
+      autoBriefHome: true,
+      autoBriefEffort: "low",
+      autoBriefKinds: [],
     },
     providers: [],
     providerModelsById: {},
     providerModelsLoading: {},
     inbox: [],
+    inboxDetailsById: {},
+    inboxRefreshingById: {},
     unreadCount: 0,
     totalCount: 0,
     selectedInboxId: "",
@@ -1842,6 +2025,26 @@ export function createThermyStore(rt) {
         return null;
       }
     });
+  }
+
+  async function triggerBriefingRefresh(opts) {
+    update((prev) => ({
+      ...prev,
+      briefingRefreshing: true,
+      sendingError: "",
+      briefing: prev.briefing ? { ...prev.briefing, status: "updating" } : prev.briefing,
+    }));
+    try {
+      const res = await api.briefingRefresh(opts ?? { force: true });
+      await refreshBriefing();
+      return res;
+    } catch (e) {
+      update({ sendingError: errMsg(e) });
+      await refreshBriefing();
+      return null;
+    } finally {
+      update({ briefingRefreshing: false });
+    }
   }
 
   function refreshSessions() {
@@ -2099,6 +2302,16 @@ export function createThermyStore(rt) {
               typeof cfg?.idleCompactMinutes === "number" ? cfg.idleCompactMinutes : 30,
             idleCompactTokens:
               typeof cfg?.idleCompactTokens === "number" ? cfg.idleCompactTokens : 30000,
+            autoBriefInbox: cfg?.autoBriefInbox !== undefined ? Boolean(cfg.autoBriefInbox) : true,
+            autoBriefHome: cfg?.autoBriefHome !== undefined ? Boolean(cfg.autoBriefHome) : true,
+            autoBriefEffort:
+              cfg?.autoBriefEffort === "default" ||
+              cfg?.autoBriefEffort === "low" ||
+              cfg?.autoBriefEffort === "medium" ||
+              cfg?.autoBriefEffort === "high"
+                ? cfg.autoBriefEffort
+                : "low",
+            autoBriefKinds: Array.isArray(cfg?.autoBriefKinds) ? cfg.autoBriefKinds : [],
           },
           providers: nextProviders,
           ...(Array.isArray(providers) ? { providersLoaded: true } : {}),
@@ -2146,6 +2359,99 @@ export function createThermyStore(rt) {
         return [];
       }
     });
+  }
+
+  function loadInboxDetail(itemId) {
+    if (!itemId) return Promise.resolve(null);
+    return dedupeInFlight(`inboxGet:${itemId}`, async () => {
+      try {
+        const res = await api.inboxGet(itemId);
+        if (res && typeof res === "object") {
+          update((prev) => ({
+            ...prev,
+            inboxDetailsById: { ...prev.inboxDetailsById, [itemId]: res },
+            ...(res.item?.id
+              ? {
+                  inbox: prev.inbox.map((it) =>
+                    it.id === res.item.id ? { ...it, ...res.item } : it,
+                  ),
+                }
+              : {}),
+          }));
+        }
+        return res;
+      } catch {
+        return null;
+      }
+    });
+  }
+
+  async function triggerInboxBriefingRefresh(itemId, opts) {
+    if (!itemId) return null;
+    update((prev) => ({
+      ...prev,
+      sendingError: "",
+      inboxRefreshingById: { ...prev.inboxRefreshingById, [itemId]: true },
+      inbox: prev.inbox.map((it) =>
+        it.id === itemId
+          ? {
+              ...it,
+              briefing: {
+                ...(it.briefing ?? {}),
+                status: "investigating",
+                error: undefined,
+              },
+            }
+          : it,
+      ),
+    }));
+    try {
+      const res = await api.inboxBriefingRefresh(itemId, opts ?? { force: true });
+      const sid = typeof res?.sessionId === "string" ? res.sessionId : "";
+      if (sid) {
+        update((prev) => ({
+          ...prev,
+          inbox: prev.inbox.map((it) =>
+            it.id === itemId
+              ? {
+                  ...it,
+                  sessionId: it.sessionId || sid,
+                  briefing: {
+                    ...(it.briefing ?? {}),
+                    status: res?.status || "investigating",
+                    sessionId: sid,
+                  },
+                }
+              : it,
+          ),
+        }));
+        if (getState().selectedInboxId === itemId) {
+          connectStream(sid);
+          void loadSession(sid);
+        }
+      }
+      await Promise.all([refreshInbox(), loadInboxDetail(itemId)]);
+      return res;
+    } catch (e) {
+      update({ sendingError: errMsg(e) });
+      await refreshInbox();
+      return null;
+    } finally {
+      update((prev) => {
+        const next = { ...prev.inboxRefreshingById };
+        delete next[itemId];
+        return { ...prev, inboxRefreshingById: next };
+      });
+    }
+  }
+
+  async function stopInboxBriefing(itemId) {
+    const item = getState().inbox.find((i) => i.id === itemId);
+    const sid = item?.sessionId || item?.briefing?.sessionId || "";
+    if (sid) {
+      await stopTurn(sid);
+    }
+    await Promise.all([refreshInbox(), loadInboxDetail(itemId)]);
   }
 
   function refreshMemories(query) {
@@ -2706,6 +3012,54 @@ export function createThermyStore(rt) {
       applySessionMoved(payload);
       return;
     }
+    if (eventName === "briefing") {
+      const nextStatus = typeof payload.status === "string" ? payload.status : "";
+      if (nextStatus === "updating") {
+        update((prev) => ({
+          ...prev,
+          briefing: prev.briefing ? { ...prev.briefing, status: "updating" } : prev.briefing,
+        }));
+      }
+      void refreshBriefing();
+      return;
+    }
+    if (eventName === "inbox") {
+      const itemId = typeof payload.itemId === "string" ? payload.itemId : "";
+      const sid = typeof payload.sessionId === "string" ? payload.sessionId : "";
+      const nextStatus = typeof payload.status === "string" ? payload.status : "";
+      if (itemId && (nextStatus || sid)) {
+        update((prev) => ({
+          ...prev,
+          inbox: prev.inbox.map((it) =>
+            it.id === itemId
+              ? {
+                  ...it,
+                  ...(sid && !it.sessionId ? { sessionId: sid } : {}),
+                  ...(nextStatus
+                    ? {
+                        briefing: {
+                          ...(it.briefing ?? {}),
+                          status: nextStatus,
+                          ...(sid ? { sessionId: sid } : {}),
+                          ...(payload.updatedAt ? { updatedAt: String(payload.updatedAt) } : {}),
+                        },
+                      }
+                    : {}),
+                }
+              : it,
+          ),
+        }));
+      }
+      void refreshInbox();
+      if (itemId && state.selectedInboxId === itemId) {
+        void loadInboxDetail(itemId);
+        if (sid) {
+          connectStream(sid);
+          void loadSession(sid);
+        }
+      }
+      return;
+    }
     if (eventName === "status") {
       update((prev) => ({
         ...prev,
@@ -2876,6 +3230,8 @@ export function createThermyStore(rt) {
         "error",
         "session_moved",
         "ui_command",
+        "inbox",
+        "briefing",
       ]) {
         es.addEventListener(ev, (msg) => {
           try {
@@ -4000,12 +4356,16 @@ export function createThermyStore(rt) {
     bootstrap,
     refreshStatus,
     refreshBriefing,
+    triggerBriefingRefresh,
     refreshSessions,
     loadSession,
     refreshPermissions,
     loadProviderModels,
     refreshConfig,
     refreshInbox,
+    loadInboxDetail,
+    triggerInboxBriefingRefresh,
+    stopInboxBriefing,
     refreshMemories,
     refreshLibrary,
     refreshBotPlugins,
@@ -4305,6 +4665,19 @@ function makeSharedUi(rt, store) {
           ...(markdownComponents ? { components: markdownComponents } : {}),
         },
         normalized,
+      );
+    }
+    const paragraphs = normalized
+      .split(/\n{2,}/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (paragraphs.length > 1) {
+      return h(
+        "div",
+        { className: "flex flex-col gap-3 text-sm leading-relaxed text-foreground" },
+        ...paragraphs.map((p, idx) =>
+          h("p", { key: idx, className: "m-0 whitespace-pre-wrap" }, p),
+        ),
       );
     }
     return h(
@@ -5027,6 +5400,7 @@ function makeSharedUi(rt, store) {
 
     const formatted = JSON.stringify(ask.input ?? {}, null, 2);
     const long = formatted.length > 260;
+    const isMandatoryHold = Boolean(ask?.mandatoryHold);
 
     const handleResolve = async (answer, reasonNote) => {
       setBusy(true);
@@ -5078,6 +5452,12 @@ function makeSharedUi(rt, store) {
           ),
       ),
       ask.reason && h("p", { className: "text-xs text-soft" }, ask.reason),
+      isMandatoryHold &&
+        h(
+          "p",
+          { "data-testid": "thermy-ask-mandatory-note", className: "text-xs text-quiet" },
+          "Per-call approval required — this action cannot be saved as always allowed.",
+        ),
       denying
         ? h(
             "div",
@@ -5123,19 +5503,20 @@ function makeSharedUi(rt, store) {
                 disabled: busy,
                 onClick: () => void handleResolve("once"),
               },
-              "Approve once",
+              "Allow once",
             ),
-            h(
-              P.Button,
-              {
-                type: "button",
-                size: "sm",
-                variant: "outline",
-                disabled: busy,
-                onClick: () => void handleResolve("always"),
-              },
-              `Always allow ${ask.tool}`,
-            ),
+            !isMandatoryHold &&
+              h(
+                P.Button,
+                {
+                  type: "button",
+                  size: "sm",
+                  variant: "outline",
+                  disabled: busy,
+                  onClick: () => void handleResolve("always"),
+                },
+                `Always allow ${ask.tool}`,
+              ),
             h(
               P.Button,
               {
@@ -6002,12 +6383,13 @@ function makeSharedUi(rt, store) {
               h(
                 M.TextLink,
                 {
-                  href: "#/plugins/inbox",
+                  href: `#/plugins/inbox?item=${encodeURIComponent(activeDetail.inboxItemId)}`,
                   onClick: (e) => {
                     store.update({ selectedInboxId: activeDetail.inboxItemId });
+                    const target = `#/plugins/inbox?item=${encodeURIComponent(activeDetail.inboxItemId)}`;
                     if (navigate) {
                       e.preventDefault();
-                      navigate("#/plugins/inbox");
+                      navigate(target);
                     }
                   },
                   className: "ml-2 shrink-0 text-xs",
@@ -6116,8 +6498,15 @@ function makeHomeSurface(rt, store, ui) {
   const { createElement: h, Fragment, useEffect } = rt.React;
   const M = rt.magnesium.parts;
   const P = rt.magnesium.primitives;
-  const { useThermySelector, useViewportWidth, ThermyAvatar, FxbotComposer, ThermyPageViewerHost } =
-    ui;
+  const {
+    useThermySelector,
+    useViewportWidth,
+    useChatModule,
+    ThermyAvatar,
+    MarkdownText,
+    FxbotComposer,
+    ThermyPageViewerHost,
+  } = ui;
 
   function CompactRunList({ runs, blockedRunIds }) {
     if (!runs || runs.length === 0) {
@@ -6190,6 +6579,7 @@ function makeHomeSurface(rt, store, ui) {
     const state = useThermySelector((s) => ({
       booted: s.booted,
       briefingLoaded: s.briefingLoaded,
+      briefingRefreshing: s.briefingRefreshing,
       status: s.status,
       briefing: s.briefing,
       sessions: s.sessions,
@@ -6204,6 +6594,7 @@ function makeHomeSurface(rt, store, ui) {
       providerModelsLoading: s.providerModelsLoading,
       sendingError: s.sendingError,
     }));
+    const chatMod = useChatModule();
     const vw = useViewportWidth();
     const isDesktop = vw >= 1024;
     const home = slotCtx.homeContext;
@@ -6226,6 +6617,17 @@ function makeHomeSurface(rt, store, ui) {
       !isNoModel &&
       !state.briefing &&
       (!state.booted || !state.briefingLoaded || Boolean(home?.loading));
+    const briefingStatus = state.briefing?.status ?? "";
+    const isUpdating = Boolean(state.briefingRefreshing || briefingStatus === "updating");
+    const isFailed = briefingStatus === "failed";
+    const isThermyWritten = state.briefing?.source === "thermy";
+    const isLabQuiet =
+      !isNoModel &&
+      !briefingPending &&
+      home.activeRuns.length === 0 &&
+      openItems.length === 0 &&
+      (state.briefing?.activeRunsCount ?? 0) === 0 &&
+      (state.briefing?.openNeedsCount ?? 0) === 0;
     const hasSkills = (state.botPlugins ?? []).some(
       (p) => p.installed && p.enabled && p.kind === "skill",
     );
@@ -6234,17 +6636,54 @@ function makeHomeSurface(rt, store, ui) {
     const openInboxItem = (itemId) => {
       store.update({ selectedInboxId: itemId });
       void store.updateInboxItems([itemId], { unread: false });
-      if (slotCtx.navigate) slotCtx.navigate("#/plugins/inbox");
-      else window.location.hash = "#/plugins/inbox";
+      const target = `#/plugins/inbox?item=${encodeURIComponent(itemId)}`;
+      if (slotCtx.navigate) slotCtx.navigate(target);
+      else window.location.hash = target;
     };
+
+    const headlineText = isNoModel
+      ? "Thermy has no provider"
+      : state.briefing?.headline ||
+        (isLabQuiet
+          ? "All quiet across your lab."
+          : openItems.length > 0
+            ? `${openItems.length} ${openItems.length === 1 ? "decision waits" : "decisions wait"} in Inbox`
+            : "Campaigns are running steadily");
+
+    const narrativeText =
+      state.briefing?.narrative ||
+      state.briefing?.summary ||
+      (isLabQuiet
+        ? "No campaigns are running and your Inbox is clear. Describe what you want to optimize below, or start a new campaign."
+        : "Active campaigns and open decisions are listed on the right.");
+
+    const updatedRel = state.briefing?.updatedAt
+      ? formatRelativeTime(state.briefing.updatedAt)
+      : "";
+    const updatedMetaLabel = updatedRel
+      ? `Written by Thermy · Updated ${updatedRel === "Just now" ? "just now" : updatedRel}`
+      : "Written by Thermy";
 
     const liftToThermyWithPrompt = async (text, files) => {
       const trimmed = String(text ?? "").trim();
       const isContextCommand = /^\/(?:compact|fresh|clear|new|stop)(?:\s|$)/i.test(trimmed);
       const sid = isContextCommand ? state.activeSessionId || "" : await store.startFreshThread();
+      const screenSummary = [headlineText, narrativeText]
+        .filter(Boolean)
+        .join("\n\n")
+        .slice(0, 4000);
       if (slotCtx.navigate) slotCtx.navigate("#/plugins/thermy");
       else window.location.hash = "#/plugins/thermy";
-      void store.sendMessage(text, { files, sessionId: sid || undefined });
+      void store.sendMessage(text, {
+        files,
+        sessionId: sid || undefined,
+        routeContext: {
+          hash: "#/home",
+          label: "Home · Morning Desk",
+          surface: "home",
+          ...(screenSummary ? { screenSummary } : {}),
+        },
+      });
     };
 
     const liftToThermySession = (sessionId) => {
@@ -6259,16 +6698,6 @@ function makeHomeSurface(rt, store, ui) {
       ICONS.plus(h, "size-3.5"),
       "New campaign",
     );
-
-    const briefSummary =
-      state.briefing?.summary ||
-      (home.activeRuns.length > 0
-        ? `${home.activeRuns.length} active ${home.activeRuns.length === 1 ? "run" : "runs"} across ${home.onlineCount} online ${home.onlineCount === 1 ? "machine" : "machines"}.${openItems.length > 0 ? ` ${openItems.length} item${openItems.length === 1 ? "" : "s"} waiting in Inbox.` : " Inbox is clear."}`
-        : "Your lab is ready. Describe what you want to optimize, drop a file, or ask Thermy to check your enrolled machines.");
-
-    const highlights = Array.isArray(state.briefing?.highlights)
-      ? state.briefing.highlights.slice(0, 3)
-      : [];
 
     return h(
       M.Workbench,
@@ -6304,11 +6733,70 @@ function makeHomeSurface(rt, store, ui) {
                 { className: "flex w-full flex-col gap-5" },
                 h(
                   "div",
-                  { className: "flex flex-col gap-2.5" },
+                  { className: "flex flex-col gap-3" },
                   h(
                     "div",
-                    { className: "flex items-center gap-2.5" },
-                    h(ThermyAvatar, { size: "small", asleep: isNoModel }),
+                    { className: "flex flex-col gap-2" },
+                    h(
+                      "div",
+                      { className: "flex items-center justify-between gap-3" },
+                      h(
+                        "div",
+                        { className: "flex min-w-0 items-center gap-2.5" },
+                        h(ThermyAvatar, { size: "small", asleep: isNoModel }),
+                        h(
+                          "div",
+                          {
+                            className:
+                              "flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-quiet",
+                          },
+                          h("span", null, greetingForHour()),
+                          !isNoModel &&
+                            !briefingPending &&
+                            !isLabQuiet &&
+                            h(
+                              Fragment,
+                              null,
+                              h("span", { "aria-hidden": "true" }, "·"),
+                              isUpdating
+                                ? h(
+                                    "span",
+                                    { "data-testid": "home-briefing-updating" },
+                                    h(M.Status, { tone: "working" }, "Updating summary…"),
+                                  )
+                                : isThermyWritten
+                                  ? h(
+                                      "span",
+                                      { "data-testid": "home-briefing-meta" },
+                                      updatedMetaLabel,
+                                    )
+                                  : h(
+                                      "span",
+                                      { "data-testid": "home-briefing-meta" },
+                                      "Live snapshot",
+                                    ),
+                            ),
+                        ),
+                      ),
+                      !isNoModel &&
+                        !briefingPending &&
+                        !isLabQuiet &&
+                        h(
+                          P.Button,
+                          {
+                            type: "button",
+                            variant: "ghost",
+                            size: "xs",
+                            "data-testid": "home-briefing-refresh",
+                            disabled: isUpdating,
+                            onClick: () => void store.triggerBriefingRefresh({ force: true }),
+                            className: "shrink-0 gap-1.5 text-xs text-soft hover:text-foreground",
+                            title: "Refresh Morning Desk summary",
+                          },
+                          ICONS.refreshCw(h, `size-3.5 ${isUpdating ? "animate-spin" : ""}`),
+                          h("span", null, isUpdating ? "Updating" : "Refresh"),
+                        ),
+                    ),
                     briefingPending
                       ? P?.Skeleton
                         ? h(P.Skeleton, {
@@ -6321,10 +6809,11 @@ function makeHomeSurface(rt, store, ui) {
                           })
                       : h(
                           "h2",
-                          { className: "text-lg font-semibold tracking-tight text-foreground" },
-                          isNoModel
-                            ? "Thermy has no provider"
-                            : state.briefing?.headline || greetingForHour(),
+                          {
+                            "data-testid": "home-briefing-headline",
+                            className: "text-lg font-semibold tracking-tight text-foreground",
+                          },
+                          headlineText,
                         ),
                   ),
                   isNoModel
@@ -6335,7 +6824,7 @@ function makeHomeSurface(rt, store, ui) {
                           "p",
                           { className: "text-sm leading-relaxed text-soft" },
                           state.status?.degradedReason ||
-                            "Connect a model provider in Setup › Providers so Thermy can brief you on overnight runs and start conversations.",
+                            "Connect a model provider in Setup › Providers so Thermy can summarize your lab overnight and explain Inbox holds in plain English.",
                         ),
                         h(
                           M.Act,
@@ -6377,37 +6866,45 @@ function makeHomeSurface(rt, store, ui) {
                         )
                       : h(
                           "div",
-                          { className: "flex flex-col gap-2" },
+                          { className: "flex flex-col gap-3" },
                           h(
-                            "p",
-                            { className: "text-sm leading-relaxed text-foreground" },
-                            briefSummary,
+                            "div",
+                            {
+                              "data-testid": "home-briefing-narrative",
+                              className:
+                                "flex flex-col gap-3 text-sm leading-relaxed text-foreground",
+                            },
+                            h(MarkdownText, {
+                              text: narrativeText,
+                              chatMod,
+                              navigate: slotCtx.navigate,
+                            }),
                           ),
-                          highlights.length > 0 &&
+                          isFailed &&
                             h(
-                              "div",
+                              M.Callout,
                               {
-                                className:
-                                  "flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-soft",
+                                tone: "needs",
+                                "data-testid": "home-briefing-failed-callout",
+                                title: "Morning Desk summary could not update",
+                                action: h(
+                                  P.Button,
+                                  {
+                                    type: "button",
+                                    variant: "outline",
+                                    size: "xs",
+                                    "data-testid": "home-briefing-retry",
+                                    disabled: isUpdating,
+                                    onClick: () =>
+                                      void store.triggerBriefingRefresh({ force: true }),
+                                    className: "h-7 gap-1 px-2.5 text-xs",
+                                  },
+                                  ICONS.refreshCw(h, "size-3"),
+                                  h("span", null, "Retry"),
+                                ),
                               },
-                              ...highlights.map((hl) =>
-                                hl.href
-                                  ? h(
-                                      M.TextLink,
-                                      {
-                                        key: hl.id || hl.title,
-                                        href: hl.href,
-                                        onClick: (e) => {
-                                          if (slotCtx.navigate) {
-                                            e.preventDefault();
-                                            slotCtx.navigate(hl.href);
-                                          }
-                                        },
-                                      },
-                                      hl.title,
-                                    )
-                                  : h("span", { key: hl.id || hl.title }, hl.title),
-                              ),
+                              state.briefing?.error ||
+                                "Showing a live deterministic snapshot instead.",
                             ),
                         ),
                 ),
@@ -6593,58 +7090,75 @@ function makeHomeSurface(rt, store, ui) {
                             "Inbox clear — nothing waiting on you.",
                           )
                         : h(
-                            M.HairlineList,
-                            null,
-                            ...openItems.slice(0, 6).map((item) =>
-                              h(
-                                M.HairlineRow,
-                                {
-                                  key: item.id,
-                                  onClick: () => openInboxItem(item.id),
-                                  className: "flex-col items-stretch gap-1 px-2.5 py-2.5",
-                                },
-                                h(
-                                  "div",
-                                  { className: "flex min-w-0 items-center justify-between gap-2" },
+                            "div",
+                            { "data-testid": "home-aside-inbox-list" },
+                            h(
+                              M.HairlineList,
+                              null,
+                              ...openItems.slice(0, 6).map((item) => {
+                                const subj = resolveInboxRowHeadline(item);
+                                const isInv =
+                                  item.briefing?.status === "investigating" ||
+                                  item.briefing?.status === "queued";
+                                return h(
+                                  M.HairlineRow,
+                                  {
+                                    key: item.id,
+                                    onClick: () => openInboxItem(item.id),
+                                    className:
+                                      "flex-col items-stretch gap-1 px-2.5 py-2.5 text-left",
+                                  },
                                   h(
-                                    "span",
-                                    { className: "flex min-w-0 items-center gap-1.5" },
-                                    item.unread &&
-                                      h(M.Dot, { tone: "needs", className: "size-1.5" }),
+                                    "div",
+                                    {
+                                      className: "flex min-w-0 items-center justify-between gap-2",
+                                    },
+                                    h(
+                                      "span",
+                                      { className: "flex min-w-0 items-center gap-1.5" },
+                                      item.unread &&
+                                        h(M.Dot, { tone: "needs", className: "size-1.5 shrink-0" }),
+                                      h(
+                                        "span",
+                                        {
+                                          className: `truncate text-[13px] ${
+                                            item.unread
+                                              ? "font-semibold text-foreground"
+                                              : "font-medium text-soft"
+                                          }`,
+                                        },
+                                        subj,
+                                      ),
+                                    ),
                                     h(
                                       "span",
                                       {
-                                        className: `truncate text-[13px] ${
-                                          item.unread
-                                            ? "font-semibold text-foreground"
-                                            : "font-medium text-soft"
-                                        }`,
+                                        className:
+                                          "shrink-0 font-mono text-[11px] text-quiet tabular-nums",
                                       },
-                                      item.subject,
+                                      formatRelativeTime(item.createdAt),
                                     ),
                                   ),
                                   h(
-                                    "span",
+                                    "div",
                                     {
                                       className:
-                                        "shrink-0 font-mono text-[11px] text-quiet tabular-nums",
+                                        "flex min-w-0 items-center justify-between gap-2 text-xs text-quiet",
                                     },
-                                    formatRelativeTime(item.createdAt),
+                                    h(
+                                      "span",
+                                      { className: "truncate" },
+                                      `${item.campaignName} · ${item.kindLabel}`,
+                                    ),
+                                    isInv &&
+                                      h(
+                                        M.Status,
+                                        { tone: "working", className: "shrink-0 text-[11px]" },
+                                        "Explaining…",
+                                      ),
                                   ),
-                                ),
-                                h(
-                                  "div",
-                                  {
-                                    className:
-                                      "flex min-w-0 items-center justify-between gap-2 text-xs text-quiet",
-                                  },
-                                  h(
-                                    "span",
-                                    { className: "truncate" },
-                                    `${item.campaignName} · ${item.kindLabel}`,
-                                  ),
-                                ),
-                              ),
+                                );
+                              }),
                             ),
                           ),
                     ),
@@ -6663,7 +7177,7 @@ function makeHomeSurface(rt, store, ui) {
 // =============================================================================
 
 function makeInboxScreen(rt, store, ui) {
-  const { createElement: h, Fragment, useState, useEffect } = rt.React;
+  const { createElement: h, Fragment, useState, useEffect, useRef } = rt.React;
   const M = rt.magnesium.parts;
   const P = rt.magnesium.primitives;
   const {
@@ -6678,7 +7192,235 @@ function makeInboxScreen(rt, store, ui) {
     ThermyPageViewerHost,
   } = ui;
 
-  return function ThermyInboxScreen({ navigate }) {
+  function InvestigationStepsFold({ steps, durationMs, chatMod }) {
+    const [open, setOpen] = useState(false);
+    const tools = (steps ?? []).filter((s) => s && s.type === "tool");
+    if (tools.length === 0) return null;
+    const failed = tools.filter((t) => Boolean(t.error)).length;
+    const durationLabel = formatBriefingDuration(durationMs);
+    const desc = failed
+      ? `${failed} failed`
+      : durationLabel
+        ? `Read-only · ${durationLabel}`
+        : "Read-only checks";
+
+    if (chatMod?.Trace && chatMod?.TraceCollapsible && chatMod?.TraceSteps) {
+      return h(
+        chatMod.Trace,
+        null,
+        h(
+          chatMod.TraceCollapsible,
+          { open, onOpenChange: setOpen },
+          h(
+            chatMod.TraceCollapsibleTrigger,
+            null,
+            h(
+              chatMod.TraceLine,
+              { status: failed ? "error" : undefined },
+              h(
+                chatMod.TraceIcon,
+                null,
+                failed ? ICONS.circleAlert(h, "size-3.5") : ICONS.circleCheck(h, "size-3.5"),
+              ),
+              h(chatMod.TraceTitle, null, `Investigation steps (${tools.length})`),
+              h(chatMod.TraceDescription, null, desc),
+            ),
+          ),
+          h(
+            chatMod.TraceCollapsibleContent,
+            null,
+            h(chatMod.TraceSteps, { steps, toolLabels: THERMY_TOOL_LABELS }),
+          ),
+        ),
+      );
+    }
+
+    return h(
+      P.Collapsible,
+      { open, onOpenChange: setOpen },
+      h(
+        "div",
+        { className: "rounded-md border border-border bg-surface-header/40" },
+        h(
+          P.CollapsibleTrigger,
+          { asChild: true },
+          h(
+            "button",
+            {
+              type: "button",
+              className:
+                "flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-soft transition-colors outline-none hover:bg-muted/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+            },
+            h(
+              "span",
+              { className: "inline-flex min-w-0 items-center gap-2" },
+              failed ? ICONS.circleAlert(h, "size-3.5") : ICONS.circleCheck(h, "size-3.5"),
+              h("span", { className: "truncate" }, `Investigation steps (${tools.length})`),
+              h(
+                "span",
+                { className: "hidden font-mono text-[11px] font-normal text-quiet sm:inline" },
+                `· ${desc}`,
+              ),
+            ),
+            ICONS.chevronDown(
+              h,
+              `size-3.5 shrink-0 text-quiet transition-transform ${open ? "rotate-180" : ""}`,
+            ),
+          ),
+        ),
+        h(
+          P.CollapsibleContent,
+          null,
+          h(
+            "div",
+            { className: "flex flex-col gap-1.5 border-t border-border px-3 py-2.5 text-xs" },
+            ...tools.map((t, idx) => {
+              const spec = lookupThermyToolLabel(t.name);
+              const label = t.error ? (spec?.failed ?? t.name) : (spec?.done ?? t.name);
+              return h(
+                "div",
+                { key: t.id || idx, className: "flex items-baseline justify-between gap-2" },
+                h(
+                  "span",
+                  { className: "min-w-0 truncate text-foreground" },
+                  label,
+                  t.output ? h("span", { className: "ml-1.5 text-quiet" }, `— ${t.output}`) : null,
+                ),
+                typeof t.durationMs === "number" &&
+                  h(
+                    "span",
+                    { className: "shrink-0 font-mono text-[11px] text-quiet tabular-nums" },
+                    `${Math.round(t.durationMs)}ms`,
+                  ),
+              );
+            }),
+          ),
+        ),
+      ),
+    );
+  }
+
+  function RawAlertContent({ item, chatMod, navigate, compact = false }) {
+    const rawText = item.rawSummary || item.body || item.preview || "";
+    return h(
+      Fragment,
+      null,
+      h(
+        "div",
+        {
+          className: compact
+            ? "text-xs leading-relaxed text-soft"
+            : "text-sm leading-relaxed text-foreground",
+        },
+        h(MarkdownText, { text: rawText, chatMod, navigate }),
+      ),
+      item.evidenceCode &&
+        h(
+          "div",
+          { className: compact ? "grid gap-1" : "grid gap-1.5" },
+          item.evidenceLabel &&
+            h(
+              "span",
+              { className: `font-mono text-quiet ${compact ? "text-[11px]" : "text-xs"}` },
+              item.evidenceLabel,
+            ),
+          h(
+            "pre",
+            {
+              className: `m-0 overflow-x-auto rounded-md border border-border bg-muted/60 px-3 font-mono text-xs leading-relaxed text-foreground ${
+                compact ? "py-2" : "py-2.5"
+              }`,
+            },
+            item.evidenceCode,
+          ),
+        ),
+      item.footnote &&
+        h(
+          "p",
+          { className: compact ? "text-[11px] text-quiet" : "text-xs text-quiet" },
+          item.footnote,
+        ),
+    );
+  }
+
+  function OriginalTechnicalAlertBlock({ item, defaultExpanded, chatMod, navigate }) {
+    const [open, setOpen] = useState(defaultExpanded);
+    useEffect(() => {
+      setOpen(defaultExpanded);
+    }, [item.id, defaultExpanded]);
+
+    if (defaultExpanded) {
+      return h(
+        "div",
+        {
+          "data-testid": "inbox-raw-alert-expanded",
+          className:
+            "flex flex-col gap-2.5 rounded-md border border-border bg-surface-header/40 px-3.5 py-3",
+        },
+        h(
+          "div",
+          { className: "flex flex-wrap items-center justify-between gap-2" },
+          h(
+            "span",
+            { className: "font-mono text-[11px] font-medium text-quiet" },
+            "Original technical alert",
+          ),
+          h("span", { className: "font-mono text-[11px] text-quiet" }, item.kindLabel),
+        ),
+        h(RawAlertContent, { item, chatMod, navigate, compact: false }),
+      );
+    }
+
+    return h(
+      P.Collapsible,
+      { open, onOpenChange: setOpen },
+      h(
+        "div",
+        {
+          "data-testid": "inbox-raw-alert-collapsible",
+          className: "rounded-md border border-border bg-surface-header/40",
+        },
+        h(
+          P.CollapsibleTrigger,
+          { asChild: true },
+          h(
+            "button",
+            {
+              type: "button",
+              className:
+                "flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-soft transition-colors outline-none hover:bg-muted/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+            },
+            h(
+              "span",
+              { className: "inline-flex min-w-0 items-center gap-2" },
+              ICONS.fileText(h, "size-3.5 shrink-0 text-quiet"),
+              h("span", { className: "truncate" }, "Original technical alert"),
+              h(
+                "span",
+                { className: "hidden font-mono text-[11px] font-normal text-quiet sm:inline" },
+                "· verbatim flag & evidence",
+              ),
+            ),
+            ICONS.chevronDown(
+              h,
+              `size-3.5 shrink-0 text-quiet transition-transform ${open ? "rotate-180" : ""}`,
+            ),
+          ),
+        ),
+        h(
+          P.CollapsibleContent,
+          null,
+          h(
+            "div",
+            { className: "flex flex-col gap-2.5 border-t border-border px-3 py-2.5" },
+            h(RawAlertContent, { item, chatMod, navigate, compact: true }),
+          ),
+        ),
+      ),
+    );
+  }
+
+  return function ThermyInboxScreen({ navigate, query }) {
     const state = useThermyState();
     const chatMod = useChatModule();
     const vw = useViewportWidth();
@@ -6686,10 +7428,13 @@ function makeInboxScreen(rt, store, ui) {
     const isLg = vw >= 1024;
     const isSm = vw >= 640;
 
+    const [queryItemId, setQueryItemId] = useState(() => parseInboxItemQuery(query));
+    const lastAppliedQueryRef = useRef(queryItemId);
+
     const [folder, setFolder] = useState("inbox");
     const [searchQuery, setSearchQuery] = useState("");
     const [layoutMode, setLayoutMode] = useState("list");
-    const [openThreadId, setOpenThreadId] = useState(null);
+    const [openThreadId, setOpenThreadId] = useState(() => queryItemId || null);
     const [checkedIds, setCheckedIds] = useState(() => new Set());
     const [activeRowId, setActiveRowId] = useState(null);
     const [resolvingKey, setResolvingKey] = useState("");
@@ -6697,6 +7442,33 @@ function makeInboxScreen(rt, store, ui) {
     useEffect(() => {
       void store.ensureSurface("inbox");
     }, []);
+
+    useEffect(() => {
+      const next = parseInboxItemQuery(query);
+      if (next !== queryItemId) setQueryItemId(next);
+    }, [query]);
+
+    useEffect(() => {
+      if (typeof window === "undefined") return undefined;
+      const onHash = () => {
+        const next = parseInboxItemQuery();
+        setQueryItemId(next);
+      };
+      window.addEventListener("hashchange", onHash);
+      return () => window.removeEventListener("hashchange", onHash);
+    }, []);
+
+    useEffect(() => {
+      if (!queryItemId) {
+        lastAppliedQueryRef.current = "";
+        return;
+      }
+      if (lastAppliedQueryRef.current !== queryItemId) {
+        lastAppliedQueryRef.current = queryItemId;
+        setOpenThreadId(queryItemId);
+        store.update({ selectedInboxId: queryItemId });
+      }
+    }, [queryItemId]);
 
     const effectiveLayout = isMd ? layoutMode : "list";
     const allItems = state.inbox ?? [];
@@ -6712,7 +7484,7 @@ function makeInboxScreen(rt, store, ui) {
       if (folder === "done" && item.status !== "resolved" && !item.archived) return false;
       if (q) {
         const hay =
-          `${item.subject} ${item.preview} ${item.body} ${item.campaignName} ${item.kindLabel}`.toLowerCase();
+          `${item.briefing?.headline ?? ""} ${item.subject ?? ""} ${item.rawSummary ?? ""} ${item.preview ?? ""} ${item.body ?? ""} ${item.campaignName ?? ""} ${item.kindLabel ?? ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -6727,18 +7499,82 @@ function makeInboxScreen(rt, store, ui) {
       : null;
     const selectedIdx = selected ? filtered.findIndex((i) => i.id === selected.id) : -1;
 
-    const linkedSession = selected?.sessionId
-      ? state.sessionDetails[selected.sessionId]
+    useEffect(() => {
+      if (
+        queryItemId &&
+        selected &&
+        selected.id === queryItemId &&
+        folder === "inbox" &&
+        (selected.archived || selected.status !== "open")
+      ) {
+        setFolder("all");
+      }
+    }, [queryItemId, selected?.id, selected?.archived, selected?.status, folder]);
+
+    const activeSessionId = selected?.sessionId || selected?.briefing?.sessionId || "";
+    const linkedSession = activeSessionId
+      ? state.sessionDetails[activeSessionId]
       : selected && state.inboxPendingItemId === selected.id
         ? state.sessionDetails.__inbox_pending__
         : undefined;
 
+    const isNoModel = computeIsNoModel(state.status);
+    const rawBriefStatus = selected?.briefing?.status ?? "none";
+    const briefState =
+      rawBriefStatus === "ready" && selected?.briefing?.bodyMarkdown
+        ? "ready"
+        : rawBriefStatus === "investigating" || rawBriefStatus === "queued"
+          ? "investigating"
+          : rawBriefStatus === "failed"
+            ? "failed"
+            : isNoModel || selected?.briefing?.skipReason === "no_provider"
+              ? "no_model"
+              : "disabled";
+    const isRefreshingSelected = Boolean(selected?.id && state.inboxRefreshingById?.[selected.id]);
+
+    const detailEntry = selected?.id ? state.inboxDetailsById?.[selected.id] : null;
+    const allSessionTurns = Array.isArray(linkedSession?.turns) ? linkedSession.turns : [];
+    const briefingTurnId = selected?.briefing?.turnId || "";
+    const briefingTurn = briefingTurnId
+      ? allSessionTurns.find((t) => t && t.id === briefingTurnId)
+      : briefState === "investigating" && state.inboxPendingItemId !== selected?.id
+        ? allSessionTurns.find((t) => t && !t.done)
+        : null;
+    const liveBriefingSteps = Array.isArray(briefingTurn?.steps)
+      ? briefingTurn.steps.map((s, idx) => normalizeTraceStep(s, idx)).filter(Boolean)
+      : [];
+    const readyInvestigationSteps = normalizeInvestigationSteps(
+      detailEntry?.investigationSteps,
+      briefingTurn?.steps,
+    );
+    const sessionFollowUpTurns = allSessionTurns.filter((t) => {
+      if (!t) return false;
+      if (briefingTurnId && t.id === briefingTurnId) return false;
+      if (!briefingTurnId && briefingTurn && t.id === briefingTurn.id) return false;
+      return true;
+    });
+    const fallbackReplies =
+      sessionFollowUpTurns.length === 0 && Array.isArray(detailEntry?.replies)
+        ? detailEntry.replies
+            .filter((r) => r && (r.userText || r.reply))
+            .map((r, idx) => ({
+              id: r.id || `reply_${idx}`,
+              userText: r.userText,
+              reply: r.reply,
+              done: true,
+              createdAt: r.createdAt,
+            }))
+        : [];
+    const followUpTurns = sessionFollowUpTurns.length > 0 ? sessionFollowUpTurns : fallbackReplies;
+
     const isInboxStreaming = Boolean(
-      (selected?.sessionId && state.streamingSessionId === selected.sessionId) ||
+      (selected?.sessionId &&
+        state.streamingSessionId === selected.sessionId &&
+        briefState !== "investigating") ||
         (!selected?.sessionId &&
           state.inboxPendingItemId === selected?.id &&
           state.streamingSessionId === "__inbox_pending__") ||
-        (Array.isArray(linkedSession?.turns) && linkedSession.turns.some((t) => t && !t.done)),
+        followUpTurns.some((t) => t && !t.done),
     );
 
     useEffect(() => {
@@ -6752,15 +7588,37 @@ function makeInboxScreen(rt, store, ui) {
       }
     }, [selected?.sessionId]);
 
-    const openAsks = selected?.sessionId
+    useEffect(() => {
+      const briefSid = selected?.briefing?.sessionId;
+      if (!briefSid || briefSid === selected?.sessionId) return;
+      store.connectStream(briefSid);
+      const existing = state.sessionDetails[briefSid];
+      const hasPendingTurn =
+        Array.isArray(existing?.turns) && existing.turns.some((t) => t && !t.done);
+      if (!existing || hasPendingTurn) {
+        void store.loadSession(briefSid);
+      }
+    }, [selected?.briefing?.sessionId, selected?.sessionId]);
+
+    useEffect(() => {
+      if (!selected?.id) return;
+      void store.loadInboxDetail(selected.id);
+    }, [selected?.id, selected?.briefing?.status, selected?.briefing?.updatedAt]);
+
+    const openAsks = activeSessionId
       ? (state.permissions?.asks ?? []).filter(
-          (a) => a.state === "open" && a.sessionId === selected.sessionId,
+          (a) => a.state === "open" && a.sessionId === activeSessionId,
         )
       : [];
 
     const visibleIds = filtered.map((i) => i.id);
     const allVisibleChecked = visibleIds.length > 0 && visibleIds.every((id) => checkedIds.has(id));
     const someVisibleChecked = visibleIds.some((id) => checkedIds.has(id));
+
+    const displaySubject = (item) =>
+      item?.briefing?.status === "ready" && item.briefing.headline
+        ? item.briefing.headline
+        : item?.subject || "";
 
     const openThread = (item) => {
       store.update({ selectedInboxId: item.id });
@@ -7054,8 +7912,14 @@ function makeInboxScreen(rt, store, ui) {
                       const isChecked = checkedIds.has(item.id);
                       const isSelected = effectiveLayout === "split" && selected?.id === item.id;
                       const isRowActive = activeRowId === item.id;
+                      const isRowInvestigating =
+                        item.briefing?.status === "investigating" ||
+                        item.briefing?.status === "queued";
                       const thread = item.sessionId ? state.sessionDetails[item.sessionId] : null;
-                      const replyCount = thread?.turns?.length ?? 0;
+                      const replyCount = (thread?.turns ?? []).filter(
+                        (t) => t && (!item.briefing?.turnId || t.id !== item.briefing.turnId),
+                      ).length;
+                      const rowSubject = displaySubject(item);
 
                       return h(
                         "div",
@@ -7088,7 +7952,7 @@ function makeInboxScreen(rt, store, ui) {
                           h(P.Checkbox, {
                             checked: isChecked,
                             onCheckedChange: () => toggleCheck(item.id),
-                            "aria-label": `Select ${item.subject}`,
+                            "aria-label": `Select ${rowSubject}`,
                           }),
                           h(
                             "button",
@@ -7165,6 +8029,15 @@ function makeInboxScreen(rt, store, ui) {
                               },
                               item.kindLabel,
                             ),
+                            isRowInvestigating &&
+                              h(
+                                M.Status,
+                                {
+                                  tone: "working",
+                                  className: "shrink-0 text-[11px] font-medium",
+                                },
+                                "Explaining…",
+                              ),
                             h(
                               "span",
                               {
@@ -7174,9 +8047,10 @@ function makeInboxScreen(rt, store, ui) {
                                     : "font-normal text-soft"
                                 }`,
                               },
-                              item.subject,
+                              rowSubject,
                             ),
-                            item.preview &&
+                            effectiveLayout === "list" &&
+                              item.preview &&
                               h(
                                 "span",
                                 {
@@ -7444,7 +8318,7 @@ function makeInboxScreen(rt, store, ui) {
                         h(
                           "h2",
                           { className: "text-lg font-semibold tracking-tight text-foreground" },
-                          selected.subject,
+                          displaySubject(selected),
                         ),
                         h(
                           P.Badge,
@@ -7462,26 +8336,31 @@ function makeInboxScreen(rt, store, ui) {
                             selected.campaignName,
                           ),
                       ),
-                      // Original Message Card with 3D Blue Flame <Thermy px={32} still />
+                      // Single Primary Message Card (<article>) — 5-State STE Briefing UI (zero colored left stripes)
                       h(
                         "article",
                         {
+                          "data-testid": "inbox-briefing-article",
                           className:
                             "flex flex-col gap-4 rounded-lg border border-border bg-card p-4 sm:p-5",
                         },
                         h(
                           "div",
-                          { className: "flex items-start justify-between gap-3" },
+                          { className: "flex flex-wrap items-start justify-between gap-2.5" },
                           h(
                             "div",
-                            { className: "flex items-center gap-2.5" },
-                            h(ThermyAvatar, { px: 32, still: true }),
+                            { className: "flex min-w-0 items-center gap-2.5" },
+                            h(ThermyAvatar, {
+                              px: 32,
+                              still: briefState !== "investigating",
+                              busy: briefState === "investigating",
+                            }),
                             h(
                               "div",
-                              { className: "flex flex-col" },
+                              { className: "flex min-w-0 flex-col" },
                               h(
                                 "div",
-                                { className: "flex items-baseline gap-1.5" },
+                                { className: "flex flex-wrap items-baseline gap-1.5" },
                                 h(
                                   "span",
                                   { className: "text-[13px] font-semibold text-foreground" },
@@ -7489,57 +8368,300 @@ function makeInboxScreen(rt, store, ui) {
                                 ),
                                 h(
                                   "span",
-                                  { className: "font-mono text-[11px] text-quiet" },
+                                  { className: "truncate font-mono text-[11px] text-quiet" },
                                   "<thermy@thermite.local>",
                                 ),
                               ),
-                              h("span", { className: "text-xs text-quiet" }, "to you"),
+                              h(
+                                "span",
+                                { className: "text-xs text-quiet" },
+                                `to you · ${formatRelativeTime(selected.createdAt)}`,
+                              ),
                             ),
                           ),
                           h(
-                            "span",
-                            { className: "shrink-0 font-mono text-[11px] text-quiet" },
-                            formatRelativeTime(selected.createdAt),
+                            "div",
+                            { className: "flex shrink-0 flex-wrap items-center gap-2" },
+                            briefState === "ready" &&
+                              h(
+                                Fragment,
+                                null,
+                                h(
+                                  M.Status,
+                                  { tone: "good", className: "text-xs" },
+                                  "Briefing ready",
+                                ),
+                                h(
+                                  P.Button,
+                                  {
+                                    type: "button",
+                                    variant: "ghost",
+                                    size: "xs",
+                                    "data-testid": "inbox-reexplain-btn",
+                                    disabled: isRefreshingSelected,
+                                    onClick: () =>
+                                      void store.triggerInboxBriefingRefresh(selected.id, {
+                                        force: true,
+                                      }),
+                                    className:
+                                      "h-7 gap-1 px-2 text-xs text-soft hover:text-foreground",
+                                  },
+                                  ICONS.refreshCw(
+                                    h,
+                                    `size-3 ${isRefreshingSelected ? "animate-spin" : ""}`,
+                                  ),
+                                  h("span", null, "Re-explain"),
+                                ),
+                              ),
+                            briefState === "investigating" &&
+                              h(
+                                M.Status,
+                                { tone: "working", className: "text-xs" },
+                                rawBriefStatus === "queued" ? "Queued" : "Investigating",
+                              ),
+                            briefState === "disabled" &&
+                              h(
+                                P.Button,
+                                {
+                                  type: "button",
+                                  variant: "ghost",
+                                  size: "xs",
+                                  "data-testid": "inbox-explain-btn",
+                                  disabled: isRefreshingSelected,
+                                  onClick: () =>
+                                    void store.triggerInboxBriefingRefresh(selected.id, {
+                                      force: true,
+                                    }),
+                                  className:
+                                    "h-7 gap-1 px-2 text-xs text-soft hover:text-foreground",
+                                },
+                                ICONS.refreshCw(
+                                  h,
+                                  `size-3 ${isRefreshingSelected ? "animate-spin" : ""}`,
+                                ),
+                                h("span", null, "Explain"),
+                              ),
+                            briefState === "no_model" &&
+                              h(
+                                P.Button,
+                                {
+                                  type: "button",
+                                  variant: "ghost",
+                                  size: "xs",
+                                  disabled: true,
+                                  "data-testid": "inbox-explain-disabled-btn",
+                                  title:
+                                    "Connect a model provider in Setup › Providers to generate plain-English briefings.",
+                                  className: "h-7 gap-1 px-2 text-xs text-quiet",
+                                },
+                                ICONS.refreshCw(h, "size-3"),
+                                h("span", null, "Explain"),
+                              ),
                           ),
                         ),
-                        h(
-                          "div",
-                          {
-                            className:
-                              "flex flex-col gap-3 text-sm leading-relaxed text-foreground",
-                          },
-                          h(MarkdownText, {
-                            text: selected.body || selected.preview,
-                            chatMod,
-                            navigate,
-                          }),
-                          selected.evidenceCode &&
+                        // State 1: Ready (STE Briefing + Collapsed Investigation Steps + Collapsed Original Alert)
+                        briefState === "ready" &&
+                          h(
+                            "div",
+                            { className: "flex flex-col gap-3" },
                             h(
                               "div",
-                              { className: "grid gap-1.5" },
-                              selected.evidenceLabel &&
+                              {
+                                "data-testid": "inbox-ste-briefing-body",
+                                className:
+                                  "flex flex-col gap-1.5 text-[13.5px] leading-relaxed text-foreground",
+                              },
+                              h(MarkdownText, {
+                                text: selected.briefing.bodyMarkdown,
+                                chatMod,
+                                navigate,
+                              }),
+                            ),
+                            readyInvestigationSteps.length > 0 &&
+                              h(InvestigationStepsFold, {
+                                key: `inv-${selected.id}`,
+                                steps: readyInvestigationSteps,
+                                durationMs: selected.briefing.durationMs,
+                                chatMod,
+                              }),
+                            h(OriginalTechnicalAlertBlock, {
+                              item: selected,
+                              defaultExpanded: false,
+                              chatMod,
+                              navigate,
+                            }),
+                          ),
+                        // State 2: Investigating / Queued (Uniform-Hairline Info Callout + Streaming TraceSteps + Expanded Raw Alert)
+                        briefState === "investigating" &&
+                          h(
+                            "div",
+                            { className: "flex flex-col gap-3" },
+                            h(
+                              M.Callout,
+                              {
+                                tone: "info",
+                                "data-testid": "inbox-investigating-callout",
+                                eyebrow: rawBriefStatus === "queued" ? "QUEUED" : "INVESTIGATING",
+                                title:
+                                  rawBriefStatus === "queued"
+                                    ? `Queued to inspect ${selected.campaignName} and write a plain-English briefing…`
+                                    : `Inspecting ${selected.campaignName} diff, checks, and run state…`,
+                                action: h(
+                                  P.Button,
+                                  {
+                                    type: "button",
+                                    variant: "ghost",
+                                    size: "xs",
+                                    "data-testid": "inbox-stop-briefing-btn",
+                                    onClick: () => void store.stopInboxBriefing(selected.id),
+                                    className:
+                                      "h-7 gap-1 px-2 text-xs text-soft hover:text-foreground",
+                                  },
+                                  ICONS.square(h, "size-3"),
+                                  h("span", null, "Stop"),
+                                ),
+                              },
+                              h(
+                                "div",
+                                { className: "mt-1.5 flex flex-col gap-2" },
                                 h(
                                   "span",
-                                  { className: "font-mono text-xs text-quiet" },
-                                  selected.evidenceLabel,
+                                  {
+                                    className: "inline-flex items-center gap-1.5 text-xs text-soft",
+                                  },
+                                  ICONS.loaderCircle(
+                                    h,
+                                    "size-3.5 shrink-0 animate-spin text-working",
+                                  ),
+                                  h(
+                                    "span",
+                                    null,
+                                    "Read-only tools only · you can decide below right now without waiting.",
+                                  ),
                                 ),
-                              h(
-                                "pre",
-                                {
-                                  className:
-                                    "m-0 overflow-x-auto rounded-md border border-border bg-muted/60 px-3 py-2.5 font-mono text-xs leading-relaxed text-foreground",
-                                },
-                                selected.evidenceCode,
+                                liveBriefingSteps.length > 0 &&
+                                  chatMod?.TraceSteps &&
+                                  h(chatMod.TraceSteps, {
+                                    steps: liveBriefingSteps,
+                                    working: true,
+                                    toolLabels: THERMY_TOOL_LABELS,
+                                  }),
                               ),
                             ),
-                          selected.footnote &&
-                            h("p", { className: "text-xs text-quiet" }, selected.footnote),
-                        ),
-                        // 1-click needs.resolve action bar
+                            h(OriginalTechnicalAlertBlock, {
+                              item: selected,
+                              defaultExpanded: true,
+                              chatMod,
+                              navigate,
+                            }),
+                          ),
+                        // State 3: Failed (Uniform-Hairline Needs Callout + Retry Briefing + Expanded Raw Alert)
+                        briefState === "failed" &&
+                          h(
+                            "div",
+                            { className: "flex flex-col gap-3" },
+                            h(
+                              M.Callout,
+                              {
+                                tone: "needs",
+                                "data-testid": "inbox-failed-callout",
+                                title: "Plain-English briefing could not finish",
+                                action: h(
+                                  P.Button,
+                                  {
+                                    type: "button",
+                                    variant: "outline",
+                                    size: "xs",
+                                    "data-testid": "inbox-retry-briefing-btn",
+                                    disabled: isRefreshingSelected,
+                                    onClick: () =>
+                                      void store.triggerInboxBriefingRefresh(selected.id, {
+                                        force: true,
+                                      }),
+                                    className: "h-7 gap-1 px-2.5 text-xs",
+                                  },
+                                  ICONS.refreshCw(
+                                    h,
+                                    `size-3 ${isRefreshingSelected ? "animate-spin" : ""}`,
+                                  ),
+                                  h("span", null, "Retry briefing"),
+                                ),
+                              },
+                              selected.briefing?.error ||
+                                "The background briefing failed. The original alert is shown below.",
+                            ),
+                            h(OriginalTechnicalAlertBlock, {
+                              item: selected,
+                              defaultExpanded: true,
+                              chatMod,
+                              navigate,
+                            }),
+                          ),
+                        // State 4: Disabled / None (Zero Nag Banner + Raw Alert Directly)
+                        briefState === "disabled" &&
+                          h(
+                            "div",
+                            {
+                              "data-testid": "inbox-disabled-body",
+                              className: "flex flex-col gap-3",
+                            },
+                            h(RawAlertContent, {
+                              item: selected,
+                              chatMod,
+                              navigate,
+                              compact: false,
+                            }),
+                          ),
+                        // State 5: No Model Configured (Quiet Neutral 1-Line Callout + Raw Alert)
+                        briefState === "no_model" &&
+                          h(
+                            "div",
+                            { className: "flex flex-col gap-3" },
+                            h(
+                              M.Callout,
+                              {
+                                tone: "neutral",
+                                "data-testid": "inbox-no-model-callout",
+                                action: h(
+                                  M.TextLink,
+                                  {
+                                    href: "#/setup/providers",
+                                    onClick: (e) => {
+                                      if (navigate) {
+                                        e.preventDefault();
+                                        navigate("#/setup/providers");
+                                      }
+                                    },
+                                    className: "text-xs font-medium whitespace-nowrap",
+                                  },
+                                  "Connect provider",
+                                ),
+                              },
+                              h(
+                                "span",
+                                { className: "text-xs text-soft" },
+                                "Automatic plain-English briefings require a connected model provider.",
+                              ),
+                            ),
+                            h(
+                              "div",
+                              { className: "flex flex-col gap-3" },
+                              h(RawAlertContent, {
+                                item: selected,
+                                chatMod,
+                                navigate,
+                                compact: false,
+                              }),
+                            ),
+                          ),
+                        // 1-click needs.resolve action bar (always enabled while open)
                         selected.status === "open"
                           ? h(
                               "div",
-                              { className: "flex flex-wrap items-center gap-2 border-t pt-3" },
+                              {
+                                "data-testid": "inbox-actions-bar",
+                                className: "flex flex-wrap items-center gap-2 border-t pt-3",
+                              },
                               ...normalizeInboxActions(selected.actions).map((act) =>
                                 h(
                                   P.Button,
@@ -7582,11 +8704,12 @@ function makeInboxScreen(rt, store, ui) {
                               ),
                             ),
                       ),
-                      // Stacked Thread Replies
-                      linkedSession && linkedSession.turns?.length > 0
+                      // Stacked Thread Replies (Turn 1 autonomous briefing filtered out!)
+                      followUpTurns.length > 0
                         ? h(
                             "div",
                             {
+                              "data-testid": "inbox-thread-replies",
                               className:
                                 "flex flex-col gap-4 rounded-lg border border-border bg-card p-4 sm:p-5",
                             },
@@ -7599,23 +8722,24 @@ function makeInboxScreen(rt, store, ui) {
                               h(
                                 "span",
                                 { className: "text-xs font-semibold text-foreground" },
-                                `Thread replies (${linkedSession.turns.length})`,
+                                `Thread replies (${followUpTurns.length})`,
                               ),
-                              linkedSession.id &&
+                              (linkedSession?.id || activeSessionId) &&
                                 h(
                                   P.Button,
                                   {
                                     type: "button",
                                     variant: "ghost",
                                     size: "xs",
-                                    onClick: () => openLinkedInThermy(linkedSession.id),
+                                    onClick: () =>
+                                      openLinkedInThermy(linkedSession?.id || activeSessionId),
                                     className: "text-xs text-soft hover:text-foreground",
                                   },
                                   "Open in Thermy",
                                 ),
                             ),
                             h(TurnsStream, {
-                              turns: linkedSession.turns,
+                              turns: followUpTurns,
                               chatMod,
                               navigate,
                             }),
@@ -7623,7 +8747,9 @@ function makeInboxScreen(rt, store, ui) {
                         : h(
                             "p",
                             { className: "px-1 text-xs text-quiet" },
-                            "Reply below to continue this thread with Thermy, or use the quick actions above.",
+                            briefState === "ready"
+                              ? "Ask a follow-up below — Thermy already inspected this attempt's diff and logs."
+                              : "Reply below to continue this thread with Thermy, or use the quick actions above.",
                           ),
                     ),
                   ),
@@ -8807,6 +9933,22 @@ function makeSetupSection(rt, store, ui) {
     const defaultSoulPlaceholder =
       state.config?.defaultSoul ||
       "Using Thermite default Soul (auto-updates with releases). Enter custom persona text to override.";
+    const isNoModel = computeIsNoModel(state.status, {
+      enabledProviders: state.providersLoaded
+        ? providers.filter((p) => p.enabled !== false).length
+        : undefined,
+    });
+    const autoBriefInbox =
+      state.config?.autoBriefInbox !== undefined ? Boolean(state.config.autoBriefInbox) : true;
+    const autoBriefHome =
+      state.config?.autoBriefHome !== undefined ? Boolean(state.config.autoBriefHome) : true;
+    const autoBriefEffort = state.config?.autoBriefEffort || "low";
+    const autoBriefKinds = Array.isArray(state.config?.autoBriefKinds)
+      ? state.config.autoBriefKinds
+      : [];
+    const enabledKindGroupsCount = REACTION_KIND_GROUPS.filter((g) =>
+      isReactionGroupEnabled(autoBriefKinds, g),
+    ).length;
 
     return h(
       "div",
@@ -8875,7 +10017,7 @@ function makeSetupSection(rt, store, ui) {
               {
                 label: "Model",
                 htmlFor: "thermy-model",
-                help: "Default model used for Thermy chats and Inbox replies.",
+                help: "Default model used for Thermy chats, Inbox briefings, and Inbox replies.",
               },
               activeModelOptions.length > 0
                 ? h(
@@ -9120,6 +10262,273 @@ function makeSetupSection(rt, store, ui) {
           h(
             M.Group,
             {
+              title: "Event reactions",
+              about:
+                "Automatically explain incoming Inbox flags and keep your Morning Desk Home summary written in plain English using strict read-only scope.",
+            },
+            h(
+              "div",
+              {
+                "data-testid": "thermy-event-reactions-group",
+                className: "flex flex-col gap-4",
+              },
+              isNoModel &&
+                h(
+                  M.Callout,
+                  {
+                    tone: "neutral",
+                    action: h(
+                      M.TextLink,
+                      {
+                        href: "#/setup/providers",
+                        onClick: (e) => {
+                          if (navigate) {
+                            e.preventDefault();
+                            navigate("#/setup/providers");
+                          }
+                        },
+                        className: "text-xs font-medium whitespace-nowrap",
+                      },
+                      "Setup › Providers",
+                    ),
+                  },
+                  h(
+                    "span",
+                    { className: "text-xs text-soft" },
+                    "Automatic Inbox briefings and Morning Desk summaries pause with zero idle cost until a model provider is connected.",
+                  ),
+                ),
+              h(
+                "div",
+                {
+                  className:
+                    "flex items-start justify-between gap-4 rounded-md border border-border bg-background px-3.5 py-3",
+                  style: { maxWidth: 540 },
+                },
+                h(
+                  "div",
+                  { className: "flex min-w-0 flex-col gap-1" },
+                  h(
+                    "label",
+                    {
+                      htmlFor: "thermy-auto-brief-switch",
+                      className: "text-sm font-semibold text-foreground",
+                    },
+                    "Auto-explain Inbox items",
+                  ),
+                  h(
+                    "p",
+                    { className: "text-xs leading-relaxed text-soft" },
+                    "Investigates new open Needs under a strict read-only, run-scoped grant (web tools off). Thermy never resolves holds or modifies runs automatically.",
+                  ),
+                ),
+                h(P.Switch, {
+                  id: "thermy-auto-brief-switch",
+                  "data-testid": "thermy-auto-brief-switch",
+                  checked: autoBriefInbox,
+                  onCheckedChange: async (checked) => {
+                    const next = Boolean(checked);
+                    const ok = await store.updateConfig(
+                      withDefaultProviderPatch({ autoBriefInbox: next }),
+                    );
+                    if (ok) {
+                      notifySaved(
+                        next
+                          ? "Enabled automatic Inbox briefings."
+                          : "Disabled automatic Inbox briefings. Manual Explain stays available.",
+                      );
+                    }
+                  },
+                  className: "mt-0.5 shrink-0",
+                }),
+              ),
+              h(
+                "div",
+                {
+                  className:
+                    "flex items-start justify-between gap-4 rounded-md border border-border bg-background px-3.5 py-3",
+                  style: { maxWidth: 540 },
+                },
+                h(
+                  "div",
+                  { className: "flex min-w-0 flex-col gap-1" },
+                  h(
+                    "label",
+                    {
+                      htmlFor: "thermy-auto-home-switch",
+                      className: "text-sm font-semibold text-foreground",
+                    },
+                    "Auto-write Morning Desk summary",
+                  ),
+                  h(
+                    "p",
+                    { className: "text-xs leading-relaxed text-soft" },
+                    "Keeps the Home overview written in plain English when runs or holds change (tool-free synthesis, debounced, zero tokens when the lab is quiet).",
+                  ),
+                ),
+                h(P.Switch, {
+                  id: "thermy-auto-home-switch",
+                  "data-testid": "thermy-auto-home-switch",
+                  checked: autoBriefHome,
+                  onCheckedChange: async (checked) => {
+                    const next = Boolean(checked);
+                    const ok = await store.updateConfig(
+                      withDefaultProviderPatch({ autoBriefHome: next }),
+                    );
+                    if (ok) {
+                      void store.refreshBriefing();
+                      notifySaved(
+                        next
+                          ? "Enabled automatic Morning Desk summary."
+                          : "Disabled automatic Morning Desk summary. Home now shows a clean live snapshot.",
+                      );
+                    }
+                  },
+                  className: "mt-0.5 shrink-0",
+                }),
+              ),
+              h(
+                M.Field,
+                {
+                  label: "Briefing effort",
+                  htmlFor: "thermy-auto-brief-effort",
+                  help: "Shared across Inbox and Morning Desk briefings. Reuses Thermy's configured provider and model so Inbox follow-ups continue the same session.",
+                },
+                h(
+                  "div",
+                  { className: "flex flex-col gap-1.5" },
+                  h(
+                    M.Select,
+                    {
+                      id: "thermy-auto-brief-effort",
+                      "data-testid": "thermy-auto-brief-effort",
+                      disabled: (!autoBriefInbox && !autoBriefHome) || isNoModel,
+                      value: autoBriefEffort,
+                      onChange: async (e) => {
+                        const val = e.target.value;
+                        const ok = await store.updateConfig(
+                          withDefaultProviderPatch({ autoBriefEffort: val }),
+                        );
+                        if (ok) notifySaved(`Briefing effort set to ${val}.`);
+                      },
+                    },
+                    ...AUTO_BRIEF_EFFORT_OPTIONS.map((opt) =>
+                      h(P.NativeSelectOption, { key: opt.value, value: opt.value }, opt.label),
+                    ),
+                  ),
+                  h(
+                    "span",
+                    { className: "text-xs text-quiet" },
+                    isNoModel
+                      ? "Uses Thermy's model once connected in Setup › Providers."
+                      : `Runs on ${currentModel || "Thermy's active model"} (same session as Inbox follow-up replies).`,
+                  ),
+                ),
+              ),
+              h(
+                "div",
+                { style: { maxWidth: 540 } },
+                h(
+                  M.Fold,
+                  {
+                    title: `Trigger rules & limits (${enabledKindGroupsCount}/${REACTION_KIND_GROUPS.length} alert types)`,
+                  },
+                  h(
+                    "div",
+                    {
+                      "data-testid": "thermy-trigger-rules-fold",
+                      className: "flex flex-col gap-3",
+                    },
+                    h(
+                      M.HairlineList,
+                      null,
+                      ...REACTION_KIND_GROUPS.map((group) => {
+                        const enabled = isReactionGroupEnabled(autoBriefKinds, group);
+                        return h(
+                          "label",
+                          {
+                            key: group.id,
+                            className:
+                              "flex cursor-pointer items-start gap-3 px-3 py-2.5 text-sm hover:bg-muted/50",
+                          },
+                          h(P.Checkbox, {
+                            checked: enabled,
+                            disabled: !autoBriefInbox,
+                            onCheckedChange: async (checked) => {
+                              const nextChecked = Boolean(checked);
+                              const computed = computeNextAutoBriefKinds(
+                                autoBriefKinds,
+                                group,
+                                nextChecked,
+                              );
+                              if (computed.empty) {
+                                const ok = await store.updateConfig(
+                                  withDefaultProviderPatch({
+                                    autoBriefInbox: false,
+                                    autoBriefKinds: [],
+                                  }),
+                                );
+                                if (ok) {
+                                  notifySaved(
+                                    "Disabled automatic Inbox briefings (no alert types selected).",
+                                  );
+                                }
+                                return;
+                              }
+                              const ok = await store.updateConfig(
+                                withDefaultProviderPatch({ autoBriefKinds: computed.kinds }),
+                              );
+                              if (ok) {
+                                notifySaved(
+                                  `${nextChecked ? "Enabled" : "Disabled"} ${group.label}.`,
+                                );
+                              }
+                            },
+                            className: "mt-0.5",
+                          }),
+                          h(
+                            "span",
+                            { className: "flex min-w-0 flex-col gap-0.5" },
+                            h(
+                              "span",
+                              { className: "text-xs font-medium text-foreground" },
+                              group.label,
+                            ),
+                            h(
+                              "span",
+                              { className: "font-mono text-[11px] text-quiet" },
+                              group.kinds.join(" · "),
+                            ),
+                          ),
+                        );
+                      }),
+                    ),
+                    h(M.Facts, {
+                      facts: [
+                        {
+                          label: "Inbox reactor",
+                          value:
+                            "1 active turn (leaves 3 interactive slots) · 120s limit · cancels on resolve or reply",
+                        },
+                        {
+                          label: "Morning Desk",
+                          value:
+                            "Tool-free single-shot synthesis · 15s urgent / 5m routine cooldown · 0 tokens when quiet",
+                        },
+                        {
+                          label: "Spend guard",
+                          value: "Shares Thermy's daily spend cap · logged distinctly in Explorer",
+                        },
+                      ],
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          h(
+            M.Group,
+            {
               title: "Permissions",
               about: "Choose what Thermy can change without asking you first.",
             },
@@ -9127,7 +10536,7 @@ function makeSetupSection(rt, store, ui) {
               M.Field,
               {
                 label: "Mode",
-                help: "Read-only checks always run automatically. Mode applies to changes on runs, campaigns, and machines.",
+                help: "Read-only checks always run automatically. Background Inbox briefings stay read-only regardless of mode.",
               },
               h(
                 "div",
@@ -9419,6 +10828,24 @@ function makeSetupSection(rt, store, ui) {
                     state.status?.ready
                       ? `Connected · ${state.status.backend || "fxbot"}`
                       : state.status?.degradedReason || "Awaiting model",
+                  ),
+                },
+                {
+                  label: "Event reactors",
+                  value: h(
+                    M.Status,
+                    {
+                      tone: isNoModel ? "needs" : autoBriefInbox || autoBriefHome ? "good" : "none",
+                    },
+                    isNoModel
+                      ? "Paused · no provider"
+                      : autoBriefInbox && autoBriefHome
+                        ? "Active · Inbox & Morning Desk synced"
+                        : autoBriefInbox
+                          ? "Active · Inbox only"
+                          : autoBriefHome
+                            ? "Active · Morning Desk only"
+                            : "Off · manual refresh only",
                   ),
                 },
                 {
@@ -10435,7 +11862,7 @@ export function registerThermyUi(runtime, opts) {
     composerSelector: '[data-thermy-composer="inbox"]',
     layout: "workbench",
     showInNav: true,
-    render: (tabCtx) => h(InboxScreen, { navigate: tabCtx.navigate }),
+    render: (tabCtx) => h(InboxScreen, { navigate: tabCtx.navigate, query: tabCtx.query }),
   });
 
   const undoThermy = rt.registerTab({

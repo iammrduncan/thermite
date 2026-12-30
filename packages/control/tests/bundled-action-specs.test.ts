@@ -85,7 +85,7 @@ console.log(JSON.stringify({ count: mod.BUNDLED_PLUGIN_ACTION_SPECS.length, data
       { cwd: CONTROL_ROOT, timeout: 15_000 },
     );
     const parsed = JSON.parse(stdout.trim()) as { count: number; dataReads: string[] };
-    assert.equal(parsed.count, 56);
+    assert.equal(parsed.count, 59);
     assert.deepEqual(
       parsed.dataReads,
       [],
@@ -93,8 +93,8 @@ console.log(JSON.stringify({ count: mod.BUNDLED_PLUGIN_ACTION_SPECS.length, data
     );
   });
 
-  test("contains all 56 bundled Control plugin actions with expected per-plugin counts and required spec shape", () => {
-    assert.equal(BUNDLED_PLUGIN_ACTION_SPECS.length, 56);
+  test("contains all 59 bundled Control plugin actions with expected per-plugin counts and required spec shape", () => {
+    assert.equal(BUNDLED_PLUGIN_ACTION_SPECS.length, 59);
     assert.equal(Object.keys(GIT_SYNC_PLUGIN_ACTIONS).length, 3);
 
     const counts: Record<BundledPluginId, number> = {
@@ -126,7 +126,7 @@ console.log(JSON.stringify({ count: mod.BUNDLED_PLUGIN_ACTION_SPECS.length, data
     }
 
     assert.deepEqual(counts, {
-      thermy: 23,
+      thermy: 26,
       notebooks: 15,
       nats: 7,
       web: 5,

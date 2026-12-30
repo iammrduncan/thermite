@@ -20,7 +20,7 @@ Every run opens at `#/runs/<runId>` with five primary tabs:
 | **Results** | Mode-specific progress curves and epoch rollups with click-through to any attempt's diff. |
 | **Journal** | Authoritative campaign Knowledge Base records (`All`, `Records`, `Workers`, `Advisors`, `Research`). |
 
-> Note: There are no separate top-level "Ideas" or "Needs" tabs. The **Priority Idea Queue** lives inside the right-hand **Inspector › Queue** drawer on every tab, and open **Needs** surface both as inline **`NeedCard`** banners at the top of the Run Workspace (and on **Home** `#/home`) and in Thermy's **Inbox** (`#/plugins/inbox`).
+> Note: There are no separate top-level "Ideas" or "Needs" tabs. The **Priority Idea Queue** lives inside the right-hand **Inspector › Queue** drawer on every tab, and open **Needs** surface as inline **`NeedCard`** banners at the top of the Run Workspace (and on **Home** `#/home` when Thermy is disabled with `--no-thermy`), in Morning Desk Home's right-hand **Inbox** panel, and in Thermy's **Inbox** (`#/plugins/inbox`).
 
 ## 1. Inspect attempt diffs, durable logs, artifacts, and Results
 
@@ -79,8 +79,8 @@ thermite ideas dismiss --run-id <runId> --idea-id <ideaId> \
 
 When a safety breaker pauses a lane or run, an independent Auditor flags a promotion candidate, a worker escalates an external blocker, or a research worker proposes a new question, Control opens a durable **Need**.
 
-- **In the Run Workspace or Home:** Each open Need renders as an inline **`NeedCard`** banner showing its kind, scope, evidence (including `category` and `0 Judge jobs wasted` for `worker_blocked`), an optional decision note field, and context-specific resolution buttons.
-- **In Inbox (`#/plugins/inbox`):** Triage open Needs across all runs in one queue, or reply inside an Inbox thread to ask Thermy to inspect logs and diffs before you decide.
+- **In the Run Workspace or Home:** Each open Need renders as an inline **`NeedCard`** banner on the Run Workspace showing its kind, scope, evidence (including `category` and `0 Judge jobs wasted` for `worker_blocked`), an optional decision note field, and context-specific resolution buttons. On Morning Desk **Home** (`#/home`), the right-hand **Inbox** panel shows plain-English briefing headlines (or inline **Explaining…**) and jumps directly to `#/plugins/inbox?item=<id>`.
+- **In Inbox (`#/plugins/inbox`):** Triage open Needs across all runs in one queue. When Thermy is enabled with a configured model provider and **Auto-explain Inbox items** is on, new Needs receive an autonomous plain-English ASD-STE100 briefing explaining what happened and what each button does, while keeping all resolution buttons immediately clickable and preserving the verbatim raw alert under **Original technical alert** (and Turn-1 read-only tool calls under **Investigation steps**). Click **Explain**, **Re-explain**, or **Retry briefing** to refresh a briefing on demand, reply inline to continue the linked investigation thread, or inspect the same structured briefing over REST/MCP/CLI via `thermy.inbox_get`.
 - **From the CLI:**
   ```sh
   # List open Needs for one run (omit --run-id for workspace-wide open Needs)

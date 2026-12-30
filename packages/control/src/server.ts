@@ -88,6 +88,11 @@ import {
   type ProviderStore,
 } from "./providers/index.ts";
 import {
+  getReactorCausalMeta,
+  type ReactorCausalMeta,
+  runOutsideReactorAls,
+} from "./record/event-reactors.ts";
+import {
   type AttemptArtifactStore,
   type ControlRecord,
   createAttemptArtifactStore,
@@ -113,7 +118,7 @@ type NUC = Omit<B.SyncUsersConfigOptions, "runners">;
 type O1 = { sql: PluginSql; bus?: B.ControlBus; record?: ControlRecord; secrets?: SecretsStore };
 type O2 = { secretKeyPath?: S; pluginHost?: PluginHost; host?: S; port?: number; natsUrl?: S };
 type O3 = { wsFallbackUrl?: S; busCaPem?: S; natsWsUpstreamUrl?: S; natsWsPath?: S; reposDir?: S };
-type Fx = (e: Effect, state: ControlState) => void | Promise<void>;
+type Fx = (e: Effect, state: ControlState, causalMeta?: ReactorCausalMeta) => void | Promise<void>;
 type O4 = { natsUsersConfig?: NUC; jobTokens?: JobTokenStore; noAuthLoopback?: boolean };
 type O5 = {
   skipMigrate?: boolean;
@@ -771,18 +776,49 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       }
     }
   };
-  const record =
+  let activeCausalMeta: ReactorCausalMeta | undefined;
+  const rawRecord =
     opts.record ??
     (await createControlRecord({
       sql,
       bus,
       now,
-      onEffect: (ef, st) => {
-        emitPersistedDomainEvents(ef, st);
-        return opts.onEffect?.(ef, st);
-      },
-      executeEffect: opts.executeEffect,
+      onEffect: (ef, st) =>
+        runOutsideReactorAls(() => {
+          emitPersistedDomainEvents(ef, st);
+          return opts.onEffect?.(ef, st, activeCausalMeta);
+        }),
+      ...(opts.executeEffect
+        ? {
+            executeEffect: (ef, st) =>
+              runOutsideReactorAls(() => opts.executeEffect?.(ef, st, activeCausalMeta)),
+          }
+        : {}),
     }));
+  let dispatchTail: Promise<void> = Promise.resolve();
+  const settleDispatchTail = (): void => undefined;
+  const record: ControlRecord = opts.record
+    ? opts.record
+    : {
+        sql: rawRecord.sql,
+        getState: () => rawRecord.getState(),
+        listEvents: (sinceSeq) => rawRecord.listEvents(sinceSeq),
+        dispatch(event) {
+          const causalMeta = getReactorCausalMeta();
+          const next = runOutsideReactorAls(() =>
+            dispatchTail.then(async () => {
+              activeCausalMeta = causalMeta;
+              try {
+                return await rawRecord.dispatch(event);
+              } finally {
+                activeCausalMeta = undefined;
+              }
+            }),
+          );
+          dispatchTail = next.then(settleDispatchTail, settleDispatchTail);
+          return next;
+        },
+      };
   const kb =
     opts.kb ??
     createKnowledgeStore({
@@ -957,7 +993,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
           runnerVersion,
         };
         await record.dispatch(verEv);
-        if (pluginHost) {
+        if (pluginHost && !opts.executeEffect) {
           await Promise.resolve()
             .then(() => pluginHost.emitEvent(verEv))
             .catch(() => {});

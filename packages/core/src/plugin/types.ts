@@ -27,6 +27,7 @@ import type { AuthProvider } from "./auth.ts";
 import type { HarnessPlugin, HarnessTool } from "./harness.ts";
 import type { PluginHookEvent, PluginHookHandler, PluginHookOptions } from "./hooks.ts";
 import type { KbPluginHooks } from "./kb.ts";
+import type { EventReactorHandle, EventReactorSpec } from "./reactors.ts";
 import type { DeviceSocketMount, ReadOnlyMount, WallBoundary, WallPlugin } from "./wall.ts";
 
 export type {
@@ -426,6 +427,7 @@ type A10 = {
     handler: PluginHookHandler<E>,
     opts?: PluginHookOptions,
   ): () => void;
+  registerEventReactor(spec: EventReactorSpec): EventReactorHandle;
   isOfflineMode(): P<boolean>;
   dispatchMachineArtifactOp(req: MachineArtifactOpRequest): P<MachineArtifactOpResult>;
 };

@@ -334,7 +334,7 @@ describe("Thermy Campaign Setup: fxbot-bridge campaign_draft_update & open_campa
 
       // Exempt from Door lookup in tool.before preflight
       assert.equal(
-        toolBefore({
+        await toolBefore({
           tool: "thermite_campaign_draft_update",
           input: { yaml: VALID_HILL_CLIMB_YAML },
           session: "s_setup",
@@ -344,7 +344,7 @@ describe("Thermy Campaign Setup: fxbot-bridge campaign_draft_update & open_campa
         undefined,
       );
       assert.equal(
-        toolBefore({
+        await toolBefore({
           tool: "thermite_open_campaign_setup",
           input: { path: "thermy" },
           session: "s_wb",

@@ -270,6 +270,21 @@ The [website phase](docs/plan/v1/phases/_completed/v1-website.md) compares publi
 
 Campaign Setup v3's two-step 3-path picker and split-screen Thermy Campaign Studio ([`new-campaign-v3.md`](docs/plan/v1/phases/_completed/new-campaign-v3.md)) and the Thermy Context Layer's offline Soul, bundled `$skill` playbooks, manifest-backed docs index, per-campaign overlay threads, and allowlisted view navigation ([`thermy-context.md`](docs/plan/v1/phases/_completed/thermy-context.md)) build on `@iammrduncan/fxbot-sdk` (`0.18.0`), `@iammrduncan/magnesium`, and Agent Skills (`SKILL.md`) already credited above, and studied public interaction patterns from GitHub Codespaces, Linear, Notion, Raycast, Vercel v0, Claude Artifacts, and Replit Agent (UX research only; zero code copied, zero new runtime dependencies).
 
+### Thermite v1 Core Event Reactors & Autonomous Thermy Briefings (Prior Art & Standards Studied)
+
+Core's repeatable post-commit `PluginApi.registerEventReactor(spec)` engine (`packages/core/src/plugin/reactors.ts`, `packages/control/src/record/event-reactors.ts`) and bundled Thermy's autonomous ASD-STE100 Inbox and Morning Desk briefings (`packages/control/src/plugins/thermy/`) drew on the following public specification and prior-art systems (public documentation and specification rules studied only; zero code or copyrighted dictionary text copied, zero new runtime npm dependencies):
+
+| Work | By | Licence | How Thermite v1 draws on it |
+| --- | --- | --- | --- |
+| [ASD-STE100 Issue 9 (Simplified Technical English)](https://www.asd-ste100.org/) | AeroSpace and Defence Industries Association of Europe (ASD-STEMG) | Specification © ASD-STEMG (writing rules studied only; zero dictionary text copied) | Controlled technical-writing rules for high-stakes operator alerts (short active-voice sentences, condition-first button descriptions, `<= 3`-word noun clusters, one-word/one-meaning locked terminology, and plain English before exact code symbols) applied in Thermy's Inbox and Morning Desk briefing prompts. |
+| [Debezium](https://debezium.io/) | Red Hat & Debezium contributors | Apache-2.0 (public docs studied only; zero code copied) | Transactional outbox + committed event-log cursor pattern (`thermite_events` commit followed by post-commit notification and paginated cursor catch-up). |
+| [EventStoreDB (KurrentDB)](https://www.eventstore.com/) | Event Store Ltd / Kurrent | Apache-2.0 / BSL-1.1 (public docs studied only; zero code copied) | Catch-up subscription handoff from historical persisted event log (`catching_up`) to live delivery (`live`) without dropping events across restarts. |
+| [Inngest](https://www.inngest.com/docs) | Inngest, Inc. | Apache-2.0 (public docs studied only; zero code copied) | Declarative `cancelOn` multi-key cancellation of queued and in-flight background reactions plus keyed deduplication and concurrency bounds. |
+| [Graphile Worker](https://worker.graphile.org/) | Benjie Gillam & contributors | MIT (public docs studied only; zero code copied) | PostgreSQL-backed durable async background job execution with exponential retry backoff and graceful shutdown draining. |
+| [Home Assistant](https://www.home-assistant.io/) | Home Assistant / Open Home Foundation | Apache-2.0 (public docs studied only; zero code copied) | Keyed cancel/supersede automation semantics, per-trigger user toggles, and explicit last-status, skip-reason, and error observability. |
+
+Existing credited works above and below also informed this phase (zero new runtime dependencies): **Temporal** (durable worker retries, timeouts, and cancellation semantics), **GitHub Actions** (least-privilege scoped background tokens and causal self-trigger loop prevention), and **`@iammrduncan/fxbot-sdk` / `fxbot/plugins/permissions` / `@iammrduncan/magnesium`** (embedded session runtime, mandatory per-call `perms.hold()`, and Magnesium UI surfaces).
+
 ## Research behind the design
 
 ### Papers Thermite adopts from
