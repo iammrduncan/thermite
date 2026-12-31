@@ -7568,16 +7568,16 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         "CONFLICT",
         `Machine "${machineId}" still has active jobs; wait for them to finish before deleting it.`,
       );
-      const deletedRows = await q<{ machine_id: S }>`
-        DELETE FROM thermite_machines WHERE machine_id = ${machineId} RETURNING machine_id
-      `;
-      check(deletedRows.length > 0, "NOT_FOUND", `Machine "${machineId}" not found.`);
       await disp({
         type: "machine.deleted",
         machineId,
         ...(reason !== undefined ? { reason } : {}),
         actor,
       });
+      const deletedRows = await q<{ machine_id: S }>`
+        DELETE FROM thermite_machines WHERE machine_id = ${machineId} RETURNING machine_id
+      `;
+      check(deletedRows.length > 0, "NOT_FOUND", `Machine "${machineId}" not found.`);
       if (deps.machineTransports instanceof Map) {
         (deps.machineTransports as Map<S, S>).delete(machineId);
       }

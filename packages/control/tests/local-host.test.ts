@@ -716,6 +716,51 @@ describe("Local host runner API & --mint-local-join-token", () => {
       ) as Record<string, unknown>;
       assert.equal(optOutReq.wall, "host");
 
+      // Custom local runner whose display name fails MACHINE_NAME_RE (e.g. contains spaces) must omit reqPayload.name
+      const spacedLocal = await enrollMachine(
+        client,
+        "Lab GPU Box",
+        [{ id: "cpu-0", kind: "cpu", name: "CPU", capabilities: ["cpu"] }],
+        "wall-container",
+      );
+      await writeFile(
+        join(dataDir, "local-host.json"),
+        `${JSON.stringify(
+          {
+            hostname: "workstation-1",
+            platform: "linux",
+            arch: "x64",
+            containerEngine: "podman",
+            machineId: spacedLocal.machineId,
+            devices: SAMPLE_LOCAL_HOST.devices,
+          },
+          null,
+          2,
+        )}\n`,
+        "utf8",
+      );
+      await writeFile(
+        join(dataDir, "local-host-constraints.json"),
+        `${JSON.stringify({ allowedDevices: null })}\n`,
+        "utf8",
+      );
+      const spacedRes = await fetch(`${ctl.url}/v1/machines/local-host/configure`, {
+        method: "POST",
+        headers: ownerHdrs,
+        body: JSON.stringify({ devices: ["cpu-0"] }),
+      });
+      assert.equal(spacedRes.status, 202);
+      const spacedBody = (await spacedRes.json()) as { requestId: string };
+      const spacedReq = JSON.parse(
+        await readFile(join(reqDir, `${spacedBody.requestId}.json`), "utf8"),
+      ) as Record<string, unknown>;
+      assert.equal(spacedReq.wall, "container");
+      assert.equal(
+        "name" in spacedReq,
+        false,
+        "names failing MACHINE_NAME_RE must be omitted so deploy/thermite falls back cleanly to hostname",
+      );
+
       // Retire sameHostnameOther so no local machine is attached, then verify containerEngine: null -> host default
       await client.call("machines.retire", { machineId: sameHostnameOther.machineId });
       await writeFile(

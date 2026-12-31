@@ -442,6 +442,7 @@ export async function configureLocalHost(opts: {
   const normalizedDevices = normalizeAllowedDevices(parsed.data.devices, host);
   const existingCustomName =
     existingLocal[0]?.name &&
+    MACHINE_NAME_RE.test(existingLocal[0].name) &&
     (!host || existingLocal[0].name.trim().toLowerCase() !== host.hostname.trim().toLowerCase())
       ? existingLocal[0].name
       : undefined;
