@@ -659,6 +659,7 @@ export const EXAMPLES: Readonly<Record<S, Obj>> = {
     wallVersion: "1.0.0",
     devices: [{ id: "cpu-0", kind: "cpu", name: "Local CPU", capabilities: ["cpu"] }],
   },
+  "machines.delete": { machineId: "m_demo", reason: "Decommissioned runner" },
   "kb.collection_create": { name: "findings", kind: "shared", description: "Shared run notes" },
   "kb.search": { query: "SIMD", include_transcripts: false, limit: 10 },
   "kb.item_write": {

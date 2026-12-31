@@ -661,6 +661,11 @@ function buildAllCoreHandlers(): CoreActionHandlers {
     "machines.drain": (i) => ({ machineId: i.machineId, status: "draining" }),
     "machines.undrain": (i) => ({ machineId: i.machineId, status: "online" }),
     "machines.retire": (i) => ({ machineId: i.machineId, status: "retired" }),
+    "machines.delete": (i) => ({
+      machineId: i.machineId,
+      deleted: true as const,
+      deletedAt: "2026-12-31T00:00:00Z",
+    }),
     "kb.collections_list": () => ({ collections: [sampleCollection] }),
     "kb.collection_create": (i) => ({
       collectionId: "col-2",
@@ -1085,6 +1090,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "machines.drain": { machineId: "m-1", reason: "reboot" },
   "machines.undrain": { machineId: "m-1", reason: "maintenance complete" },
   "machines.retire": { machineId: "m-1", reason: "retired" },
+  "machines.delete": { machineId: "m-1", reason: "decommissioned" },
   "kb.collections_list": { kind: "shared" },
   "kb.collection_create": { name: "Bench notes", kind: "campaign", campaignId: "camp-1" },
   "kb.collection_update": { collectionId: "col-1", autoGrantNewCampaigns: true },
@@ -1150,7 +1156,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 96);
+    assert.equal(CORE_ACTIONS.length, 97);
 
     const names = new Set<string>();
     const routes = new Set<string>();
@@ -1828,10 +1834,20 @@ describe("createThermiteClient", () => {
           status: 200,
         });
       }
-      if (init.method === "DELETE" && url.includes("/v1/machines/")) {
+      if (init.method === "POST" && url.endsWith("/retire")) {
         return new Response(JSON.stringify({ machineId: "m-1", status: "retired" }), {
           status: 200,
         });
+      }
+      if (init.method === "DELETE" && url.includes("/v1/machines/")) {
+        return new Response(
+          JSON.stringify({
+            machineId: "m-1",
+            deleted: true,
+            deletedAt: "2026-12-31T00:00:00Z",
+          }),
+          { status: 200 },
+        );
       }
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     };
@@ -1884,15 +1900,29 @@ describe("createThermiteClient", () => {
     assert.equal(calls[3]?.url, "https://control.example/v1/runs/r1/config");
     assert.deepEqual(JSON.parse(String(calls[3]?.init.body)), { patch: { live: true } });
 
-    // DELETE with :param and query string
+    // POST with :param for machines.retire (Decision 3a)
     const retired = await client.call("machines.retire", {
       machineId: "m-1",
       reason: "retired",
     });
     assert.deepEqual(retired, { machineId: "m-1", status: "retired" });
-    assert.equal(calls[4]?.init.method, "DELETE");
-    assert.equal(calls[4]?.url, "https://control.example/v1/machines/m-1?reason=retired");
-    assert.equal(calls[4]?.init.body, undefined);
+    assert.equal(calls[4]?.init.method, "POST");
+    assert.equal(calls[4]?.url, "https://control.example/v1/machines/m-1/retire");
+    assert.deepEqual(JSON.parse(String(calls[4]?.init.body)), { reason: "retired" });
+
+    // DELETE with :param and query string for machines.delete (Decision 3a)
+    const deleted = await client.call("machines.delete", {
+      machineId: "m-1",
+      reason: "decommissioned",
+    });
+    assert.deepEqual(deleted, {
+      machineId: "m-1",
+      deleted: true,
+      deletedAt: "2026-12-31T00:00:00Z",
+    });
+    assert.equal(calls[5]?.init.method, "DELETE");
+    assert.equal(calls[5]?.url, "https://control.example/v1/machines/m-1?reason=decommissioned");
+    assert.equal(calls[5]?.init.body, undefined);
 
     // Custom plugin action via callAction
     const pluginDef = defineAction({
@@ -2539,5 +2569,58 @@ describe("providers & run model selection actions", () => {
     }
     assert.equal(isCoreApiResourceGroup("thermy"), false);
     assert.equal(isCoreApiResourceGroup("unknown"), false);
+  });
+
+  it("aligns machines.retire (POST .../retire) & machines.delete (DELETE /v1/machines/:machineId) and validates LocalHostInfo containerEngine/machineId", () => {
+    const retireDef = getCoreAction("machines.retire");
+    assert.equal(retireDef.http.method, "POST");
+    assert.equal(retireDef.http.path, "/v1/machines/:machineId/retire");
+    assert.equal(retireDef.capability, "compute:manage");
+    assert.equal(retireDef.idempotent, true);
+    assert.equal(retireDef.mcp?.destructive, true);
+
+    const deleteDef = getCoreAction("machines.delete");
+    assert.equal(deleteDef.http.method, "DELETE");
+    assert.equal(deleteDef.http.path, "/v1/machines/:machineId");
+    assert.equal(deleteDef.capability, "compute:manage");
+    assert.notEqual(deleteDef.idempotent, true);
+    assert.equal(deleteDef.mcp?.destructive, true);
+    assert.deepEqual(deleteDef.extractScope?.({ machineId: "m-42" }), { machineId: "m-42" });
+
+    const lhGetDef = getCoreAction("machines.local_host_get");
+    const parsedDocker = lhGetDef.output.parse({
+      available: true,
+      canConfigure: true,
+      host: {
+        hostname: "dev-box",
+        platform: "linux",
+        arch: "x64",
+        wallMode: "container",
+        containerEngine: "docker",
+        machineId: "m_local_1",
+        devices: [],
+      },
+      machine: null,
+      allowedDevices: null,
+    });
+    assert.equal(parsedDocker.host?.containerEngine, "docker");
+    assert.equal(parsedDocker.host?.machineId, "m_local_1");
+
+    const parsedNullEngine = lhGetDef.output.parse({
+      available: true,
+      canConfigure: false,
+      host: {
+        hostname: "mac-box",
+        platform: "darwin",
+        arch: "arm64",
+        wallMode: "host",
+        containerEngine: null,
+        devices: [],
+      },
+      machine: null,
+      allowedDevices: null,
+    });
+    assert.equal(parsedNullEngine.host?.containerEngine, null);
+    assert.equal(parsedNullEngine.host?.machineId, undefined);
   });
 });

@@ -79,6 +79,7 @@ export const THERMY_ALWAYS_MANDATORY_HOLD_ACTIONS: ReadonlySet<string> = new Set
   "machines.token_create",
   "machines.local_host_configure",
   "machines.set_artifact_plugins",
+  "machines.delete",
 ]);
 
 const THERMY_BLOCKED_CAPABILITIES: ReadonlySet<string> = new Set([
@@ -2035,6 +2036,14 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
           "Changing runner-side artifact plugins modifies remote runner runtime capabilities and requires explicit per-call human approval.",
       };
     }
+    if (action.name === "machines.delete") {
+      return {
+        mandatoryHold: true,
+        requiredCapability: "compute:manage",
+        reason:
+          "Permanently deleting a retired machine record from Compute requires explicit per-call human approval.",
+      };
+    }
     if (action.thermy?.mandatoryHold === true) {
       return {
         mandatoryHold: true,
@@ -2099,6 +2108,15 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
         reason:
           params.cachedReason ??
           "Changing runner-side artifact plugins modifies remote runner runtime capabilities and requires explicit per-call human approval.",
+      };
+    }
+    if (action.name === "machines.delete") {
+      return {
+        mandatoryHold: true,
+        requiredCapability: "compute:manage",
+        reason:
+          params.cachedReason ??
+          "Permanently deleting a retired machine record from Compute requires explicit per-call human approval.",
       };
     }
     if (action.thermy?.mandatoryHold === true) {

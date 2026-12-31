@@ -1007,6 +1007,7 @@ describe("M2 Thermy Security Wall & Decision #5A Interactive Tier 3 Mandatory Ho
     );
     assert.ok(THERMY_ALWAYS_MANDATORY_HOLD_ACTIONS.has("machines.token_create"));
     assert.ok(THERMY_ALWAYS_MANDATORY_HOLD_ACTIONS.has("machines.local_host_configure"));
+    assert.ok(THERMY_ALWAYS_MANDATORY_HOLD_ACTIONS.has("machines.delete"));
 
     const ownerGrant = makeOwnerGrant();
     const delegateGrant = createGrantFromProfile({
@@ -1031,9 +1032,16 @@ describe("M2 Thermy Security Wall & Decision #5A Interactive Tier 3 Mandatory Ho
     const updateCampaignAction = CORE_ACTIONS.find((a) => a.name === "runs.update_campaign")!;
     const tokenCreateAction = CORE_ACTIONS.find((a) => a.name === "machines.token_create")!;
     const localHostAction = CORE_ACTIONS.find((a) => a.name === "machines.local_host_configure")!;
+    const machineDeleteAction = CORE_ACTIONS.find((a) => a.name === "machines.delete")!;
 
     const door = createDoorExecutor({
-      actions: [getCampaignAction, updateCampaignAction, tokenCreateAction, localHostAction],
+      actions: [
+        getCampaignAction,
+        updateCampaignAction,
+        tokenCreateAction,
+        localHostAction,
+        machineDeleteAction,
+      ],
       handlers: {
         "runs.get_campaign": async () => {
           if (failCampaignFetch) throw new Error("Simulated PG read error");
@@ -1067,6 +1075,8 @@ describe("M2 Thermy Security Wall & Decision #5A Interactive Tier 3 Mandatory Ho
         "runs.update_campaign": async () => ({ ok: true }) as never,
         "machines.token_create": async () => ({ ok: true }) as never,
         "machines.local_host_configure": async () => ({ ok: true }) as never,
+        "machines.delete": async () =>
+          ({ machineId: "m-1", deleted: true, deletedAt: "2026-12-31T00:00:00Z" }) as never,
       },
     });
 
@@ -1147,7 +1157,7 @@ describe("M2 Thermy Security Wall & Decision #5A Interactive Tier 3 Mandatory Ho
     assert.equal(failClosedOp.ok, false);
     failCampaignFetch = false;
 
-    // 5. machines.token_create & machines.local_host_configure ALWAYS mandatoryHold
+    // 5. machines.token_create, machines.local_host_configure & machines.delete ALWAYS mandatoryHold
     const tokCheck = await bridge.preflightTool(
       "thermite_machines_token_create",
       { label: "gpu-box" },
@@ -1163,6 +1173,53 @@ describe("M2 Thermy Security Wall & Decision #5A Interactive Tier 3 Mandatory Ho
     );
     assert.equal(hostCheck.ok, true);
     assert.equal(hostCheck.ok && hostCheck.mandatoryHold, true);
+
+    const delCheck = await bridge.preflightTool(
+      "thermite_machines_delete",
+      { machineId: "m-retired-1", reason: "decommissioned" },
+      { sessionId: "s1", messageId: "m_tier3_owner", callId: "c_mdel", botId: "b1" },
+    );
+    assert.equal(delCheck.ok, true);
+    assert.equal(delCheck.ok && delCheck.mandatoryHold, true);
+    assert.equal(delCheck.ok && delCheck.requiredCapability, "compute:manage");
+    assert.match(delCheck.ok ? (delCheck.mandatoryHoldReason ?? "") : "", /retired machine/i);
+
+    const delPolicy = await bridge.resolveAskApprovalPolicy({
+      tool: "thermite_machines_delete",
+      input: { machineId: "m-retired-1" },
+      callerGrant: ownerGrant,
+    });
+    assert.equal(delPolicy.mandatoryHold, true);
+    assert.equal(delPolicy.requiredCapability, "compute:manage");
+    assert.match(delPolicy.reason ?? "", /retired machine/i);
+
+    // Viewer lacking compute:manage is blocked before any hold card
+    const viewerGrant = createGrantFromProfile({
+      id: "g-view-mdel",
+      label: "Viewer",
+      profile: "viewer",
+      grantedBy: "owner",
+    });
+    bridge.bindTurnGrant({ sessionId: "s4", messageId: "m_del_view", botId: "b1" }, viewerGrant);
+    const delViewer = await bridge.preflightTool(
+      "thermite_machines_delete",
+      { machineId: "m-retired-1" },
+      { sessionId: "s4", messageId: "m_del_view", callId: "c_mdel_v", botId: "b1" },
+    );
+    assert.equal(delViewer.ok, false);
+    assert.match(delViewer.ok ? "" : delViewer.block, /compute:manage/i);
+
+    // Autonomous read-only background briefings MUST block thermite_machines_delete
+    assert.equal(bridge.isToolAllowedForAutonomousTurn("thermite_machines_delete").allowed, false);
+    bridge.bindAutonomousTurnGrant("m_auto_brief", ownerGrant);
+    const delAutonomous = await bridge.preflightTool(
+      "thermite_machines_delete",
+      { machineId: "m-retired-1" },
+      { sessionId: "s_auto", messageId: "m_auto_brief", callId: "c_mdel_auto", botId: "b1" },
+    );
+    assert.equal(delAutonomous.ok, false);
+    assert.match(delAutonomous.ok ? "" : delAutonomous.block, /autonomous/i);
+    bridge.clearTurnGrant({ messageId: "m_auto_brief" });
 
     // 6. Real server.js tool.before returns { wait } invoking perms.hold(), and fails closed if permissions unavailable
     const holdEvents: Array<{ tool: string; reason: string }> = [];
@@ -1257,6 +1314,13 @@ describe("M2 Thermy Security Wall & Decision #5A Interactive Tier 3 Mandatory Ho
           input: { runId: "run_alpha", patch: { editable_paths: ["src/", "lib/"] } },
           state: "open",
         },
+        {
+          id: "ask_machine_delete",
+          sessionId: "s1",
+          tool: "thermite_machines_delete",
+          input: { machineId: "m-retired-1" },
+          state: "open",
+        },
       ],
     });
 
@@ -1302,6 +1366,19 @@ describe("M2 Thermy Security Wall & Decision #5A Interactive Tier 3 Mandatory Ho
       "non-mandatory-hold Tier 2 ask must still allow 'always'",
     );
     assert.equal(tier2Resolved.savedRule, true);
+
+    const delResolved = await stubBackend.resolvePermission({
+      ownerPrincipalId: "owner",
+      callerGrant: ownerGrant,
+      askId: "ask_machine_delete",
+      answer: "always",
+    });
+    assert.equal(
+      delResolved.answer,
+      "once",
+      "machines.delete ask resolved with 'always' must downgrade strictly to 'once'",
+    );
+    assert.equal(delResolved.savedRule, false);
   });
 });
 

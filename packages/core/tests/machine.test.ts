@@ -163,8 +163,8 @@ test("static Sans-I/O purity: zero I/O imports, clocks, randomness, classes, or 
   }
 });
 
-test("all 55 DomainEvents and all 7 Effects: persisted vs ephemeral separation and live privacy guard", () => {
-  assert.equal(DOMAIN_EVENT_TYPES.length, 55);
+test("all 56 DomainEvents and all 7 Effects: persisted vs ephemeral separation and live privacy guard", () => {
+  assert.equal(DOMAIN_EVENT_TYPES.length, 56);
   assert.deepEqual(EPHEMERAL_EVENT_TYPES, ["machine.heartbeat", "clock.tick"]);
   assert.equal(EFFECT_KINDS.length, 7);
 
@@ -822,6 +822,21 @@ test("all 55 DomainEvents and all 7 Effects: persisted vs ephemeral separation a
       actor: OWNER,
     },
     2010,
+  );
+  applyOne(
+    {
+      type: "machine.enrolled",
+      machineId: "m-del-ev",
+      devices: [{ id: "cpu0", kind: "cpu", name: "CPU", capabilities: ["cpu"] }],
+      wallPlugin: "wall-container",
+      wallVersion: "1.0.0",
+    },
+    2014,
+  );
+  applyOne({ type: "machine.status_changed", machineId: "m-del-ev", status: "retired" }, 2015);
+  applyOne(
+    { type: "machine.deleted", machineId: "m-del-ev", reason: "decommissioned", actor: OWNER },
+    2020,
   );
 
   // Every single one of the 54 DomainEvents and 7 Effects was exercised!
@@ -4958,4 +4973,155 @@ test("run.archived_changed archives and unarchives active or closed runs idempot
   );
   assert.equal(rMissing.state, s);
   assert.equal(rMissing.effects.length, 0);
+});
+
+test("machine.deleted removes retired machines with zero active jobs, emits deleteOp, preserves historical jobs, and replays deterministically", () => {
+  assert.equal(DOMAIN_EVENT_TYPES.includes("machine.deleted"), true);
+  assert.equal((EPHEMERAL_EVENT_TYPES as readonly string[]).includes("machine.deleted"), false);
+  assert.equal(
+    eventToSubject({ type: "machine.deleted", machineId: "m-del", reason: "done", actor: OWNER }),
+    "t.machine.m-del.ev.machine_deleted",
+  );
+
+  const history: ReplayEntry[] = [];
+  let s = createInitialState();
+  const applyTrack = (event: DomainEvent, now: number) => {
+    const res = step(s, event, now);
+    if (res.effects.some((ef) => ef.kind === "persist_pg")) {
+      history.push({ seq: res.state.seq, event, now });
+    }
+    s = res.state;
+    return res;
+  };
+
+  // Enroll m-del + create a run and dispatch a job
+  applyTrack(
+    {
+      type: "run.created",
+      runId: "r-del",
+      campaignId: "c-del",
+      mode: "goal",
+      config: baseConfig({ mode: "goal" }),
+    },
+    1_000,
+  );
+  applyTrack(
+    {
+      type: "machine.enrolled",
+      machineId: "m-del",
+      devices: [{ id: "cpu0", kind: "cpu", name: "CPU 0", capabilities: ["cpu"] }],
+      wallPlugin: "wall-container",
+      wallVersion: "1.0.0",
+    },
+    1_010,
+  );
+  applyTrack(
+    {
+      type: "machine.wall_checked",
+      machineId: "m-del",
+      passed: true,
+      proofDigest: "sha256:del-ok",
+    },
+    1_020,
+  );
+
+  // Unknown or non-retired (online, draining, offline) machines MUST no-op on machine.deleted
+  for (const target of ["m-missing", "m-del"] as const) {
+    const noDel = step(s, { type: "machine.deleted", machineId: target, actor: OWNER }, 1_025);
+    assert.equal(noDel.state, s);
+    assert.equal(noDel.effects.length, 0);
+  }
+  for (const status of ["draining", "offline", "online"] as const) {
+    applyTrack({ type: "machine.status_changed", machineId: "m-del", status }, 1_030);
+    const noDel = step(s, { type: "machine.deleted", machineId: "m-del", actor: OWNER }, 1_031);
+    assert.equal(noDel.state, s);
+    assert.equal(noDel.effects.length, 0);
+  }
+
+  // Dispatch a job + submit attempt referencing m-del
+  applyTrack(
+    {
+      type: "attempt.submitted",
+      runId: "r-del",
+      attemptId: "att-del-1",
+      laneId: "lane-1",
+      commitRef: "abc1234",
+      summary: "candidate",
+    },
+    1_040,
+  );
+  applyTrack(
+    {
+      type: "job.dispatched",
+      jobId: "j-del-1",
+      runId: "r-del",
+      attemptId: "att-del-1",
+      laneId: "lane-1",
+      machineId: "m-del",
+      deviceIds: ["cpu0"],
+      kind: "measure",
+      deadlineAt: 5_000,
+    },
+    1_050,
+  );
+
+  // Retiring moves j-del-1 to cancelling; machine.deleted MUST still refuse while non-finished job exists
+  applyTrack({ type: "machine.status_changed", machineId: "m-del", status: "retired" }, 1_060);
+  assert.equal(s.machines["m-del"]?.status, "retired");
+  assert.equal(s.jobs["j-del-1"]?.status, "cancelling");
+  const blockedActive = step(
+    s,
+    { type: "machine.deleted", machineId: "m-del", actor: OWNER },
+    1_070,
+  );
+  assert.equal(blockedActive.state, s);
+  assert.equal(blockedActive.effects.length, 0);
+  assert.ok(s.machines["m-del"]);
+
+  // Finish the job -> now retired machine has 0 active jobs and deletes cleanly
+  applyTrack(
+    {
+      type: "job.finished",
+      jobId: "j-del-1",
+      runId: "r-del",
+      machineId: "m-del",
+      outcome: "cancelled",
+      error: "machine_retired",
+    },
+    1_080,
+  );
+  const delRes = applyTrack(
+    { type: "machine.deleted", machineId: "m-del", reason: "decommissioned", actor: OWNER },
+    1_090,
+  );
+  assert.equal(s.machines["m-del"], undefined);
+  assert.equal(s.jobs["j-del-1"]?.machineId, "m-del", "historical job must remain intact");
+  assert.equal(s.jobs["j-del-1"]?.status, "finished");
+  assert.equal(
+    s.attempts["att-del-1"]?.attemptId,
+    "att-del-1",
+    "historical attempt must remain intact",
+  );
+  const pgEff = delRes.effects.find((ef) => ef.kind === "persist_pg");
+  assert.ok(pgEff && pgEff.kind === "persist_pg");
+  assert.ok(
+    pgEff.projections.some((p) => p.table === "machines" && p.op === "delete" && p.id === "m-del"),
+    "diffProjections must emit deleteOp('machines', 'm-del')",
+  );
+
+  // Subsequent events for the deleted machine are safe no-ops
+  for (const stale of [
+    { type: "machine.deleted", machineId: "m-del", actor: OWNER } as DomainEvent,
+    { type: "machine.status_changed", machineId: "m-del", status: "online" } as DomainEvent,
+    { type: "machine.heartbeat", machineId: "m-del", devices: [], activeJobs: [] } as DomainEvent,
+    { type: "machine.version_updated", machineId: "m-del", runnerVersion: "9.9.9" } as DomainEvent,
+  ]) {
+    const staleRes = step(s, stale, 1_100);
+    assert.equal(staleRes.state, s);
+    assert.equal(staleRes.effects.length, 0);
+  }
+
+  // Full event replay produces identical state (machine absent, historical jobs/attempts preserved)
+  const replayed = replay(createInitialState(), history);
+  assert.deepEqual(replayed, s);
 });

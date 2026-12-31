@@ -7551,6 +7551,51 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       return { machineId, status: nextStatus };
     },
     "machines.retire": (i) => setMach(i.machineId, "retired"),
+    "machines.delete": async ({ machineId, reason }, { grant, actor, auth, nowMs }) => {
+      const allowedMachineIds = resolveAllowedMachineIdsForScope(
+        grant,
+        actor,
+        auth.callerKind,
+        nowMs,
+      );
+      if (allowedMachineIds && !allowedMachineIds.has(machineId)) {
+        fail("FORBIDDEN", `Machine "${machineId}" is outside grant scope.`);
+      }
+      const [row] = await q<{ machine_id: S; status: S }>`
+        SELECT machine_id, status FROM thermite_machines WHERE machine_id = ${machineId}
+      `;
+      const existing = must(row, `Machine "${machineId}" not found.`);
+      const state = st();
+      const live = state.machines[machineId];
+      const status = live?.status ?? (existing.status as M.MachineStatus);
+      check(status === "retired", "CONFLICT", `Retire machine "${machineId}" before deleting it.`);
+      const hasTrackedActiveJobs = Object.values(state.jobs).some(
+        (j) => j.machineId === machineId && j.status !== "finished",
+      );
+      const hasReportedActiveJobs = (live?.reportedActiveJobs ?? []).some(
+        (jid) => state.jobs[jid]?.status !== "finished",
+      );
+      check(
+        !hasTrackedActiveJobs && !hasReportedActiveJobs,
+        "CONFLICT",
+        `Machine "${machineId}" still has active jobs; wait for them to finish before deleting it.`,
+      );
+      await disp({
+        type: "machine.deleted",
+        machineId,
+        ...(reason !== undefined ? { reason } : {}),
+        actor,
+      });
+      await q`DELETE FROM thermite_machines WHERE machine_id = ${machineId}`;
+      if (deps.machineTransports instanceof Map) {
+        (deps.machineTransports as Map<S, S>).delete(machineId);
+      }
+      return {
+        machineId,
+        deleted: true as const,
+        deletedAt: iso(nowMs),
+      };
+    },
     "kb.collections_list": async ({ kind, campaignId }, { grant, auth }) => {
       const [cols, scopedReadSet] = await Promise.all([
         kb.listCollections({ kind, campaignId }),

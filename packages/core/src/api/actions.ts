@@ -3502,6 +3502,11 @@ const rtO = o({
   machineId: s.describe("Retired machine identifier."),
   status: lit("retired").describe('Terminal machine status ("retired").'),
 });
+const mdO = o({
+  machineId: s.describe("Deleted retired machine identifier."),
+  deleted: lit(true).describe("Confirmation flag (always true)."),
+  deletedAt: s.describe("ISO-8601 deletion timestamp."),
+});
 const kcI = o({
   kind: KbKind.optional().describe("Filter by collection kind (campaign, shared, or private)."),
   campaignId: opt.describe("Filter collections linked to a specific campaign ID."),
@@ -4664,13 +4669,21 @@ const pvCatO = o({
   providers: arr(ProvCatEntry).describe("Bundled model provider catalog definitions."),
 });
 const LocalHostWallModeS = e(["host", "container"]);
+const LocalHostContainerEngineS = e(["docker", "podman"]);
 const LocalHostInfoS = o({
-  hostname: s,
-  platform: s,
-  arch: s,
-  wallMode: LocalHostWallModeS,
-  detectedAt: opt,
-  devices: devs,
+  hostname: s.describe("Detected local host hostname."),
+  platform: s.describe("Detected local host operating system platform."),
+  arch: s.describe("Detected local host CPU architecture."),
+  wallMode: LocalHostWallModeS.describe("Default execution wall mode for this local host."),
+  containerEngine: LocalHostContainerEngineS.nullable()
+    .optional()
+    .describe("Detected local container engine (docker or podman), or null when unavailable."),
+  machineId: s
+    .max(128)
+    .optional()
+    .describe("Enrolled local runner machine ID recorded in local-host metadata, if any."),
+  detectedAt: opt.describe("ISO-8601 timestamp when host hardware was detected."),
+  devices: devs.describe("Detected local host compute devices."),
 });
 const LocalHostMachS = o({
   ...mBase,
@@ -5367,10 +5380,17 @@ export const CORE_ACTIONS = [
   ),
   ds(
     "machines.retire",
-    `DELETE ${MP}|compute:manage|Retire compute machine.`,
+    `POST ${MP}/retire|compute:manage|Retire compute machine.`,
     mWhy,
     rtO,
     "Permanently retires a machine from the compute pool and revokes its NATS runner credentials.",
+  ),
+  mk({ mcp: { destructive: true } })(
+    "machines.delete",
+    `DELETE ${MP}|compute:manage|Permanently delete a retired compute machine.`,
+    mWhy,
+    mdO,
+    "Permanently removes a retired machine record from the compute pool while preserving historical runs, attempts, events, logs, and telemetry.",
   ),
   kbRo("kb.collections_list", "GET /kb/collections|kb:read|List KB collections.", kcI, kcO),
   kbAct("kb.collection_create", "POST /kb/collections|kb:write|Create KB collection.", knI, KbCol),

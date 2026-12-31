@@ -2355,6 +2355,16 @@ function reducePersisted(
       if (m.runnerVersion === runnerVersion) return noop(s);
       return fin(e.machineId, { p: { m: { ...m, runnerVersion } } });
     }
+    case "machine.deleted": {
+      const m = s.machines[e.machineId];
+      if (!m || m.status !== "retired") return noop(s);
+      const hasActiveJob = Object.values(s.jobs).some(
+        (j) => j.machineId === e.machineId && j.status !== "finished",
+      );
+      if (hasActiveJob) return noop(s);
+      const { [e.machineId]: _removed, ...machines } = s.machines;
+      return fin(e.machineId, { draft: { ...s, machines } });
+    }
     case "job.dispatched": {
       const m = s.machines[e.machineId];
       const machineOk = replayingPersisted ? m !== undefined : S.isMachineEligible(m);

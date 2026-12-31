@@ -29,6 +29,8 @@ const LOCAL_HOST_FILE_SCHEMA = z.object({
   platform: z.string().min(1).max(64),
   arch: z.string().min(1).max(64),
   wallMode: z.enum(["host", "container"]).optional(),
+  containerEngine: z.enum(["docker", "podman"]).nullable().optional(),
+  machineId: z.string().max(128).nullable().optional(),
   detectedAt: z.string().max(64).optional(),
   devices: z.array(LOCAL_HOST_DEVICE_SCHEMA),
   allowedDevices: z.array(z.string().regex(DEVICE_ID_RE)).nullable().optional(),
@@ -36,6 +38,7 @@ const LOCAL_HOST_FILE_SCHEMA = z.object({
 
 const LOCAL_HOST_CONSTRAINTS_SCHEMA = z.object({
   allowedDevices: z.array(z.string().regex(DEVICE_ID_RE)).nullable().optional(),
+  machineId: z.string().max(128).nullable().optional(),
 });
 
 export const CONFIGURE_LOCAL_HOST_SCHEMA = z.object({
@@ -45,12 +48,15 @@ export const CONFIGURE_LOCAL_HOST_SCHEMA = z.object({
 });
 
 export type LocalHostWallMode = "host" | "container";
+export type LocalHostContainerEngine = "docker" | "podman";
 
 export type LocalHostInfo = Readonly<{
   hostname: string;
   platform: string;
   arch: string;
   wallMode: LocalHostWallMode;
+  containerEngine?: LocalHostContainerEngine | null;
+  machineId?: string;
   detectedAt?: string;
   devices: readonly DeviceInfo[];
 }>;
@@ -210,17 +216,27 @@ async function readLocalHostMetadata(dataDir: string | undefined): Promise<{
 
   const rawHost = await readSafeJsonFile(join(dataDir, "local-host.json"), "local-host.json");
   let parsedHost: ParsedLocalHost | null = null;
+  let hostFileMachineId: string | undefined;
   if (rawHost !== null) {
     const parsed = LOCAL_HOST_FILE_SCHEMA.safeParse(rawHost);
     if (parsed.success) {
       const d = parsed.data;
+      hostFileMachineId = d.machineId?.trim() || undefined;
       const defaultWallMode: LocalHostWallMode =
-        d.platform.trim().toLowerCase() === "linux" ? "container" : "host";
+        d.containerEngine === "docker" || d.containerEngine === "podman"
+          ? "container"
+          : d.containerEngine === null
+            ? "host"
+            : d.platform.trim().toLowerCase() === "linux"
+              ? "container"
+              : "host";
       const host: LocalHostInfo = {
         hostname: d.hostname,
         platform: d.platform,
         arch: d.arch,
         wallMode: d.wallMode ?? defaultWallMode,
+        ...(d.containerEngine !== undefined ? { containerEngine: d.containerEngine } : {}),
+        ...(hostFileMachineId !== undefined ? { machineId: hostFileMachineId } : {}),
         ...(d.detectedAt !== undefined ? { detectedAt: d.detectedAt } : {}),
         devices: d.devices,
       };
@@ -229,20 +245,35 @@ async function readLocalHostMetadata(dataDir: string | undefined): Promise<{
   }
 
   let allowedDevices: readonly string[] | null = null;
+  let constraintsMachineId: string | undefined;
   const rawConstraints = await readSafeJsonFile(
     join(dataDir, "local-host-constraints.json"),
     "local-host-constraints.json",
   );
   if (rawConstraints !== null) {
     const parsedC = LOCAL_HOST_CONSTRAINTS_SCHEMA.safeParse(rawConstraints);
-    if (parsedC.success && parsedC.data.allowedDevices !== undefined) {
-      allowedDevices =
-        parsedC.data.allowedDevices && parsedC.data.allowedDevices.length > 0
-          ? [...new Set(parsedC.data.allowedDevices)]
-          : null;
+    if (parsedC.success) {
+      constraintsMachineId = parsedC.data.machineId?.trim() || undefined;
+      if (parsedC.data.allowedDevices !== undefined) {
+        allowedDevices =
+          parsedC.data.allowedDevices && parsedC.data.allowedDevices.length > 0
+            ? [...new Set(parsedC.data.allowedDevices)]
+            : null;
+      }
     }
   } else if (parsedHost?.fileAllowedDevices && parsedHost.fileAllowedDevices.length > 0) {
     allowedDevices = [...new Set(parsedHost.fileAllowedDevices)];
+  }
+
+  const effectiveMachineId = constraintsMachineId ?? hostFileMachineId;
+  if (parsedHost && effectiveMachineId !== parsedHost.host.machineId) {
+    parsedHost = {
+      ...parsedHost,
+      host: {
+        ...parsedHost.host,
+        ...(effectiveMachineId !== undefined ? { machineId: effectiveMachineId } : {}),
+      },
+    };
   }
 
   return { parsedHost, allowedDevices };
@@ -296,6 +327,10 @@ function findMatchingLocalMachines(
   if (!nonRetired.length) return [];
   const sortOnlineFirst = (list: readonly LocalHostMachineSummary[]) =>
     [...list].sort((a, b) => Number(b.status === "online") - Number(a.status === "online"));
+  if (host?.machineId) {
+    const byId = nonRetired.filter((m) => m.machineId === host.machineId);
+    if (byId.length > 0) return sortOnlineFirst(byId);
+  }
   if (host) {
     const target = host.hostname.trim().toLowerCase();
     const byHost = nonRetired.filter((m) => m.name.trim().toLowerCase() === target);
@@ -406,11 +441,23 @@ export async function configureLocalHost(opts: {
 
   const normalizedDevices = normalizeAllowedDevices(parsed.data.devices, host);
   const chosenName = parsed.data.name ?? host?.hostname;
-  const fallbackWall: LocalHostWallMode =
-    (host ? host.platform.trim().toLowerCase() : process.platform) === "linux"
+  const existingWallPlugin = existingLocal[0]?.wallPlugin;
+  const existingWallMode: LocalHostWallMode | undefined =
+    existingWallPlugin === "wall-container"
       ? "container"
-      : "host";
-  const wall: LocalHostWallMode = parsed.data.wall ?? host?.wallMode ?? fallbackWall;
+      : existingWallPlugin === "wall-host"
+        ? "host"
+        : undefined;
+  const fallbackWall: LocalHostWallMode =
+    host?.containerEngine === "docker" || host?.containerEngine === "podman"
+      ? "container"
+      : host?.containerEngine === null
+        ? "host"
+        : (host ? host.platform.trim().toLowerCase() : process.platform) === "linux"
+          ? "container"
+          : "host";
+  const wall: LocalHostWallMode =
+    parsed.data.wall ?? existingWallMode ?? host?.wallMode ?? fallbackWall;
 
   const { token } = await opts.door.execute(
     "machines.token_create",

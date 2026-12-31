@@ -569,6 +569,14 @@ export function createMlModelStore(sql: PluginSql) {
     }
   }
 
+  async function deleteMachinePresence(machineId: string): Promise<void> {
+    await qSql(
+      sql,
+      "DELETE FROM plugin_machinelearning_models.machine_models WHERE machine_id = $1",
+      [machineId],
+    );
+  }
+
   async function clearWarmingPresence(machineId: string, slug: string): Promise<void> {
     await qSql(
       sql,
@@ -665,6 +673,7 @@ export function createMlModelStore(sql: PluginSql) {
     upsertMachinePresence,
     listMachinePresence,
     removeStaleMachinePresence,
+    deleteMachinePresence,
     clearWarmingPresence,
     clearExpiredWarmingPresence,
     getSettingValue,

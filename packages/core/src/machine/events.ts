@@ -29,6 +29,7 @@ export const DOMAIN_EVENT_TYPES = [
   "machine.wall_checked",
   "machine.status_changed",
   "machine.version_updated",
+  "machine.deleted",
   "job.dispatched",
   "job.finished",
   "attempt.submitted",
@@ -362,6 +363,7 @@ export type DomainEvent =
     >
   | MEv<"machine.status_changed", { status: T.MachineStatus }>
   | MEv<"machine.version_updated", { runnerVersion: string }>
+  | MEv<"machine.deleted", { reason?: string; actor?: ActorRef }>
   | R<
       { type: "job.dispatched"; machineId: string } & Omit<
         T.JobSpec,

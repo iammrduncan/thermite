@@ -288,6 +288,16 @@ export function createMachineLearningModelsPlugin(opts?: MachineLearningModelsPl
       await syncMachineArtifacts(ev);
     });
 
+    // Drop orphaned per-machine model presence rows when a retired machine is deleted.
+    t.onEvent("machine.deleted", async (ev) => {
+      for (const [jobId, pending] of pendingPrewarmJobs.entries()) {
+        if (pending.machineId === ev.machineId) {
+          pendingPrewarmJobs.delete(jobId);
+        }
+      }
+      await store.deleteMachinePresence(ev.machineId);
+    });
+
     // Revoke job-scoped prep tokens and clear failed/timed-out warming rows on job finish.
     t.onEvent("job.finished", async (ev) => {
       prepTokens.revokeByJob(ev.jobId);

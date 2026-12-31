@@ -59,13 +59,14 @@ async function enrollMachine(
   client: ReturnType<typeof createThermiteClient>,
   name: string,
   devices: Array<{ id: string; kind: string; name: string; capabilities?: string[] }>,
+  wallPlugin: "wall-host" | "wall-container" = "wall-host",
 ) {
   const { token } = await client.call("machines.token_create", { label: name, ttlSeconds: 300 });
   return client.call("machines.enroll", {
     token,
     publicKey: createUser().getPublicKey(),
     name,
-    wallPlugin: "wall-host",
+    wallPlugin,
     wallVersion: "1.0.0",
     devices,
   });
@@ -569,6 +570,182 @@ describe("Local host runner API & --mint-local-join-token", () => {
     } finally {
       await rt.close();
       await bus.close();
+      await sql.end();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("matches local machine by machineId before hostname, surfaces containerEngine/machineId, and preserves wall-container on device-limit edits", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-local-host-wall-"));
+    const dataDir = join(dir, "data");
+    const reqDir = join(dir, "requests");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(reqDir, { recursive: true });
+
+    const sql = await createTestPgSql();
+    const ctl = await createControlServer({
+      sql,
+      port: 0,
+      noAuthLoopback: false,
+      dataDir,
+      controlRequestsDir: reqDir,
+    });
+
+    try {
+      const { cookie, client } = await bootstrapOwner(ctl.url);
+      const ownerHdrs = { cookie, "content-type": "application/json" };
+
+      // Enroll a custom-named local wall-container runner AND an unrelated host sharing the hostname
+      const customContainer = await enrollMachine(
+        client,
+        "gpu-box-01",
+        [
+          { id: "cpu-0", kind: "cpu", name: "CPU", capabilities: ["cpu"] },
+          { id: "cuda-0", kind: "cuda", name: "GPU 0", capabilities: ["cuda", "gpu"] },
+        ],
+        "wall-container",
+      );
+      const sameHostnameOther = await enrollMachine(
+        client,
+        "workstation-1",
+        [{ id: "cpu-0", kind: "cpu", name: "CPU", capabilities: ["cpu"] }],
+        "wall-host",
+      );
+
+      // local-host.json has stale wallMode: "host" + containerEngine: "docker" + machineId -> must match customContainer FIRST
+      await writeFile(
+        join(dataDir, "local-host.json"),
+        `${JSON.stringify(
+          {
+            ...SAMPLE_LOCAL_HOST,
+            wallMode: "host",
+            containerEngine: "docker",
+            machineId: customContainer.machineId,
+          },
+          null,
+          2,
+        )}\n`,
+        "utf8",
+      );
+
+      const status1 = (await (
+        await fetch(`${ctl.url}/v1/machines/local-host`, { headers: { cookie } })
+      ).json()) as LocalHostStatus;
+      assert.equal(status1.available, true);
+      assert.equal(status1.host?.containerEngine, "docker");
+      assert.equal(status1.host?.machineId, customContainer.machineId);
+      assert.equal(
+        status1.machine?.machineId,
+        customContainer.machineId,
+        "machineId match must take priority over hostname match",
+      );
+      assert.equal(status1.machine?.wallPlugin, "wall-container");
+
+      // Device-limit edit WITHOUT wall MUST preserve wall-container (never silently downgrade to wall-host)
+      const editRes = await fetch(`${ctl.url}/v1/machines/local-host/configure`, {
+        method: "POST",
+        headers: ownerHdrs,
+        body: JSON.stringify({ devices: ["cpu-0"] }),
+      });
+      assert.equal(editRes.status, 202);
+      const editBody = (await editRes.json()) as { requestId: string; devices: string[] | null };
+      assert.deepEqual(editBody.devices, ["cpu-0"]);
+      const editReq = JSON.parse(
+        await readFile(join(reqDir, `${editBody.requestId}.json`), "utf8"),
+      ) as Record<string, unknown>;
+      assert.equal(editReq.wall, "container");
+      assert.equal(
+        (await client.call("machines.get", { machineId: customContainer.machineId })).status,
+        "retired",
+      );
+      assert.equal(
+        (await client.call("machines.get", { machineId: sameHostnameOther.machineId })).status,
+        "online",
+      );
+
+      // Explicit wall: "host" opt-in overrides an attached wall-container machine
+      const customContainer2 = await enrollMachine(
+        client,
+        "gpu-box-02",
+        [{ id: "cpu-0", kind: "cpu", name: "CPU", capabilities: ["cpu"] }],
+        "wall-container",
+      );
+      // Verify local-host-constraints.json optional machineId works too
+      await writeFile(
+        join(dataDir, "local-host.json"),
+        `${JSON.stringify(
+          {
+            hostname: "workstation-1",
+            platform: "linux",
+            arch: "x64",
+            containerEngine: "podman",
+            devices: SAMPLE_LOCAL_HOST.devices,
+          },
+          null,
+          2,
+        )}\n`,
+        "utf8",
+      );
+      await writeFile(
+        join(dataDir, "local-host-constraints.json"),
+        `${JSON.stringify({ allowedDevices: null, machineId: customContainer2.machineId })}\n`,
+        "utf8",
+      );
+      const status2 = (await (
+        await fetch(`${ctl.url}/v1/machines/local-host`, { headers: { cookie } })
+      ).json()) as LocalHostStatus;
+      assert.equal(status2.host?.containerEngine, "podman");
+      assert.equal(status2.host?.wallMode, "container");
+      assert.equal(status2.host?.machineId, customContainer2.machineId);
+      assert.equal(status2.machine?.machineId, customContainer2.machineId);
+
+      const optOutRes = await fetch(`${ctl.url}/v1/machines/local-host/configure`, {
+        method: "POST",
+        headers: ownerHdrs,
+        body: JSON.stringify({ devices: ["cpu-0"], wall: "host" }),
+      });
+      assert.equal(optOutRes.status, 202);
+      const optOutBody = (await optOutRes.json()) as { requestId: string };
+      const optOutReq = JSON.parse(
+        await readFile(join(reqDir, `${optOutBody.requestId}.json`), "utf8"),
+      ) as Record<string, unknown>;
+      assert.equal(optOutReq.wall, "host");
+
+      // Retire sameHostnameOther so no local machine is attached, then verify containerEngine: null -> host default
+      await client.call("machines.retire", { machineId: sameHostnameOther.machineId });
+      await writeFile(
+        join(dataDir, "local-host.json"),
+        `${JSON.stringify(
+          {
+            hostname: "workstation-1",
+            platform: "linux",
+            arch: "x64",
+            containerEngine: null,
+            devices: SAMPLE_LOCAL_HOST.devices,
+          },
+          null,
+          2,
+        )}\n`,
+        "utf8",
+      );
+      const statusNoEngine = (await (
+        await fetch(`${ctl.url}/v1/machines/local-host`, { headers: { cookie } })
+      ).json()) as LocalHostStatus;
+      assert.equal(statusNoEngine.host?.containerEngine, null);
+      assert.equal(statusNoEngine.host?.wallMode, "host");
+      const noEngineRes = await fetch(`${ctl.url}/v1/machines/local-host/configure`, {
+        method: "POST",
+        headers: ownerHdrs,
+        body: JSON.stringify({}),
+      });
+      assert.equal(noEngineRes.status, 202);
+      const noEngineBody = (await noEngineRes.json()) as { requestId: string };
+      const noEngineReq = JSON.parse(
+        await readFile(join(reqDir, `${noEngineBody.requestId}.json`), "utf8"),
+      ) as Record<string, unknown>;
+      assert.equal(noEngineReq.wall, "host");
+    } finally {
+      await ctl.close();
       await sql.end();
       await rm(dir, { recursive: true, force: true });
     }

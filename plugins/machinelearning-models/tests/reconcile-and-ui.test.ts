@@ -876,4 +876,108 @@ describe("machinelearning-models presence reconciliation, warming cleanup & file
       dispose();
     }
   });
+
+  test("machine.deleted event removes orphaned machine_models presence rows without touching other machines or pinned models", async () => {
+    const sql = await createTestPgSql();
+    try {
+      const door = createDoorExecutor({
+        handlers: {},
+        installedPluginPrefixes: ["machinelearning-models"],
+      });
+      const host = createPluginHost({
+        thermiteVersion: "1.0.0",
+        callAction: async (name) => {
+          if (name === "machines.list") return { machines: [] } as never;
+          throw new Error(`Unexpected action ${name}`);
+        },
+        registerPluginActions: (name, bindings) => door.registerPluginActions(name, bindings),
+        unregisterPluginActions: (name) => door.unregisterPluginActions(name),
+      });
+
+      const plugin = createMachineLearningModelsPlugin({
+        fetch: createFakeHfFetch(),
+        resolveHost: PUBLIC_RESOLVE,
+      });
+      await host.load({ manifest: plugin.manifest, setup: plugin.setup, sql });
+      const provided =
+        host.getProvidedApi<import("../src/index.ts").MachineLearningModelsProvidedApi>(
+          "machinelearning-models",
+        );
+      assert.ok(provided);
+
+      await provided.store.upsertModel(
+        {
+          slug: "ml/qwen/qwen2-5-7b-gguf",
+          sourceKind: "huggingface",
+          repoId: "Qwen/Qwen2.5-7B-GGUF",
+          revision: COMMIT_A,
+          manifestDigest: `sha256:${SHA_A}`,
+          format: "gguf",
+          hasPickleWeights: false,
+          gated: false,
+          totalBytes: 5_025_112_064,
+          defaultTarget: "/models/qwen",
+          pinned: true,
+        },
+        [{ path: "qwen2.5-7b-q4_k_m.gguf", sizeBytes: 5_025_112_064, sha256: SHA_A, isLfs: true }],
+      );
+      await provided.store.upsertMachinePresence({
+        machineId: "m-retired-1",
+        slug: "ml/qwen/qwen2-5-7b-gguf",
+        source: "cached",
+        storageTarget: "container_volume",
+        status: "verified",
+        sizeBytes: 5_025_112_064,
+      });
+      await provided.store.upsertMachinePresence({
+        machineId: "m-retired-1",
+        slug: "ml/local/local-only",
+        source: "local",
+        storageTarget: "runner_host",
+        status: "verified",
+        sizeBytes: 123_456,
+      });
+      await provided.store.upsertMachinePresence({
+        machineId: "m-keep-2",
+        slug: "ml/qwen/qwen2-5-7b-gguf",
+        source: "cached",
+        storageTarget: "container_volume",
+        status: "verified",
+        sizeBytes: 5_025_112_064,
+      });
+
+      assert.equal((await provided.store.listMachinePresence("m-retired-1")).length, 2);
+      assert.equal((await provided.store.listMachinePresence("m-keep-2")).length, 1);
+
+      await host.emitEvent({
+        type: "machine.deleted",
+        machineId: "m-retired-1",
+        reason: "decommissioned",
+      });
+
+      assert.equal((await provided.store.listMachinePresence("m-retired-1")).length, 0);
+      assert.equal((await provided.store.listMachinePresence("m-keep-2")).length, 1);
+
+      const listed = (await door.execute(
+        "ml.models.list",
+        {},
+        { principalId: "owner", grant: OWNER_GRANT, nowMs: Date.now() },
+      )) as {
+        items: Array<{ slug: string; machines: Array<{ machineId: string }> }>;
+      };
+      assert.equal(
+        listed.items.some((i) => i.slug === "ml/local/local-only"),
+        false,
+        "local-only ghost model from deleted machine must vanish from ml.models.list",
+      );
+      const pinned = listed.items.find((i) => i.slug === "ml/qwen/qwen2-5-7b-gguf");
+      assert.ok(pinned, "pinned model record must survive machine deletion");
+      assert.deepEqual(
+        pinned.machines.map((m) => m.machineId),
+        ["m-keep-2"],
+      );
+    } finally {
+      await sql.end();
+    }
+  });
 });

@@ -335,7 +335,7 @@ describe("Wave 0: Auditor directives, API/wall contracts, campaign overlaps & fi
   });
 
   it("keeps CORE_ACTIONS=96 with described wallBoundary/allowHostHiddenInputs and additive wall/dispatch types", async () => {
-    assert.equal(CORE_ACTIONS.length, 96);
+    assert.equal(CORE_ACTIONS.length, 97);
     assert.equal(
       getCoreAction("machines.enroll").input.parse({
         token: "t",

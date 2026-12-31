@@ -3003,6 +3003,7 @@ export async function bootControlRuntime(
     let closed = false;
     let doorRef: DoorExecutor | null = null;
     let recordRef: ControlRecord | null = null;
+    let machineTransportsRef: ReadonlyMap<string, string> | null = null;
     let currentEffectCausalMeta: ReactorCausalMeta | undefined;
     const pluginHostProxy = new Proxy({} as PluginHost, {
       get(_target, prop) {
@@ -10463,6 +10464,21 @@ export async function bootControlRuntime(
           scheduleAutoRecoverInfraPausedRuns(postState, {
             immediateResumeIfHealthy: ev.passed === true,
           });
+        } else if (ev.type === "machine.deleted") {
+          for (const [jid, entry] of [...selfTestJobs.entries()]) {
+            if (entry.machineId === ev.machineId) {
+              clearTimeout(entry.timer);
+              selfTestJobs.delete(jid);
+            }
+          }
+          probedMachines.delete(ev.machineId);
+          probedTopologyKeys.delete(ev.machineId);
+          bootPreexistingMachineIds.delete(ev.machineId);
+          bootOrphanJobsByMachine.delete(ev.machineId);
+          bootReattachJobsByMachine.delete(ev.machineId);
+          if (machineTransportsRef instanceof Map) {
+            (machineTransportsRef as Map<string, string>).delete(ev.machineId);
+          }
         } else if (ev.type === "need.opened") {
           if (ev.kind === "infra_paused") {
             scheduleAutoRecoverInfraPausedRuns(postState);
@@ -12533,6 +12549,7 @@ export async function bootControlRuntime(
     });
     doorRef = server.door;
     recordRef = server.record;
+    machineTransportsRef = server.machineTransports;
     serverUrl =
       host === "0.0.0.0"
         ? `http://127.0.0.1:${server.port}`
