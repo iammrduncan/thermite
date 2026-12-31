@@ -9,10 +9,10 @@ Thermite v1 defines one typed action surface across `packages/core/src/api/actio
 | Metric | Value |
 | --- | --- |
 | Schema / Core version | `1.0.0-alpha.5` |
-| Core actions (`CORE_ACTIONS`) | **97** |
+| Core actions (`CORE_ACTIONS`) | **98** |
 | Bundled Control plugin actions (6 default-on plugins) | **59** |
-| Total default-on actions | **156** |
-| MCP tool coverage | **156 / 156 (100%)** |
+| Total default-on actions | **157** |
+| MCP tool coverage | **157 / 157 (100%)** |
 | Special non-MCP endpoints | **33** |
 | First-class ergonomic CLI commands | **20** |
 | Host wrapper lifecycle commands | **5** |
@@ -23,15 +23,15 @@ Every Core and bundled plugin action checks a single capability through `@thermi
 
 | Profile / Principal | Kind | Allowed Actions | Coverage | Summary |
 | --- | --- | --- | --- | --- |
-| `viewer` | Read-only token | **58 / 156** | 37% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
-| `operator` | Day-to-day operator | **120 / 156** | 77% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
-| `autonomous_delegate` | Full campaign delegation | **135 / 156** | 87% | End-to-end campaign operations (including promotions, needs, settings, terminal, read-only Thermy, and plugins) excluding `tokens:manage`, `plugins:manage`, and `thermy:{chat,approve,manage}`. |
-| `owner` | Full control (`*`) | **156 / 156** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
-| `run_worker` | Internal agent (blocked) | **0 / 156** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
-| `run_advisor` | Internal agent (blocked) | **0 / 156** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
+| `viewer` | Read-only token | **58 / 157** | 37% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
+| `operator` | Day-to-day operator | **121 / 157** | 77% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
+| `autonomous_delegate` | Full campaign delegation | **136 / 157** | 87% | End-to-end campaign operations (including promotions, needs, settings, terminal, read-only Thermy, and plugins) excluding `tokens:manage`, `plugins:manage`, and `thermy:{chat,approve,manage}`. |
+| `owner` | Full control (`*`) | **157 / 157** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
+| `run_worker` | Internal agent (blocked) | **0 / 157** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
+| `run_advisor` | Internal agent (blocked) | **0 / 157** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
 
 <details>
-<summary>Per-action PolicyGrant matrix (156 actions across 4 profiles + 2 blocked internal principals)</summary>
+<summary>Per-action PolicyGrant matrix (157 actions across 4 profiles + 2 blocked internal principals)</summary>
 
 | Action | Capability | `viewer` | `operator` | `autonomous_delegate` | `owner` | `run_worker` | `run_advisor` |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -65,6 +65,7 @@ Every Core and bundled plugin action checks a single capability through `@thermi
 | `runs.directives_mutate` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `runs.set_frontier` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `runs.trigger_teacher` | `runs:write` | — | Yes | Yes | Yes | — | — |
+| `runs.reset_lane` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `ideas.list` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
 | `ideas.enqueue` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `ideas.update` | `runs:write` | — | Yes | Yes | Yes | — | — |
@@ -194,7 +195,7 @@ Every Core and bundled plugin action checks a single capability through `@thermi
 
 </details>
 
-## Core Actions (97)
+## Core Actions (98)
 
 All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mcp`, filtered per caller `PolicyGrant`), and CLI (`thermite <group> <subcommand>` with `--json` output and `--camelCase` / `--kebab-case` / `--snake_case` flags).
 
@@ -216,7 +217,7 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 
 ### `runs`
 
-*18 actions.*
+*19 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
@@ -235,6 +236,7 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`runs.directives_mutate`**<br>Add or dismiss scoped steering directives on a run. | `POST /v1/runs/:runId/directives` | `runs_directives_mutate` | `thermite runs directives-mutate` | `runs:write`<br>mutating | `runId` (string, required) — Run identifier whose steering directives to mutate.<br>`action` (`add` \| `remove`, required) — Mutation action: "add" a new directive or "remove" an existing one.<br>`kind` (`avoid` \| `focus` \| `constraint`, optional) — Directive type ("avoid", "focus", or "constraint"); required when action is "add".<br>`instruction` (string, optional) — Natural-language steering rule (1–2000 chars); required when action is "add".<br>`laneId` (string, optional) — Optional worker lane ID to scope the directive to.<br>`pathPattern` (string, optional) — Optional repo-relative glob pattern the directive applies to.<br>`condition` (string, optional) — Optional situational condition describing when the directive triggers.<br>`directiveId` (string, optional) — Existing directive ID to dismiss; required when action is "remove". |
 | **`runs.set_frontier`**<br>Pin, advance, or revert the Goal working base without terminating the run. | `POST /v1/runs/:runId/frontier` | `runs_set_frontier` | `thermite runs set-frontier` | `runs:write`<br>idempotent | `runId` (string, required) — Goal-mode run identifier.<br>`attemptId` (string \| null, required) — Attempt ID to pin as the working base commit, or null to unpin and follow the frontier.<br>`laneId` (string, optional) — Optional single worker lane ID to pin; omit to apply across all lanes.<br>`reason` (string, optional) — Optional operator note recorded with the frontier change. |
 | **`runs.trigger_teacher`**<br>Trigger an on-demand Teacher research and review round on a run. | `POST /v1/runs/:runId/trigger-teacher` | `runs_trigger_teacher` | `thermite runs trigger-teacher` | `runs:write`<br>idempotent | `runId` (string, required) — Running campaign run ID to trigger a Teacher round on.<br>`topic` (string, optional) — Optional specific question or focus topic for the Teacher review.<br>`laneId` (string, optional) — Optional specific worker lane ID to focus the Teacher on. |
+| **`runs.reset_lane`**<br>Reset, discard WIP, pause, or resume a worker lane. | `POST /v1/runs/:runId/lanes/:laneId/reset` | `runs_reset_lane` | `thermite runs reset-lane` | `runs:write`<br>idempotent | `runId` (string, required) — Target Goal or Hill-Climb run ID.<br>`laneId` (string, required) — Worker lane ID ("lane-1") or "all".<br>`mode` (`fresh_session` \| `discard_wip` \| `pause` \| `resume`, optional) — Reset mode (default: fresh_session).<br>`note` (string, optional) — 1-turn note for next session (no pause).<br>`reason` (string, optional) — Operator reason for audit trail.<br>`idempotencyKey` (string, optional) — Idempotency key for safe retries. |
 | **`runs.confirm_bootstrap`**<br>Confirm Teacher bootstrap config and start run. | `POST /v1/runs/:runId/bootstrap/confirm` | `runs_confirm_bootstrap` | `thermite runs confirm-bootstrap` | `runs:write`<br>idempotent | `runId` (string, required) — Run ID currently in awaiting_confirmation status.<br>`yaml` (string, optional) — Optional edited campaign YAML replacing the Teacher-proposed draft.<br>`runtime` (object \| null, optional) — Optional resolved runtime override (bootstrap cannot remain true), or null to clear.<br>`patch` (Record<string, unknown>, optional) — Optional config patch applied when confirming bootstrap. |
 | **`runs.retry_bootstrap`**<br>Ask Teacher to revise the bootstrap config. | `POST /v1/runs/:runId/bootstrap/retry` | `runs_retry_bootstrap` | `thermite runs retry-bootstrap` | `runs:write`<br>mutating | `runId` (string, required) — Run ID currently in awaiting_confirmation or failed bootstrap state.<br>`feedback` (string, optional) — Operator revision notes telling the Teacher what to change in the proposal.<br>`models` (object \| null, optional) — Optional model routing override for the next Teacher bootstrap attempt. |
 | **`runs.bootstrap_log`**<br>Fetch buffered Teacher bootstrap live log entries. | `GET /v1/runs/:runId/bootstrap/log` | `runs_bootstrap_log` | `thermite runs bootstrap-log` | `runs:read`<br>read-only | `runId` (string, required) — Unique run identifier. |
@@ -589,7 +591,7 @@ The Control server exposes 33 non-MCP HTTP/WebSocket endpoints for unauthenticat
 
 ## First-Class Ergonomic CLI & Host Commands (20 CLI + 5 Host)
 
-In addition to auto-generating commands for all 156 default-on actions (97 Core + 59 Bundled Plugins), the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
+In addition to auto-generating commands for all 157 default-on actions (98 Core + 59 Bundled Plugins), the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
 
 | Command | Usage | Layer | Purpose |
 | --- | --- | --- | --- |

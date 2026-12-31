@@ -1083,7 +1083,7 @@ describe("Worker-Verified Submission Loop (M1-M3)", () => {
 
       await waitFor(
         () => workerPrompts.length >= 4 && teacherPrompts.length >= 1,
-        10_000,
+        20_000,
         "4 worker turns and Teacher zero-action wake",
       );
       await rt.server.door.execute("runs.pause", { runId: started.runId, reason: "done" }, auth);

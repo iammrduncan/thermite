@@ -1145,45 +1145,39 @@ export async function executeLaneResetPlan(
   const { runId, mode, actor, reason } = opts;
   const out: LaneResetLaneOutcome[] = [];
   for (const lid of plan.targetLaneIds) {
-    const stNow = record.getState();
+    const [stNow, skip] = [record.getState(), plan.skippedReasons.get(lid)];
     const run = stNow.runs[runId];
     const lane = run?.lanes[lid];
     const prev = opts.getGen?.(lid) ?? lane?.sessionGen ?? 0;
-    const skip = plan.skippedReasons.get(lid);
-    let post = lane;
-    let gen = prev;
-    let discardedWip = false;
-    let queuedNote = false;
+    let [post, gen, discardedWip, queuedNote] = [lane, prev, false, false];
     if (!skip) {
       const nextGen = mode === "pause" ? prev : prev + 1;
-      let shelved: M.LaneShelvedWip | undefined;
-      let clearActiveIdea = false;
+      let [shelved, clearActiveIdea] = [undefined as M.LaneShelvedWip | undefined, false];
       if (mode === "discard_wip") {
         shelved = await opts.shelveWip?.(lid, run, lane);
         discardedWip = Boolean(shelved || lane?.wipCommitRef || lane?.wipRef || lane?.lastPreview);
         const claimed = Object.values(stNow.ideas).find(
           (i) => i.runId === runId && i.status === "claimed" && i.claimedByLaneId === lid,
         );
-        const iid = lane?.activeIdeaId ?? claimed?.ideaId;
-        const att = Object.values(stNow.attempts);
+        const [iid, att] = [lane?.activeIdeaId ?? claimed?.ideaId, Object.values(stNow.attempts)];
         const isSub = (id?: S) =>
           id !== undefined &&
           att.some((a) => a.runId === runId && a.status === "submitted" && a.ideaId === id);
         clearActiveIdea = iid !== undefined && !isSub(iid);
-        if (claimed?.claimToken !== undefined && !isSub(claimed.ideaId))
-          await record
-            .dispatch({
-              type: "idea.released",
-              runId,
-              ideaId: claimed.ideaId,
-              claimToken: claimed.claimToken,
-              reason: reason || "operator_discard_wip",
-              infra: true,
-            })
-            .catch(() => undefined);
+        if (claimed?.claimToken !== undefined && !isSub(claimed.ideaId)) {
+          const relEv = {
+            type: "idea.released" as const,
+            runId,
+            ideaId: claimed.ideaId,
+            claimToken: claimed.claimToken,
+            reason: reason || "operator_discard_wip",
+            infra: true,
+          };
+          await record.dispatch(relEv).catch(() => undefined);
+        }
       }
-      const res = await record.dispatch({
-        type: "lane.reset",
+      const resEv = {
+        type: "lane.reset" as const,
         runId,
         laneId: lid,
         mode,
@@ -1192,7 +1186,8 @@ export async function executeLaneResetPlan(
         ...(shelved ? { shelved } : {}),
         ...(clearActiveIdea ? { clearActiveIdea: true } : {}),
         ...(reason ? { reason } : {}),
-      });
+      };
+      const res = await record.dispatch(resEv);
       post = res.state.runs[runId]?.lanes[lid];
       gen = Math.max(post?.sessionGen ?? nextGen, nextGen);
       queuedNote = opts.postReset?.(lid, res.state, gen) === true;
@@ -1216,6 +1211,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   const { record, sql: q, bus, pluginHost, natsUrl } = deps;
   const st = () => record.getState();
   const disp = (ev: M.DomainEvent) => record.dispatch(ev);
+  const resetIdem = new Map<S, Promise<OutputOf<"runs.reset_lane">>>();
   const effectiveDataDir = deps.dataDir?.trim() || process.env.THERMITE_DATA_DIR?.trim() || "";
   const assertSafeLocalRepoUrl = async (rawUrl: S | undefined, label?: S): Promise<void> => {
     const trimmed = rawUrl?.trim();
@@ -6451,16 +6447,31 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         token,
       };
     },
-    "runs.reset_lane": async ({ runId, laneId, mode = "fresh_session", note, reason }, ctx) => {
-      const n = note?.trim() || undefined;
-      const rsn = reason?.trim() || undefined;
-      const req = { runId, laneId, mode, ...(n ? { note: n } : {}) };
+    "runs.reset_lane": (inp, ctx) => {
+      const { runId, laneId, mode = "fresh_session", note, reason, idempotencyKey } = inp;
       const { actor, nowMs } = ctx;
-      if (deps.onLaneReset)
-        return deps.onLaneReset({ ...req, ...(rsn && { reason: rsn }), actor, nowMs });
-      const plan = validateLaneResetRequest(st(), req);
-      const lanes = await executeLaneResetPlan(record, plan, { runId, mode, actor, reason: rsn });
-      return { runId, mode, lanes };
+      const ik = idempotencyKey?.trim();
+      const key = ik ? `${actor.principalId}:${runId}:${laneId}:${mode}:${ik}` : "";
+      const hit = key ? resetIdem.get(key) : undefined;
+      if (hit) return hit;
+      const [n, rsn] = [note?.trim() || undefined, reason?.trim() || undefined];
+      const req = { runId, laneId, mode, ...(n ? { note: n } : {}) };
+      const run = deps.onLaneReset
+        ? deps.onLaneReset({ ...req, ...(rsn && { reason: rsn }), actor, nowMs })
+        : executeLaneResetPlan(record, validateLaneResetRequest(st(), req), {
+            runId,
+            mode,
+            actor,
+            reason: rsn,
+          }).then((lanes) => ({ runId, mode, lanes }));
+      if (!key) return run;
+      if (resetIdem.size >= 256) resetIdem.clear();
+      const p = run.catch((e) => {
+        resetIdem.delete(key);
+        throw e;
+      });
+      resetIdem.set(key, p);
+      return p;
     },
     "ideas.list": ({
       runId,

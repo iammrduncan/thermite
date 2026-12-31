@@ -5229,6 +5229,10 @@ export async function bootControlRuntime(
     };
     const clearLaneCompaction = (runId: string, laneId?: string) =>
       delPfx(laneCompaction, laneId ? `${runId}:${laneId}:` : `${runId}:`);
+    const wakeZero = (rid: string, lid: string | undefined, rsn: string) => {
+      for (const [k, ac] of zeroWakeAcs)
+        if (lid ? k === `${rid}:${lid}` : k.startsWith(`${rid}:`)) ac.abort(rsn);
+    };
     const getLaneSessionGen = (runId: string, laneId: string): number => {
       const k = `${runId}:${laneId}`;
       const mem = laneSessionGen.get(k) ?? 0;
@@ -9403,9 +9407,7 @@ export async function bootControlRuntime(
               workerMachine.wallPlugin !== "wall-host" &&
               workerMachine.wallPlugin !== "host" &&
               workerMachine.wallPlugin !== "wall-tools";
-            const useWipHandoff =
-              wipHandoffLanes.delete(laneKey) &&
-              Boolean(liveRunForIdea.lanes[laneId]?.wipCommitRef);
+            const useWipHandoff = wipHandoffLanes.delete(laneKey);
             const { instructions, prompt } = buildWorkerPrompts(
               curManifest,
               liveRunForIdea,
@@ -9577,8 +9579,7 @@ export async function bootControlRuntime(
               }
               const rotateOnce = (ctx: string, fb: string) => {
                 const g = bumpLaneSessionGen(runId, laneId);
-                if (rec.getState().runs[runId]?.lanes[laneId]?.wipCommitRef)
-                  wipHandoffLanes.add(laneKey);
+                wipHandoffLanes.add(laneKey);
                 const rr = "sessionRotateReason" in res ? res.sessionRotateReason : undefined;
                 const rsn = typeof rr === "string" ? rr : fb;
                 log(`run ${runId} lane ${laneId} rotating worker session ${ctx} to g${g} (${rsn})`);
@@ -9634,28 +9635,24 @@ export async function bootControlRuntime(
                 if (isZeroAction) {
                   zeroActionStreak += 1;
                   if (zeroActionStreak >= 2 && zeroActionStreak % 2 === 0) {
-                    const liveNowRun = rec.getState().runs[runId];
-                    const bCfg = resolveBreakerConfig(liveNowRun?.config ?? curRun.config);
-                    const lastAt =
-                      liveNowRun?.teacherLastStartedAt ?? liveNowRun?.teacherLastCompletedAt;
-                    const coolOk =
-                      lastAt === undefined || clock.now() - lastAt >= bCfg.advisorCooldownMs;
-                    if (
-                      liveNowRun &&
-                      !liveNowRun.teacherRun &&
-                      !liveNowRun.advisorsPaused &&
-                      coolOk
-                    ) {
-                      await rec
-                        .dispatch({
-                          type: "teacher.triggered",
-                          runId,
-                          token: `teacher:${runId}:zero_action:${clock.now()}:${laneId}`,
-                          leaseUntil: clock.now() + bCfg.teacherLeaseMs,
-                          reason: "worker_zero_action",
-                          targetId: laneId,
-                        })
-                        .catch(() => undefined);
+                    const lr = rec.getState().runs[runId];
+                    const bCfg = resolveBreakerConfig(lr?.config ?? curRun.config);
+                    const lastAt = lr?.teacherLastStartedAt ?? lr?.teacherLastCompletedAt;
+                    const ready =
+                      lr &&
+                      !lr.teacherRun &&
+                      !lr.advisorsPaused &&
+                      (lastAt === undefined || clock.now() - lastAt >= bCfg.advisorCooldownMs);
+                    if (ready) {
+                      const ev = {
+                        type: "teacher.triggered" as const,
+                        runId,
+                        token: `teacher:${runId}:zero_action:${clock.now()}:${laneId}`,
+                        leaseUntil: clock.now() + bCfg.teacherLeaseMs,
+                        reason: "worker_zero_action",
+                        targetId: laneId,
+                      };
+                      await rec.dispatch(ev).catch(() => undefined);
                     }
                   }
                 } else {
@@ -10128,8 +10125,7 @@ export async function bootControlRuntime(
         });
         return { promise, resolve };
       };
-      const prevLock = laneResetLocks.get(runId) ?? Promise.resolve();
-      const gate = mkD();
+      const [prevLock, gate] = [laneResetLocks.get(runId) ?? Promise.resolve(), mkD()];
       const tail = prevLock.then(() => gate.promise);
       laneResetLocks.set(runId, tail);
       await prevLock;
@@ -10137,8 +10133,7 @@ export async function bootControlRuntime(
         const rec = recordRef;
         if (!rec) throw new ThermiteError("CONFLICT", "Control record is not initialized.");
         const plan = validateLaneResetRequest(rec.getState(), { runId, laneId, mode, note });
-        const barriers = new Map<string, () => void>();
-        const aborted = new Map<string, boolean>();
+        const [barriers, aborted] = [new Map<string, () => void>(), new Map<string, boolean>()];
         for (const lid of plan.actionableLaneIds) {
           const d = mkD();
           laneResetBarrier.set(`${runId}:${lid}`, d.promise);
@@ -10153,10 +10148,7 @@ export async function bootControlRuntime(
             const abortLanes: string[] = [];
             const waits = plan.actionableLaneIds.flatMap((lid) => {
               const td = getSlotTrialDone(slot, lid);
-              const fb =
-                slot?.state === "running" || slot?.state === "preparing"
-                  ? slot.fallbackTurns.get(lid)
-                  : undefined;
+              const fb = slot && "fallbackTurns" in slot ? slot.fallbackTurns.get(lid) : undefined;
               const at = slot?.state === "running" ? (slot.lanes.get(lid)?.activeTurn ?? fb) : fb;
               if (!at && liveRun?.lanes[lid]?.workingPhase === "awaiting_verdict") {
                 aborted.set(lid, false);
@@ -10192,18 +10184,15 @@ export async function bootControlRuntime(
                 : null;
               if (ref) {
                 const lp = liveLane?.lastPreview;
-                const meta = {
-                  ...(lp?.primary != null && { primary: lp.primary }),
-                  ...(lp?.baselinePrimary != null && { baselinePrimary: lp.baselinePrimary }),
-                  ...(lp?.relativeDeltaPct != null && { relativeDeltaPct: lp.relativeDeltaPct }),
-                  ...(liveLane?.workerDeviceLabel && { deviceLabel: liveLane.workerDeviceLabel }),
-                };
                 shelved = {
                   seq,
                   ref,
                   reason: reason || "operator_discard_wip",
                   at: nowMs,
-                  ...meta,
+                  ...(lp?.primary != null && { primary: lp.primary }),
+                  ...(lp?.baselinePrimary != null && { baselinePrimary: lp.baselinePrimary }),
+                  ...(lp?.relativeDeltaPct != null && { relativeDeltaPct: lp.relativeDeltaPct }),
+                  ...(liveLane?.workerDeviceLabel && { deviceLabel: liveLane.workerDeviceLabel }),
                 };
               }
               if (!draft || ref)
@@ -10212,8 +10201,7 @@ export async function bootControlRuntime(
             return shelved;
           };
           const postReset = (lid: string, st: ControlState, gen: number) => {
-            const key = `${runId}:${lid}`;
-            const r = st.runs[runId];
+            const [key, r] = [`${runId}:${lid}`, st.runs[runId]];
             const l = r?.lanes[lid];
             laneSessionGen.set(key, gen);
             clearLaneCompaction(runId, lid);
@@ -10222,8 +10210,12 @@ export async function bootControlRuntime(
             if (mode === "resume" && r?.status === "running" && l?.status === "active")
               ensureLaneSpawned(runId, lid);
             if (!note || mode === "pause") return false;
-            const stItem = { laneId: lid, data: note, actor, atMs: nowMs };
-            steeringRegistry.queuePendingSteer(runId, stItem);
+            steeringRegistry.queuePendingSteer(runId, {
+              laneId: lid,
+              data: note,
+              actor,
+              atMs: nowMs,
+            });
             return true;
           };
           const getGen = (lid: string) => getLaneSessionGen(runId, lid);
@@ -10654,33 +10646,38 @@ export async function bootControlRuntime(
               );
             }
           }
-        } else if (ev.type === "advisor.completed" && ev.role === "auditor" && ev.targetId) {
-          const audRun = postState.runs[ev.runId];
-          const audAtt = postState.attempts[ev.targetId];
-          if (
-            audRun?.mode === "goal" &&
-            audAtt?.commitRef &&
-            isUsableAttemptBase(audRun, audAtt) &&
-            audRun.frontierAttemptId === audAtt.attemptId &&
-            !closed
-          ) {
-            const repoId = resolveEffectiveRepoIdForRun(audRun);
-            if (repoId) {
-              const commitRef = audAtt.commitRef;
-              const laneId = audAtt.laneId;
-              void rootScope.spawn(
-                `pin-frontier:${audRun.runId}:${laneId}`,
-                async () => {
-                  await worktrees.pinFrontierRef(repoId, audRun.runId, laneId, commitRef);
-                },
-                {
-                  onError: (err) => {
-                    if (!closed) {
-                      log(`pin frontier ref error (${audRun.runId}/${laneId}): ${errMsg(err)}`);
-                    }
+        } else if (ev.type === "run.directive_added") {
+          wakeZero(ev.runId, ev.directive.laneId, "directive_added");
+        } else if (ev.type === "advisor.completed") {
+          if (ev.directives?.length) wakeZero(ev.runId, undefined, "directive_added");
+          if (ev.role === "auditor" && ev.targetId) {
+            const audRun = postState.runs[ev.runId];
+            const audAtt = postState.attempts[ev.targetId];
+            if (
+              audRun?.mode === "goal" &&
+              audAtt?.commitRef &&
+              isUsableAttemptBase(audRun, audAtt) &&
+              audRun.frontierAttemptId === audAtt.attemptId &&
+              !closed
+            ) {
+              const repoId = resolveEffectiveRepoIdForRun(audRun);
+              if (repoId) {
+                const commitRef = audAtt.commitRef;
+                const laneId = audAtt.laneId;
+                void rootScope.spawn(
+                  `pin-frontier:${audRun.runId}:${laneId}`,
+                  async () => {
+                    await worktrees.pinFrontierRef(repoId, audRun.runId, laneId, commitRef);
                   },
-                },
-              );
+                  {
+                    onError: (err) => {
+                      if (!closed) {
+                        log(`pin frontier ref error (${audRun.runId}/${laneId}): ${errMsg(err)}`);
+                      }
+                    },
+                  },
+                );
+              }
             }
           }
         } else if (ev.type === "run.config_updated") {
@@ -10905,9 +10902,7 @@ export async function bootControlRuntime(
               }
             }
             const laneId = resolvedNeed?.scope?.laneId ?? resolvedNeed?.blocker?.laneId;
-            for (const [k, ac] of zeroWakeAcs)
-              if (laneId ? k === `${runId}:${laneId}` : k.startsWith(`${runId}:`))
-                ac.abort("need_resolved");
+            wakeZero(runId, laneId, "need_resolved");
             if (
               resolvedNeed?.kind === "worker_blocked" &&
               laneId &&

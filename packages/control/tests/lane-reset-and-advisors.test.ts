@@ -30,9 +30,9 @@ test("W1/W2/W4/W5 lane recovery, prompts, skills & live runs.reset_lane E2E", as
   const rrl = CORE_ACTIONS.find((a) => a.name === "runs.reset_lane");
   assert.equal(rrl?.input.safeParse(EXAMPLES["runs.reset_lane"]).success, true);
   const sks = loadBundledThermySkills().filter((x) => /inspect-run|goal-diagnosis/.test(x.slug));
-  const okS = (b: string) => Buffer.byteLength(b) <= 2_800 && /allLanesPaused/.test(b);
+  const okS = (b: string) =>
+    Buffer.byteLength(b) <= 2_800 && /allLanesPaused/.test(b) && /thermite_runs_reset_lane/.test(b);
   assert.ok(sks.length === 2 && sks.every((s) => okS(s.body)));
-  assert.ok(sks.every((s) => /thermite_runs_reset_lane/.test(s.body)));
   const tmp = await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "thermite-lr-"));
   const { bareRepoPath: repoUrl } = await createMatmulSampleBareRepo(path.join(tmp, "o"), "lr");
   const [sql, bus] = [await createTestPgSql(), createTestBus()];
@@ -49,6 +49,9 @@ test("W1/W2/W4/W5 lane recovery, prompts, skills & live runs.reset_lane E2E", as
     ...base,
     sessionId: spec.sessionId,
     async *runTurn(prompt, opts) {
+      if (spec.role !== "worker" || !spec.sessionId.startsWith("run_")) {
+        return void (yield { type: "turn_end", stopReason: "end_turn" });
+      }
       const sig = opts?.signal ?? new AbortController().signal;
       const fn = (n: string, a: Record<string, unknown>) =>
         spec.tools.find((t) => t.name === n)?.execute(a, { callId: n, signal: sig });
@@ -136,7 +139,7 @@ test("W1/W2/W4/W5 lane recovery, prompts, skills & live runs.reset_lane E2E", as
     await new Promise((r) => setTimeout(r, 120));
     assert.equal(stH.l2, before);
     const pd = await ex("runs.get", { runId }, own);
-    const l1 = pd.lanes?.[0];
+    const l1 = pd.lanes?.find((l) => l.laneId === "lane-1");
     const okP = pd.allLanesPaused && pd.poolUtilization?.activeWorkerLanes === 0;
     assert.ok(okP && l1?.pauseReason === "audit_hold" && l1?.sessionGen === 1);
     assert.match(pd.progressSummary ?? "", /all lanes paused \(audit review\)/);
