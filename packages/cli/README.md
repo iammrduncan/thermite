@@ -28,12 +28,13 @@ node --experimental-strip-types packages/cli/src/bin.ts <command> [args] [flags]
 
 [`src/generated.ts`](src/generated.ts) builds subcommands directly from `CORE_ACTIONS` across every core resource group (`API_RESOURCE_GROUPS` in `@thermite/core/api`), keeping CLI flags in lockstep with REST and MCP schemas.
 
-- Route parameters (`:runId`, `:machineId`, `:collectionId`, `:grantId`, etc.) can be passed positionally or as named flags.
+- Route parameters (`:runId`, `:laneId`, `:machineId`, `:collectionId`, `:grantId`, etc.) can be passed positionally or as named flags.
 - Flags accept `--camelCase`, `--kebab-case`, or `--snake_case`. Booleans also accept `--no-<flag>`.
 - Array flags accept repeated flags, comma-separated values, or JSON arrays. String and JSON object flags read file contents from `@<path>` (escape a literal leading `@` with `\@`).
 
 ```sh
 thermite runs list --limit 10 --json
+thermite runs reset-lane run_01 lane-1 --mode fresh_session --note "Focus on src/kernel.c" --json
 thermite campaigns validate --yaml @thermite.yaml --json
 thermite campaigns inspect-repo --repo-url https://github.com/org/repo.git --json
 thermite kb search --query "cache blocking" --include-transcripts --json

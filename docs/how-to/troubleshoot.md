@@ -135,6 +135,46 @@ Use this symptom-to-fix checklist when a runner fails to join or pass its wall s
   2. If the issue is a steering hint, send guidance in the bottom steering composer (or `thermite terminal input --run-id <runId> --data "..."`) and trigger Teacher if needed (`runs.trigger_teacher`).
   3. If the build/run command or runtime image itself is broken, update it via **`⋯ → Config`** or `thermite edit <runId>` (note that editing `build`, `run`, `check`, or `runtime.*` is a **Tier 3** Judge-epoch edit requiring `--confirm-comparability-break` once attempts exist).
 
+## Stalled, looping, compacted, or all-paused worker lanes
+
+### Symptom: A worker lane loops on compaction, repeats read-only tool calls, or spins on empty turns
+
+- **Cause & built-in guards:** Persistent worker sessions can hit provider-side native compaction well below a model's catalog context window, re-read the same files in a loop, or issue empty `discard_wip` turns on an already-clean worktree. Control defends against these storms automatically without adding hidden turn caps:
+  - **Compaction-thrash auto-rotation:** Whenever pre-compaction input is `>= 32,000` tokens and post-compaction input retains `>= 80%`, Control marks compaction ineffective regardless of catalog `contextWindow` and cancels mid-turn on repeat compaction or `>= 3` compactions above `32,000` tokens. Across persistent `resume: true` turns on the same `sessionGen`, Control also rotates `sessionGen` after `2` consecutive compacting turns or `>= 3` cumulative compactions.
+  - **Same-turn read-only `tool_loop` rotation:** Control cancels and rotates mid-turn (`rotateReason: "tool_loop"`) if the exact same read-only tool call and normalized arguments fire `>= 4` times in one turn without intervening mutating calls, or `>= 2` times separated by a compaction (ignoring missing or `512`-char truncated previews and distinguishing read-only vs. mutating `bash` commands).
+  - **Clean-worktree `discard_wip` no-op & bounded backoff:** Calling `discard_wip` on an already-clean base worktree with no prior WIP checkpoint returns a clean no-op without emitting a fake `lane.wip_shelved` event or churning `sessionGen`. Consecutive zero-action turns apply interruptible backoff (`15s → 30s → 60s`, waking immediately on lane resets, directives, or Need resolution), and `queue_empty_ideation` backs off exponentially (`60s → 5m → 15m`) until real progress occurs (dirty tree-hash change, `run_experiment`, `attempt.submitted`, or `idea.enqueued`).
+- **Fix (operator lane recovery):**
+  1. Check each lane's `status`, `pauseReason`, and `sessionGen`:
+     ```sh
+     thermite runs get <runId> --json
+     ```
+  2. Reset the stuck lane directly via `thermite runs reset-lane` without swapping models (keeps active Judge jobs untouched):
+     ```sh
+     # Force a clean harness session while preserving checkpointed WIP
+     thermite runs reset-lane <runId> lane-1 --mode fresh_session \
+       --note "Avoid re-reading unchanged headers; implement the fix directly" --json
+
+     # Or shelve dead-end WIP and restart from the lane's base commit
+     thermite runs reset-lane <runId> lane-1 --mode discard_wip \
+       --reason "Shelve stalled attempt" --json
+     ```
+     See [Steer and edit a run](steer-and-edit-a-run.md#reset-discard-wip-pause-or-resume-a-worker-lane-runsreset_lane) for all modes (`fresh_session`, `discard_wip`, `pause`, `resume`) and `"all"` lane targeting.
+
+### Symptom: Run shows `status: "running"` with `allLanesPaused: true` and `progressSummary` `"all lanes paused (...)"`
+
+- **Cause:** Every configured worker lane is either paused (`manual`, breaker, or `audit_hold`/`audit_timeout`) or parked on a current-epoch passing Goal attempt awaiting `audit_hold` review (`all lanes paused (audit review)`, `all lanes paused (manual)`, `all lanes paused (breaker)`, or `all lanes paused`).
+- **Fix:**
+  1. Inspect per-lane `pauseReason` and `sessionGen` alongside open Needs:
+     ```sh
+     thermite runs get <runId> --json
+     thermite needs list --run-id <runId> --status open --json
+     ```
+  2. **For `audit_hold`, `audit_timeout`, or breaker Needs:** Resolve the open Need via `thermite needs resolve` (and `thermite promotions approve` if manual promotion is pending). `thermite runs reset-lane --mode resume` enforces the Need wall and returns `409 CONFLICT` on Need-held lanes.
+  3. **For `pauseReason: "manual"`:** Resume the lane explicitly (run-level `runs.resume` preserves manual lane pauses):
+     ```sh
+     thermite runs reset-lane <runId> lane-1 --mode resume --json
+     ```
+
 ## Provider errors: `model_not_found`, `provider_auth`, and unsupported effort
 
 ### Symptom: Run pauses with `model_not_found`, `LIBFX_MODEL_UNSUPPORTED_EFFORT`, or `provider_auth`

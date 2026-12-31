@@ -1,6 +1,6 @@
 ---
 title: Steer and edit a run
-description: Watch Live trace, steer active lanes or save persistent rules, edit a running campaign in place across all 4 mutability tiers, switch models mid-run, and recover paused runs.
+description: Watch Live trace, steer active lanes or save persistent rules, reset or pause individual worker lanes, edit a running campaign in place across all 4 mutability tiers, switch models mid-run, and recover paused runs.
 diataxis: how-to
 ---
 
@@ -104,6 +104,44 @@ thermite runs update-config <runId> \
   --patch '{"models":{"default":{"modelId":"claude-sonnet-4-5","effort":"xhigh"}}}' \
   --apply-mode apply_now
 ```
+
+## Reset, discard WIP, pause, or resume a worker lane (`runs.reset_lane`)
+
+When a Goal or Hill-Climb worker lane gets wedged in a repetitive loop, needs a fresh harness session, should shelve dead-end work-in-progress, or needs an explicit per-lane pause, use `runs.reset_lane` (`POST /v1/runs/:runId/lanes/:laneId/reset`, MCP `runs_reset_lane`, CLI `thermite runs reset-lane`, or Thermy `thermite_runs_reset_lane`) instead of swapping models. Requires `runs:write` (`operator`, `autonomous_delegate`, or `owner`; denied `403 FORBIDDEN` to `viewer` and internal `run_worker`/`run_advisor` principals).
+
+| Mode | Effect on the target lane |
+| --- | --- |
+| **`fresh_session`** *(default)* | Aborts any in-flight worker LLM turn, checkpoints dirty in-scope WIP edits, increments `sessionGen`, and starts a fresh worker harness session. Accepts an optional 1-turn `--note`. |
+| **`discard_wip`** | Aborts any in-flight worker LLM turn, shelves dirty worktree or idle WIP drafts into Git refs (preserving commit history), clears lane WIP, releases active ideas not bound to a `submitted` attempt, and increments `sessionGen`. Accepts an optional 1-turn `--note`. |
+| **`pause`** | Aborts any in-flight worker LLM turn, checkpoints dirty in-scope WIP edits, and pauses the lane with `pauseReason: "manual"`. Rejects `--note` with `400 VALIDATION_ERROR`. |
+| **`resume`** | Unpauses a lane with `pauseReason: "manual"`, increments `sessionGen`, clears stale preview/no-submit streaks, and spawns the lane loop if the run is `running`. Accepts an optional 1-turn `--note`. |
+
+Pass a concrete configured worker lane ID (such as `lane-1`) or `"all"` to operate across every configured worker lane, with optional `--reason` (recorded in the `lane.reset` event and `thermite_audit`) and `--idempotency-key` (`idempotencyKey`) for safe retries:
+
+```sh
+# Start a fresh session on lane-1 while keeping checkpointed WIP, with a 1-turn note
+thermite runs reset-lane <runId> lane-1 \
+  --mode fresh_session \
+  --note "Skip re-reading headers; focus on vectorizing src/kernel.c" \
+  --reason "Break repetitive read loop" \
+  --idempotency-key reset-lane1-001 --json
+
+# Shelve dead-end WIP on all worker lanes and restart from their base commits
+thermite runs reset-lane <runId> all \
+  --mode discard_wip \
+  --reason "Pivot away from dead-end refactor" --json
+
+# Manually pause and later resume a single lane
+thermite runs reset-lane <runId> lane-2 --mode pause --reason "Hold while reviewing lane-1" --json
+thermite runs reset-lane <runId> lane-2 --mode resume --note "Continue with goal-2" --json
+```
+
+Key guardrails enforced by Control:
+
+- **Goal and Hill-Climb runs only:** Returns `409 CONFLICT` on `research` runs, `bootstrapping`, `awaiting_confirmation`, and terminal (`completed` or `closed`) runs, and `400 VALIDATION_ERROR` on unknown lane IDs or when `--note` is passed with `--mode pause`.
+- **Need-wall protection (`409 CONFLICT`):** `pause` never overwrites a Need-owned `pauseReason` (`audit_hold`, `audit_timeout`, `worker_blocked`, `build_loop`, `goal_stalled`, `infra_crash_loop`), and `resume` unpauses only `manual` lanes. Targeting a single Need-held lane returns `409 CONFLICT` directing you to `needs.resolve` or `promotions.approve`; targeting `"all"` skips Need-held lanes (`skippedReason: "need_paused"`) and already-active lanes on `resume` (`skippedReason: "already_active"`).
+- **Manual pauses survive run-level `runs.resume`:** Pausing and resuming the entire run preserves any lane's `pauseReason: "manual"` state. Wake manually paused lanes explicitly with `thermite runs reset-lane <runId> <laneId> --mode resume`.
+- **Active Judge non-interference:** `runs.reset_lane` aborts only worker LLM turns (awaiting bounded turn settlement before mutating Git refs) and preserves `workingPhase: "awaiting_verdict"` as well as any active Judge or Clean-Room jobs untouched.
 
 ## Recover a paused run
 

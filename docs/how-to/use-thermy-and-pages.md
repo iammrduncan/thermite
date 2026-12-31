@@ -64,8 +64,8 @@ Type `$` (or a leading `/`) in any Thermy composer to autocomplete and load a bu
 | Playbook | Purpose |
 | --- | --- |
 | `$campaign-setup` | Author, validate, and dry-run `thermite.yaml` campaigns (including Phase-1 `runtime.dockerfile_inline` toolchain packaging vs. `runtime.mounts[]`) |
-| `$inspect-run` | Fast health and status briefing on active, paused, or finished runs |
-| `$goal-diagnosis` | Triage stalled, build-looping, or non-converging `goal` runs |
+| `$inspect-run` | Fast health and status briefing on active, paused, or finished runs (including `allLanesPaused`, lane `pauseReason`/`sessionGen`, and `thermite_runs_reset_lane` recovery) |
+| `$goal-diagnosis` | Triage stalled, build-looping, compacted, or non-converging `goal` runs (including `thermite_runs_reset_lane` lane recovery) |
 | `$experiment-review` | Scientific audit of candidate diffs, A/A noise, guards, and Inbox holds |
 | `$compute-triage` | Debug runner joins, wall proofs, GPU pools, P2P/overlay links, and quarantine |
 | `$template-guide` | Choose a campaign mode (`hill_climb`, `goal`, `research`) and adapt starter templates |
@@ -132,6 +132,8 @@ Thermy runs inside the intersection of your `PolicyGrant` and Thermy's own grant
 | **`Ask`** *(default)* | Prompts with an inline approval card (**Allow once**, **Always allow `<tool>`**, or **Deny**) before any mutating tool call. |
 | **`Auto`** | A separate reviewer model checks proposed mutations against your request and asks you only when uncertain. |
 | **`Yolo`** | Executes routine actions permitted by `callerGrant ∩ thermyGrant` without interactive confirmation, except mandatory per-call holds listed below. |
+
+Routine `runs:write` operator recovery tools — including **`thermite_runs_reset_lane`** (`runs.reset_lane` to rotate a wedged worker session, shelve WIP, or manually pause/resume a lane) — follow this standard tier: they ask for approval in **`Ask`** mode, route through the reviewer model in **`Auto`** mode, and run automatically in **`Yolo`** mode (always within `callerGrant ∩ thermyGrant`). They are not in the always-mandatory-hold set below, remain blocked in strictly read-only autonomous briefings (`thermy:inbox-briefing` / `thermy:home-briefing`), and still respect Control's `409 CONFLICT` Need wall so lane resets can never overwrite or bypass open `audit_hold` or breaker Needs.
 
 ### Optional plugin tools
 

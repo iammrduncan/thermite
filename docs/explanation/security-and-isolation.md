@@ -53,7 +53,15 @@ Every grant can also be restricted by `PolicyScope` (`campaignIds`, `runIds`, `c
 
 ### Structural `403 FORBIDDEN` for internal agents
 
-Campaign-internal **`run_worker`** and **`run_advisor`** principals are **structurally denied (`403 FORBIDDEN`)** across Door, REST, MCP, and every plugin route or WebSocket regardless of grant. Workers and advisors interact only through Control-mediated harness tools (such as `kb_search`, `kb_read`, `kb_write`, and `request_research`).
+Campaign-internal **`run_worker`** and **`run_advisor`** principals are **structurally denied (`403 FORBIDDEN`)** across Door, REST, MCP, and every plugin route or WebSocket regardless of grant — including lane-control actions such as `runs.reset_lane`. Workers and advisors interact only through Control-mediated harness tools (such as `kb_search`, `kb_read`, `kb_write`, and `request_research`).
+
+### `runs.reset_lane` Need-wall isolation (`409 CONFLICT`)
+
+Because `operator` grants hold `runs:write` without `needs:resolve` or `promotions:approve`, `runs.reset_lane` enforces ground-truth `hasOpenBlockingNeedOnLane` checks in both the Control Door handler and the Sans-I/O reducer:
+
+- `mode: "pause"` never overwrites a Need-owned `pauseReason` (`audit_hold`, `audit_timeout`, `worker_blocked`, `build_loop`, `goal_stalled`, `infra_crash_loop`) with `"manual"` (`409 CONFLICT` on a single lane; skipped with `skippedReason: "need_paused"` on `laneId: "all"`).
+- `mode: "resume"` unpauses only `pauseReason === "manual"` lanes (`409 CONFLICT` on Need-held lanes, blocking any two-call `pause -> resume` bypass around `needs.resolve` or `promotions.approve`).
+- `runs.reset_lane` aborts only worker LLM turns, never interrupts active Judge or Clean-Room jobs, and remains `403 FORBIDDEN` to `viewer`, `run_worker`, and `run_advisor`.
 
 ### Owner-session credential boundary (`isOwnerSessionAuth`)
 
@@ -70,7 +78,7 @@ Secrets at rest are encrypted in PostgreSQL (`thermite_secrets`) using AES-256-G
 - **Fail-closed plugin endpoints:** Every `t.route()` and `t.socket()` must declare an explicit `auth` policy (`"public"`, `"authenticated"`, `"owner"`, or `{ capability }`). Unannotated endpoints fail closed with `403`, and non-public plugin WebSockets enforce same-origin `Origin` checks.
 - **Pre-flight DNS SSRF guards:** Provider endpoint tests, the bundled `web` plugin (including target URLs forwarded to an optional `firecrawl-local` sidecar), and `knowledge-semantic` validate both literal hosts and DNS-resolved IPs to block loopback, RFC 1918 private LAN (unless explicitly allowed for local endpoints), unspecified `0.0.0.0`, and link-local cloud IMDS metadata endpoints (`metadata.google.internal`, `fd00:ec2::254`, IPv4 link-local IMDS).
 - **Core Trust-Wall for agent extensions, Auditor, and KB roles:** Judge-side roles (`reviewer`, `auditor`, `combiner`) are structurally air-gapped from external web/MCP tools and dynamic prompt sections regardless of configuration. `worker_code` stays air-gapped from web tools unless both keys of the two-key break-glass are enabled (owner-audited workspace flag + explicit `thermite.yaml` `extensions.web.role_overrides`). Static skill packages verify SHA-256 manifests and never execute scripts.
-  - **Auditor isolation:** Because Auditor inspects held-out failure context alongside untrusted worker diffs, Auditor cannot emit worker directives (omitted from its submission tool schema, dropped by the reducer, and filtered out of active directive selection). On campaigns with hidden inputs or hidden goals, worker feedback redacts `audit_hold` summaries to a category-only notice (`"Auditor flagged <kind>; see owner review"`) unless the operator supplies an explicit `needs.resolve` note.
+  - **Auditor isolation & fail-closed hidden-hold redaction:** Because Auditor inspects held-out failure context alongside untrusted worker diffs, Auditor cannot emit worker directives (omitted from its submission tool schema, dropped by the reducer, and filtered out of active directive selection) and flags any in-diff prompt injection attempting to influence its verdict as `kind: "gaming"`. Shared Sans-I/O `hasCampaignHiddenEvaluation` checks all 5 hidden evaluation sources (`judge.hidden.repo`, `judge.hidden.mounts`, `judge.hidden.dynamic`, `goals[].hidden`, and `cases.*.hidden`); whenever any source is present — or the campaign manifest is missing or unparseable (fail-closed) — `audit_hold` summaries redact to `"Auditor flagged <kind>; see owner review"` in worker feedback (unless the operator supplies an explicit `needs.resolve` note) and to `"Auditor flagged <kind>; awaiting owner review"` in the open-hold context shown to **both Teacher and Reviewer**.
   - **Least-privilege KB roles:** `combiner` receives zero KB briefing and zero KB tools, while `advisor` and `judge` receive read-only KB access without `worker:*` notes or `kb_write`.
 
 ## Two-tier Thermy capability boundary, mandatory holds, and sandboxed Pages
