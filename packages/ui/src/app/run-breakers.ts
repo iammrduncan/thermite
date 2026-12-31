@@ -435,8 +435,8 @@ export function evaluateNoiseBreakers(input: NoiseBreakersInput): NoiseBreakersS
     };
   }
 
-  // 10. Lane paused by a breaker while run stays active
-  const pausedLane = run.lanes?.find((l) => l.status === "paused");
+  // 10. Lane paused by a breaker while run stays active (exclude manual operator pauses)
+  const pausedLane = run.lanes?.find((l) => l.status === "paused" && l.pauseReason !== "manual");
   if (run.status === "running" && pausedLane) {
     return {
       value: "Tripped",

@@ -117,7 +117,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     const catRes = await fetch(`${ctl.url}/v1/catalog.json`);
     assert.equal(catRes.status, 200);
     const cat = (await catRes.json()) as ApiCatalog;
-    assert.equal(cat.actions.length, 97);
+    assert.equal(cat.actions.length, 98);
     assert.equal(cat.actions.length, CORE_ACTIONS.length);
     assert.deepEqual(
       cat.groups,

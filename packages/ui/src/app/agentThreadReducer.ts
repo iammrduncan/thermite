@@ -316,13 +316,13 @@ const GENERIC_CHANS = new Set([
   "delta",
 ]);
 const PERSISTED_DOMAIN_TYPES = new Set(
-  "run.created run.status_changed run.archived_changed run.config_updated run.campaign_updated run.epoch_baseline_recorded run.frontier_updated run.directive_added run.handoff_recorded run.runtime_prepare_updated run.bootstrap_proposed run.bootstrap_failed run.bootstrap_confirmed run.bootstrap_retry machine.enrolled machine.wall_checked machine.status_changed job.dispatched job.finished attempt.submitted attempt.aborted attempt.judged attempt.rejudge_requested attempt.promoted attempt.invalidated idea.enqueued idea.updated idea.claimed idea.renewed idea.released idea.completed idea.dismissed teacher.triggered teacher.timed_out planner.epoch_completed research.round_recorded research.question_proposed research.grade_updated research.wrap_up_requested advisor.completed advisor.failed need.opened need.resolved git.sync_finished usage.recorded".split(
+  "run.created run.status_changed run.archived_changed run.config_updated run.campaign_updated run.epoch_baseline_recorded run.frontier_updated run.directive_added run.handoff_recorded run.runtime_prepare_updated run.bootstrap_proposed run.bootstrap_failed run.bootstrap_confirmed run.bootstrap_retry lane.reset machine.enrolled machine.wall_checked machine.status_changed job.dispatched job.finished attempt.submitted attempt.aborted attempt.judged attempt.rejudge_requested attempt.promoted attempt.invalidated idea.enqueued idea.updated idea.claimed idea.renewed idea.released idea.completed idea.dismissed teacher.triggered teacher.timed_out planner.epoch_completed research.round_recorded research.question_proposed research.grade_updated research.wrap_up_requested advisor.completed advisor.failed need.opened need.resolved git.sync_finished usage.recorded".split(
     " ",
   ),
 );
 const AGENT_EVENT_KINDS = new Set([
   ...HARNESS_TYPES,
-  ..."terminal.input attempt.submitted attempt.aborted attempt.judged attempt.promoted attempt.invalidated attempt.rejudge_requested idea.claimed idea.renewed idea.completed teacher.triggered teacher.timed_out advisor.started advisor.completed advisor.failed research.round_recorded research.question_proposed research.grade_updated research.wrap_up_requested usage.recorded control.attempt_done control.attempt_switched control.trial_error control.model_fallback".split(
+  ..."terminal.input attempt.submitted attempt.aborted attempt.judged attempt.promoted attempt.invalidated attempt.rejudge_requested idea.claimed idea.renewed idea.completed teacher.triggered teacher.timed_out advisor.started advisor.completed advisor.failed research.round_recorded research.question_proposed research.grade_updated research.wrap_up_requested usage.recorded control.attempt_done control.attempt_switched control.lane_reset control.trial_error control.model_fallback".split(
     " ",
   ),
 ]);
@@ -362,6 +362,8 @@ export const RUN_REFRESH_EVENT_KINDS: ReadonlySet<string> = new Set([
   "research.grade_updated",
   "research.wrap_up_requested",
   "git.sync_finished",
+  "lane.reset",
+  "control.lane_reset",
   "control.blocked",
   "control.completed",
 ]);
@@ -407,7 +409,7 @@ export function classifyRunRefreshDomain(
 }
 
 const AGENT_CONTROL_TURN_TYPES = new Set(
-  "control.attempt_done control.trial_error control.model_fallback".split(" "),
+  "control.attempt_done control.lane_reset control.trial_error control.model_fallback".split(" "),
 );
 const SEM_BUCKET_MS = 2000;
 const SEM_BOUNDARY_GUARD_MS = 250;
@@ -1624,6 +1626,11 @@ function applyLiveMsg(d: Draft, msg: LiveMessage, nowMs: number, fromSnap: boole
     } else if (evType === "control.attempt_switched") {
       text = attemptId ? `Attempt ${attemptId} switched` : "Attempt switched";
       badge = "Switched";
+      tone = "needs";
+    } else if (evType === "control.lane_reset") {
+      const modeLabel = str(obj.mode) ?? "fresh_session";
+      text = mapped ? `Lane ${mapped} reset (${modeLabel})` : `Lane reset (${modeLabel})`;
+      badge = "Reset";
       tone = "needs";
     } else if (evType === "control.attempt_done") {
       const v = str(obj.verdict) ?? "done";

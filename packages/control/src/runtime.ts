@@ -18,7 +18,11 @@ import {
   parseCampaignHandoffV1,
 } from "@thermite/core/api";
 import { runLiveSubject } from "@thermite/core/bus";
-import { normalizeManifestResearchQuestions, selectNextGoalForLane } from "@thermite/core/campaign";
+import {
+  hasCampaignHiddenEvaluation,
+  normalizeManifestResearchQuestions,
+  selectNextGoalForLane,
+} from "@thermite/core/campaign";
 import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import { validateSafeRepoUrl } from "@thermite/core/git";
 import {
@@ -43,6 +47,7 @@ import {
   type ExecutionRole,
   type ExternalMachineLease,
   filterMachinesByIsolationPreference,
+  formatGitDeliveryNote,
   type GpuIsolationMode,
   getAllocationForMachine,
   getMachineAllocations,
@@ -50,6 +55,7 @@ import {
   getPinnedMachineIds,
   HILL_CLIMB_MAX_FAILED_COMPLETION_REASON,
   HILL_CLIMB_TARGET_COMPLETION_REASON,
+  hasHeldPassingGoalAttempt,
   type IdeaState,
   isConfiguredWorkerLaneId,
   isContainerIsolatedMachine,
@@ -65,6 +71,7 @@ import {
   type JobOutcome,
   type JobSpec,
   type JobState,
+  type LaneShelvedWip,
   type MachineResourceAllocation,
   type MachineState,
   type MetricSamples,
@@ -161,6 +168,11 @@ import {
   MATMUL_CPU_JUDGE_FILES,
   parseCampaignYaml,
 } from "./campaigns/index.ts";
+import {
+  executeLaneResetPlan,
+  type OnLaneReset,
+  validateLaneResetRequest,
+} from "./door/handlers.ts";
 import { getAttemptDiff } from "./door/run-data.ts";
 import {
   type AABlock,
@@ -197,6 +209,7 @@ import {
   loadAgentExtensionApprovals,
   loadOfflineMode,
   MAX_ARCHIVED_SOURCES_PER_RUN,
+  type PriorSessionCompactionState,
   parseArchivedSourceFromKb,
   planResearchLanes,
   type ReadAttemptDiffInput,
@@ -230,10 +243,12 @@ import {
   abortSlotTurns,
   type BootstrapSlot,
   clearSlotTurn,
+  getSlotTrialDone,
   type LaneHandle,
   type LaneTopologyEntry,
   type RunCoordinatorSlot,
   registerSlotTurn,
+  setSlotTrialDone,
 } from "./lib/coordinator-slot.ts";
 import {
   type Clock,
@@ -1982,14 +1997,12 @@ export type WorkerPromptContext = Readonly<{
   resolvedNeedNotes?: ReadonlyMap<string, string>;
 }>;
 
-const hasCampaignHiddenEvaluation = (manifest: CampaignManifest): boolean =>
-  Boolean(
-    manifest.judge?.hidden?.repo ||
-      manifest.judge?.hidden?.mounts?.length ||
-      (manifest.judge?.hidden as { dynamic?: unknown } | undefined)?.dynamic ||
-      (manifest.goals ?? []).some((g) => g.hidden === true) ||
-      Object.values(manifest.cases ?? {}).some((c) => c.hidden === true),
-  );
+export const ZERO_ACTION_BACKOFF_MS = [15_000, 30_000, 60_000] as const;
+export const computeZeroActionBackoffMs = (s: number) =>
+  s < 2 ? 0 : (ZERO_ACTION_BACKOFF_MS[Math.min(s - 2, 2)] ?? 60_000);
+export const QUEUE_EMPTY_IDEATION_BACKOFF_MS = [60_000, 300_000, 900_000] as const;
+export const computeQueueEmptyIdeationGapMs = (consecutive: number, baseGapMs: number) =>
+  Math.max(baseGapMs, QUEUE_EMPTY_IDEATION_BACKOFF_MS[Math.min(consecutive, 2)] ?? 900_000);
 
 export function formatRecentRunnerFeedback(
   run: RunState,
@@ -2251,6 +2264,8 @@ export function buildWorkerPrompts(
     ].filter(Boolean);
     if (parts.length) contextLines.push(`Devices: ${parts.join(", ")}`);
   }
+  const gitDeliveryNote = formatGitDeliveryNote(run);
+  if (gitDeliveryNote) contextLines.push(gitDeliveryNote);
 
   if (manifest.mode === "goal") {
     // Decision 1A: show the single shared run frontier unless this lane has an explicit operator pin.
@@ -5198,6 +5213,21 @@ export async function bootControlRuntime(
     const bootstrapLogBuffer = new BootstrapLogBuffer();
     const bootstrapSlots = new Map<string, BootstrapSlot>();
     const laneSessionGen = new Map<string, number>();
+    const laneCompaction = new Map<string, PriorSessionCompactionState>();
+    const wipHandoffLanes = new Set<string>();
+    const laneResetBarrier = new Map<string, Promise<void>>();
+    const resetShelvedWip = new Map<string, LaneShelvedWip>();
+    const zeroWakeAcs = new Map<string, AbortController>();
+    const queueEmptyState = new Map<string, { n: number; at: number; t: Map<string, string> }>();
+    const laneResetLocks = new Map<string, Promise<void>>();
+    const delPfx = (
+      c: { keys(): IterableIterator<string>; delete(k: string): boolean },
+      p: string,
+    ) => {
+      for (const k of [...c.keys()]) if (k.startsWith(p)) c.delete(k);
+    };
+    const clearLaneCompaction = (runId: string, laneId?: string) =>
+      delPfx(laneCompaction, laneId ? `${runId}:${laneId}:` : `${runId}:`);
     const getLaneSessionGen = (runId: string, laneId: string): number => {
       const k = `${runId}:${laneId}`;
       const mem = laneSessionGen.get(k) ?? 0;
@@ -5210,6 +5240,7 @@ export async function bootControlRuntime(
       const k = `${runId}:${laneId}`;
       const next = getLaneSessionGen(runId, laneId) + 1;
       laneSessionGen.set(k, next);
+      clearLaneCompaction(runId, laneId);
       const recNow = recordRef;
       const runNow = recNow?.getState().runs[runId];
       if (recNow && runNow && !isTerminalRun(runNow)) {
@@ -5226,9 +5257,10 @@ export async function bootControlRuntime(
     };
     const clearRunSessionGens = (runId: string) => {
       const pfx = `${runId}:`;
-      for (const k of [...laneSessionGen.keys()]) {
-        if (k.startsWith(pfx)) laneSessionGen.delete(k);
-      }
+      for (const c of [laneSessionGen, laneCompaction, resetShelvedWip, zeroWakeAcs])
+        delPfx(c, pfx);
+      delPfx(wipHandoffLanes, pfx);
+      queueEmptyState.delete(runId);
     };
     const getHiddenGoalIdsForRun = (
       runId: string | undefined,
@@ -8657,14 +8689,35 @@ export async function bootControlRuntime(
 
         const runLaneLoop = async (laneId: string, handle: LaneHandle, laneScope: TaskScope) => {
           const laneSignal = laneScope.signal;
+          const laneKey = `${runId}:${laneId}`;
           const recovery = createTrialRecoveryTracker(opts.transientRetry);
           let lastAttemptCommitRef: string | undefined;
           let lastSeenFrontierPinGen = rec.getState().runs[runId]?.frontierPinGeneration ?? 0;
-          let wipHandoffNextTurn = false;
           let zeroActionStreak = 0;
+          const awaitLaneResetPaused = async () => {
+            const b = laneResetBarrier.get(laneKey);
+            if (b) await b;
+            return rec.getState().runs[runId]?.lanes[laneId]?.status === "paused";
+          };
+          const sleepOnSlot = async (ms: number, trans: boolean, zero: boolean) => {
+            const ac = new AbortController();
+            registerSlotTurn(runSlots.get(runId), laneId, ac);
+            if (zero) zeroWakeAcs.set(laneKey, ac);
+            try {
+              const sig = AbortSignal.any([laneSignal, ac.signal]);
+              const ok = trans ? await transientSleep(ms, sig) : await clock.sleep(ms, sig);
+              const reason = typeof ac.signal.reason === "string" ? ac.signal.reason : undefined;
+              return { ok, reason };
+            } finally {
+              if (zero && zeroWakeAcs.get(laneKey) === ac) zeroWakeAcs.delete(laneKey);
+              clearSlotTurn(runSlots.get(runId), laneId, ac.signal);
+            }
+          };
           while (!handle.draining && !laneSignal.aborted && !signal.aborted && !closed) {
+            if (await awaitLaneResetPaused()) break;
+            if (handle.draining || laneSignal.aborted || signal.aborted || closed) break;
             const curRun = rec.getState().runs[runId];
-            if (curRun?.status !== "running" || curRun.lanes[laneId]?.status === "paused") break;
+            if (curRun?.status !== "running") break;
             // W5 (REQ-172): Do not spawn a duplicate turn on a lane whose pre-restart Judge/Clean-Room job is re-attaching.
             if (
               [...reattachingJobs.values()].some(
@@ -8907,6 +8960,7 @@ export async function bootControlRuntime(
                   preClaimRun.pendingAudits[a.attemptId] === undefined &&
                   (a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1) === curEpochNum,
               );
+              const hasHeldPassingAttempt = hasHeldPassingGoalAttempt(curStateSnap, preClaimRun);
               const hasAnyPendingAudit = Object.keys(preClaimRun.pendingAudits).length > 0;
               const hasActiveCleanRoom = Object.values(curStateSnap.jobs).some(
                 (j) =>
@@ -8945,7 +8999,7 @@ export async function bootControlRuntime(
               precomputedGoalReadySet = new Set(preGoalSel?.readyGoalIds ?? []);
               const allPublicInMet =
                 publicGoals.length > 0 && publicGoals.every((g) => preMetSet.has(g.id));
-              if (hasAwaitingManualPromotion) {
+              if (hasAwaitingManualPromotion || hasHeldPassingAttempt) {
                 await clock.sleep(opts.trialPollMs ?? 200, laneSignal);
                 continue;
               }
@@ -9072,17 +9126,23 @@ export async function bootControlRuntime(
               }
             };
             let liveRunForIdea = curStateSnap.runs[runId] ?? postDrainRun;
-            if (!claimedIdea && !liveRunForIdea.teacherRun && !liveRunForIdea.advisorsPaused) {
+            if (
+              !claimedIdea &&
+              !liveRunForIdea.teacherRun &&
+              !liveRunForIdea.advisorsPaused &&
+              !hasHeldPassingGoalAttempt(curStateSnap, liveRunForIdea)
+            ) {
               const bCfg = resolveBreakerConfig(liveRunForIdea.config);
               const hasCompletedAttempt = Object.values(curStateSnap.attempts).some(
                 (a) => a.runId === runId && a.status !== "submitted",
               );
               if (bCfg.teacherIntervalMs > 0 && hasCompletedAttempt) {
-                const baseline =
-                  liveRunForIdea.teacherLastStartedAt ?? liveRunForIdea.startedAt ?? clock.now();
+                const qe = queueEmptyState.get(runId);
                 const minGap = Math.min(bCfg.teacherIntervalMs, bCfg.advisorCooldownMs);
-                if (clock.now() - baseline >= minGap) {
-                  await rec
+                const reqGap = computeQueueEmptyIdeationGapMs(qe?.n ?? 0, minGap);
+                const tBase = liveRunForIdea.teacherLastStartedAt ?? liveRunForIdea.startedAt;
+                if (clock.now() - Math.max(tBase ?? clock.now(), qe?.at ?? 0) >= reqGap) {
+                  const ok = await rec
                     .dispatch({
                       type: "teacher.triggered",
                       runId,
@@ -9090,7 +9150,13 @@ export async function bootControlRuntime(
                       leaseUntil: clock.now() + bCfg.teacherLeaseMs,
                       reason: "queue_empty_ideation",
                     })
-                    .catch(() => undefined);
+                    .catch(() => null);
+                  if (ok) {
+                    const nxt = qe ?? { n: 0, at: 0, t: new Map<string, string>() };
+                    nxt.n += 1;
+                    nxt.at = clock.now();
+                    queueEmptyState.set(runId, nxt);
+                  }
                 }
               }
             }
@@ -9332,8 +9398,9 @@ export async function bootControlRuntime(
               workerMachine.wallPlugin !== "wall-host" &&
               workerMachine.wallPlugin !== "host" &&
               workerMachine.wallPlugin !== "wall-tools";
-            const useWipHandoff = wipHandoffNextTurn;
-            wipHandoffNextTurn = false;
+            const useWipHandoff =
+              wipHandoffLanes.delete(laneKey) &&
+              Boolean(liveRunForIdea.lanes[laneId]?.wipCommitRef);
             const { instructions, prompt } = buildWorkerPrompts(
               curManifest,
               liveRunForIdea,
@@ -9365,11 +9432,14 @@ export async function bootControlRuntime(
               : claimedIdea?.payload.mode === "goal"
                 ? claimedIdea.payload.targetGoalIds
                 : undefined;
+            const curSessionGen = getLaneSessionGen(runId, laneId);
+            const cKey = `${runId}:${laneId}:g${curSessionGen}`;
+            const priorSessionCompaction = laneCompaction.get(cKey);
             const persistentSessionId = laneSessionId(
               runId,
               laneId,
               coordinatorEpoch,
-              getLaneSessionGen(runId, laneId),
+              curSessionGen,
             );
             const baseReq = {
               runId,
@@ -9390,6 +9460,7 @@ export async function bootControlRuntime(
               runSignal: laneSignal,
               sessionId: persistentSessionId,
               resumeSession: true,
+              ...(priorSessionCompaction ? { priorSessionCompaction } : {}),
               enableWorkerPreview,
               hasWorkerPreviewDevice,
               workerDeviceLabel,
@@ -9424,12 +9495,18 @@ export async function bootControlRuntime(
               ...(specOverride ? { specOverride } : {}),
             };
 
+            if (laneResetBarrier.has(laneKey)) {
+              claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
+              await releaseClaimedIdea("lane_reset", true);
+              if (await awaitLaneResetPaused()) break;
+              continue;
+            }
             inFlightLaneRevisions.set(laneId, attemptRevision);
             syncActiveCampaignRevision();
             try {
-              const res =
+              const trialP =
                 epochManifest.mode === "goal"
-                  ? await engine.runGoalAttempt({
+                  ? engine.runGoalAttempt({
                       ...baseReq,
                       goals: epochManifest.goals ?? [],
                       reviewPanel: epochManifest.reviewPanel,
@@ -9446,7 +9523,7 @@ export async function bootControlRuntime(
                         ? { hiddenFeedback: epochManifest.judge.hidden.hiddenFeedback }
                         : {}),
                     })
-                  : await engine.runHillClimbAttempt({
+                  : engine.runHillClimbAttempt({
                       ...baseReq,
                       direction: epochManifest.score?.direction ?? "min",
                       scale: epochManifest.score?.scale,
@@ -9480,24 +9557,61 @@ export async function bootControlRuntime(
                           }
                         : {}),
                     });
+              const onDone = (r: Awaited<typeof trialP>) => {
+                const ar0 = r.abortedBySwitch && "turnAbortReason" in r ? r.turnAbortReason : "";
+                if (ar0 === "lane_reset_discard" && "shelvedWip" in r && r.shelvedWip)
+                  resetShelvedWip.set(laneKey, r.shelvedWip);
+              };
+              const done = trialP.then(onDone, () => undefined);
+              setSlotTrialDone(runSlots.get(runId), laneId, done);
+              let res: Awaited<typeof trialP>;
+              try {
+                res = await trialP;
+              } finally {
+                setSlotTrialDone(runSlots.get(runId), laneId, undefined);
+              }
+              const rotateOnce = (ctx: string, fb: string) => {
+                const g = bumpLaneSessionGen(runId, laneId);
+                if (rec.getState().runs[runId]?.lanes[laneId]?.wipCommitRef)
+                  wipHandoffLanes.add(laneKey);
+                const rr = "sessionRotateReason" in res ? res.sessionRotateReason : undefined;
+                const rsn = typeof rr === "string" ? rr : fb;
+                log(`run ${runId} lane ${laneId} rotating worker session ${ctx} to g${g} (${rsn})`);
+              };
+              const ar = "turnAbortReason" in res ? res.turnAbortReason : undefined;
+              const isReset = Boolean(
+                res.abortedBySwitch && typeof ar === "string" && ar.startsWith("lane_reset_"),
+              );
+              if (!isReset) {
+                const tc =
+                  "turnCompactions" in res && typeof res.turnCompactions === "number"
+                    ? res.turnCompactions
+                    : 0;
+                const p = laneCompaction.get(cKey);
+                if (tc > 0 || p) {
+                  const consec = tc > 0 ? (p?.consecutiveCompactingTurns ?? 0) + 1 : 0;
+                  laneCompaction.set(cKey, {
+                    compactions: (p?.compactions ?? 0) + tc,
+                    consecutiveCompactingTurns: consec,
+                  });
+                }
+              }
+              const onSwitch = (bump: boolean) => {
+                if (bump) bumpLaneSessionGen(runId, laneId);
+                recovery.recordSwitch();
+                publishLive(runId, { type: "control.attempt_switched", attemptId });
+              };
               if (res.abortedBySwitch) {
                 claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
                 zeroActionStreak = 0;
-                if ("sessionRotateNeeded" in res && res.sessionRotateNeeded === true) {
-                  const nextGen = bumpLaneSessionGen(runId, laneId);
-                  wipHandoffNextTurn = true;
-                  const rotReason =
-                    "sessionRotateReason" in res && typeof res.sessionRotateReason === "string"
-                      ? res.sessionRotateReason
-                      : "context_saturated";
-                  log(
-                    `run ${runId} lane ${laneId} rotating worker session after submit to g${nextGen} (${rotReason})`,
-                  );
+                if (isReset) {
+                  if (await awaitLaneResetPaused()) break;
+                  continue;
                 }
-                bumpLaneSessionGen(runId, laneId);
+                const rot = "sessionRotateNeeded" in res && res.sessionRotateNeeded;
+                if (rot) rotateOnce("on switch", "context_saturated");
                 await releaseClaimedIdea("aborted_by_model_switch", true);
-                recovery.recordSwitch();
-                publishLive(runId, { type: "control.attempt_switched", attemptId });
+                onSwitch(!rot);
                 continue;
               }
               if ("turnOutcome" in res && res.turnOutcome !== undefined) {
@@ -9516,54 +9630,41 @@ export async function bootControlRuntime(
                   zeroActionStreak += 1;
                   if (zeroActionStreak >= 2 && zeroActionStreak % 2 === 0) {
                     const liveNowRun = rec.getState().runs[runId];
-                    const tLeaseMs = resolveBreakerConfig(
-                      liveNowRun?.config ?? curRun.config,
-                    ).teacherLeaseMs;
-                    await rec
-                      .dispatch({
-                        type: "teacher.triggered",
-                        runId,
-                        token: `teacher:${runId}:zero_action:${clock.now()}:${laneId}`,
-                        leaseUntil: clock.now() + tLeaseMs,
-                        reason: "worker_zero_action",
-                        targetId: laneId,
-                      })
-                      .catch(() => undefined);
+                    const bCfg = resolveBreakerConfig(liveNowRun?.config ?? curRun.config);
+                    const lastAt =
+                      liveNowRun?.teacherLastStartedAt ?? liveNowRun?.teacherLastCompletedAt;
+                    const coolOk =
+                      lastAt === undefined || clock.now() - lastAt >= bCfg.advisorCooldownMs;
+                    if (
+                      liveNowRun &&
+                      !liveNowRun.teacherRun &&
+                      !liveNowRun.advisorsPaused &&
+                      coolOk
+                    ) {
+                      await rec
+                        .dispatch({
+                          type: "teacher.triggered",
+                          runId,
+                          token: `teacher:${runId}:zero_action:${clock.now()}:${laneId}`,
+                          leaseUntil: clock.now() + bCfg.teacherLeaseMs,
+                          reason: "worker_zero_action",
+                          targetId: laneId,
+                        })
+                        .catch(() => undefined);
+                    }
                   }
                 } else {
                   zeroActionStreak = 0;
-                  if (res.turnOutcome === "discarded") {
-                    // Always rotate sessionGen after discard_wip resets the worktree so abandoned
-                    // transcript context never bloats future turns; keep wipHandoffNextTurn=false
-                    // because disk was reset to clean frontier (lane.recentShelved carries memory).
-                    const nextGen = bumpLaneSessionGen(runId, laneId);
-                    wipHandoffNextTurn = false;
-                    log(
-                      `run ${runId} lane ${laneId} rotating worker session after discard_wip to g${nextGen}`,
-                    );
-                  } else if ("sessionRotateNeeded" in res && res.sessionRotateNeeded === true) {
-                    const nextGen = bumpLaneSessionGen(runId, laneId);
-                    wipHandoffNextTurn = true;
-                    const rotReason =
-                      "sessionRotateReason" in res && typeof res.sessionRotateReason === "string"
-                        ? res.sessionRotateReason
-                        : "context_saturated";
-                    log(
-                      `run ${runId} lane ${laneId} rotating worker session after submit to g${nextGen} (${rotReason})`,
-                    );
-                  }
                 }
-                if (isContextFull) {
+                if (res.turnOutcome === "discarded") {
                   const nextGen = bumpLaneSessionGen(runId, laneId);
-                  wipHandoffNextTurn = true;
-                  const rotReason =
-                    "sessionRotateReason" in res && typeof res.sessionRotateReason === "string"
-                      ? res.sessionRotateReason
-                      : "context_full";
+                  wipHandoffLanes.delete(laneKey);
                   log(
-                    `run ${runId} lane ${laneId} rotating worker session to g${nextGen} (${rotReason})`,
+                    `run ${runId} lane ${laneId} rotating worker session after discard_wip to g${nextGen}`,
                   );
-                }
+                } else if (isContextFull) rotateOnce("on context_full", "context_full");
+                else if ("sessionRotateNeeded" in res && res.sessionRotateNeeded)
+                  rotateOnce(`after ${res.turnOutcome}`, "context_saturated");
                 const laneBlocked =
                   res.turnOutcome === "escalated" ||
                   ("laneBlocked" in res && res.laneBlocked === true);
@@ -9575,25 +9676,24 @@ export async function bootControlRuntime(
                   ...(laneBlocked ? { laneBlocked: true } : {}),
                   ...(isZeroAction ? { zeroActionTurn: true, zeroActionStreak } : {}),
                 });
-                const laneStillPaused =
-                  rec.getState().runs[runId]?.lanes[laneId]?.status === "paused";
-                if (laneStillPaused) {
-                  break;
+                if (rec.getState().runs[runId]?.lanes[laneId]?.status === "paused") break;
+                if (isZeroAction && zeroActionStreak >= 2) {
+                  const delayMs = computeZeroActionBackoffMs(zeroActionStreak);
+                  const { reason: wakeRsn } = await sleepOnSlot(delayMs, false, true);
+                  if (handle.draining || laneSignal.aborted || signal.aborted || closed) break;
+                  if (wakeRsn?.startsWith("lane_reset_")) {
+                    zeroActionStreak = 0;
+                    if (await awaitLaneResetPaused()) break;
+                  } else if (wakeRsn === "apply_now") {
+                    zeroActionStreak = 0;
+                    onSwitch(true);
+                  } else if (wakeRsn === "need_resolved") zeroActionStreak = 0;
                 }
                 continue;
               }
               zeroActionStreak = 0;
-              if ("sessionRotateNeeded" in res && res.sessionRotateNeeded === true) {
-                const nextGen = bumpLaneSessionGen(runId, laneId);
-                wipHandoffNextTurn = true;
-                const rotReason =
-                  "sessionRotateReason" in res && typeof res.sessionRotateReason === "string"
-                    ? res.sessionRotateReason
-                    : "context_saturated";
-                log(
-                  `run ${runId} lane ${laneId} rotating worker session after submit to g${nextGen} (${rotReason})`,
-                );
-              }
+              if ("sessionRotateNeeded" in res && res.sessionRotateNeeded === true)
+                rotateOnce("after submit", "context_saturated");
               if ("commitRef" in res && typeof res.commitRef === "string" && res.commitRef) {
                 lastAttemptCommitRef = res.commitRef;
               }
@@ -9654,17 +9754,17 @@ export async function bootControlRuntime(
                   maxErrors: decision.maxErrors,
                   usingFallback: decision.usingFallback,
                 });
-                const sleepAc = new AbortController();
-                registerSlotTurn(runSlots.get(runId), laneId, sleepAc);
-                const backoffSig = AbortSignal.any([laneSignal, sleepAc.signal]);
-                let completedWait = false;
-                try {
-                  completedWait = await transientSleep(decision.delayMs, backoffSig);
-                } finally {
-                  clearSlotTurn(runSlots.get(runId), laneId, sleepAc.signal);
-                }
+                const { ok: completedWait, reason: wakeReason } = await sleepOnSlot(
+                  decision.delayMs,
+                  true,
+                  false,
+                );
                 if (laneSignal.aborted || signal.aborted || closed) break;
                 if (!completedWait) {
+                  if (wakeReason?.startsWith("lane_reset_")) {
+                    if (await awaitLaneResetPaused()) break;
+                    continue;
+                  }
                   bumpLaneSessionGen(runId, laneId);
                   recovery.recordSwitch();
                   publishLive(runId, { type: "control.attempt_switched", attemptId });
@@ -10014,6 +10114,122 @@ export async function bootControlRuntime(
         }
       }
     };
+    const onLaneReset: OnLaneReset = async (inp) => {
+      const { runId, laneId, mode, note, reason, actor, nowMs } = inp;
+      const mkD = () => {
+        let resolve!: () => void;
+        const promise = new Promise<void>((r) => {
+          resolve = r;
+        });
+        return { promise, resolve };
+      };
+      const prevLock = laneResetLocks.get(runId) ?? Promise.resolve();
+      const gate = mkD();
+      const tail = prevLock.then(() => gate.promise);
+      laneResetLocks.set(runId, tail);
+      await prevLock;
+      try {
+        const rec = recordRef;
+        if (!rec) throw new ThermiteError("CONFLICT", "Control record is not initialized.");
+        const plan = validateLaneResetRequest(rec.getState(), { runId, laneId, mode, note });
+        const barriers = new Map<string, () => void>();
+        const aborted = new Map<string, boolean>();
+        for (const lid of plan.actionableLaneIds) {
+          const d = mkD();
+          laneResetBarrier.set(`${runId}:${lid}`, d.promise);
+          barriers.set(`${runId}:${lid}`, d.resolve);
+        }
+        try {
+          if (mode !== "resume" && plan.actionableLaneIds.length > 0) {
+            const slot = runSlots.get(runId);
+            const waits = plan.actionableLaneIds.flatMap((lid) => {
+              const td = getSlotTrialDone(slot, lid);
+              const fb =
+                slot?.state === "running" || slot?.state === "preparing"
+                  ? slot.fallbackTurns.get(lid)
+                  : undefined;
+              const at = slot?.state === "running" ? (slot.lanes.get(lid)?.activeTurn ?? fb) : fb;
+              aborted.set(lid, Boolean(td || (at && !at.signal.aborted)));
+              return td ? [td] : [];
+            });
+            const tag = { fresh_session: "fresh", discard_wip: "discard", pause: "pause" }[mode];
+            abortSlotTurns(slot, `lane_reset_${tag}`, plan.actionableLaneIds);
+            if (waits.length > 0) {
+              const ac = new AbortController();
+              await Promise.race([Promise.all(waits), clock.sleep(5_000, ac.signal)]);
+              ac.abort();
+            }
+          }
+          const shelveWip = async (
+            lid: string,
+            liveRun?: RunState,
+            liveLane?: RunState["lanes"][string],
+          ) => {
+            const key = `${runId}:${lid}`;
+            let shelved = resetShelvedWip.get(key);
+            resetShelvedWip.delete(key);
+            const repoId = resolveEffectiveRepoIdForRun(liveRun);
+            if (!shelved && repoId) {
+              const rd = await worktrees.readWipDraftRef(repoId, runId, lid).catch(() => null);
+              const draft = rd?.commitRef ?? liveLane?.wipCommitRef;
+              const seq = (liveLane?.shelvedCount ?? 0) + 1;
+              const ref = draft
+                ? await worktrees.pinShelvedWipRef(repoId, runId, lid, seq, draft).catch(() => null)
+                : null;
+              if (ref) {
+                const lp = liveLane?.lastPreview;
+                const meta = {
+                  ...(lp?.primary != null && { primary: lp.primary }),
+                  ...(lp?.baselinePrimary != null && { baselinePrimary: lp.baselinePrimary }),
+                  ...(lp?.relativeDeltaPct != null && { relativeDeltaPct: lp.relativeDeltaPct }),
+                  ...(liveLane?.workerDeviceLabel && { deviceLabel: liveLane.workerDeviceLabel }),
+                };
+                shelved = {
+                  seq,
+                  ref,
+                  reason: reason || "operator_discard_wip",
+                  at: nowMs,
+                  ...meta,
+                };
+              }
+              if (!draft || ref)
+                await worktrees.clearWipDraftRef(repoId, runId, lid).catch(() => false);
+            }
+            return shelved;
+          };
+          const postReset = (lid: string, st: ControlState, gen: number) => {
+            const key = `${runId}:${lid}`;
+            const r = st.runs[runId];
+            const l = r?.lanes[lid];
+            laneSessionGen.set(key, gen);
+            clearLaneCompaction(runId, lid);
+            if (mode === "fresh_session" && l?.wipCommitRef) wipHandoffLanes.add(key);
+            else if (mode !== "pause") wipHandoffLanes.delete(key);
+            if (mode === "resume" && r?.status === "running" && l?.status === "active")
+              ensureLaneSpawned(runId, lid);
+            if (!note || mode === "pause") return false;
+            const stItem = { laneId: lid, data: note, actor, atMs: nowMs };
+            steeringRegistry.queuePendingSteer(runId, stItem);
+            return true;
+          };
+          const getGen = (lid: string) => getLaneSessionGen(runId, lid);
+          const execOpts = { runId, mode, actor, reason, aborted, getGen, shelveWip, postReset };
+          const lanes = await executeLaneResetPlan(rec, plan, execOpts);
+          const lid1 = lanes.length === 1 ? lanes[0]?.laneId : undefined;
+          const baseEv = { type: "control.lane_reset", runId, mode, lanes };
+          publishLive(runId, lid1 ? { ...baseEv, laneId: lid1 } : baseEv);
+          return { runId, mode, lanes };
+        } finally {
+          for (const [k, rel] of barriers) {
+            laneResetBarrier.delete(k);
+            rel();
+          }
+        }
+      } finally {
+        gate.resolve();
+        if (laneResetLocks.get(runId) === tail) laneResetLocks.delete(runId);
+      }
+    };
     const reconcileRunTopology = (runId: string, applyMode: ModelApplyMode = "next_attempt") => {
       if (closed) return;
       const curRun = recordRef?.getState().runs[runId];
@@ -10314,6 +10530,8 @@ export async function bootControlRuntime(
             };
             if (ev.status === "completed") {
               clearResearchEpochCache(ev.runId);
+              clearLaneCompaction(ev.runId);
+              queueEmptyState.delete(ev.runId);
               steeringRegistry.clearRun(ev.runId);
               scheduleRunBuildCachePrune(ev.runId);
               scheduleRunHandoff(ev.runId, ev.reason);
@@ -10362,6 +10580,21 @@ export async function bootControlRuntime(
                 scheduleRunBuildCachePrune(ev.runId);
               }
             }
+          }
+        } else if (
+          ev.type === "attempt.submitted" ||
+          ev.type === "idea.enqueued" ||
+          (ev.type === "job.dispatched" &&
+            (ev.kind === "worker_preview" || ev.executionRole === "worker_preview"))
+        ) {
+          const qe = queueEmptyState.get(ev.runId);
+          if (qe) qe.n = 0;
+        } else if (ev.type === "lane.wip_updated" && ev.wipCommitRef && ev.wipTreeHash) {
+          const qe = queueEmptyState.get(ev.runId) ?? { n: 0, at: 0, t: new Map<string, string>() };
+          if (qe.t.get(ev.laneId) !== ev.wipTreeHash) {
+            qe.t.set(ev.laneId, ev.wipTreeHash);
+            qe.n = 0;
+            queueEmptyState.set(ev.runId, qe);
           }
         } else if (ev.type === "run.frontier_updated") {
           if (ev.laneId) {
@@ -10657,6 +10890,9 @@ export async function bootControlRuntime(
               }
             }
             const laneId = resolvedNeed?.scope?.laneId ?? resolvedNeed?.blocker?.laneId;
+            for (const [k, ac] of zeroWakeAcs)
+              if (laneId ? k === `${runId}:${laneId}` : k.startsWith(`${runId}:`))
+                ac.abort("need_resolved");
             if (
               resolvedNeed?.kind === "worker_blocked" &&
               laneId &&
@@ -12630,6 +12866,7 @@ export async function bootControlRuntime(
       onSetMachineArtifactStorage: setMachineArtifactStorage,
       onSetMachineArtifactPlugins: setMachineArtifactPlugins,
       onTerminalInput: (input) => steeringRegistry.steer(input),
+      onLaneReset,
       getBootstrapLog: (runId: string) => bootstrapLogBuffer.getLog(runId),
       getActiveCampaignRevision: (runId: string) => activeRunRevisions.get(runId),
       getActiveWorkerLaneIds: (runId: string) => {
@@ -13356,6 +13593,9 @@ export async function bootControlRuntime(
           bootstrapSlots.clear();
           runLiveBuffer.clearAll();
           steeringRegistry.clearAll();
+          for (const c of [laneCompaction, resetShelvedWip, zeroWakeAcs, queueEmptyState])
+            c.clear();
+          wipHandoffLanes.clear();
           await rootScope.close("shutdown");
           await effectRouter.drain();
           await Promise.allSettled([...pendingResumes]);

@@ -55,6 +55,7 @@ import {
   type GetActiveWorkerLaneIds,
   type GetBootstrapLog,
   type GetResearchSources,
+  type OnLaneReset,
   type OnPluginInstall,
   type OnPluginSetEnabled,
   type OnPluginUninstall,
@@ -174,6 +175,7 @@ type O5 = {
   onSetMachineArtifactStorage?: OnSetMachineArtifactStorage;
   onSetMachineArtifactPlugins?: OnSetMachineArtifactPlugins;
   onTerminalInput?: OnTerminalInput;
+  onLaneReset?: OnLaneReset;
   getBootstrapLog?: GetBootstrapLog;
   getActiveCampaignRevision?: GetActiveCampaignRevision;
   getActiveWorkerLaneIds?: GetActiveWorkerLaneIds;
@@ -1322,6 +1324,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     onSetMachineArtifactStorage: opts.onSetMachineArtifactStorage,
     onSetMachineArtifactPlugins: opts.onSetMachineArtifactPlugins,
     onTerminalInput: opts.onTerminalInput,
+    onLaneReset: opts.onLaneReset,
     getBootstrapLog: opts.getBootstrapLog,
     getActiveCampaignRevision: opts.getActiveCampaignRevision,
     getActiveWorkerLaneIds: opts.getActiveWorkerLaneIds,

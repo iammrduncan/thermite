@@ -558,7 +558,7 @@ test("campaign drafts: REST + ThermiteClient end-to-end round-trip with session 
   });
 
   try {
-    assert.equal(CORE_ACTIONS.length, 97);
+    assert.equal(CORE_ACTIONS.length, 98);
     const bootRes = await fetch(`${ctl.url}/v1/auth/bootstrap`, {
       method: "POST",
       headers: { "content-type": "application/json" },

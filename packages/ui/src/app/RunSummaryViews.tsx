@@ -1029,7 +1029,7 @@ export function GoalSummaryMain({
   const laneByGoalId = useMemo(() => {
     const map = new Map<string, Api.RunLaneDetail>();
     for (const lane of lanes) {
-      if (lane.activeGoalId) map.set(lane.activeGoalId, lane);
+      if (lane.activeGoalId && lane.status !== "paused") map.set(lane.activeGoalId, lane);
     }
     return map;
   }, [lanes]);
@@ -1041,7 +1041,9 @@ export function GoalSummaryMain({
       (g.activeLaneId ? lanes.find((l) => l.laneId === g.activeLaneId) : undefined) ??
       laneByGoalId.get(g.id);
     const isBlockedGoal = Boolean(g.blockedByNeedId || focusedLane?.workingPhase === "blocked");
-    const isFocusedActive = Boolean(focusedLane && !isGoalMetStatus(g.status));
+    const isFocusedActive = Boolean(
+      focusedLane && focusedLane.status !== "paused" && !isGoalMetStatus(g.status),
+    );
     const isWaitingDeps =
       !isGoalMetStatus(g.status) &&
       !isFocusedActive &&

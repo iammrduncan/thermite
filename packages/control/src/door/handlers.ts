@@ -11,9 +11,11 @@ import {
   createDoorExecutor,
   type DoorAuth,
   type DoorExecutor,
+  type InputOf,
   isDirectOwnerSessionAuth,
   isOwnerSessionAuth,
   type JobStepResultOut,
+  type OutputOf,
   type PluginUpdateSource,
   type RegistrySource,
   ResourcePoolEntrySchema,
@@ -278,6 +280,14 @@ export type OnTerminalInput = (input: {
   knownLaneIds: readonly S[];
   nowMs: number;
 }) => Promise<{ delivery: "live" | "queued" }> | { delivery: "live" | "queued" };
+export type LaneResetLaneOutcome = OutputOf<"runs.reset_lane">["lanes"][number];
+export type OnLaneReset = (
+  input: Omit<InputOf<"runs.reset_lane">, "mode" | "idempotencyKey"> & {
+    mode: M.LaneResetMode;
+    actor: ActorRef;
+    nowMs: number;
+  },
+) => Promise<OutputOf<"runs.reset_lane">>;
 type D1 = { record: ControlRecord; sql: PluginSql; bus?: ControlBus; kb?: KnowledgeStore };
 type D2 = { pluginHost?: PluginHost; natsUrl: S; installedPluginPrefixes?: readonly S[] };
 type NUC = Omit<SyncUsersConfigOptions, "runners">;
@@ -324,6 +334,7 @@ type D3 = {
   onSetMachineArtifactStorage?: OnSetMachineArtifactStorage;
   onSetMachineArtifactPlugins?: OnSetMachineArtifactPlugins;
   onTerminalInput?: OnTerminalInput;
+  onLaneReset?: OnLaneReset;
   getBootstrapLog?: GetBootstrapLog;
   getActiveCampaignRevision?: GetActiveCampaignRevision;
   getActiveWorkerLaneIds?: GetActiveWorkerLaneIds;
@@ -1075,8 +1086,126 @@ const EMPTY_JOBS_LIST: readonly M.JobState[] = [];
 const EMPTY_NEEDS_LIST: readonly M.NeedState[] = [];
 const EMPTY_JOBS_RECORD: Readonly<Record<S, M.JobState>> = Object.freeze({});
 
-function plCount(n: number, singular: S, plural = `${singular}s`): S {
-  return `${n} ${n === 1 ? singular : plural}`;
+const RESET_BLOCKED = new Set(["completed", "closed", "bootstrapping", "awaiting_confirmation"]);
+
+export function validateLaneResetRequest(
+  state: M.ControlState,
+  input: Readonly<{ runId: S; laneId: S; mode: M.LaneResetMode; note?: S }>,
+) {
+  const { runId, laneId, mode, note } = input;
+  const run = must(state.runs[runId], `Run "${runId}" not found.`);
+  check(!RESET_BLOCKED.has(run.status), "CONFLICT", `Run "${runId}" is ${run.status}.`);
+  check(run.mode !== "research", "CONFLICT", "Lane reset unsupported for research runs.");
+  check(mode !== "pause" || note === undefined, "VALIDATION_ERROR", 'No "note" on pause.');
+  const configured = M.resolveConfiguredWorkerLaneIds(run);
+  const isAll = laneId === "all";
+  check(isAll || configured.includes(laneId), "VALIDATION_ERROR", `Unknown lane "${laneId}".`);
+  const targetLaneIds = isAll ? [...configured] : [laneId];
+  const actionableLaneIds: S[] = [];
+  const skippedReasons = new Map<S, S>();
+  for (const lid of targetLaneIds) {
+    const lane = run.lanes[lid];
+    const paused = lane?.status === "paused";
+    const need = M.hasOpenBlockingNeedOnLane(state, runId, lid);
+    const pr = lane?.pauseReason;
+    const held = paused && (mode === "resume" ? pr !== "manual" : pr != null && pr !== "manual");
+    if ((mode === "pause" || mode === "resume") && (need || held)) {
+      const why = need ? `${need.kind} (${need.needId})` : `pauseReason=${pr ?? "unknown"}`;
+      check(isAll, "CONFLICT", `Lane "${lid}" held (${why}); use needs.resolve/promotions.`);
+      skippedReasons.set(lid, "need_paused");
+    } else if (mode === "resume" && !paused) skippedReasons.set(lid, "already_active");
+    else actionableLaneIds.push(lid);
+  }
+  return { actionableLaneIds, skippedReasons, targetLaneIds };
+}
+
+type LaneResetExecOpts = Readonly<{
+  runId: S;
+  mode: M.LaneResetMode;
+  actor: ActorRef;
+  reason?: S;
+  getGen?: (lid: S) => number;
+  aborted?: ReadonlyMap<S, boolean>;
+  shelveWip?: (
+    lid: S,
+    run?: M.RunState,
+    lane?: M.LaneState,
+  ) => Promise<M.LaneShelvedWip | undefined>;
+  postReset?: (lid: S, state: M.ControlState, gen: number) => boolean;
+}>;
+
+export async function executeLaneResetPlan(
+  record: ControlRecord,
+  plan: ReturnType<typeof validateLaneResetRequest>,
+  opts: LaneResetExecOpts,
+): Promise<LaneResetLaneOutcome[]> {
+  const { runId, mode, actor, reason } = opts;
+  const out: LaneResetLaneOutcome[] = [];
+  for (const lid of plan.targetLaneIds) {
+    const stNow = record.getState();
+    const run = stNow.runs[runId];
+    const lane = run?.lanes[lid];
+    const prev = opts.getGen?.(lid) ?? lane?.sessionGen ?? 0;
+    const skip = plan.skippedReasons.get(lid);
+    let post = lane;
+    let gen = prev;
+    let discardedWip = false;
+    let queuedNote = false;
+    if (!skip) {
+      const nextGen = mode === "pause" ? prev : prev + 1;
+      let shelved: M.LaneShelvedWip | undefined;
+      let clearActiveIdea = false;
+      if (mode === "discard_wip") {
+        shelved = await opts.shelveWip?.(lid, run, lane);
+        discardedWip = Boolean(shelved || lane?.wipCommitRef || lane?.wipRef || lane?.lastPreview);
+        const claimed = Object.values(stNow.ideas).find(
+          (i) => i.runId === runId && i.status === "claimed" && i.claimedByLaneId === lid,
+        );
+        const iid = lane?.activeIdeaId ?? claimed?.ideaId;
+        const att = Object.values(stNow.attempts);
+        clearActiveIdea =
+          iid !== undefined &&
+          !att.some((a) => a.runId === runId && a.status === "submitted" && a.ideaId === iid);
+        if (clearActiveIdea && claimed?.claimToken !== undefined)
+          await record
+            .dispatch({
+              type: "idea.released",
+              runId,
+              ideaId: claimed.ideaId,
+              claimToken: claimed.claimToken,
+              reason: reason || "operator_discard_wip",
+              infra: true,
+            })
+            .catch(() => undefined);
+      }
+      const res = await record.dispatch({
+        type: "lane.reset",
+        runId,
+        laneId: lid,
+        mode,
+        sessionGen: nextGen,
+        actor,
+        ...(shelved ? { shelved } : {}),
+        ...(clearActiveIdea ? { clearActiveIdea: true } : {}),
+        ...(reason ? { reason } : {}),
+      });
+      post = res.state.runs[runId]?.lanes[lid];
+      gen = Math.max(post?.sessionGen ?? nextGen, nextGen);
+      queuedNote = opts.postReset?.(lid, res.state, gen) === true;
+    }
+    out.push({
+      laneId: lid,
+      status: post?.status === "paused" ? "paused" : "active",
+      pauseReason: post?.pauseReason ?? null,
+      previousSessionGen: prev,
+      sessionGen: gen,
+      abortedInFlightTurn: !skip && opts.aborted?.get(lid) === true,
+      discardedWip,
+      queuedNote,
+      skippedReason: skip ?? null,
+    });
+  }
+  return out;
 }
 
 export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
@@ -1940,114 +2069,26 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           ? Number(rawDelta.toFixed(2))
           : undefined;
     }
-    const listProg = ctx.detailProgress
-      ? (() => {
-          const dp = ctx.detailProgress;
-          const plugin = pluginHost?.campaigns.get(mode);
-          const hasRepository =
-            plugin?.hasRepository ??
-            (mode === "research" ? Boolean(manifest?.repo?.trim() || cmp?.repoUrl?.trim()) : true);
-          let goalSummary:
-            | {
-                met: number;
-                total: number;
-                failing: number;
-                measuring: number;
-                reviewPending: boolean;
-              }
-            | undefined;
-          let sum = plCount(attemptsCount, "attempt");
-          if (mode === "goal" && dp.goals) {
-            const goals = dp.goals;
-            const countSt = (stVal: string) => goals.filter((g) => g.status === stVal).length;
-            const building = countSt("building");
-            const checking = countSt("checking");
-            const blockedByBuild = countSt("blocked_by_build");
-            const met = countSt("met") + countSt("carried_forward");
-            const total = goals.length;
-            const failing = countSt("failing");
-            const measuring = countSt("measuring");
-            const reviewPending = goals.some(
-              (g) => g.status === "pending_validation" || g.reviewStatus === "pending",
-            );
-            goalSummary = { met, total, failing, measuring, reviewPending };
-            const base = `${met} / ${total} goals met`;
-            sum = !total
-              ? attemptsCount
-                ? plCount(attemptsCount, "attempt")
-                : "No goals configured"
-              : building
-                ? `${base} · building`
-                : checking
-                  ? `${base} · checking`
-                  : measuring
-                    ? `${base} · ${measuring} measuring`
-                    : blockedByBuild && met < total
-                      ? `${base} · blocked by build`
-                      : reviewPending
-                        ? `${base} · review pending`
-                        : failing && met < total
-                          ? `${base} · ${failing} failing`
-                          : !met && !epochAttempts.length
-                            ? `${base} · pending`
-                            : base;
-          } else if (mode === "research" && dp.research) {
-            const { verifiedQuotes: vq, sourcesArchived: sa } = dp.research.evidence;
-            const [h, qs, sn] = [
-              dp.research.hypotheses.length,
-              dp.research.questions.length,
-              manifest?.seeds?.length ?? 0,
-            ];
-            sum =
-              vq || sa
-                ? `${plCount(vq, "verified quote")} · ${plCount(sa, "source")}${h ? ` · ${h} hyp` : ""}`
-                : h
-                  ? `${plCount(h, "hypothesis", "hypotheses")} active`
-                  : qs
-                    ? `${plCount(qs, "question")}${sn ? ` · ${plCount(sn, "seed")}` : ""}`
-                    : manifest?.objective?.trim() || manifest?.topic?.trim() || "Research queued";
-          } else if (primaryEnabled) {
-            const mn = metricName ?? manifest?.score?.metric ?? "time_s";
-            sum =
-              championDeltaPct !== undefined
-                ? `${mn}: ${championMetric !== undefined ? `${championMetric} ` : ""}(${championDeltaPct >= 0 ? "+" : ""}${championDeltaPct.toFixed(1)}%)`
-                : championMetric !== undefined
-                  ? `${mn}: ${championMetric}`
-                  : baselineMetric !== undefined
-                    ? `Baseline ${mn}: ${baselineMetric}`
-                    : attemptsCount
-                      ? `${plCount(attemptsCount, "attempt")} · no champion yet`
-                      : `Awaiting baseline (${mn})`;
-          }
-          return {
-            progressSummary: (dp.campaignProgress?.summary ?? sum).slice(0, 160),
-            hasRepository,
-            ...(goalSummary !== undefined ? { goalSummary } : {}),
-          };
-        })()
-      : (() => {
-          const liveResearchSources =
-            mode === "research"
-              ? (deps.getResearchSources?.(runId, currentEpoch) ?? undefined)
-              : undefined;
-          return Prog.summarizeRunForList({
-            run: r,
-            state: curState,
-            manifest,
-            repoUrl: cmp?.repoUrl ?? null,
-            pluginHost,
-            metricName,
-            baselineMetric,
-            championMetric,
-            championDeltaPct,
-            pluginProgress: ctx.pluginProgress,
-            pluginProgressResolved: ctx.pluginProgressResolved,
-            ...(liveResearchSources ? { liveResearchSources } : {}),
-            ...(ctx.kbResearchArchivedCountByRunId?.has(runId)
-              ? { kbResearchArchivedCount: ctx.kbResearchArchivedCountByRunId.get(runId) }
-              : {}),
-          });
-        })();
+    const listProg = Prog.summarizeRunForList({
+      run: r,
+      state: curState,
+      manifest,
+      repoUrl: cmp?.repoUrl ?? null,
+      pluginHost,
+      metricName,
+      baselineMetric,
+      championMetric,
+      championDeltaPct,
+      pluginProgress: ctx.detailProgress?.campaignProgress ?? ctx.pluginProgress,
+      pluginProgressResolved: Boolean(ctx.detailProgress) || ctx.pluginProgressResolved,
+      ...(ctx.detailProgress?.research ? { detailResearch: ctx.detailProgress.research } : {}),
+      ...(!ctx.detailProgress && mode === "research"
+        ? { liveResearchSources: deps.getResearchSources?.(runId, currentEpoch) ?? undefined }
+        : {}),
+      ...(ctx.kbResearchArchivedCountByRunId?.has(runId)
+        ? { kbResearchArchivedCount: ctx.kbResearchArchivedCountByRunId.get(runId) }
+        : {}),
+    });
 
     const targetDevice = manifest?.device ?? "cpu";
     const allocs = M.getMachineAllocations(r.config.resources);
@@ -3459,8 +3500,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     );
     const configuredLanes = laneList.filter((l) => M.isConfiguredWorkerLaneId(run, l.laneId));
     const liveLaneIds = deps.getActiveWorkerLaneIds?.(run.runId);
+    const pausedSummary = M.summarizeAllLanesPaused(curState, run, workerLanes);
     let activeWorkerLanes = 0;
-    if (run.status === "running") {
+    if (run.status === "running" && !pausedSummary.allPaused) {
       const activeIds = new Set<S>();
       for (const l of configuredLanes) {
         if (l.status === "active") activeIds.add(l.laneId);
@@ -4687,6 +4729,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           return {
             laneId: l.laneId,
             status: l.status,
+            ...(l.pauseReason !== undefined ? { pauseReason: l.pauseReason } : {}),
+            ...(l.sessionGen != null ? { sessionGen: Math.max(0, Math.trunc(l.sessionGen)) } : {}),
             ...(activeJobId ? { activeJobId } : {}),
             ...(workingPhase !== undefined ? { workingPhase } : {}),
             ...(l.activeGoalId !== undefined ? { activeGoalId: l.activeGoalId } : {}),
@@ -6402,6 +6446,17 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         reason,
         token,
       };
+    },
+    "runs.reset_lane": async ({ runId, laneId, mode = "fresh_session", note, reason }, ctx) => {
+      const n = note?.trim() || undefined;
+      const rsn = reason?.trim() || undefined;
+      const req = { runId, laneId, mode, ...(n ? { note: n } : {}) };
+      const { actor, nowMs } = ctx;
+      if (deps.onLaneReset)
+        return deps.onLaneReset({ ...req, ...(rsn && { reason: rsn }), actor, nowMs });
+      const plan = validateLaneResetRequest(st(), req);
+      const lanes = await executeLaneResetPlan(record, plan, { runId, mode, actor, reason: rsn });
+      return { runId, mode, lanes };
     },
     "ideas.list": ({
       runId,

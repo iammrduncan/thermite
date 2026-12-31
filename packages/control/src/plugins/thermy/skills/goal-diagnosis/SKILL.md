@@ -18,6 +18,7 @@ description: Diagnose and recover stalled, build-looping, or non-converging goal
 4. **`worker_blocked` missing env/toolchain/artifact:** check `runtime.mounts`, `runtime.env`, `runtime.dockerfile` (`dockerfile_inline`), and `thermite_machines_get` artifacts (**Tier 3** if runtime changes).
 5. **`review: true` gates:** confirm whether the run is waiting on a Reviewer/human `need` rather than failing.
 6. **Regressed frontier or loop:** revert via `thermite_runs_set_frontier` or steer via `thermite_runs_directives_mutate` / `thermite_runs_trigger_teacher`.
+7. **Wedged, compacted, or paused lane (`allLanesPaused`):** check lane `pauseReason`/`sessionGen`; recover with `thermite_runs_reset_lane` (`fresh_session`/`discard_wip`/`pause`/`resume`) instead of swapping models (open blocking Needs still require `thermite_needs_resolve`).
 
 ## 3. Tier discipline & ask-gated mutations
 - Never trigger a **Tier 3** comparability break (`confirmComparabilityBreak: true`, bumps `judgeEpoch` + re-baselines) when a **Tier 2** edit or directive works.

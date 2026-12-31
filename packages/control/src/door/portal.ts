@@ -638,6 +638,12 @@ export const EXAMPLES: Readonly<Record<S, Obj>> = {
     kind: "focus",
     instruction: "Unroll inner loop for cache locality",
   },
+  "runs.reset_lane": {
+    runId: "run_demo",
+    laneId: "lane-1",
+    mode: "fresh_session",
+    reason: "Reset stalled worker session",
+  },
   "runs.confirm_bootstrap": {
     runId: "run_demo",
     yaml: YAML,
@@ -685,6 +691,7 @@ export const EXAMPLES: Readonly<Record<S, Obj>> = {
 const HINTS: Readonly<Record<S, S>> = {
   campaignId: "cmp_demo",
   runId: "run_demo",
+  laneId: "lane-1",
   attemptId: "att_demo",
   needId: "need_demo",
   machineId: "m_demo",

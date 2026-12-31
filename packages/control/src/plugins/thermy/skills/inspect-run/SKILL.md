@@ -26,8 +26,9 @@ Never reply with "I'd check what stopped attempt #N"—read-only tools are free,
 1. **Lifecycle vs. verdict:** separate `crash_infra`, timeouts, and lost leases from research losses.
 2. **Cross-epoch scores:** check `judgeEpoch` before comparing metrics—older epochs are not directly comparable after a Tier 3 judge edit.
 3. **Open holds first:** lead with open `needs` (`approval`, `audit_hold`, `worker_blocked`, `build_loop`, `goal_stalled`, `infra_paused`).
-4. **Silent stagnation:** flag consecutive identical failures, flat streaks, empty `ideas`, or plateaued Research runs (offer `thermite_runs_wrap_up` to synthesize).
+4. **Silent stagnation:** flag identical failures, flat streaks, empty `ideas`, or plateaued Research runs (`thermite_runs_wrap_up`).
 5. **LLM / provider errors:** surface auth/rate-limit/model faults and sudden spend spikes.
+6. **Paused/wedged lanes:** check `allLanesPaused` and lane `pauseReason`/`sessionGen`; recover stuck lanes with `thermite_runs_reset_lane` (never bypasses open Needs).
 
 ## 4. Concise output structure
 Keep observed facts separate from hypotheses:

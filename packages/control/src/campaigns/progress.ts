@@ -30,6 +30,7 @@ type ListCtx = BaseCtx &
     championDeltaPct?: number;
     pluginProgress?: Api.CampaignProgressOut;
     pluginProgressResolved?: boolean;
+    detailResearch?: Api.ResearchProgress;
     liveResearchSources?: LiveResearchSources;
     kbResearchArchivedCount?: number;
   }>;
@@ -948,6 +949,7 @@ export function summarizeRunForList(ctx: ListCtx) {
     plugin?.hasRepository ??
     (run.mode === "research" ? Boolean(mf?.repo?.trim() || ctx.repoUrl?.trim()) : true);
   const atts = attsOf(state, run.runId);
+  const pausedInfo = M.summarizeAllLanesPaused(state, run, mf?.parallelism?.workerLanes);
   let goalSummary: Api.GoalSummary | undefined;
   let sum = pl(atts.length, "attempt");
   if (run.mode === "goal") {
@@ -975,12 +977,14 @@ export function summarizeRunForList(ctx: ListCtx) {
                     ? `${base} · pending`
                     : base;
   } else if (run.mode === "research") {
-    const rp = buildResearchProgress(run, state, mf, [], {
-      ...(ctx.liveResearchSources ? { liveResearchSources: ctx.liveResearchSources } : {}),
-      ...(ctx.kbResearchArchivedCount !== undefined
-        ? { kbResearchArchivedCount: ctx.kbResearchArchivedCount }
-        : {}),
-    });
+    const rp =
+      ctx.detailResearch ??
+      buildResearchProgress(run, state, mf, [], {
+        ...(ctx.liveResearchSources ? { liveResearchSources: ctx.liveResearchSources } : {}),
+        ...(ctx.kbResearchArchivedCount !== undefined
+          ? { kbResearchArchivedCount: ctx.kbResearchArchivedCount }
+          : {}),
+      });
     const { verifiedQuotes: vq, sourcesArchived: sa } = rp.evidence;
     const [h, qs, sn] = [rp.hypotheses.length, rp.questions.length, mf?.seeds?.length ?? 0];
     sum =
@@ -1005,9 +1009,12 @@ export function summarizeRunForList(ctx: ListCtx) {
               ? `${pl(atts.length, "attempt")} · no champion yet`
               : `Awaiting baseline (${mn})`;
   }
+  if (pausedInfo.allPaused && pausedInfo.label && run.mode !== "research")
+    sum = `${sum} · ${pausedInfo.label}`;
   return clean({
     progressSummary: (pProg?.summary ?? sum).slice(0, 160),
     hasRepository,
+    allLanesPaused: pausedInfo.allPaused,
     goalSummary,
   });
 }
