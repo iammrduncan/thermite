@@ -3842,7 +3842,7 @@ exec /usr/bin/id "$@"
     assert.equal(/TMPDIR=/.test(hostUnit), false);
     assert.equal(/Delegate=yes/.test(hostUnit), false);
 
-    // 2c. Explicit wall=container against NoNewPrivileges=yes unit fails fast BEFORE calling join and points to `sudo thermite upgrade-local-runner`.
+    // 2c. Explicit wall=container against NoNewPrivileges=yes unit fails fast BEFORE calling join and points to `sudo thermite upgrade-local-runner --wall container`.
     const reqDir = join(dataDir, "control", "requests");
     const rcptDir = join(dataDir, "control", "receipts");
     const secretTokFail1 = "thm_join_legacy_nnp_tok_12345";
@@ -3857,7 +3857,7 @@ exec /usr/bin/id "$@"
     );
     const failNnp = await runCmd(repoFile("deploy/thermite"), ["apply"], { env: deployEnv });
     assert.notEqual(failNnp.status, 0);
-    assert.match(failNnp.stderr, /sudo thermite upgrade-local-runner/);
+    assert.match(failNnp.stderr, /sudo thermite upgrade-local-runner --wall container/);
     assert.equal(failNnp.stderr.includes(secretTokFail1), false);
     assert.equal(existsSync(cliLog), false, "fail-fast must abort before invoking join");
     const rcptNnp = JSON.parse(await readFile(join(rcptDir, "01-nnp.receipt.json"), "utf8")) as {
@@ -3865,8 +3865,33 @@ exec /usr/bin/id "$@"
       detail: string;
     };
     assert.equal(rcptNnp.status, "failed");
-    assert.match(rcptNnp.detail, /sudo thermite upgrade-local-runner/);
+    assert.match(rcptNnp.detail, /sudo thermite upgrade-local-runner --wall container/);
     assert.equal(rcptNnp.detail.includes(secretTokFail1), false);
+
+    // 2c-ii. `upgrade-local-runner --wall container` overrides an existing wall-host runner.json and documents --wall in --help.
+    const helpRes = await runCmd(repoFile("deploy/thermite"), ["upgrade-local-runner", "--help"], {
+      env: deployEnv,
+    });
+    assert.equal(helpRes.status, 0, helpRes.stderr);
+    assert.match(helpRes.stdout, /--wall container\|host/);
+    await writeFile(
+      join(runnerDataDir, "runner.json"),
+      `${JSON.stringify({ machineId: "m_prev_host", wallPlugin: "wall-host" })}\n`,
+      "utf8",
+    );
+    const upgradeToContainer = await runCmd(
+      repoFile("deploy/thermite"),
+      ["upgrade-local-runner", "--sync-unit", "container"],
+      { env: deployEnv },
+    );
+    assert.equal(upgradeToContainer.status, 0, upgradeToContainer.stderr);
+    assert.match(await readFile(unitPath, "utf8"), /^Delegate=yes$/m);
+    assert.equal(/NoNewPrivileges=yes/.test(await readFile(unitPath, "utf8")), false);
+    // Reset to host unit for 2d legacy check
+    await runCmd(repoFile("deploy/thermite"), ["upgrade-local-runner", "--sync-unit", "host"], {
+      env: deployEnv,
+    });
+    await rm(join(runnerDataDir, "runner.json"), { force: true });
 
     // 2d. Explicit wall=container against legacy User=thermite unit (even without NoNewPrivileges=yes) also fails fast.
     await writeFile(
@@ -3885,8 +3910,59 @@ exec /usr/bin/id "$@"
     );
     const failLegacyUser = await runCmd(repoFile("deploy/thermite"), ["apply"], { env: deployEnv });
     assert.notEqual(failLegacyUser.status, 0);
-    assert.match(failLegacyUser.stderr, /sudo thermite upgrade-local-runner/);
+    assert.match(failLegacyUser.stderr, /sudo thermite upgrade-local-runner --wall container/);
     assert.equal(existsSync(cliLog), false, "legacy User=thermite must abort before invoking join");
+
+    // 2d-ii. Full `upgrade-local-runner --wall container --no-start` overrides existing wall-host runner.json (no dead-end loop).
+    const upgBin = join(dir, "upg-bin");
+    await mkdir(upgBin, { recursive: true });
+    await writeFile(
+      join(upgBin, "id"),
+      `#!/bin/sh
+if [ "\${1:-}" = "-u" ] && [ "$#" -eq 1 ]; then printf '0\\n'; exit 0; fi
+if [ "\${1:-}" = "-u" ] && [ "\${2:-}" = "thermite-runner" ]; then printf '65534\\n'; exit 0; fi
+exec /usr/bin/id "$@"
+`,
+      { mode: 0o755 },
+    );
+    const upgRunuserLog = join(dir, "upg-runuser.log");
+    await writeFile(
+      join(upgBin, "runuser"),
+      `#!/bin/sh
+printf '%s\\n' "$*" >> "${upgRunuserLog}"
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+[ "$1" = "--" ] && shift
+exec "$@"
+`,
+      { mode: 0o755 },
+    );
+    for (const stub of ["useradd", "usermod", "chown", "loginctl", "systemctl"]) {
+      await writeFile(join(upgBin, stub), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    }
+    await writeFile(
+      join(runnerDataDir, "runner.json"),
+      `${JSON.stringify({ machineId: "m_host_old", wallPlugin: "wall-host" })}\n`,
+      "utf8",
+    );
+    const fullUpgradeContainer = await runCmd(
+      repoFile("deploy/thermite"),
+      ["upgrade-local-runner", "--wall", "container", "--no-start"],
+      { env: { ...deployEnv, PATH: `${upgBin}:${fakeBin}:${process.env.PATH ?? ""}` } },
+    );
+    assert.equal(fullUpgradeContainer.status, 0, fullUpgradeContainer.stderr);
+    const upgradedUnit = await readFile(unitPath, "utf8");
+    assert.match(upgradedUnit, /^Delegate=yes$/m);
+    assert.equal(/NoNewPrivileges=yes/.test(upgradedUnit), false);
+    assert.ok(upgradedUnit.includes(`Environment="TMPDIR=${join(runnerDataDir, "tmp")}"`));
+    const upgRunuserTrace = await readFile(upgRunuserLog, "utf8");
+    assert.match(upgRunuserTrace, /-u thermite-runner [\s\S]*chmod 0700/);
+    const badWallUpg = await runCmd(
+      repoFile("deploy/thermite"),
+      ["upgrade-local-runner", "--wall", "invalid"],
+      { env: deployEnv },
+    );
+    assert.notEqual(badWallUpg.status, 0);
+    await rm(join(runnerDataDir, "runner.json"), { force: true });
 
     // 2e. After upgrading unit to container mode, explicit wall=container succeeds, sets TMPDIR, cleans stale probe dirs, and persists machineId + wallMode + containerEngine.
     const resync = await runCmd(
@@ -3951,7 +4027,24 @@ if [[ "\${1:-}" == "join" ]]; then
   printf '{"machineId":"m_setup_auto_9","wallPlugin":"wall-container"}\\n' > "${setupRunnerData}/runner.json"
   exit 0
 fi
+if [[ "\${1:-}" == "upgrade-local-runner" ]]; then
+  exec "${repoFile("deploy/thermite")}" "$@"
+fi
 exit 0
+`,
+      { mode: 0o755 },
+    );
+    await writeFile(
+      join(setupBin, "id"),
+      `#!/bin/sh
+if [ "\${1:-}" = "-u" ] && [ "$#" -eq 1 ]; then
+  printf '%s\\n' "\${FAKE_UID:-0}"
+  exit 0
+fi
+if [ "\${1:-}" = "-u" ] && { [ "\${2:-}" = "thermite-runner" ] || [ "\${2:-}" = "thermite" ]; }; then
+  exit 1
+fi
+exec /usr/bin/id "$@"
 `,
       { mode: 0o755 },
     );

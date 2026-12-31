@@ -20,4 +20,4 @@ description: Troubleshoot compute runners, wall self-test proofs, GPU pools, P2P
 7. **Notebook GPU contention & caches:** check active remote Jupyter notebook leases on `thermite_machines_get` (can disturb Hill-Climb Judge timing) and OCI/artifact/build cache pressure.
 
 ## 3. Ask-gated remediation
-Confirm root cause and blast radius before calling `thermite_machines_reverify`, `thermite_machines_prune_runtime_cache`, `thermite_machines_drain`, `thermite_machines_undrain`, or `thermite_machines_token_create`.
+Confirm root cause and blast radius before calling `thermite_machines_reverify`, `thermite_machines_prune_runtime_cache`, `thermite_machines_drain`, `thermite_machines_undrain`, `thermite_machines_retire`, `thermite_machines_delete`, `thermite_machines_local_host_configure`, or `thermite_machines_token_create`. Deleting a machine with `thermite_machines_delete` requires retiring it first with zero active jobs, and `thermite_machines_delete`, `thermite_machines_local_host_configure`, and `thermite_machines_token_create` always enforce a mandatory per-call human hold.

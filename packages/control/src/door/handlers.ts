@@ -7551,16 +7551,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       return { machineId, status: nextStatus };
     },
     "machines.retire": (i) => setMach(i.machineId, "retired"),
-    "machines.delete": async ({ machineId, reason }, { grant, actor, auth, nowMs }) => {
-      const allowedMachineIds = resolveAllowedMachineIdsForScope(
-        grant,
-        actor,
-        auth.callerKind,
-        nowMs,
-      );
-      if (allowedMachineIds && !allowedMachineIds.has(machineId)) {
-        fail("FORBIDDEN", `Machine "${machineId}" is outside grant scope.`);
-      }
+    "machines.delete": async ({ machineId, reason }, { actor, nowMs }) => {
       const [row] = await q<{ machine_id: S; status: S }>`
         SELECT machine_id, status FROM thermite_machines WHERE machine_id = ${machineId}
       `;
@@ -7572,21 +7563,21 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const hasTrackedActiveJobs = Object.values(state.jobs).some(
         (j) => j.machineId === machineId && j.status !== "finished",
       );
-      const hasReportedActiveJobs = (live?.reportedActiveJobs ?? []).some(
-        (jid) => state.jobs[jid]?.status !== "finished",
-      );
       check(
-        !hasTrackedActiveJobs && !hasReportedActiveJobs,
+        !hasTrackedActiveJobs,
         "CONFLICT",
         `Machine "${machineId}" still has active jobs; wait for them to finish before deleting it.`,
       );
+      const deletedRows = await q<{ machine_id: S }>`
+        DELETE FROM thermite_machines WHERE machine_id = ${machineId} RETURNING machine_id
+      `;
+      check(deletedRows.length > 0, "NOT_FOUND", `Machine "${machineId}" not found.`);
       await disp({
         type: "machine.deleted",
         machineId,
         ...(reason !== undefined ? { reason } : {}),
         actor,
       });
-      await q`DELETE FROM thermite_machines WHERE machine_id = ${machineId}`;
       if (deps.machineTransports instanceof Map) {
         (deps.machineTransports as Map<S, S>).delete(machineId);
       }

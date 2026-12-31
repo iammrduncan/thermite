@@ -236,8 +236,8 @@ export function LocalRunnerCard({
 
   const showTimedOut = timedOut && !(machine?.status === "online" && machine.wallPassed);
   const containerWallLabel = host.containerEngine
-    ? `Container wall (${host.containerEngine})`
-    : "Container wall";
+    ? `Container (${host.containerEngine})`
+    : "Container";
 
   const body = (
     <>
@@ -258,14 +258,18 @@ export function LocalRunnerCard({
         <span className="text-xs font-semibold text-foreground">Execution wall</span>
         <div
           aria-disabled={!canConfigure || pending || undefined}
-          className={!canConfigure || pending ? "pointer-events-none opacity-60" : undefined}
+          className={
+            !canConfigure || pending
+              ? "pointer-events-none opacity-60 [&_button]:px-1.5 sm:[&_button]:px-2"
+              : "[&_button]:px-1.5 sm:[&_button]:px-2"
+          }
         >
           <M.Segmented
             small
             label="Execution wall"
             options={[
               { value: "container" as const, label: containerWallLabel },
-              { value: "host" as const, label: "Host wall (unisolated)" },
+              { value: "host" as const, label: "Host (unisolated)" },
             ]}
             chosen={selectedWall}
             onChoose={selectWall}
@@ -384,7 +388,7 @@ export function LocalRunnerCard({
     <section
       aria-label="This machine"
       data-testid="local-runner-panel"
-      className="flex min-w-0 flex-col gap-3 rounded-md border border-border bg-sidebar/50 p-4 text-sm"
+      className="flex min-w-0 flex-col gap-3 rounded-md border border-border bg-sidebar/50 p-2.5 text-sm sm:p-4"
     >
       {body}
     </section>

@@ -428,8 +428,8 @@ describe("Compute & Machine Detail editorial hairline UI (REQ-080 Item #4)", () 
     );
     assert.match(containerHtml, /data-testid="local-runner-wall-control"/);
     assert.match(containerHtml, /Execution wall/);
-    assert.match(containerHtml, /aria-checked="true"[^>]*>Container wall \(podman\)</);
-    assert.match(containerHtml, /aria-checked="false"[^>]*>Host wall \(unisolated\)</);
+    assert.match(containerHtml, /aria-checked="true"[^>]*>Container \(podman\)</);
+    assert.match(containerHtml, /aria-checked="false"[^>]*>Host \(unisolated\)</);
     assert.doesNotMatch(containerHtml, /data-testid="local-host-unisolated-notice"/);
     assert.doesNotMatch(containerHtml, /<select\b/);
     assert.doesNotMatch(containerHtml, /border-l-[24]|border-l-needs/);
@@ -455,7 +455,7 @@ describe("Compute & Machine Detail editorial hairline UI (REQ-080 Item #4)", () 
         onRefresh: async () => {},
       }),
     );
-    assert.match(hostWallHtml, /aria-checked="true"[^>]*>Host wall \(unisolated\)</);
+    assert.match(hostWallHtml, /aria-checked="true"[^>]*>Host \(unisolated\)</);
     assert.match(hostWallHtml, /data-testid="local-host-unisolated-notice"/);
     assert.match(hostWallHtml, /data-tone="needs"/);
     assert.match(hostWallHtml, /UNISOLATED_HOST/);
@@ -483,7 +483,7 @@ describe("Compute & Machine Detail editorial hairline UI (REQ-080 Item #4)", () 
         onRefresh: async () => {},
       }),
     );
-    assert.match(noEngineHtml, /aria-checked="true"[^>]*>Host wall \(unisolated\)</);
+    assert.match(noEngineHtml, /aria-checked="true"[^>]*>Host \(unisolated\)</);
     assert.match(noEngineHtml, /data-testid="local-host-unisolated-notice"/);
     assert.match(noEngineHtml, /UNISOLATED_HOST/);
     assert.match(noEngineHtml, /boundary: app/);
@@ -566,7 +566,7 @@ describe("Compute & Machine Detail editorial hairline UI (REQ-080 Item #4)", () 
       }),
       [
         { value: "plugin", label: "P2P Pairing" },
-        { value: "direct", label: "Direct Token Join" },
+        { value: "direct", label: "Direct token" },
         { value: "local", label: "This machine" },
       ],
     );
@@ -576,7 +576,7 @@ describe("Compute & Machine Detail editorial hairline UI (REQ-080 Item #4)", () 
         canAttachLocal: true,
       }),
       [
-        { value: "direct", label: "Direct Token Join" },
+        { value: "direct", label: "Direct token" },
         { value: "local", label: "This machine" },
       ],
     );
@@ -585,7 +585,7 @@ describe("Compute & Machine Detail editorial hairline UI (REQ-080 Item #4)", () 
         hasPluginSlots: false,
         canAttachLocal: false,
       }),
-      [{ value: "direct", label: "Direct Token Join" }],
+      [{ value: "direct", label: "Direct token" }],
     );
 
     // Delete confirm copy matches contract verbatim

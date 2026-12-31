@@ -440,7 +440,13 @@ export async function configureLocalHost(opts: {
   }
 
   const normalizedDevices = normalizeAllowedDevices(parsed.data.devices, host);
-  const chosenName = parsed.data.name ?? host?.hostname;
+  const existingCustomName =
+    existingLocal[0]?.name &&
+    (!host || existingLocal[0].name.trim().toLowerCase() !== host.hostname.trim().toLowerCase())
+      ? existingLocal[0].name
+      : undefined;
+  const reqName = parsed.data.name ?? existingCustomName;
+  const chosenName = reqName ?? host?.hostname;
   const existingWallPlugin = existingLocal[0]?.wallPlugin;
   const existingWallMode: LocalHostWallMode | undefined =
     existingWallPlugin === "wall-container"
@@ -473,7 +479,7 @@ export async function configureLocalHost(opts: {
   const reqPayload = {
     action: "enroll-local-runner" as const,
     token,
-    ...(parsed.data.name ? { name: parsed.data.name } : {}),
+    ...(reqName ? { name: reqName } : {}),
     ...(normalizedDevices ? { devices: normalizedDevices } : {}),
     wall,
   };

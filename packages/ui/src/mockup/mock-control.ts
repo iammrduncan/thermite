@@ -1224,7 +1224,7 @@ function handleMockMachineDelete(
 }
 
 function handleCoreAction(
-  name: CoreActionName | "machines.delete",
+  name: CoreActionName,
   input: Record<string, unknown>,
   state: MockControlState,
   nowMs: number,
@@ -3469,14 +3469,6 @@ function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRout
       state.gitCredentials[idx] = updated;
       return { body: { credential: updated } };
     }
-  }
-  const machRetire = /^\/v1\/machines\/([^/]+)\/retire$/.exec(pathname);
-  if (method === "POST" && machRetire?.[1]) {
-    return handleMockMachineRetire(state, decodeURIComponent(machRetire[1]));
-  }
-  const machDelete = /^\/v1\/machines\/([^/]+)$/.exec(pathname);
-  if (method === "DELETE" && machDelete?.[1]) {
-    return handleMockMachineDelete(state, decodeURIComponent(machDelete[1]), nowIso);
   }
   if (method === "POST" && pathname === "/v1/plugins/git-sync/push-to-remote") {
     return {

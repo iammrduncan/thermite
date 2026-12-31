@@ -128,10 +128,10 @@ export const HOST_WRAPPER_COMMANDS = [
   },
   {
     command: "upgrade-local-runner",
-    usage: "thermite upgrade-local-runner [--no-start]",
+    usage: "thermite upgrade-local-runner [--wall container|host] [--no-start]",
     layer: "Host (`deploy/thermite`)",
     summary:
-      "Privileged host migration creating the dedicated `thermite-runner` OS user, copying legacy state into `/var/lib/thermite-runner`, migrating runner env vars to `/etc/thermite/runner.env`, provisioning rootless Podman prerequisites, and updating `thermite-runner.service`.",
+      "Privileged host migration creating the dedicated `thermite-runner` OS user, copying legacy state into `/var/lib/thermite-runner`, migrating runner env vars to `/etc/thermite/runner.env`, provisioning rootless Podman prerequisites, and updating `thermite-runner.service` (`--wall container|host` overrides an existing runner unit's wall mode).",
   },
 ];
 

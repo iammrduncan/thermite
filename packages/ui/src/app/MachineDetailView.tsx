@@ -614,8 +614,6 @@ export function MachineDetailView({
     try {
       if (action === "machines.delete") {
         await Api.deleteMachine(client, machine.machineId);
-        Api.invalidateClientQueries(client, ["machines"]);
-        Api.invalidateActiveQueryTags(["machines"]);
         navigate("#/compute");
         return;
       }

@@ -2332,7 +2332,8 @@ function reducePersisted(
       const m = s.machines[e.machineId];
       if (!m || m.status === "retired") return noop(s);
       if (e.status === "retired") {
-        let draft = S.mergeState(s, { m: { ...m, status: "retired" } });
+        const { reportedActiveJobs: _cleared, ...retiredBase } = m;
+        let draft = S.mergeState(s, { m: { ...retiredBase, status: "retired" } });
         const extra: Effect[] = [];
         for (const j of Object.values(s.jobs)) {
           if (j.machineId !== e.machineId || j.status !== "running") continue;

@@ -655,6 +655,11 @@ describe("Local host runner API & --mint-local-join-token", () => {
       ) as Record<string, unknown>;
       assert.equal(editReq.wall, "container");
       assert.equal(
+        editReq.name,
+        "gpu-box-01",
+        "device-limit edits without explicit name must preserve the attached local machine name",
+      );
+      assert.equal(
         (await client.call("machines.get", { machineId: customContainer.machineId })).status,
         "retired",
       );

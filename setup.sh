@@ -890,61 +890,6 @@ probe_local_host_devices() {
   fi
 }
 
-sync_local_host_runner_metadata() {
-  local fallback_wall="${1:-}"
-  local data_dir="${THERMITE_DATA}/data"
-  local dest="${data_dir}/local-host.json"
-  local runner_cfg="${THERMITE_RUNNER_DATA}/runner.json"
-
-  [[ ! -L "$THERMITE_DATA" ]] || die "Refusing symlinked path: ${THERMITE_DATA}"
-  [[ ! -L "$data_dir" ]] || die "Refusing symlinked path: ${data_dir}"
-  [[ ! -L "$dest" ]] || die "Refusing symlinked path: ${dest}"
-  [[ ! -L "$THERMITE_RUNNER_DATA" ]] || die "Refusing symlinked path: ${THERMITE_RUNNER_DATA}"
-  [[ ! -L "$runner_cfg" ]] || die "Refusing symlinked path: ${runner_cfg}"
-
-  [[ -f "$runner_cfg" && -f "$dest" ]] || return 0
-  command -v node >/dev/null 2>&1 || return 0
-
-  local tmp
-  tmp="$(umask 022 && mktemp "${data_dir}/.local-host.json.XXXXXX")"
-  if node -e '
-    const fs = require("node:fs");
-    const readRegJson = (p) => {
-      const fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-      try {
-        const st = fs.fstatSync(fd);
-        if (!st.isFile() || st.size > 262144) process.exit(1);
-        return JSON.parse(fs.readFileSync(fd, "utf8"));
-      } finally {
-        fs.closeSync(fd);
-      }
-    };
-    const cfg = readRegJson(process.argv[1]);
-    const host = readRegJson(process.argv[2]);
-    if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) process.exit(1);
-    if (!host || typeof host !== "object" || Array.isArray(host)) process.exit(1);
-    if (typeof cfg.machineId === "string" && cfg.machineId.trim() && cfg.machineId.trim().length <= 128) {
-      host.machineId = cfg.machineId.trim();
-    }
-    if (cfg.wallPlugin === "wall-container") {
-      host.wallMode = "container";
-    } else if (cfg.wallPlugin === "wall-host") {
-      host.wallMode = "host";
-    } else if (process.argv[3] === "container" || process.argv[3] === "host") {
-      host.wallMode = process.argv[3];
-    }
-    process.stdout.write(JSON.stringify(host, null, 2) + "\n");
-  ' "$runner_cfg" "$dest" "$fallback_wall" > "$tmp" 2>/dev/null; then
-    chmod 0644 "$tmp"
-    if [[ "$(id -u)" -eq 0 ]] && id -u thermite >/dev/null 2>&1; then
-      chown thermite:thermite "$tmp"
-    fi
-    mv -f -- "$tmp" "$dest"
-  else
-    rm -f -- "$tmp"
-  fi
-}
-
 read_env_file_value() {
   local env_file="$1"
   local key="$2"
@@ -1217,12 +1162,9 @@ run_as_thermite_runner() {
 }
 
 probe_runner_container_engine() {
-  local pref="${THERMITE_ENGINE:-${ENGINE:-}}"
+  local pref="${THERMITE_ENGINE:-${ENGINE:-}}" cand t=()
   local order=(podman docker)
-  if [[ "$pref" == "docker" ]]; then
-    order=(docker podman)
-  fi
-  local cand t=()
+  [[ "$pref" == "docker" ]] && order=(docker podman)
   command -v timeout >/dev/null 2>&1 && t=(timeout 5)
   for cand in "${order[@]}"; do
     command -v "$cand" >/dev/null 2>&1 || continue
@@ -1236,18 +1178,6 @@ probe_runner_container_engine() {
 
 probe_runner_container_reachability() {
   [[ -n "$(probe_runner_container_engine || true)" ]]
-}
-
-cleanup_runner_probe_tmp() {
-  local tmp_dir="${1:-}"
-  [[ -n "$tmp_dir" && -d "$tmp_dir" && ! -L "$tmp_dir" ]] || return 0
-  local entry
-  shopt -s nullglob
-  for entry in "${tmp_dir}"/thermite-wall-* "${tmp_dir}"/thermite-selftest-*; do
-    [[ ! -L "$entry" ]] || continue
-    rm -rf -- "$entry" 2>/dev/null || true
-  done
-  shopt -u nullglob
 }
 
 setup_layout_and_secrets() {
@@ -1446,7 +1376,8 @@ start_and_verify() {
     # and allows thermite-control.service to restart it under ProtectSystem=strict without calling enable).
     systemctl enable thermite-runner.service >/dev/null 2>&1 || true
     if [[ -f "${THERMITE_RUNNER_DATA}/runner.json" ]]; then
-      sync_local_host_runner_metadata
+      THERMITE_DATA="$THERMITE_DATA" THERMITE_RUNNER_DATA="$THERMITE_RUNNER_DATA" THERMITE_ETC="$THERMITE_ETC" \
+        "$THERMITE_BIN_LINK" upgrade-local-runner --sync-local-host || true
       if systemctl restart thermite-runner.service && wait_runner_service_active; then
         log_ok "local host runner started (thermite-runner.service)"
       else
@@ -1474,12 +1405,12 @@ start_and_verify() {
       if [[ "$local_token" =~ ^thm_join_[A-Za-z0-9_-]{8,128}$ ]]; then
         local runner_tmp="${THERMITE_RUNNER_DATA}/tmp"
         [[ ! -L "$THERMITE_RUNNER_DATA" ]] || die "Refusing symlinked path: ${THERMITE_RUNNER_DATA}"
-        [[ ! -L "$runner_tmp" ]] || die "Refusing symlinked path: ${runner_tmp}"
-        mkdir -p -- "$THERMITE_RUNNER_DATA" "$runner_tmp"
+        mkdir -p -- "$THERMITE_RUNNER_DATA"
         if [[ "$(id -u)" -eq 0 ]] && id -u thermite-runner >/dev/null 2>&1; then
-          chown thermite-runner:thermite-runner "$THERMITE_RUNNER_DATA" "$runner_tmp"
+          chown thermite-runner:thermite-runner "$THERMITE_RUNNER_DATA"
         fi
-        chmod 0700 "$THERMITE_RUNNER_DATA" "$runner_tmp"
+        chmod 0700 "$THERMITE_RUNNER_DATA"
+        run_as_thermite_runner bash -c '[[ ! -L "$1" ]] && mkdir -p -- "$1" && chmod 0700 "$1"' _ "$runner_tmp"
         local join_out="" enrolled_ok=0
         if join_out="$(run_as_thermite_runner env TMPDIR="$runner_tmp" "$THERMITE_BIN_LINK" join "http://127.0.0.1:${PORT}" --token "$local_token" --config-dir "$THERMITE_RUNNER_DATA" --wall "$local_wall" --skip-service 2>&1)"; then
           enrolled_ok=1
@@ -1489,12 +1420,11 @@ start_and_verify() {
           [[ ! -f "${THERMITE_RUNNER_DATA}/runner.json" && -e "${THERMITE_RUNNER_DATA}/runner.nk" && ! -L "${THERMITE_RUNNER_DATA}/runner.nk" ]] && rm -f -- "${THERMITE_RUNNER_DATA}/runner.nk"
           join_out="$(run_as_thermite_runner env TMPDIR="$runner_tmp" "$THERMITE_BIN_LINK" join "http://127.0.0.1:${PORT}" --token "$local_token" --config-dir "$THERMITE_RUNNER_DATA" --wall host --skip-service 2>&1)" && enrolled_ok=1
         fi
-        cleanup_runner_probe_tmp "$runner_tmp"
+        run_as_thermite_runner bash -c 'd="$1"; [[ -d "$d" && ! -L "$d" ]] || exit 0; shopt -s nullglob; for e in "$d"/thermite-wall-* "$d"/thermite-selftest-*; do [[ ! -L "$e" ]] && rm -rf -- "$e" 2>/dev/null || true; done; chmod 0700 "$d" 2>/dev/null || true' _ "$runner_tmp"
         if [[ "$enrolled_ok" -eq 1 ]]; then
           if [[ "$(id -u)" -eq 0 ]] && id -u thermite-runner >/dev/null 2>&1; then
-            chown -R thermite-runner:thermite-runner "$THERMITE_RUNNER_DATA" && chmod 0700 "$THERMITE_RUNNER_DATA" "$runner_tmp"
+            chown -R thermite-runner:thermite-runner "$THERMITE_RUNNER_DATA" && chmod 0700 "$THERMITE_RUNNER_DATA"
           fi
-          sync_local_host_runner_metadata "$local_wall"
           THERMITE_DATA="$THERMITE_DATA" THERMITE_RUNNER_DATA="$THERMITE_RUNNER_DATA" THERMITE_ETC="$THERMITE_ETC" THERMITE_SYSTEMD_DIR="$THERMITE_SYSTEMD_DIR" THERMITE_BIN_LINK="$THERMITE_BIN_LINK" \
             "$THERMITE_BIN_LINK" upgrade-local-runner --sync-unit "$local_wall"
           if systemctl enable --now thermite-runner.service && wait_runner_service_active; then

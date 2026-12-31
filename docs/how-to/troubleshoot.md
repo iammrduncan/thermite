@@ -53,17 +53,17 @@ Use this symptom-to-fix checklist when a runner fails to join or pass its wall s
 ### Symptom: Local attach fails with `Container wall requires upgrading thermite-runner.service`
 
 - **Cause:** Explicit `wall-container` enrollment was requested on a host whose existing `/etc/systemd/system/thermite-runner.service` unit still contains legacy `User=thermite` or `NoNewPrivileges=yes`. Because `thermite-control.service` runs under `ProtectSystem=strict`, Control refuses to rewrite host systemd units automatically and fails fast before consuming a join token.
-- **Fix:** Run the explicit host migration command once on the Control host, then retry attaching or configuring the local runner:
+- **Fix:** Run the explicit host migration command with `--wall container` once on the Control host (once rootless containers are reachable as `thermite-runner`), then retry attaching or configuring the local runner:
   ```sh
-  sudo thermite upgrade-local-runner
+  sudo thermite upgrade-local-runner --wall container
   ```
-  This migrates the unit to `User=thermite-runner`, provisions `/var/lib/thermite-runner/tmp` (`TMPDIR`) and rootless Podman prerequisites, and writes the container-capable `thermite-runner.service` unit (`Delegate=yes`, without `NoNewPrivileges=yes`).
+  Plain `sudo thermite upgrade-local-runner` preserves `wall-host` (`NoNewPrivileges=yes`) when `/var/lib/thermite-runner/runner.json` already specifies `"wallPlugin": "wall-host"`. Passing `--wall container` migrates any legacy `User=thermite` state, provisions `/var/lib/thermite-runner/tmp` (`TMPDIR`) and rootless Podman prerequisites, and writes the container-capable `thermite-runner.service` unit (`Delegate=yes`, `TMPDIR=/var/lib/thermite-runner/tmp`, without `NoNewPrivileges=yes`).
 
 ### Symptom: `wall-container` fails `selfTest()` with engine, `subuid`, or permission errors
 
 - **Cause:** Podman or Docker is unreachable under the active runner UID (`podman info` / `docker info` fails), rootless Podman `subuid`/`subgid`, user linger, `XDG_RUNTIME_DIR`, or systemd `Delegate=yes` is missing, `NoNewPrivileges=yes` is blocking `newuidmap`/`newgidmap`, the host runs Docker-only (where `thermite-runner` is intentionally kept out of the host-root-equivalent `docker` group), or the default wall image (`docker.io/library/alpine:3.20`) cannot be pulled.
 - **Fix:**
-  1. On a `setup.sh` Linux Control host, run `sudo thermite upgrade-local-runner` to provision the `thermite-runner` user, `/var/lib/thermite-runner` (`0700`), `/etc/subuid` and `/etc/subgid`, `loginctl enable-linger thermite-runner`, `Delegate=yes` (omitting `NoNewPrivileges=yes` only when `--wall container` is active), and `video`/`render` groups.
+  1. On a `setup.sh` Linux Control host, run `sudo thermite upgrade-local-runner --wall container` (or `sudo thermite upgrade-local-runner` on an existing container-wall unit) to provision the `thermite-runner` user, `/var/lib/thermite-runner` (`0700`), `/etc/subuid` and `/etc/subgid`, `loginctl enable-linger thermite-runner`, `TMPDIR=/var/lib/thermite-runner/tmp`, `Delegate=yes` (omitting `NoNewPrivileges=yes` only when `--wall container` is active), and `video`/`render` groups.
   2. Verify `podman info` succeeds as the runner user (`sudo -u thermite-runner env XDG_RUNTIME_DIR="/run/user/$(id -u thermite-runner)" podman info`) and inspect `systemctl status thermite-runner.service` and `journalctl -u thermite-runner.service -n 50`.
   3. Pre-pull the base wall image on restricted networks (`podman pull docker.io/library/alpine:3.20`) or set a local mirror image.
   4. On Docker-only Linux hosts without rootless Podman (or bare-metal macOS Apple Silicon), `setup.sh` and **Attach this machine** automatically fall back to `--wall host` (still running under dedicated `User=thermite-runner` on Linux). To enroll manually with host execution, pass `--wall host`. Note that `wall-host` honestly reports `boundary: "app"` and `unisolated_host` probes, scrubs host env, enforces `-pgid` cleanup, and refuses hidden judge inputs by default.

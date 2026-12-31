@@ -221,14 +221,15 @@ describe("machines.delete & Decision 3a route alignment", () => {
       assert.equal(retireHttp.status, 200);
       assert.deepEqual(await retireHttp.json(), { machineId, status: "retired" });
 
-      // Still has active tracked job (cancelling) -> 409 CONFLICT
+      // Still has active tracked job (cancelling) -> 409 CONFLICT; reportedActiveJobs cleared on retire
+      assert.equal(ctl.record.getState().machines[machineId]?.reportedActiveJobs, undefined);
       await assert.rejects(
         () => client.call("machines.delete", { machineId }),
         (err: unknown) =>
           isThermiteError(err) && err.code === "CONFLICT" && /active jobs/i.test(err.message),
       );
 
-      // Finish tracked job, but untracked_job_9 is still in reportedActiveJobs -> still 409 CONFLICT
+      // Once tracked job finishes, untracked reportedActiveJobs (untracked_job_9) must NOT deadlock delete
       await ctl.record.dispatch({
         type: "job.finished",
         jobId,
@@ -237,14 +238,31 @@ describe("machines.delete & Decision 3a route alignment", () => {
         outcome: "cancelled",
         error: "machine_retired",
       });
-      await assert.rejects(
-        () => client.call("machines.delete", { machineId }),
-        (err: unknown) =>
-          isThermiteError(err) && err.code === "CONFLICT" && /active jobs/i.test(err.message),
+      const delM1 = await client.call("machines.delete", {
+        machineId,
+        reason: "retired after untracked heartbeat job",
+      });
+      assert.equal(delM1.machineId, machineId);
+      assert.equal(delM1.deleted, true);
+
+      // Concurrent delete on a retired machine must let strictly one caller win 200 and reject the loser with 404
+      const mRace = await enrollRunner(client, "gpu-box-race", "wall-container");
+      await client.call("machines.retire", { machineId: mRace.machineId });
+      const raceResults = await Promise.allSettled([
+        client.call("machines.delete", { machineId: mRace.machineId, reason: "race-a" }),
+        client.call("machines.delete", { machineId: mRace.machineId, reason: "race-b" }),
+      ]);
+      const raceWon = raceResults.filter((r) => r.status === "fulfilled");
+      const raceLost = raceResults.filter((r) => r.status === "rejected");
+      assert.equal(raceWon.length, 1, "exactly one concurrent delete must succeed");
+      assert.equal(raceLost.length, 1, "the concurrent loser must fail");
+      assert.ok(
+        raceLost[0]?.status === "rejected" &&
+          isThermiteError(raceLost[0].reason) &&
+          raceLost[0].reason.code === "NOT_FOUND",
       );
 
-      // Clear untracked job on another machine path to test real finished-tracked-job deletion:
-      // Enroll a second machine, run a tracked job + heartbeat with ONLY that tracked job, retire, finish job, then delete!
+      // Enroll a second machine to test full historical log/metric/replay preservation on deletion:
       const m2 = await enrollRunner(client, "gpu-box-2", "wall-container");
       (ctl.machineTransports as Map<string, string>).set(m2.machineId, "webrtc_p2p");
       await ctl.record.dispatch({

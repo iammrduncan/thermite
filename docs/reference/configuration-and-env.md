@@ -77,7 +77,7 @@ Complete reference for environment variables, network ports, and filesystem path
 | --- | --- | --- |
 | `THERMITE_HOME` | `/opt/thermite` | Stack install directory (`compose.yaml`, `nats.conf`, `.env`, `thermite`, `app/`). |
 | `THERMITE_DATA` | `/var/lib/thermite` | Persistent Control host data root (`0750 root:thermite`: `data/`, `nats/`, `backups/`, `control/`). |
-| `THERMITE_RUNNER_DATA` | `/var/lib/thermite-runner` | Persistent co-located local runner state root (`0700 thermite-runner:thermite-runner`: `runner.json`, `runner.nk`, `bus-ca.pem`, `dedup.json`). |
+| `THERMITE_RUNNER_DATA` | `/var/lib/thermite-runner` | Persistent co-located local runner state root (`0700 thermite-runner:thermite-runner`: `runner.json`, `runner.nk`, `bus-ca.pem`, `dedup.json`, and `tmp/` at `0700` used as `TMPDIR` under `--wall container`). |
 | `THERMITE_ETC` | `/etc/thermite` | Host config root (`0750 root:thermite`: `secret.key`, `thermite.env`, optional `runner.env`, `packages`). |
 | `THERMITE_LOCAL_WALL` | *(auto-probed as `thermite-runner`)* | Optional wall override (`container` or `host`) for `setup.sh` local runner auto-enrollment; when unset, probes `podman info`/`docker info` as `thermite-runner` and falls back to `host`. |
 | `THERMITE_IMAGE` | `ghcr.io/iammrduncan/thermite:v1.0.0` | Control container image tag managed by `thermite update`. |
@@ -121,5 +121,5 @@ Complete reference for environment variables, network ports, and filesystem path
 | `/var/lib/thermite/data/` | `thermite:thermite` | Mirrored Git repositories, Judge snapshots, and local blobs (protected inside `0750` `/var/lib/thermite/`). |
 | `/var/lib/thermite/nats/users.conf` | `thermite:thermite` `0644` | Generated NATS `SYS` and `THERMITE` account NKey authorization config. |
 | `/var/lib/thermite/backups/` | `thermite:thermite` `0700` | Atomic `0600` PostgreSQL backups (`*.sql.gz` and `*.thermy.sql.gz`). |
-| `/var/lib/thermite-runner/` | `thermite-runner:thermite-runner` `0700` | Dedicated co-located local runner state (`runner.json`, `runner.nk`, and `bus-ca.pem` at `0600`). |
+| `/var/lib/thermite-runner/` | `thermite-runner:thermite-runner` `0700` | Dedicated co-located local runner state (`runner.json`, `runner.nk`, and `bus-ca.pem` at `0600`, plus `tmp/` at `0700` set as `TMPDIR=/var/lib/thermite-runner/tmp` under `--wall container` for `PrivateTmp=yes` bind mounts). |
 | `/var/lib/thermite/control/{requests,processed,receipts}/` | `requests`: `0770 thermite:thermite`; `processed`/`receipts`: `0700 root:root` | Host-side dropbox for `thermite-control.path` → `thermite apply`. |

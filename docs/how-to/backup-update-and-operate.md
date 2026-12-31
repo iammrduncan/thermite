@@ -113,10 +113,12 @@ What `thermite update` (`deploy/thermite`) does:
 
 `thermite update` updates **only the `control` container image** — it does **not** overwrite `/opt/thermite/app`, create OS users, edit `/etc/subuid`/`/etc/subgid`, or rewrite `/etc/systemd/system/thermite-runner.service` (by design, `thermite-control.service` runs under `ProtectSystem=strict` so Control-triggered updates cannot mutate host accounts or systemd units).
 
-To migrate an existing pre-`v1.0.0-alpha.5` local `thermite-runner.service` unit off Control's legacy `thermite` user (or `NoNewPrivileges=yes`) so `wall-container` can run cleanly under the dedicated `thermite-runner` user, run the explicit privileged host migration command once on the Control host (or re-run `setup.sh`):
+To migrate an existing pre-`v1.0.0-alpha.5` local `thermite-runner.service` unit off Control's legacy `thermite` user (or switch an existing `wall-host` unit to `wall-container` once rootless containers are reachable as `thermite-runner`), run the explicit privileged host migration command once on the Control host (or re-run `setup.sh`):
 
 ```sh
 sudo thermite upgrade-local-runner
+# Or explicitly switch an existing wall-host unit to container wall:
+sudo thermite upgrade-local-runner --wall container
 ```
 
 `sudo thermite upgrade-local-runner` creates the `thermite-runner` user (never in groups `thermite` or `docker`), copies (`cp -p`) local runner state (`runner.json`, `runner.nk`, `bus-ca.pem`, `dedup.json`) from `/var/lib/thermite/runner` to `/var/lib/thermite-runner` (`0700`, leaving legacy files under `/var/lib/thermite/runner` intact unless you remove them after verifying), migrates runner-specific env overrides (`THERMITE_PLUGINS_DIR`, `THERMITE_NATS_PREFER_WS`, `THERMITE_WS_FALLBACK_URL`) into `/etc/thermite/runner.env` (`0600 root:root`), configures rootless Podman prerequisites (`/etc/subuid`, `/etc/subgid`, `loginctl enable-linger thermite-runner`, `video`/`render`, `TMPDIR=/var/lib/thermite-runner/tmp` so container bind mounts succeed while preserving `PrivateTmp=yes`, and systemd `Delegate=yes` when `--wall container` is active), rewrites `thermite-runner.service`, and restarts the local runner.

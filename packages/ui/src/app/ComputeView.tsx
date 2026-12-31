@@ -730,7 +730,7 @@ export function buildAddMachineModes(opts: {
   if (opts.hasPluginSlots) {
     out.push({ value: "plugin", label: opts.pluginLabel ?? "P2P Pairing" });
   }
-  out.push({ value: "direct", label: "Direct Token Join" });
+  out.push({ value: "direct", label: "Direct token" });
   if (opts.canAttachLocal) {
     out.push({ value: "local", label: "This machine" });
   }
@@ -2089,6 +2089,7 @@ export function ComputeView({
         <div className="flex min-w-0 flex-col gap-4">
           {addModeOptions.length > 1 && (
             <M.Segmented
+              small
               label="Enrollment mode"
               options={addModeOptions}
               chosen={modalMode}
