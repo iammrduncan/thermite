@@ -15,6 +15,7 @@ import {
   isDirectOwnerSessionAuth,
   isOwnerSessionAuth,
   type JobStepResultOut,
+  normalizeInboxItemRef,
   type OutputOf,
   type PluginUpdateSource,
   type RegistrySource,
@@ -7081,7 +7082,10 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       check(promoted, "CONFLICT", `Attempt "${attemptId}" cannot be promoted.`);
       return { attemptId, runId, promoted: true as const };
     },
-    "needs.list": async ({ runId: r, status: s, limit, offset }, { grant, actor, auth, nowMs }) => {
+    "needs.list": async (
+      { runId: r, needId: rawNeedId, status: s, limit, offset },
+      { grant, actor, auth, nowMs },
+    ) => {
       const state = st();
       const stateIdx = getControlStateIndex(state);
       if (r) {
@@ -7100,11 +7104,17 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             );
         if (!dec.ok) fail(dec.code, dec.reason);
       }
-      const candidateNeeds = r
-        ? s === "open"
-          ? (stateIdx.openNeedsByRun.get(r) ?? EMPTY_NEEDS_LIST)
-          : (stateIdx.needsByRun.get(r) ?? EMPTY_NEEDS_LIST)
-        : Object.values(state.needs);
+      const targetNeedId = rawNeedId !== undefined ? normalizeInboxItemRef(rawNeedId) : undefined;
+      const candidateNeeds =
+        targetNeedId !== undefined
+          ? targetNeedId && state.needs[targetNeedId]
+            ? [state.needs[targetNeedId]]
+            : EMPTY_NEEDS_LIST
+          : r
+            ? s === "open"
+              ? (stateIdx.openNeedsByRun.get(r) ?? EMPTY_NEEDS_LIST)
+              : (stateIdx.needsByRun.get(r) ?? EMPTY_NEEDS_LIST)
+            : Object.values(state.needs);
       const visibleAll = candidateNeeds.filter((n) => {
         if (r && n.runId !== r) return false;
         if (s && n.status !== s) return false;

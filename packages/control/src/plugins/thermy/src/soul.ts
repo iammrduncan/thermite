@@ -142,6 +142,7 @@ function buildRuntimeToolSection(opts: ComposeThermyRuntimeInstructionsOptions):
   const lines: string[] = [
     "Runtime Context:",
     "- Door tools (`thermite_*`): read-only runs immediately; mutations follow `ask`/`auto`/`yolo`.",
+    "- Inbox lookup (`thermite_inbox_list`, `thermite_inbox_get`): read Inbox briefings, verbatim alerts, and replies from any chat using a raw ID or pasted `#/plugins/inbox?item=...` URL.",
   ];
 
   if (hasDocs) {

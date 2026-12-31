@@ -3808,7 +3808,11 @@ function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRout
     if (method === "GET" && sub.startsWith("inbox/")) {
       const rest = sub.slice("inbox/".length);
       if (rest && !rest.includes("/")) {
-        const itemId = decodeURIComponent(rest);
+        const rawRef = decodeURIComponent(rest);
+        const match = /(?:^|[#/])plugins\/inbox\?([^#]*)/i.exec(rawRef);
+        const itemId = match
+          ? (new URLSearchParams(match[1] ?? "").get("item") ?? "").trim()
+          : rawRef;
         const found = inboxItems.find((it) => it.id === itemId || it.needId === itemId);
         if (!found) {
           return {

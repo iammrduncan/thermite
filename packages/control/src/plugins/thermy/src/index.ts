@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { type DoorExecutor, definePluginAction } from "@thermite/core/api";
+import { type DoorExecutor, definePluginAction, normalizeInboxItemRef } from "@thermite/core/api";
 import { parseCampaignYaml } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
 import type { ControlState, NeedResolution, NeedState, RunState } from "@thermite/core/machine";
@@ -34,6 +34,7 @@ import {
   assertNotThermyOrInternalActor,
   createThermyDoorBridge,
   type ThermyDoorBridge,
+  type ThermyInboxReader,
 } from "./door-bridge.ts";
 import {
   createFxbotInProcessBackend,
@@ -806,6 +807,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
     };
 
     let doorBridge: ThermyDoorBridge | null = null;
+    let inboxReaderRef: ThermyInboxReader | null = null;
     const ensureDoorBridge = (): ThermyDoorBridge | null => {
       if (doorBridge) return doorBridge;
       const door = opts.getDoor?.();
@@ -818,6 +820,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
           ? { resolveInstalledPluginPrefixes: opts.resolveInstalledPluginPrefixes }
           : {}),
       });
+      if (inboxReaderRef) doorBridge.setInboxReader(inboxReaderRef);
       return doorBridge;
     };
 
@@ -1574,6 +1577,141 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
 
     inboxBriefingController.registerReactor(t);
     homeBriefingController.registerReactor(t);
+
+    const readInboxListForCaller = async (
+      input: { filter?: "inbox" | "starred" | "done" | "all"; query?: string; limit?: number },
+      auth: { grant: PolicyGrant; principalId: string },
+    ) => {
+      const owner = resolveThermyOwnerPrincipal(auth.principalId, auth.grant);
+      const [overlays, briefings, campaignNames] = await Promise.all([
+        loadInboxOverlays(owner),
+        inboxBriefingController.loadBriefingsForCaller(owner),
+        getCampaignNamesCached(),
+      ]);
+      const allItems = buildInboxItemsFromState(opts.getState?.(), overlays, campaignNames, {
+        grant: auth.grant,
+        principalId: auth.principalId,
+        nowMs: now(),
+        ownBriefings: briefings.own,
+        ownerFallbackBriefings: briefings.ownerFallback,
+      });
+      const unreadCount = allItems.filter(
+        (i) => i.status === "open" && i.unread && !i.archived,
+      ).length;
+
+      const filter = input.filter ?? "inbox";
+      const query = input.query?.trim().toLowerCase() ?? "";
+      const limit = input.limit ?? 100;
+
+      const filtered = allItems
+        .filter((item) => {
+          if (filter === "inbox") return item.status === "open" && !item.archived;
+          if (filter === "starred") return item.starred;
+          if (filter === "done") return item.archived || item.status === "resolved";
+          return true;
+        })
+        .filter(
+          (item) =>
+            !query ||
+            item.id.toLowerCase().includes(query) ||
+            (item.runId?.toLowerCase().includes(query) ?? false) ||
+            item.subject.toLowerCase().includes(query) ||
+            item.rawSummary.toLowerCase().includes(query) ||
+            item.campaignName.toLowerCase().includes(query) ||
+            item.body.toLowerCase().includes(query),
+        )
+        .slice(0, limit);
+
+      return {
+        items: filtered,
+        unreadCount,
+        totalCount: allItems.length,
+      };
+    };
+
+    const readInboxItemForCaller = async (
+      rawItemId: string,
+      auth: { grant: PolicyGrant; principalId: string },
+    ) => {
+      const itemId = normalizeInboxItemRef(rawItemId);
+      const state = opts.getState?.();
+      const need = itemId ? state?.needs[itemId] : undefined;
+      if (!need) {
+        if (auth.grant.scope) {
+          throw new ThermiteError("FORBIDDEN", "Policy scope denied for inbox item.");
+        }
+        throw new ThermiteError("NOT_FOUND", `Inbox item "${itemId || rawItemId}" not found.`);
+      }
+      const run = state?.runs[need.runId];
+      if (auth.grant.scope) {
+        const scopeDecision = evaluatePolicy(
+          auth.grant,
+          {
+            principalId: auth.principalId,
+            capability: "runs:read",
+            runId: need.runId,
+            ...(run?.campaignId ? { campaignId: run.campaignId } : {}),
+          },
+          now(),
+        );
+        if (!scopeDecision.ok) {
+          throw new ThermiteError("FORBIDDEN", scopeDecision.reason);
+        }
+      }
+      const owner = resolveThermyOwnerPrincipal(auth.principalId, auth.grant);
+      const [overlays, briefLookup, campaignNames] = await Promise.all([
+        loadInboxOverlays(owner),
+        inboxBriefingController.loadBriefingRow(owner, itemId),
+        getCampaignNamesCached(),
+      ]);
+      const ownBriefings = new Map<string, InboxBriefingRow>();
+      const ownerFallbackBriefings = new Map<string, InboxBriefingRow>();
+      if (briefLookup.row) {
+        if (briefLookup.isOwn) ownBriefings.set(itemId, briefLookup.row);
+        else ownerFallbackBriefings.set(itemId, briefLookup.row);
+      }
+      const item = buildInboxItemsFromState(state, overlays, campaignNames, {
+        grant: auth.grant,
+        principalId: auth.principalId,
+        nowMs: now(),
+        ownBriefings,
+        ownerFallbackBriefings,
+      }).find((i) => i.id === itemId);
+      if (!item) {
+        throw new ThermiteError("NOT_FOUND", `Inbox item "${itemId}" not found.`);
+      }
+
+      const investigationSteps = parseBriefingStepsJson(briefLookup.row?.steps_json);
+      let replies: Array<{
+        id: string;
+        userText?: string;
+        reply?: string;
+        createdAt?: string;
+      }> = [];
+      if (item.sessionId) {
+        const sess = await backend.getSession(owner, item.sessionId).catch(() => null);
+        if (sess) {
+          const excludeTurnId = briefLookup.isOwn
+            ? (briefLookup.row?.turn_id ?? undefined)
+            : undefined;
+          replies = sess.turns
+            .filter((turn) => !excludeTurnId || turn.id !== excludeTurnId)
+            .map((turn) => ({
+              id: turn.id,
+              ...(turn.userText !== undefined ? { userText: turn.userText } : {}),
+              ...(turn.reply !== undefined ? { reply: turn.reply } : {}),
+              ...(turn.createdAt !== undefined ? { createdAt: turn.createdAt } : {}),
+            }));
+        }
+      }
+      return { item, investigationSteps, replies };
+    };
+
+    inboxReaderRef = {
+      list: readInboxListForCaller,
+      get: readInboxItemForCaller,
+    };
+    ensureDoorBridge()?.setInboxReader(inboxReaderRef);
 
     t.onEvent("need.resolved", (ev) => {
       const state = opts.getState?.();
@@ -2821,124 +2959,18 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.inbox_list, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
-        const [overlays, briefings, campaignNames] = await Promise.all([
-          loadInboxOverlays(owner),
-          inboxBriefingController.loadBriefingsForCaller(owner),
-          getCampaignNamesCached(),
-        ]);
-        const allItems = buildInboxItemsFromState(opts.getState?.(), overlays, campaignNames, {
+        return readInboxListForCaller(input, {
           grant: ctx.grant,
           principalId: ctx.actor.principalId,
-          nowMs: now(),
-          ownBriefings: briefings.own,
-          ownerFallbackBriefings: briefings.ownerFallback,
         });
-        const unreadCount = allItems.filter(
-          (i) => i.status === "open" && i.unread && !i.archived,
-        ).length;
-
-        const filter = input.filter ?? "inbox";
-        const query = input.query?.trim().toLowerCase() ?? "";
-        const limit = input.limit ?? 100;
-
-        const filtered = allItems
-          .filter((item) => {
-            if (filter === "inbox") return item.status === "open" && !item.archived;
-            if (filter === "starred") return item.starred;
-            if (filter === "done") return item.archived || item.status === "resolved";
-            return true;
-          })
-          .filter(
-            (item) =>
-              !query ||
-              item.subject.toLowerCase().includes(query) ||
-              item.rawSummary.toLowerCase().includes(query) ||
-              item.campaignName.toLowerCase().includes(query) ||
-              item.body.toLowerCase().includes(query),
-          )
-          .slice(0, limit);
-
-        return {
-          items: filtered,
-          unreadCount,
-          totalCount: allItems.length,
-        };
       }),
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.inbox_get, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const state = opts.getState?.();
-        const need = state?.needs[input.itemId];
-        if (!need) {
-          if (ctx.grant.scope) {
-            throw new ThermiteError("FORBIDDEN", "Policy scope denied for inbox item.");
-          }
-          throw new ThermiteError("NOT_FOUND", `Inbox item "${input.itemId}" not found.`);
-        }
-        const run = state?.runs[need.runId];
-        if (ctx.grant.scope) {
-          const scopeDecision = evaluatePolicy(
-            ctx.grant,
-            {
-              principalId: ctx.actor.principalId,
-              capability: "runs:read",
-              runId: need.runId,
-              ...(run?.campaignId ? { campaignId: run.campaignId } : {}),
-            },
-            now(),
-          );
-          if (!scopeDecision.ok) {
-            throw new ThermiteError("FORBIDDEN", scopeDecision.reason);
-          }
-        }
-        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
-        const [overlays, briefLookup, campaignNames] = await Promise.all([
-          loadInboxOverlays(owner),
-          inboxBriefingController.loadBriefingRow(owner, input.itemId),
-          getCampaignNamesCached(),
-        ]);
-        const ownBriefings = new Map<string, InboxBriefingRow>();
-        const ownerFallbackBriefings = new Map<string, InboxBriefingRow>();
-        if (briefLookup.row) {
-          if (briefLookup.isOwn) ownBriefings.set(input.itemId, briefLookup.row);
-          else ownerFallbackBriefings.set(input.itemId, briefLookup.row);
-        }
-        const item = buildInboxItemsFromState(state, overlays, campaignNames, {
+        return readInboxItemForCaller(input.itemId, {
           grant: ctx.grant,
           principalId: ctx.actor.principalId,
-          nowMs: now(),
-          ownBriefings,
-          ownerFallbackBriefings,
-        }).find((i) => i.id === input.itemId);
-        if (!item) {
-          throw new ThermiteError("NOT_FOUND", `Inbox item "${input.itemId}" not found.`);
-        }
-
-        const investigationSteps = parseBriefingStepsJson(briefLookup.row?.steps_json);
-        let replies: Array<{
-          id: string;
-          userText?: string;
-          reply?: string;
-          createdAt?: string;
-        }> = [];
-        if (item.sessionId) {
-          const sess = await backend.getSession(owner, item.sessionId).catch(() => null);
-          if (sess) {
-            const excludeTurnId = briefLookup.isOwn
-              ? (briefLookup.row?.turn_id ?? undefined)
-              : undefined;
-            replies = sess.turns
-              .filter((turn) => !excludeTurnId || turn.id !== excludeTurnId)
-              .map((turn) => ({
-                id: turn.id,
-                ...(turn.userText !== undefined ? { userText: turn.userText } : {}),
-                ...(turn.reply !== undefined ? { reply: turn.reply } : {}),
-                ...(turn.createdAt !== undefined ? { createdAt: turn.createdAt } : {}),
-              }));
-          }
-        }
-        return { item, investigationSteps, replies };
+        });
       }),
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.inbox_briefing_refresh, async (input, ctx) => {

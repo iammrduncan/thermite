@@ -1026,7 +1026,9 @@ export const THERMY_PLUGIN_ACTIONS = {
         .string()
         .max(256)
         .optional()
-        .describe("Substring filter matched against item subjects, campaigns, and bodies."),
+        .describe(
+          "Substring filter matched against item IDs, run IDs, subjects, campaigns, and bodies.",
+        ),
       limit: z.coerce
         .number()
         .int()
@@ -1053,7 +1055,13 @@ export const THERMY_PLUGIN_ACTIONS = {
     mcp: { readOnly: true },
     cli: { path: "thermite plugin thermy inbox-get" },
     input: z.object({
-      itemId: z.string().min(1).max(128).describe("Inbox item / Need ID to retrieve in full."),
+      itemId: z
+        .string()
+        .min(1)
+        .max(512)
+        .describe(
+          "Inbox item / Need ID or pasted #/plugins/inbox?item=... URL to retrieve in full.",
+        ),
     }),
     output: z.object({
       item: ThermyInboxItemSchema.describe(

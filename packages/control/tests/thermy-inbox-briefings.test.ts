@@ -2346,3 +2346,421 @@ describe("M2 Thermy Inbox Briefings: end-to-end reactor, races, crashes, multi-o
     }
   });
 });
+
+describe("Inbox deep-links, URL/ID reference lookup, and Thermy read-only inbox tools", () => {
+  it("resolves raw IDs and pasted #/plugins/inbox?item=... URLs across thermy.inbox_get, needs.list, and built-in thermite_inbox_* tools while enforcing PolicyScope and autonomous isolation", async () => {
+    const baseSql = await createTestPgSql();
+    await migrateControlDb(baseSql);
+    const pluginSql = await createPluginSql(baseSql, "thermy");
+    const baseState = makeRichControlState();
+    const colonNeedId = "need:run_alpha:audit_hold:att_9";
+    const state: ControlState = {
+      ...baseState,
+      needs: {
+        ...baseState.needs,
+        [colonNeedId]: {
+          needId: colonNeedId,
+          runId: "run_alpha",
+          kind: "audit_hold",
+          scope: { attemptId: "att_9", laneId: "lane_1" },
+          status: "open",
+          summary: "Auditor held att_9 with colon-delimited ID",
+          openedAt: 1_700_000_070_000,
+        },
+      },
+    };
+
+    const ownerGrant = makeOwnerGrant();
+    const scopedAlphaGrant = createGrantFromProfile({
+      id: "g-scoped-alpha",
+      label: "Scoped Alpha Operator",
+      profile: "operator",
+      grantedBy: "owner",
+      scope: { runIds: ["run_alpha"] },
+    });
+    const noThermyReadGrant: PolicyGrant = {
+      id: "g-runs-only",
+      label: "Runs Read Only",
+      principalKind: "ci_token",
+      capabilities: ["runs:read"],
+      grantedBy: "owner",
+    };
+    const workerGrant: PolicyGrant = {
+      id: "g-worker",
+      label: "Run Worker",
+      principalKind: "run_worker" as unknown as PolicyGrant["principalKind"],
+      capabilities: ["runs:read", "thermy:read"],
+      grantedBy: "control",
+    };
+
+    const { createControlDoor } = await import("../src/door/handlers.ts");
+    const { buildInboxItemHash, buildInboxItemUrl, parseInboxItemQuery, THERMY_TOOL_LABELS } =
+      await import("../src/plugins/thermy/ui/client.mjs");
+
+    // 1. Verify client URL helpers + tool labels
+    assert.equal(parseInboxItemQuery("item=need_audit_1"), "need_audit_1");
+    assert.equal(
+      parseInboxItemQuery("foo=1&item=need%3Arun_alpha%3Aaudit_hold%3Aatt_9"),
+      colonNeedId,
+    );
+    assert.equal(parseInboxItemQuery(""), "");
+    assert.equal(buildInboxItemHash("need_audit_1"), "#/plugins/inbox?item=need_audit_1");
+    assert.equal(
+      buildInboxItemHash(colonNeedId),
+      "#/plugins/inbox?item=need%3Arun_alpha%3Aaudit_hold%3Aatt_9",
+    );
+    assert.equal(buildInboxItemHash(""), "#/plugins/inbox");
+    assert.equal(
+      buildInboxItemUrl(colonNeedId, {
+        origin: "https://thermite.example.com",
+        pathname: "/",
+        search: "",
+      }),
+      "https://thermite.example.com/#/plugins/inbox?item=need%3Arun_alpha%3Aaudit_hold%3Aatt_9",
+    );
+    assert.equal(
+      buildInboxItemUrl("need_audit_1", { origin: "null", pathname: "/", search: "" }),
+      "#/plugins/inbox?item=need_audit_1",
+    );
+    assert.equal(THERMY_TOOL_LABELS.inbox_list?.doing, "Checking Inbox");
+    assert.equal(THERMY_TOOL_LABELS.inbox_get?.doing, "Reading Inbox item");
+
+    // 2. Wire Control Door + Thermy plugin
+    const door = createControlDoor({
+      record: {
+        getState: () => state,
+      } as unknown as Parameters<typeof createControlDoor>[0]["record"],
+      sql: baseSql,
+      natsUrl: "nats://127.0.0.1:4222",
+      now: () => 1_700_000_200_000,
+    });
+    let capturedBridge: ReturnType<typeof createThermyDoorBridge> | undefined;
+    const stubBackend = createStubThermyBackend({ now: () => 1_700_000_200_000 });
+    const host = createPluginHost({
+      thermiteVersion: "1.0.0",
+      callAction: (name, input, grant) =>
+        door.execute(name, input, {
+          principalId: "plugin:thermy",
+          grant,
+          nowMs: 1_700_000_200_000,
+        }),
+      registerPluginActions: (slug, actions) => door.registerPluginActions(slug, actions),
+      unregisterPluginActions: (slug) => door.unregisterPluginActions(slug),
+    });
+    const plugin = createThermyPlugin({
+      getState: () => state,
+      getDoor: () => door,
+      backend: stubBackend,
+      providerStore: makeProviderStore(() => [makeProviderRecord()]),
+      now: () => 1_700_000_200_000,
+    });
+
+    await host.load({ manifest: plugin.manifest, setup: plugin.setup, sql: pluginSql });
+    try {
+      // Seed an owner STE briefing row so inbox_get returns full briefing + investigation steps
+      await pluginSql`
+        INSERT INTO inbox_briefings (
+          owner_principal_id, item_id, need_kind, run_id, status, headline, body_markdown, steps_json, duration_ms
+        )
+        VALUES (
+          'owner',
+          ${colonNeedId},
+          'audit_hold',
+          'run_alpha',
+          'ready',
+          'Auditor held attempt att_9',
+          ${SAMPLE_STE_BRIEFING},
+          ${JSON.stringify([{ tool: "runs_get", summary: "Checked run_alpha", ok: true, durationMs: 25 }])}::jsonb,
+          25
+        )
+      `;
+
+      const ownerAuth = { principalId: "owner", grant: ownerGrant, nowMs: 1_700_000_200_000 };
+      const scopedAlphaAuth = {
+        principalId: "token:g-scoped-alpha",
+        grant: scopedAlphaGrant,
+        nowMs: 1_700_000_200_000,
+      };
+      const runsOnlyAuth = {
+        principalId: "token:g-runs-only",
+        grant: noThermyReadGrant,
+        nowMs: 1_700_000_200_000,
+      };
+
+      // 3. thermy.inbox_get accepts raw ID, relative hash URL, and full HTTPS deep-link URL
+      const fullUrl = `https://thermite.example.com/#/plugins/inbox?item=${encodeURIComponent(colonNeedId)}`;
+      const relUrl = `#/plugins/inbox?item=${encodeURIComponent(colonNeedId)}`;
+
+      const byRaw = (await door.execute(
+        "thermy.inbox_get",
+        { itemId: colonNeedId },
+        ownerAuth,
+      )) as {
+        item: { id: string; briefing?: { headline?: string } };
+        investigationSteps: unknown[];
+      };
+      const byRel = (await door.execute("thermy.inbox_get", { itemId: relUrl }, ownerAuth)) as {
+        item: { id: string };
+      };
+      const byFull = (await door.execute("thermy.inbox_get", { itemId: fullUrl }, ownerAuth)) as {
+        item: { id: string; briefing?: { headline?: string } };
+        investigationSteps: Array<{ tool: string }>;
+      };
+      assert.equal(byRaw.item.id, colonNeedId);
+      assert.equal(byRel.item.id, colonNeedId);
+      assert.equal(byFull.item.id, colonNeedId);
+      assert.equal(byFull.item.briefing?.headline, "Auditor held attempt att_9");
+      assert.equal(byFull.investigationSteps.length, 1);
+
+      // Empty ?item= URL returns NOT_FOUND
+      await assert.rejects(
+        () =>
+          door.execute(
+            "thermy.inbox_get",
+            { itemId: "https://thermite.example.com/#/plugins/inbox?item=" },
+            ownerAuth,
+          ),
+        (err: unknown) => isThermiteError(err) && err.code === "NOT_FOUND",
+      );
+
+      // Scoped token can read run_alpha via pasted URL, but gets FORBIDDEN for run_beta URL
+      const alphaViaUrl = (await door.execute(
+        "thermy.inbox_get",
+        { itemId: fullUrl },
+        scopedAlphaAuth,
+      )) as { item: { id: string } };
+      assert.equal(alphaViaUrl.item.id, colonNeedId);
+      await assert.rejects(
+        () =>
+          door.execute(
+            "thermy.inbox_get",
+            { itemId: "https://thermite.example.com/#/plugins/inbox?item=need_beta_1" },
+            scopedAlphaAuth,
+          ),
+        (err: unknown) => isThermiteError(err) && err.code === "FORBIDDEN",
+      );
+
+      // thermy.inbox_list matches item ID and run ID in query
+      const listedById = (await door.execute(
+        "thermy.inbox_list",
+        { filter: "all", query: colonNeedId },
+        ownerAuth,
+      )) as { items: Array<{ id: string }> };
+      assert.deepEqual(
+        listedById.items.map((i) => i.id),
+        [colonNeedId],
+      );
+
+      // 4. needs.list({ needId }) works with raw ID & pasted URL for runs:read callers and enforces PolicyScope
+      const needsByUrl = (await door.execute("needs.list", { needId: fullUrl }, runsOnlyAuth)) as {
+        needs: Array<{ needId: string }>;
+      };
+      assert.deepEqual(
+        needsByUrl.needs.map((n) => n.needId),
+        [colonNeedId],
+      );
+
+      const needsOutOfScope = (await door.execute(
+        "needs.list",
+        { needId: "https://thermite.example.com/#/plugins/inbox?item=need_beta_1" },
+        scopedAlphaAuth,
+      )) as { needs: Array<{ needId: string }> };
+      assert.deepEqual(needsOutOfScope.needs, []);
+
+      const needsEmptyItem = (await door.execute(
+        "needs.list",
+        { needId: "#/plugins/inbox?item=" },
+        runsOnlyAuth,
+      )) as { needs: Array<{ needId: string }> };
+      assert.deepEqual(needsEmptyItem.needs, []);
+
+      // 5. agent:thermy remains structurally barred (403 FORBIDDEN) from direct Door thermy.* actions
+      const thermyActorAuth = {
+        principalId: "agent:thermy",
+        grant: ownerGrant,
+        nowMs: 1_700_000_200_000,
+      };
+      await assert.rejects(
+        () => door.execute("thermy.inbox_get", { itemId: colonNeedId }, thermyActorAuth),
+        (err: unknown) => isThermiteError(err) && err.code === "FORBIDDEN",
+      );
+      await assert.rejects(
+        () =>
+          door.execute("thermy.inbox_reply", { itemId: colonNeedId, text: "hi" }, thermyActorAuth),
+        (err: unknown) => isThermiteError(err) && err.code === "FORBIDDEN",
+      );
+
+      // 6. Thermy built-in read-only inbox_list / inbox_get via fxbot-bridge/server.js + ThermyDoorBridge
+      capturedBridge = createThermyDoorBridge({ door, now: () => 1_700_000_200_000 });
+      capturedBridge.setInboxReader({
+        list: async (input, auth) =>
+          door.execute("thermy.inbox_list", input, {
+            principalId: auth.principalId,
+            grant: auth.grant,
+            nowMs: 1_700_000_200_000,
+          }),
+        get: async (itemId, auth) =>
+          door.execute(
+            "thermy.inbox_get",
+            { itemId },
+            {
+              principalId: auth.principalId,
+              grant: auth.grant,
+              nowMs: 1_700_000_200_000,
+            },
+          ),
+      });
+
+      const registeredTools = new Map<
+        string,
+        {
+          safe?: boolean;
+          idempotent?: boolean;
+          offered?: () => boolean;
+          execute: (input: unknown, call: Record<string, unknown>) => Promise<unknown>;
+        }
+      >();
+      const fakeFx = {
+        tool: (spec: {
+          name: string;
+          safe?: boolean;
+          idempotent?: boolean;
+          offered?: () => boolean;
+          execute: (input: unknown, call: Record<string, unknown>) => Promise<unknown>;
+        }) => {
+          registeredTools.set(spec.name, spec);
+        },
+        on: () => undefined,
+        need: () => null,
+      };
+      const prevBridge = (globalThis as Record<PropertyKey, unknown>)[BRIDGE_SYMBOL];
+      (globalThis as Record<PropertyKey, unknown>)[BRIDGE_SYMBOL] = {
+        doorBridge: capturedBridge,
+        isOfflineMode: () => false,
+      };
+      const bridgeUrl = pathToFileURL(`${resolveBridgePluginDir()}/server.js`).href;
+      const bridgeMod = (await import(bridgeUrl)) as {
+        default: (fx: typeof fakeFx) => Promise<() => void>;
+      };
+      const cleanupBridge = await bridgeMod.default(fakeFx);
+      try {
+        const inboxListTool = registeredTools.get("inbox_list");
+        const inboxGetTool = registeredTools.get("inbox_get");
+        assert.ok(
+          inboxListTool && inboxGetTool,
+          "fxbot-bridge must register inbox_list & inbox_get",
+        );
+        assert.equal(inboxListTool.safe, true);
+        assert.equal(inboxGetTool.safe, true);
+        assert.equal(inboxListTool.offered?.(), true);
+        assert.equal(inboxGetTool.offered?.(), true);
+
+        // Interactive owner turn: reads list + pasted full URL with _untrustedDataNotice
+        capturedBridge.bindTurnGrant(
+          { sessionId: "sess_chat_1", messageId: "msg_owner_1" },
+          ownerGrant,
+          "owner",
+        );
+        const toolListRes = (await inboxListTool.execute(
+          { filter: "inbox", query: "colon-delimited" },
+          { session: "sess_chat_1", messageId: "msg_owner_1", bot: "bot_1" },
+        )) as { _untrustedDataNotice?: string; items?: Array<{ id: string }> };
+        assert.ok(toolListRes._untrustedDataNotice);
+        assert.deepEqual(
+          toolListRes.items?.map((i) => i.id),
+          [colonNeedId],
+        );
+
+        const toolGetRes = (await inboxGetTool.execute(
+          { itemId: fullUrl },
+          { session: "sess_chat_1", messageId: "msg_owner_1", bot: "bot_1" },
+        )) as {
+          found?: boolean;
+          _untrustedDataNotice?: string;
+          item?: { id: string; briefing?: { headline?: string } };
+        };
+        assert.equal(toolGetRes.found, true);
+        assert.ok(toolGetRes._untrustedDataNotice);
+        assert.equal(toolGetRes.item?.id, colonNeedId);
+        assert.equal(toolGetRes.item?.briefing?.headline, "Auditor held attempt att_9");
+
+        // Scoped caller turn: run_alpha allowed, run_beta denied
+        capturedBridge.bindTurnGrant(
+          { sessionId: "sess_scoped", messageId: "msg_scoped_1" },
+          scopedAlphaGrant,
+          "token:g-scoped-alpha",
+        );
+        const scopedOk = (await inboxGetTool.execute(
+          { itemId: fullUrl },
+          { session: "sess_scoped", messageId: "msg_scoped_1", bot: "bot_1" },
+        )) as { found?: boolean; item?: { id: string } };
+        assert.equal(scopedOk.found, true);
+        assert.equal(scopedOk.item?.id, colonNeedId);
+
+        const scopedDenied = (await inboxGetTool.execute(
+          { itemId: "need_beta_1" },
+          { session: "sess_scoped", messageId: "msg_scoped_1", bot: "bot_1" },
+        )) as { found?: boolean; code?: string };
+        assert.equal(scopedDenied.found, false);
+        assert.equal(scopedDenied.code, "FORBIDDEN");
+
+        // Missing thermy:read denied
+        capturedBridge.bindTurnGrant(
+          { sessionId: "sess_notr", messageId: "msg_notr_1" },
+          noThermyReadGrant,
+          "token:g-runs-only",
+        );
+        const noThermyRes = (await inboxGetTool.execute(
+          { itemId: colonNeedId },
+          { session: "sess_notr", messageId: "msg_notr_1", bot: "bot_1" },
+        )) as { found?: boolean; error?: string };
+        assert.equal(noThermyRes.found, false);
+        assert.match(noThermyRes.error ?? "", /thermy:read/i);
+
+        // Internal run_worker principal denied
+        capturedBridge.bindTurnGrant(
+          { sessionId: "sess_w", messageId: "msg_w_1" },
+          workerGrant,
+          "worker:1",
+        );
+        const workerRes = (await inboxGetTool.execute(
+          { itemId: colonNeedId },
+          { session: "sess_w", messageId: "msg_w_1", bot: "bot_1" },
+        )) as { found?: boolean; error?: string };
+        assert.equal(workerRes.found, false);
+        assert.match(workerRes.error ?? "", /run_worker/i);
+
+        // Autonomous background briefing turn blocked by both allowlist and tool execution
+        const autoGrant = createThermyInboxBriefingGrant({
+          runId: "run_alpha",
+          campaignId: "camp_alpha",
+        });
+        capturedBridge.bindAutonomousTurnGrant("msg_auto_1", autoGrant);
+        assert.equal(
+          capturedBridge.isToolAllowedForAutonomousTurn("thermite_inbox_list").allowed,
+          false,
+        );
+        assert.equal(
+          capturedBridge.isToolAllowedForAutonomousTurn("thermite_inbox_get").allowed,
+          false,
+        );
+        const autoRes = (await inboxGetTool.execute(
+          { itemId: colonNeedId },
+          { session: "sess_auto", messageId: "msg_auto_1", bot: "bot_1" },
+        )) as { found?: boolean; error?: string };
+        assert.equal(autoRes.found, false);
+        assert.match(autoRes.error ?? "", /autonomous/i);
+      } finally {
+        cleanupBridge();
+        if (prevBridge === undefined) {
+          delete (globalThis as Record<PropertyKey, unknown>)[BRIDGE_SYMBOL];
+        } else {
+          (globalThis as Record<PropertyKey, unknown>)[BRIDGE_SYMBOL] = prevBridge;
+        }
+      }
+    } finally {
+      await host.unload("thermy");
+      await baseSql.end();
+    }
+  });
+});

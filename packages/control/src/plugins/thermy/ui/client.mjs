@@ -101,9 +101,9 @@ function computeNextAutoBriefKinds(autoBriefKinds, group, nextEnabled) {
   return { empty: false, kinds: Array.from(base) };
 }
 
-function parseInboxItemQuery(query) {
+export function parseInboxItemQuery(query) {
   const raw =
-    typeof query === "string" && query
+    typeof query === "string"
       ? query
       : typeof window !== "undefined"
         ? (window.location.hash.split("?")[1] ?? "")
@@ -113,6 +113,50 @@ function parseInboxItemQuery(query) {
     return (new URLSearchParams(raw).get("item") || "").trim();
   } catch {
     return "";
+  }
+}
+
+export function buildInboxItemHash(itemId) {
+  const trimmed = typeof itemId === "string" ? itemId.trim() : "";
+  return trimmed ? `#/plugins/inbox?item=${encodeURIComponent(trimmed)}` : "#/plugins/inbox";
+}
+
+export function buildInboxItemUrl(
+  itemId,
+  loc = typeof window !== "undefined" ? window.location : null,
+) {
+  const hash = buildInboxItemHash(itemId);
+  if (!loc?.origin || loc.origin === "null") return hash;
+  const pathname = typeof loc.pathname === "string" && loc.pathname ? loc.pathname : "/";
+  const search = typeof loc.search === "string" ? loc.search : "";
+  return `${loc.origin}${pathname}${search}${hash}`;
+}
+
+async function copyTextToClipboard(text) {
+  if (!text) return false;
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand copy for non-HTTPS LAN sessions.
+    }
+  }
+  if (typeof document === "undefined") return false;
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
   }
 }
 
@@ -542,6 +586,18 @@ const BASE_THERMY_TOOL_LABELS = {
     done: "Read Thermite docs",
     failed: "Could not read docs",
     gist: (i) => i?.slug,
+  },
+  inbox_list: {
+    doing: "Checking Inbox",
+    done: "Checked Inbox",
+    failed: "Could not check Inbox",
+    gist: (i) => i?.query ?? i?.filter,
+  },
+  inbox_get: {
+    doing: "Reading Inbox item",
+    done: "Read Inbox item",
+    failed: "Could not read Inbox item",
+    gist: (i) => i?.itemId,
   },
   kb_search: {
     doing: "Searching knowledge base",
@@ -1809,6 +1865,15 @@ const ICONS = {
       ["M15 3h6v6", "M10 14 21 3", "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"],
       cls,
     ),
+  link: (h, cls = "size-3.5") =>
+    svgIcon(
+      h,
+      [
+        "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71",
+        "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",
+      ],
+      cls,
+    ),
   panelRight: (h, cls = "size-4") =>
     svgIcon(h, [["rect", { width: 18, height: 18, x: 3, y: 3, rx: 2 }], "M15 3v18"], cls),
   sliders: (h, cls = "size-3.5") =>
@@ -1980,7 +2045,10 @@ export function createThermyStore(rt) {
     providerModelsById: {},
     providerModelsLoading: {},
     inbox: [],
+    inboxLoaded: false,
     inboxDetailsById: {},
+    inboxDetailLoadingById: {},
+    inboxDetailErrorById: {},
     inboxRefreshingById: {},
     unreadCount: 0,
     totalCount: 0,
@@ -2404,15 +2472,19 @@ export function createThermyStore(rt) {
         update((prev) => ({
           ...prev,
           inbox: items,
+          inboxLoaded: true,
           unreadCount,
           totalCount: typeof res?.totalCount === "number" ? res.totalCount : items.length,
           selectedInboxId:
-            prev.selectedInboxId && items.some((i) => i.id === prev.selectedInboxId)
+            prev.selectedInboxId &&
+            (items.some((i) => i.id === prev.selectedInboxId) ||
+              Boolean(prev.inboxDetailsById?.[prev.selectedInboxId]))
               ? prev.selectedInboxId
               : (items[0]?.id ?? ""),
         }));
         return items;
       } catch {
+        update({ inboxLoaded: true });
         return [];
       }
     });
@@ -2421,23 +2493,68 @@ export function createThermyStore(rt) {
   function loadInboxDetail(itemId) {
     if (!itemId) return Promise.resolve(null);
     return dedupeInFlight(`inboxGet:${itemId}`, async () => {
+      update((prev) => {
+        const nextErr = { ...prev.inboxDetailErrorById };
+        delete nextErr[itemId];
+        return {
+          ...prev,
+          inboxDetailLoadingById: { ...prev.inboxDetailLoadingById, [itemId]: true },
+          inboxDetailErrorById: nextErr,
+        };
+      });
       try {
         const res = await api.inboxGet(itemId);
         if (res && typeof res === "object") {
-          update((prev) => ({
-            ...prev,
-            inboxDetailsById: { ...prev.inboxDetailsById, [itemId]: res },
-            ...(res.item?.id
-              ? {
-                  inbox: prev.inbox.map((it) =>
-                    it.id === res.item.id ? { ...it, ...res.item } : it,
-                  ),
-                }
-              : {}),
-          }));
+          const canonicalId = typeof res.item?.id === "string" ? res.item.id : "";
+          update((prev) => {
+            const nextLoading = { ...prev.inboxDetailLoadingById };
+            delete nextLoading[itemId];
+            const nextErr = { ...prev.inboxDetailErrorById };
+            delete nextErr[itemId];
+            if (canonicalId) {
+              delete nextLoading[canonicalId];
+              delete nextErr[canonicalId];
+            }
+            const nextDetails = {
+              ...prev.inboxDetailsById,
+              [itemId]: res,
+              ...(canonicalId && canonicalId !== itemId ? { [canonicalId]: res } : {}),
+            };
+            return {
+              ...prev,
+              inboxDetailsById: nextDetails,
+              inboxDetailLoadingById: nextLoading,
+              inboxDetailErrorById: nextErr,
+              ...(canonicalId
+                ? {
+                    inbox: prev.inbox.map((it) =>
+                      it.id === canonicalId ? { ...it, ...res.item } : it,
+                    ),
+                  }
+                : {}),
+            };
+          });
+        } else {
+          update((prev) => {
+            const nextLoading = { ...prev.inboxDetailLoadingById };
+            delete nextLoading[itemId];
+            return { ...prev, inboxDetailLoadingById: nextLoading };
+          });
         }
         return res;
-      } catch {
+      } catch (e) {
+        update((prev) => {
+          const nextLoading = { ...prev.inboxDetailLoadingById };
+          delete nextLoading[itemId];
+          return {
+            ...prev,
+            inboxDetailLoadingById: nextLoading,
+            inboxDetailErrorById: {
+              ...prev.inboxDetailErrorById,
+              [itemId]: errMsg(e),
+            },
+          };
+        });
         return null;
       }
     });
@@ -7596,6 +7713,17 @@ function makeInboxScreen(rt, store, ui) {
           { className: compact ? "text-[11px] text-quiet" : "text-xs text-quiet" },
           item.footnote,
         ),
+      item.id &&
+        h(
+          "div",
+          {
+            "data-testid": "inbox-item-id-meta",
+            className:
+              "flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-border/60 pt-2 font-mono text-[11px] text-quiet",
+          },
+          h("span", null, "ID:"),
+          h("code", { className: "select-all break-all text-soft" }, item.id),
+        ),
     );
   }
 
@@ -7694,6 +7822,52 @@ function makeInboxScreen(rt, store, ui) {
     const [checkedIds, setCheckedIds] = useState(() => new Set());
     const [activeRowId, setActiveRowId] = useState(null);
     const [resolvingKey, setResolvingKey] = useState("");
+    const [copiedKind, setCopiedKind] = useState("");
+    const copyTimerRef = useRef(null);
+
+    const triggerCopy = (kind, value) => {
+      if (!value) return;
+      void copyTextToClipboard(value).then((ok) => {
+        if (!ok) return;
+        setCopiedKind(kind);
+        if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopiedKind("");
+        }, 1800);
+      });
+    };
+
+    useEffect(() => {
+      return () => {
+        if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+      };
+    }, []);
+
+    const syncInboxHash = (itemId, { replace = false } = {}) => {
+      const nextId = typeof itemId === "string" ? itemId.trim() : "";
+      const target = buildInboxItemHash(nextId);
+      lastAppliedQueryRef.current = nextId;
+      setQueryItemId(nextId);
+      if (typeof window !== "undefined") {
+        if (window.location.hash === target) return;
+        if (replace && typeof window.history?.replaceState === "function") {
+          window.history.replaceState(
+            window.history.state,
+            "",
+            `${window.location.pathname}${window.location.search}${target}`,
+          );
+          return;
+        }
+      }
+      if (navigate) navigate(target);
+      else if (typeof window !== "undefined") window.location.hash = target;
+    };
+
+    const closeThread = () => {
+      setOpenThreadId(null);
+      syncInboxHash("");
+    };
 
     useEffect(() => {
       void store.ensureSurface("inbox");
@@ -7715,15 +7889,14 @@ function makeInboxScreen(rt, store, ui) {
     }, []);
 
     useEffect(() => {
+      if (lastAppliedQueryRef.current === queryItemId) return;
+      lastAppliedQueryRef.current = queryItemId;
       if (!queryItemId) {
-        lastAppliedQueryRef.current = "";
+        setOpenThreadId(null);
         return;
       }
-      if (lastAppliedQueryRef.current !== queryItemId) {
-        lastAppliedQueryRef.current = queryItemId;
-        setOpenThreadId(queryItemId);
-        store.update({ selectedInboxId: queryItemId });
-      }
+      setOpenThreadId(queryItemId);
+      store.update({ selectedInboxId: queryItemId });
     }, [queryItemId]);
 
     const effectiveLayout = isMd ? layoutMode : "list";
@@ -7740,7 +7913,7 @@ function makeInboxScreen(rt, store, ui) {
       if (folder === "done" && item.status !== "resolved" && !item.archived) return false;
       if (q) {
         const hay =
-          `${item.briefing?.headline ?? ""} ${item.subject ?? ""} ${item.rawSummary ?? ""} ${item.preview ?? ""} ${item.body ?? ""} ${item.campaignName ?? ""} ${item.kindLabel ?? ""}`.toLowerCase();
+          `${item.id ?? ""} ${item.runId ?? ""} ${item.briefing?.headline ?? ""} ${item.subject ?? ""} ${item.rawSummary ?? ""} ${item.preview ?? ""} ${item.body ?? ""} ${item.campaignName ?? ""} ${item.kindLabel ?? ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -7751,9 +7924,32 @@ function makeInboxScreen(rt, store, ui) {
         ? (openThreadId ?? state.selectedInboxId ?? filtered[0]?.id ?? null)
         : openThreadId;
     const selected = activeThreadId
-      ? (allItems.find((i) => i.id === activeThreadId) ?? null)
+      ? (allItems.find((i) => i.id === activeThreadId) ??
+        state.inboxDetailsById?.[activeThreadId]?.item ??
+        null)
       : null;
     const selectedIdx = selected ? filtered.findIndex((i) => i.id === selected.id) : -1;
+    const activeDetailLoading = Boolean(
+      activeThreadId &&
+        (state.inboxDetailLoadingById?.[activeThreadId] ||
+          (!selected && !state.inboxLoaded && !state.inboxDetailErrorById?.[activeThreadId])),
+    );
+    const activeDetailError = activeThreadId
+      ? state.inboxDetailErrorById?.[activeThreadId] || ""
+      : "";
+
+    useEffect(() => {
+      setCopiedKind("");
+      if (copyTimerRef.current) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    }, [selected?.id]);
+
+    useEffect(() => {
+      if (!activeThreadId) return;
+      void store.loadInboxDetail(activeThreadId);
+    }, [activeThreadId, selected?.briefing?.status, selected?.briefing?.updatedAt]);
 
     useEffect(() => {
       if (
@@ -7856,11 +8052,6 @@ function makeInboxScreen(rt, store, ui) {
       }
     }, [selected?.briefing?.sessionId, selected?.sessionId]);
 
-    useEffect(() => {
-      if (!selected?.id) return;
-      void store.loadInboxDetail(selected.id);
-    }, [selected?.id, selected?.briefing?.status, selected?.briefing?.updatedAt]);
-
     const openAsks = activeSessionId
       ? (state.permissions?.asks ?? []).filter(
           (a) => a.state === "open" && a.sessionId === activeSessionId,
@@ -7880,6 +8071,7 @@ function makeInboxScreen(rt, store, ui) {
       store.update({ selectedInboxId: item.id });
       if (item.unread) void store.updateInboxItems([item.id], { unread: false });
       setOpenThreadId(item.id);
+      syncInboxHash(item.id);
     };
 
     const toggleCheck = (id) => {
@@ -7914,7 +8106,7 @@ function makeInboxScreen(rt, store, ui) {
       else window.location.hash = "#/plugins/thermy";
     };
 
-    const showThreadFull = effectiveLayout === "list" && selected !== null;
+    const showThreadFull = effectiveLayout === "list" && Boolean(activeThreadId);
     const showListPane = effectiveLayout === "split" || !showThreadFull;
     const showDetailPane = effectiveLayout === "split" || showThreadFull;
 
@@ -7953,7 +8145,7 @@ function makeInboxScreen(rt, store, ui) {
                   type: "button",
                   onClick: () => {
                     setLayoutMode("list");
-                    setOpenThreadId(null);
+                    closeThread();
                   },
                   "aria-label": "Gmail list view",
                   "aria-pressed": layoutMode === "list",
@@ -7970,7 +8162,11 @@ function makeInboxScreen(rt, store, ui) {
                 "button",
                 {
                   type: "button",
-                  onClick: () => setLayoutMode("split"),
+                  onClick: () => {
+                    setLayoutMode("split");
+                    const fallbackId = openThreadId || state.selectedInboxId || filtered[0]?.id;
+                    if (fallbackId) syncInboxHash(fallbackId, { replace: true });
+                  },
                   "aria-label": "Split reading pane",
                   "aria-pressed": layoutMode === "split",
                   className: `inline-flex h-6 cursor-pointer items-center gap-1 rounded-sm px-2 text-xs transition-colors ${
@@ -8030,7 +8226,7 @@ function makeInboxScreen(rt, store, ui) {
                 chosen: folder,
                 onChoose: (id) => {
                   setFolder(id);
-                  setOpenThreadId(null);
+                  closeThread();
                   setCheckedIds(new Set());
                 },
                 tabs: folderItems.map((f) => ({
@@ -8407,19 +8603,62 @@ function makeInboxScreen(rt, store, ui) {
               className: "flex min-h-0 min-w-0 flex-1 flex-col bg-transparent",
             },
             !selected
-              ? h(
-                  "div",
-                  {
-                    className:
-                      "flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center",
-                  },
-                  ICONS.mailOpen(h, "size-6 text-quiet"),
-                  h(
-                    "p",
-                    { className: "text-sm text-soft" },
-                    "Select a message from Thermy to read or reply.",
-                  ),
-                )
+              ? activeThreadId && activeDetailLoading
+                ? h(
+                    "div",
+                    {
+                      "data-testid": "inbox-detail-loading",
+                      className:
+                        "flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center",
+                    },
+                    ICONS.loaderCircle(h, "size-5 animate-spin text-quiet"),
+                    h("p", { className: "text-sm text-soft" }, "Loading message…"),
+                  )
+                : activeThreadId && activeDetailError
+                  ? h(
+                      "div",
+                      {
+                        "data-testid": "inbox-detail-missing",
+                        className:
+                          "flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center",
+                      },
+                      ICONS.mailOpen(h, "size-6 text-quiet"),
+                      h(
+                        "div",
+                        { className: "flex flex-col gap-1" },
+                        h(
+                          "p",
+                          { className: "text-sm font-medium text-foreground" },
+                          "Message not found",
+                        ),
+                        h("p", { className: "max-w-md text-xs text-soft" }, activeDetailError),
+                      ),
+                      h(
+                        P.Button,
+                        {
+                          type: "button",
+                          variant: "outline",
+                          size: "xs",
+                          onClick: closeThread,
+                          className: "h-7 gap-1 px-2.5 text-xs",
+                        },
+                        ICONS.arrowLeft(h, "size-3.5"),
+                        h("span", null, "Back to Inbox"),
+                      ),
+                    )
+                  : h(
+                      "div",
+                      {
+                        className:
+                          "flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center",
+                      },
+                      ICONS.mailOpen(h, "size-6 text-quiet"),
+                      h(
+                        "p",
+                        { className: "text-sm text-soft" },
+                        "Select a message from Thermy to read or reply.",
+                      ),
+                    )
               : h(
                   Fragment,
                   null,
@@ -8428,7 +8667,7 @@ function makeInboxScreen(rt, store, ui) {
                     "div",
                     {
                       className:
-                        "flex flex-none items-center justify-between gap-2 border-b bg-surface-header/60 px-3 py-1.5 sm:px-4",
+                        "flex flex-none flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b bg-surface-header/60 px-3 py-1.5 sm:px-4",
                     },
                     h(
                       "div",
@@ -8440,7 +8679,7 @@ function makeInboxScreen(rt, store, ui) {
                             type: "button",
                             variant: "ghost",
                             size: "xs",
-                            onClick: () => setOpenThreadId(null),
+                            onClick: closeThread,
                             className: "h-7 gap-1 px-2 text-xs text-soft hover:text-foreground",
                           },
                           ICONS.arrowLeft(h, "size-3.5"),
@@ -8456,7 +8695,7 @@ function makeInboxScreen(rt, store, ui) {
                             void store.updateInboxItems([selected.id], {
                               archived: !selected.archived,
                             });
-                            if (effectiveLayout === "list") setOpenThreadId(null);
+                            if (effectiveLayout === "list") closeThread();
                           },
                           className: "h-7 gap-1 px-2 text-xs text-soft hover:text-foreground",
                         },
@@ -8499,6 +8738,43 @@ function makeInboxScreen(rt, store, ui) {
                     h(
                       "div",
                       { className: "flex items-center gap-1" },
+                      h(
+                        P.Button,
+                        {
+                          type: "button",
+                          variant: "ghost",
+                          size: "xs",
+                          "data-testid": "inbox-copy-link-btn",
+                          "aria-label": "Copy link to message",
+                          title:
+                            copiedKind === "link"
+                              ? "Copied link"
+                              : `Copy link (${buildInboxItemHash(selected.id)})`,
+                          onClick: () => triggerCopy("link", buildInboxItemUrl(selected.id)),
+                          className: "h-7 gap-1 px-2 text-xs text-soft hover:text-foreground",
+                        },
+                        copiedKind === "link"
+                          ? ICONS.check(h, "size-3.5 text-good")
+                          : ICONS.link(h, "size-3.5"),
+                        h("span", null, copiedKind === "link" ? "Copied" : "Copy link"),
+                      ),
+                      h(
+                        P.Button,
+                        {
+                          type: "button",
+                          variant: "ghost",
+                          size: "xs",
+                          "data-testid": "inbox-copy-id-btn",
+                          "aria-label": "Copy message ID",
+                          title: copiedKind === "id" ? "Copied ID" : `Copy ID (${selected.id})`,
+                          onClick: () => triggerCopy("id", selected.id),
+                          className: "h-7 gap-1 px-2 text-xs text-soft hover:text-foreground",
+                        },
+                        copiedKind === "id"
+                          ? ICONS.check(h, "size-3.5 text-good")
+                          : ICONS.copy(h, "size-3.5"),
+                        h("span", null, copiedKind === "id" ? "Copied" : "Copy ID"),
+                      ),
                       selected.runId &&
                         h(
                           P.Button,

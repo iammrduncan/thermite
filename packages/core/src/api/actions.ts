@@ -3394,6 +3394,11 @@ const pmO = o({
 });
 const nlI = o({
   runId: opt.describe("Restrict Needs to a specific run ID."),
+  needId: z
+    .string()
+    .max(512)
+    .optional()
+    .describe("Filter to one Need by raw ID or pasted #/plugins/inbox?item=... URL."),
   status: NeedSt.optional().describe("Filter by Need status (open or resolved)."),
   limit: lim.describe("Maximum number of needs to return (1–200)."),
   offset: uInt.describe("Zero-based pagination offset."),

@@ -15,7 +15,7 @@ import {
   patchCampaignYamlTopLevel,
   stableJson,
 } from "@thermite/core/campaign";
-import { ThermiteError } from "@thermite/core/errors";
+import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import {
   type Capability,
   CORE_BUNDLED_PLUGIN_PREFIX_SET,
@@ -589,6 +589,20 @@ export type ThermyScreenSnapshot = Readonly<{
   capturedAt: string;
 }>;
 
+export type ThermyInboxListInput = Readonly<{
+  filter?: "inbox" | "starred" | "done" | "all";
+  query?: string;
+  limit?: number;
+}>;
+
+export type ThermyInboxReader = Readonly<{
+  list: (
+    input: ThermyInboxListInput,
+    auth: { grant: PolicyGrant; principalId: string },
+  ) => Promise<unknown>;
+  get: (itemId: string, auth: { grant: PolicyGrant; principalId: string }) => Promise<unknown>;
+}>;
+
 export type ThermyDoorBridge = Readonly<{
   bindSessionGrant(sessionId: string, callerGrant: PolicyGrant, ownerPrincipalId?: string): void;
   clearSessionGrant(sessionId: string): void;
@@ -623,6 +637,10 @@ export type ThermyDoorBridge = Readonly<{
   authorizeScreenRead(
     ctx: ThermyToolCallContext,
   ): { ok: true; snapshot: ThermyScreenSnapshot | null } | { ok: false; error: string };
+  setInboxReader(reader: ThermyInboxReader | null): void;
+  hasInboxReader(): boolean;
+  readInboxList(ctx: ThermyToolCallContext, rawInput?: unknown): Promise<unknown>;
+  readInboxItem(ctx: ThermyToolCallContext, rawInput: unknown): Promise<unknown>;
   setUiCommandDispatcher(dispatcher: ThermyUiCommandDispatcher | null): void;
   dispatchUiCommand(
     ctx: ThermyToolCallContext,
@@ -1555,6 +1573,7 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
   const activeTurnsByBot = new Map<string, Set<string>>();
 
   let uiCommandDispatcher: ThermyUiCommandDispatcher | null = opts.dispatchUiCommandEvent ?? null;
+  let inboxReader: ThermyInboxReader | null = null;
 
   type PendingUiCommand = {
     ownerPrincipalId: string;
@@ -2673,6 +2692,159 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
         }
       }
       return { ok: true, snapshot: snap };
+    },
+    setInboxReader(reader) {
+      inboxReader = reader;
+    },
+    hasInboxReader() {
+      return inboxReader !== null;
+    },
+    async readInboxList(ctx, rawInput) {
+      if (!inboxReader) {
+        return { ok: false, error: "Thermy Inbox lookup bridge is unavailable." };
+      }
+      if (isAutonomousReadOnlyTurn(ctx.messageId)) {
+        return {
+          ok: false,
+          error: "Inbox lookup tools are blocked during autonomous background briefings.",
+        };
+      }
+      const callerGrant = resolveBoundGrant(ctx);
+      if (!callerGrant) {
+        return { ok: false, error: "No active caller PolicyGrant bound for Inbox lookup." };
+      }
+      if (isInternalPrincipal(callerGrant.principalKind)) {
+        return {
+          ok: false,
+          error: "Run-internal principals (run_worker / run_advisor) are excluded from Thermy.",
+        };
+      }
+      const installedPluginPrefixes = opts.resolveInstalledPluginPrefixes?.();
+      const mOpts = installedPluginPrefixes ? { installedPluginPrefixes } : undefined;
+      const nowMs = now();
+      const thermyReadCheck = checkPolicyAccess(callerGrant, "thermy:read", nowMs, mOpts);
+      if (!thermyReadCheck.ok) {
+        return {
+          ok: false,
+          error: `Inbox lookup denied (thermy:read required): ${thermyReadCheck.reason}`,
+        };
+      }
+      const effectiveGrant = getEffectiveGrant(callerGrant);
+      const runsReadCheck = checkPolicyAccess(effectiveGrant, "runs:read", nowMs, mOpts);
+      if (!runsReadCheck.ok) {
+        return {
+          ok: false,
+          error: `Inbox lookup denied (runs:read required): ${runsReadCheck.reason}`,
+        };
+      }
+      const principalId = resolveDelegatedOwner(ctx, callerGrant);
+      if (!principalId) {
+        return { ok: false, error: "Unable to resolve caller principal for Inbox lookup." };
+      }
+      const inputObj = isPlainObj(rawInput) ? rawInput : {};
+      const rawFilter = typeof inputObj.filter === "string" ? inputObj.filter.trim() : undefined;
+      const filter =
+        rawFilter === "inbox" ||
+        rawFilter === "starred" ||
+        rawFilter === "done" ||
+        rawFilter === "all"
+          ? rawFilter
+          : "inbox";
+      const query =
+        typeof inputObj.query === "string" && inputObj.query.trim()
+          ? inputObj.query.trim().slice(0, 256)
+          : undefined;
+      const rawLimit = typeof inputObj.limit === "number" ? Math.floor(inputObj.limit) : undefined;
+      const limit =
+        rawLimit !== undefined && Number.isFinite(rawLimit)
+          ? Math.max(1, Math.min(50, rawLimit))
+          : 25;
+      try {
+        const res = await inboxReader.list(
+          { filter, ...(query ? { query } : {}), limit },
+          { grant: callerGrant, principalId },
+        );
+        const shaped = isPlainObj(res)
+          ? { _untrustedDataNotice: THERMY_UNTRUSTED_DATA_NOTICE, ...res }
+          : { _untrustedDataNotice: THERMY_UNTRUSTED_DATA_NOTICE, data: res };
+        return trimObjectToBudget(shaped, THERMY_TOOL_OUTPUT_MAX_BYTES, true);
+      } catch (err) {
+        return {
+          ok: false,
+          error: isThermiteError(err)
+            ? err.message
+            : err instanceof Error
+              ? err.message
+              : String(err),
+        };
+      }
+    },
+    async readInboxItem(ctx, rawInput) {
+      if (!inboxReader) {
+        return { found: false, error: "Thermy Inbox lookup bridge is unavailable." };
+      }
+      if (isAutonomousReadOnlyTurn(ctx.messageId)) {
+        return {
+          found: false,
+          error: "Inbox lookup tools are blocked during autonomous background briefings.",
+        };
+      }
+      const callerGrant = resolveBoundGrant(ctx);
+      if (!callerGrant) {
+        return { found: false, error: "No active caller PolicyGrant bound for Inbox lookup." };
+      }
+      if (isInternalPrincipal(callerGrant.principalKind)) {
+        return {
+          found: false,
+          error: "Run-internal principals (run_worker / run_advisor) are excluded from Thermy.",
+        };
+      }
+      const installedPluginPrefixes = opts.resolveInstalledPluginPrefixes?.();
+      const mOpts = installedPluginPrefixes ? { installedPluginPrefixes } : undefined;
+      const nowMs = now();
+      const thermyReadCheck = checkPolicyAccess(callerGrant, "thermy:read", nowMs, mOpts);
+      if (!thermyReadCheck.ok) {
+        return {
+          found: false,
+          error: `Inbox lookup denied (thermy:read required): ${thermyReadCheck.reason}`,
+        };
+      }
+      const effectiveGrant = getEffectiveGrant(callerGrant);
+      const runsReadCheck = checkPolicyAccess(effectiveGrant, "runs:read", nowMs, mOpts);
+      if (!runsReadCheck.ok) {
+        return {
+          found: false,
+          error: `Inbox lookup denied (runs:read required): ${runsReadCheck.reason}`,
+        };
+      }
+      const principalId = resolveDelegatedOwner(ctx, callerGrant);
+      if (!principalId) {
+        return { found: false, error: "Unable to resolve caller principal for Inbox lookup." };
+      }
+      const inputObj = isPlainObj(rawInput) ? rawInput : {};
+      const itemId = typeof inputObj.itemId === "string" ? inputObj.itemId.trim() : "";
+      if (!itemId || itemId.length > 512) {
+        return {
+          found: false,
+          error: "Provide a non-empty Inbox item / Need ID or #/plugins/inbox?item=... URL.",
+        };
+      }
+      try {
+        const res = await inboxReader.get(itemId, { grant: callerGrant, principalId });
+        const shaped = isPlainObj(res)
+          ? { found: true, _untrustedDataNotice: THERMY_UNTRUSTED_DATA_NOTICE, ...res }
+          : { found: true, _untrustedDataNotice: THERMY_UNTRUSTED_DATA_NOTICE, data: res };
+        return trimObjectToBudget(shaped, THERMY_TOOL_OUTPUT_MAX_BYTES, true);
+      } catch (err) {
+        if (isThermiteError(err)) {
+          return { found: false, itemId, code: err.code, error: err.message };
+        }
+        return {
+          found: false,
+          itemId,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
     },
     setUiCommandDispatcher(dispatcher) {
       uiCommandDispatcher = dispatcher;

@@ -179,6 +179,94 @@ export default async function setup(fx) {
     });
   }
 
+  if (!seen.has("inbox_list")) {
+    seen.add("inbox_list");
+    fx.tool({
+      name: "inbox_list",
+      description:
+        "[thermy.inbox_list] List Thermy Inbox items (escalations, holds, alerts) with item IDs, run IDs, subjects, and STE briefing status. Read-only.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          filter: {
+            type: "string",
+            enum: ["inbox", "starred", "done", "all"],
+            description: "Inbox folder filter (default inbox).",
+          },
+          query: {
+            type: "string",
+            description:
+              "Optional substring filter matched against item IDs, run IDs, subjects, campaigns, and bodies.",
+          },
+          limit: {
+            type: "integer",
+            minimum: 1,
+            maximum: 50,
+            description: "Maximum items to return (default 25, max 50).",
+          },
+        },
+        additionalProperties: false,
+      },
+      idempotent: true,
+      safe: true,
+      offered: () =>
+        typeof handoff.doorBridge.hasInboxReader !== "function" ||
+        handoff.doorBridge.hasInboxReader(),
+      execute: async (input, call) => {
+        if (typeof handoff.doorBridge.readInboxList !== "function") {
+          return { ok: false, error: "Thermy Inbox lookup bridge is unavailable." };
+        }
+        return handoff.doorBridge.readInboxList(
+          {
+            sessionId: call.session,
+            messageId: call.messageId,
+            botId: call.bot,
+          },
+          input,
+        );
+      },
+    });
+  }
+
+  if (!seen.has("inbox_get")) {
+    seen.add("inbox_get");
+    fx.tool({
+      name: "inbox_get",
+      description:
+        "[thermy.inbox_get] Read one Thermy Inbox item in full (STE briefing, verbatim alert, evidence, Turn-1 investigation steps, and caller-owned replies). Accepts either a raw item/Need ID or a pasted #/plugins/inbox?item=... URL. Read-only.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          itemId: {
+            type: "string",
+            description:
+              "Inbox item / Need ID or pasted #/plugins/inbox?item=... URL (full or relative).",
+          },
+        },
+        required: ["itemId"],
+        additionalProperties: false,
+      },
+      idempotent: true,
+      safe: true,
+      offered: () =>
+        typeof handoff.doorBridge.hasInboxReader !== "function" ||
+        handoff.doorBridge.hasInboxReader(),
+      execute: async (input, call) => {
+        if (typeof handoff.doorBridge.readInboxItem !== "function") {
+          return { found: false, error: "Thermy Inbox lookup bridge is unavailable." };
+        }
+        return handoff.doorBridge.readInboxItem(
+          {
+            sessionId: call.session,
+            messageId: call.messageId,
+            botId: call.bot,
+          },
+          input,
+        );
+      },
+    });
+  }
+
   if (!seen.has("screen_read")) {
     seen.add("screen_read");
     fx.tool({

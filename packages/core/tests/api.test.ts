@@ -7,6 +7,7 @@ import {
   API_RESOURCE_GROUPS,
   actionToJsonSchema,
   assertPluginCapability,
+  buildInboxItemHash,
   CampaignDraftSaveInputSchema,
   CORE_ACTIONS,
   CORE_READ_ACTION_NAMES,
@@ -23,6 +24,7 @@ import {
   isCoreReadActionName,
   MAX_CAMPAIGN_DRAFT_YAML_BYTES,
   mcpToolName,
+  normalizeInboxItemRef,
   PLUGIN_SLUG_RE,
   resolveInstallUrls,
   UsageTotalsSchema,
@@ -2646,5 +2648,43 @@ describe("providers & run model selection actions", () => {
     });
     assert.equal(parsedNullEngine.host?.containerEngine, null);
     assert.equal(parsedNullEngine.host?.machineId, undefined);
+  });
+
+  it("normalizes raw Inbox/Need IDs and pasted #/plugins/inbox?item=... URLs and accepts needId on needs.list", () => {
+    assert.equal(normalizeInboxItemRef("need_abc123"), "need_abc123");
+    assert.equal(
+      normalizeInboxItemRef("  need:run_1:audit_hold:att_9  "),
+      "need:run_1:audit_hold:att_9",
+    );
+    assert.equal(normalizeInboxItemRef("#/plugins/inbox?item=need_abc123"), "need_abc123");
+    assert.equal(
+      normalizeInboxItemRef("#/plugins/inbox?item=need%3Arun_1%3Aaudit_hold%3Aatt_9"),
+      "need:run_1:audit_hold:att_9",
+    );
+    assert.equal(
+      normalizeInboxItemRef("https://thermite.example.com/#/plugins/inbox?item=need_abc123"),
+      "need_abc123",
+    );
+    assert.equal(
+      normalizeInboxItemRef(
+        "https://thermite.example.com/?tab=1#/plugins/inbox?foo=bar&item=need%3A1#tail",
+      ),
+      "need:1",
+    );
+    assert.equal(normalizeInboxItemRef("https://thermite.example.com/#/plugins/inbox?item="), "");
+    assert.equal(normalizeInboxItemRef("   "), "");
+
+    assert.equal(buildInboxItemHash("need_abc123"), "#/plugins/inbox?item=need_abc123");
+    assert.equal(
+      buildInboxItemHash("need:run_1:hold:att_9"),
+      "#/plugins/inbox?item=need%3Arun_1%3Ahold%3Aatt_9",
+    );
+    assert.equal(buildInboxItemHash("  "), "#/plugins/inbox");
+
+    const needsListDef = getCoreAction("needs.list");
+    const parsed = needsListDef.input.parse({
+      needId: "https://thermite.example.com/#/plugins/inbox?item=need_abc123",
+    });
+    assert.equal(parsed.needId, "https://thermite.example.com/#/plugins/inbox?item=need_abc123");
   });
 });

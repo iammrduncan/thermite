@@ -164,6 +164,12 @@ export declare function isApplePlatform(nav?: {
   userAgent?: string;
 }): boolean;
 export declare function formatModShortcut(key: string, apple?: boolean): string;
+export declare function parseInboxItemQuery(query?: string): string;
+export declare function buildInboxItemHash(itemId?: string): string;
+export declare function buildInboxItemUrl(
+  itemId?: string,
+  loc?: { origin?: string; pathname?: string; search?: string } | null,
+): string;
 export declare const THERMY_TOOL_LABELS: Readonly<Record<string, ThermyToolLabelSpec>>;
 export declare function normalizeNeedResolution(raw: unknown): NeedResolution;
 export declare function normalizeInboxActions(actions: unknown): ThermyInboxAction[];
