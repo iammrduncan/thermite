@@ -448,14 +448,14 @@ function supportsProviderSignIn(
   );
 }
 
-function supportsProviderKeyUpdate(
-  p: Api.ProviderRecord,
-  catEntry?: Api.ProviderCatalogItem,
+export function supportsProviderKeyUpdate(
+  p: Pick<Api.ProviderRecord, "authKind" | "hasSecret">,
+  catEntry?: Pick<Api.ProviderCatalogItem, "connect">,
 ): boolean {
   if (p.authKind === "chatgpt_plan" || p.authKind === "grok_plan") return false;
   if (p.authKind === "service_account" || p.authKind === "api_key") return true;
   if (p.authKind === "gateway") return catEntry?.connect !== "device";
-  if (p.authKind === "local_http") return p.hasSecret;
+  if (p.authKind === "local_http") return true;
   return catEntry?.connect === "key";
 }
 
@@ -691,7 +691,11 @@ export function ProvidersTab({ setErr, setNote }: Feedback) {
             return next;
           });
           await view.refresh();
-          setNote(`Updated credentials for ${p.name}. Active runs and defaults preserved.`);
+          setNote(
+            p.hasSecret
+              ? `Updated credentials for ${p.name}. Active runs and defaults preserved.`
+              : `Added API key for ${p.name}. Active runs and defaults preserved.`,
+          );
         },
         (er) => setKeyErr(Api.errMsg(er)),
       )
@@ -894,7 +898,9 @@ export function ProvidersTab({ setErr, setNote }: Feedback) {
                             ? "Close"
                             : p.authKind === "service_account"
                               ? "Update credentials"
-                              : "Update key"}
+                              : p.hasSecret
+                                ? "Update key"
+                                : "Add key"}
                         </P.Button>
                       )}
                       <P.Button
@@ -948,7 +954,9 @@ export function ProvidersTab({ setErr, setNote }: Feedback) {
                             ? "Sign in again"
                             : p.authKind === "service_account"
                               ? "Update credentials"
-                              : "Update key"}
+                              : p.hasSecret
+                                ? "Update key"
+                                : "Add key"}
                         </P.Button>
                       )}
                     </div>
@@ -997,10 +1005,14 @@ export function ProvidersTab({ setErr, setNote }: Feedback) {
                         <label htmlFor={`cred-${p.id}`} className="font-medium text-foreground">
                           {p.authKind === "service_account"
                             ? "New service-account JSON"
-                            : "New API key"}
+                            : p.hasSecret
+                              ? "New API key"
+                              : "API key"}
                         </label>
                         <span className="text-quiet">
-                          Replaces sealed secret in place — active runs and defaults are preserved.
+                          {p.hasSecret
+                            ? "Replaces sealed secret in place — active runs and defaults are preserved."
+                            : "Seals an API key in place for Bearer authentication — active runs and defaults are preserved."}
                         </span>
                       </div>
                       {p.authKind === "service_account" ? (
@@ -1026,7 +1038,7 @@ export function ProvidersTab({ setErr, setNote }: Feedback) {
                             setKeyDraft(e.target.value);
                             if (keyErr) setKeyErr("");
                           }}
-                          placeholder="Paste new API key..."
+                          placeholder={p.hasSecret ? "Paste new API key..." : "Paste API key..."}
                           className="w-full min-w-0 max-w-none font-mono text-base sm:min-w-[220px] sm:flex-1 sm:text-xs"
                           disabled={savingKeyId === p.id}
                         />

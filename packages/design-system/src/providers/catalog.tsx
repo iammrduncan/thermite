@@ -275,6 +275,60 @@ function ProviderTile({
   );
 }
 
+export function isProviderEntryKeyless(
+  entry: Pick<ProviderCatalogEntry, "id" | "keyless">,
+): boolean {
+  return (
+    entry.keyless ??
+    (entry.id === "ollama" ||
+      entry.id === "lmstudio" ||
+      entry.id === "llama-cpp" ||
+      entry.id === "llamacpp" ||
+      entry.id === "vllm")
+  );
+}
+
+export function buildProviderConnectPayload({
+  entry,
+  name,
+  baseUrl,
+  apiKey,
+  serviceAccount,
+  fields,
+  modelIds,
+  context,
+}: {
+  entry: Pick<ProviderCatalogEntry, "id" | "name" | "connect" | "keyless" | "models" | "fields">;
+  name: string;
+  baseUrl: string;
+  apiKey: string;
+  serviceAccount: string;
+  fields: Record<string, string>;
+  modelIds: string;
+  context: string;
+}): ProviderConnectPayload {
+  const isUrl = entry.connect === "url";
+  const isFile = entry.connect === "service-account";
+  const isTyped = entry.models === "typed" || entry.id === "custom";
+  const isKeyless = isProviderEntryKeyless(entry);
+  const showApiKey = !isFile && (isUrl || !isKeyless);
+  const requireApiKey = !isUrl && !isKeyless;
+  const trimmedKey = apiKey.trim();
+
+  return {
+    kind: entry.id,
+    name: name.trim() || entry.name,
+    ...(isFile
+      ? { serviceAccount }
+      : showApiKey && (requireApiKey || trimmedKey)
+        ? { apiKey: requireApiKey ? apiKey : trimmedKey }
+        : {}),
+    ...(entry.fields?.length ? { fields } : {}),
+    ...(isTyped ? { modelIds: listOf(modelIds) } : {}),
+    ...(isUrl ? { baseUrl: baseUrl.trim(), contextWindow: context ? Number(context) : null } : {}),
+  };
+}
+
 /** Provider connection form card supporting API keys, service accounts, custom/LAN URLs, and OAuth slots. */
 export function ProviderConnectCard({
   entry,
@@ -303,13 +357,9 @@ export function ProviderConnectCard({
   const isUrl = entry.connect === "url";
   const isFile = entry.connect === "service-account";
   const isTyped = entry.models === "typed" || entry.id === "custom";
-  const isKeyless =
-    entry.keyless ??
-    (entry.id === "ollama" ||
-      entry.id === "lmstudio" ||
-      entry.id === "llama-cpp" ||
-      entry.id === "llamacpp" ||
-      entry.id === "vllm");
+  const isKeyless = isProviderEntryKeyless(entry);
+  const showApiKey = !isFile && (isUrl || !isKeyless);
+  const requireApiKey = !isUrl && !isKeyless;
 
   const [name, setName] = useState("");
   const [baseUrl, setBaseUrl] = useState(found?.baseUrl ?? entry.baseUrl ?? "");
@@ -337,16 +387,16 @@ export function ProviderConnectCard({
     setError("");
     try {
       await onConnect(
-        {
-          kind: entry.id,
-          name: name.trim() || entry.name,
-          ...(isFile ? { serviceAccount } : isKeyless ? {} : { apiKey }),
-          ...(entry.fields?.length ? { fields } : {}),
-          ...(isTyped ? { modelIds: listOf(modelIds) } : {}),
-          ...(isUrl
-            ? { baseUrl: baseUrl.trim(), contextWindow: context ? Number(context) : null }
-            : {}),
-        },
+        buildProviderConnectPayload({
+          entry,
+          name,
+          baseUrl,
+          apiKey,
+          serviceAccount,
+          fields,
+          modelIds,
+          context,
+        }),
         entry,
       );
     } catch (err) {
@@ -477,13 +527,13 @@ export function ProviderConnectCard({
               </span>
             </label>
           ) : (
-            !isKeyless && (
+            showApiKey && (
               <label className={LABEL_CLASS}>
                 {isUrl ? "API key (optional for local servers)" : "API key"}
                 <Input
                   type="password"
                   autoComplete="off"
-                  required={!isUrl}
+                  required={requireApiKey}
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
                 />

@@ -42,7 +42,7 @@ export interface ProviderCatalogEntry {
   tested?: boolean;
   plugin?: string;
   recommended?: string;
-  /** True for local servers that require no API key (e.g. Ollama, LM Studio, llama.cpp). */
+  /** True when no API key is required (URL providers still show an optional API key input). */
   keyless?: boolean;
 }
 

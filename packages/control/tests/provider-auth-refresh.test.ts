@@ -578,6 +578,49 @@ test("POST /v1/providers/test stamps reauth_required on HTTP 401 and clears it a
     );
     assert.equal(pOk.authStatus, "valid");
     assert.equal(pOk.authError, undefined);
+
+    // 3. Keyless local-openai (hasSecret: false) can add an API key later via PATCH /credentials (#157)
+    const keylessProv = await store.connectProvider({
+      kind: "local-openai",
+      name: "Local Keyless Initially",
+      baseUrl,
+    });
+    assert.equal(keylessProv.hasSecret, false);
+
+    const keylessFail = await fetch(`${ctl.url}/v1/providers/test`, {
+      method: "POST",
+      headers: { cookie: ownerCookie, "content-type": "application/json" },
+      body: JSON.stringify({ providerId: keylessProv.id, kind: "local-openai" }),
+    });
+    assert.equal(keylessFail.status, 200);
+    const keylessFailBody = (await keylessFail.json()) as { ok: boolean; error?: string };
+    assert.equal(keylessFailBody.ok, false);
+    assert.ok(keylessFailBody.error?.includes("401"));
+
+    const addKey = await fetch(`${ctl.url}/v1/providers/${keylessProv.id}/credentials`, {
+      method: "PATCH",
+      headers: { cookie: ownerCookie, "content-type": "application/json" },
+      body: JSON.stringify({ apiKey: "example-valid-local-token" }),
+    });
+    assert.equal(addKey.status, 200);
+    const addKeyBody = (await addKey.json()) as {
+      provider: { hasSecret: boolean; authStatus?: string };
+    };
+    assert.equal(addKeyBody.provider.hasSecret, true);
+    assert.equal(addKeyBody.provider.authStatus, "valid");
+
+    const keylessHealed = await fetch(`${ctl.url}/v1/providers/test`, {
+      method: "POST",
+      headers: { cookie: ownerCookie, "content-type": "application/json" },
+      body: JSON.stringify({ providerId: keylessProv.id, kind: "local-openai" }),
+    });
+    assert.equal(keylessHealed.status, 200);
+    const keylessHealedBody = (await keylessHealed.json()) as {
+      ok: boolean;
+      models?: Array<{ id: string }>;
+    };
+    assert.equal(keylessHealedBody.ok, true);
+    assert.ok(keylessHealedBody.models?.some((m) => m.id === "local-qwen-32b"));
   } finally {
     await ctl.close();
     await new Promise<void>((resolve) => mockUpstream.close(() => resolve()));

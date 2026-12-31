@@ -34,7 +34,7 @@ On any connected provider row in **Setup › Providers**:
 
 - **Set default** — marks this provider as the **Workspace default** (`setAsWorkspaceDefault: true`).
 - **Default model** — sets the fallback model ID and effort level used whenever a campaign omits explicit model fields.
-- **Update key** / **Update credentials** / **Sign in again** — rotates sealed credentials or re-authenticates OAuth in place without changing the provider ID or disrupting active runs.
+- **Add key** / **Update key** / **Update credentials** / **Sign in again** — adds or rotates sealed credentials (including optional Bearer API keys on `local_http` / `local-openai` endpoints) or re-authenticates OAuth in place without changing the provider ID or disrupting active runs.
 - **Edit endpoint** — updates a provider's custom `baseUrl` in place (`PATCH /v1/providers/:providerId/endpoint`, owner session only).
 - **Test** — re-verifies connectivity (auto-refreshing OAuth tokens when applicable) and invalidates cached model lists on refresh.
 

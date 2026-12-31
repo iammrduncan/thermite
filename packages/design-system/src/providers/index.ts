@@ -1,4 +1,10 @@
-export { ProviderCatalog, type ProviderCatalogWords, ProviderConnectCard } from "./catalog.tsx";
+export {
+  buildProviderConnectPayload,
+  isProviderEntryKeyless,
+  ProviderCatalog,
+  type ProviderCatalogWords,
+  ProviderConnectCard,
+} from "./catalog.tsx";
 export { DeviceCodePanel, QrCode } from "./device-code-panel.tsx";
 export { ProviderMark } from "./mark.tsx";
 export { aboutModel, ModelCombobox, type ModelComboboxProps } from "./model-combobox.tsx";
