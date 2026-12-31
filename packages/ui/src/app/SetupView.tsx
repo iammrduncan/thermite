@@ -3938,6 +3938,15 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
   );
 }
 
+export interface AppearanceThemeViewData {
+  rawTheme: Record<string, unknown>;
+  activePlugin: string | null;
+  activeSurface: UiSurfaceStyle;
+  activeAvatar: AvatarLook | null;
+  plugins: readonly Api.PluginSummary[];
+  available: readonly Api.PluginCatalogItem[];
+}
+
 export function AppearanceTab({
   client,
   colorMode,
@@ -3945,11 +3954,13 @@ export function AppearanceTab({
   onOpenPlugins,
   setErr,
   setNote,
+  initialData,
 }: {
   client: ThermiteClient;
   colorMode: ColorMode;
   onColorModeChange: (mode: ColorMode) => void;
   onOpenPlugins: () => void;
+  initialData?: AppearanceThemeViewData;
 } & Feedback) {
   const liveAvatarLook = useThermyAvatarLook();
   const [applyingSlug, setApplyingSlug] = useState<string | null>(null);
@@ -3962,29 +3973,33 @@ export function AppearanceTab({
   const avatarSaveSeqRef = useRef(0);
   const inFlightMutationsRef = useRef(0);
 
-  const view = useAsync(async () => {
-    const [settingsRes, pluginsRes] = await Promise.all([
-      client
-        .call("settings.get", { section: "theme" })
-        .catch(() => ({ settings: {} as Record<string, unknown> })),
-      client.call("plugins.list", {}),
-    ]);
-    const rawTheme = readThemeObject(settingsRes.settings);
-    const activeSurface = readActiveThemeSurface(settingsRes.settings);
-    const activeAvatar = readActiveThemeAvatar(settingsRes.settings);
-    if (inFlightMutationsRef.current === 0) {
-      applyThemeSurfaceDom(activeSurface);
-      setThermyAvatarLook(activeAvatar);
-    }
-    return {
-      rawTheme,
-      activePlugin: readActiveThemePlugin(settingsRes.settings),
-      activeSurface,
-      activeAvatar,
-      plugins: pluginsRes.plugins,
-      available: pluginsRes.available ?? [],
-    };
-  });
+  const view = useAsync<AppearanceThemeViewData>(
+    async () => {
+      const [settingsRes, pluginsRes] = await Promise.all([
+        client
+          .call("settings.get", { section: "theme" })
+          .catch(() => ({ settings: {} as Record<string, unknown> })),
+        client.call("plugins.list", {}),
+      ]);
+      const rawTheme = readThemeObject(settingsRes.settings);
+      const activeSurface = readActiveThemeSurface(settingsRes.settings);
+      const activeAvatar = readActiveThemeAvatar(settingsRes.settings);
+      if (inFlightMutationsRef.current === 0) {
+        applyThemeSurfaceDom(activeSurface);
+        setThermyAvatarLook(activeAvatar);
+      }
+      return {
+        rawTheme,
+        activePlugin: readActiveThemePlugin(settingsRes.settings),
+        activeSurface,
+        activeAvatar,
+        plugins: pluginsRes.plugins,
+        available: pluginsRes.available ?? [],
+      };
+    },
+    0,
+    initialData,
+  );
 
   useEffect(() => {
     const onRefresh = (ev: Event) => {
@@ -4283,9 +4298,9 @@ export function AppearanceTab({
                     </P.Badge>
                   )}
                 </div>
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
                   <ThemeSwatches swatches={defaultSwatches} />
-                  <span className="text-[11px] text-quiet">
+                  <span className="min-w-0 text-[11px] leading-snug text-quiet">
                     {applyingSlug === "__default__" ? "Applying..." : "Light & Dark"}
                   </span>
                 </div>
@@ -4304,8 +4319,8 @@ export function AppearanceTab({
                     onClick={() => applyTheme(p.name, p.cssEntry, label)}
                     className={
                       isActive
-                        ? "flex flex-col gap-3 rounded-md border border-brand-accent bg-card p-3.5 text-left ring-1 ring-brand-accent/40 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
-                        : "flex flex-col gap-3 rounded-md border bg-card p-3.5 text-left outline-none transition-colors hover:bg-surface-header focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                        ? "flex min-w-0 flex-col gap-3 rounded-md border border-brand-accent bg-card p-3.5 text-left ring-1 ring-brand-accent/40 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                        : "flex min-w-0 flex-col gap-3 rounded-md border bg-card p-3.5 text-left outline-none transition-colors hover:bg-surface-header focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
                     }
                   >
                     <div className="flex items-start justify-between gap-2">
@@ -4327,9 +4342,9 @@ export function AppearanceTab({
                         </P.Badge>
                       )}
                     </div>
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
                       <ThemeSwatches swatches={swatches} />
-                      <span className="text-[11px] text-quiet">
+                      <span className="min-w-0 break-words text-[11px] leading-snug text-quiet">
                         {applyingSlug === p.name ? "Applying..." : formatThemeTraits(p.theme)}
                       </span>
                     </div>
@@ -4349,7 +4364,7 @@ export function AppearanceTab({
                     return (
                       <div
                         key={a.name}
-                        className="flex flex-col justify-between gap-3 rounded-md border bg-card p-3.5"
+                        className="flex min-w-0 flex-col justify-between gap-3 rounded-md border bg-card p-3.5"
                       >
                         <div className="flex flex-col gap-2">
                           <div className="flex min-w-0 items-center gap-2.5">
@@ -4367,10 +4382,10 @@ export function AppearanceTab({
                             <p className="text-xs leading-relaxed text-soft">{a.description}</p>
                           )}
                         </div>
-                        <div className="flex items-end justify-between gap-2 pt-1">
-                          <div className="flex flex-col gap-1">
+                        <div className="flex flex-wrap items-end justify-between gap-2 pt-1">
+                          <div className="flex min-w-0 flex-1 flex-col gap-1">
                             <ThemeSwatches swatches={swatches} />
-                            <span className="whitespace-nowrap text-[11px] text-quiet">
+                            <span className="min-w-0 break-words text-[11px] leading-snug text-quiet">
                               {formatThemeTraits(a.theme)}
                             </span>
                           </div>

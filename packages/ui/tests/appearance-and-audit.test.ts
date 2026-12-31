@@ -286,8 +286,104 @@ describe("ui-feedback-20261220 Batch 2 ui-views: Appearance, Avatar Studio, Floa
       "Dark only · Canvas / GPU effect",
     );
 
+    // SSR render check: AppearanceTab renders "Canvas / GPU effect" only on gpuEffect: true cards (installed + available)
+    const populatedHtml = renderToStaticMarkup(
+      createElement(AppearanceTab, {
+        client: MOCK_CLIENT,
+        colorMode: "dark",
+        onColorModeChange: () => {},
+        onOpenPlugins: () => {},
+        setErr: () => {},
+        setNote: () => {},
+        initialData: {
+          rawTheme: { plugin: "theme-canvas-gpu", surface: "glass" },
+          activePlugin: "theme-canvas-gpu",
+          activeSurface: "glass",
+          activeAvatar: null,
+          plugins: [
+            {
+              name: "theme-canvas-gpu",
+              version: "1.0.0",
+              description: "Dark WebGL2 theme.",
+              enabled: true,
+              cssEntry: "/v1/plugins/theme-canvas-gpu/theme.css?v=111111111111",
+              uiEntry: "/v1/plugins/theme-canvas-gpu/ui.js",
+              theme: {
+                label: "Canvas Glow",
+                modes: ["dark"],
+                gpuEffect: true,
+                swatches: { bg: "#05070a", fg: "#f4f6fb", accent: "#60a5fa" },
+              },
+            },
+            {
+              name: "theme-slate",
+              version: "1.0.0",
+              description: "CSS-only slate palette.",
+              enabled: true,
+              cssEntry: "/v1/plugins/theme-slate/theme.css?v=222222222222",
+              theme: {
+                label: "Slate",
+                modes: ["light", "dark"],
+                swatches: { bg: "#f8fafc", fg: "#0f172a", accent: "#4338ca" },
+              },
+            },
+          ],
+          available: [
+            {
+              name: "theme-available-gpu",
+              version: "1.0.0",
+              description: "Available GPU shader theme.",
+              source: "theme-available-gpu",
+              theme: {
+                label: "Aurora Shader",
+                modes: ["light", "dark"],
+                gpuEffect: true,
+                swatches: { bg: "#090d16", fg: "#eef2ff", accent: "#38bdf8" },
+              },
+            },
+            {
+              name: "theme-cobalt",
+              version: "1.0.0",
+              description: "Bundled CSS-only Cobalt theme.",
+              source: "theme-cobalt",
+              theme: {
+                label: "Cobalt",
+                modes: ["light", "dark"],
+                gpuEffect: false,
+                swatches: { bg: "#f5f8fc", fg: "#0b192c", accent: "#0c5db9" },
+              },
+            },
+          ],
+        },
+      }),
+    );
+
+    const installedGpuIdx = populatedHtml.indexOf("Canvas Glow");
+    const installedCssIdx = populatedHtml.indexOf("theme-slate");
+    const availableGpuIdx = populatedHtml.indexOf("Aurora Shader");
+    const availableCssIdx = populatedHtml.indexOf("Cobalt");
+    assert.ok(installedGpuIdx >= 0 && installedCssIdx > installedGpuIdx);
+    assert.ok(availableGpuIdx > installedCssIdx && availableCssIdx > availableGpuIdx);
+
+    const installedGpuSlice = populatedHtml.slice(installedGpuIdx, installedCssIdx);
+    const installedCssSlice = populatedHtml.slice(installedCssIdx, availableGpuIdx);
+    const availableGpuSlice = populatedHtml.slice(availableGpuIdx, availableCssIdx);
+    const availableCssSlice = populatedHtml.slice(availableCssIdx);
+
+    assert.match(installedGpuSlice, /Dark only · Canvas \/ GPU effect/);
+    assert.doesNotMatch(installedCssSlice, /Canvas \/ GPU effect/);
+    assert.match(installedCssSlice, /Light &amp; Dark/);
+    assert.match(
+      availableGpuSlice,
+      /<span class="min-w-0 break-words text-\[11px\] leading-snug text-quiet">Light &amp; Dark · Canvas \/ GPU effect<\/span>/,
+    );
+    assert.doesNotMatch(availableGpuSlice, /<span[^>]*whitespace-nowrap[^>]*>Light &amp; Dark/);
+    assert.doesNotMatch(availableCssSlice, /Canvas \/ GPU effect/);
+    assert.match(availableCssSlice, /Light &amp; Dark/);
+
     // Source verification: Warm Orange swatches preserved, settings.update merges theme, LookEditor + setThermyAvatarLook wired
     const setupSrc = readSrc("src/app/SetupView.tsx");
+    assert.doesNotMatch(setupSrc, /whitespace-nowrap[^>]*>\s*\{formatThemeTraits/);
     assert.match(setupSrc, /#b83c0a/);
     assert.match(setupSrc, /#f0712a/);
     assert.match(setupSrc, /from "@iammrduncan\/magnesium\/avatars"/);

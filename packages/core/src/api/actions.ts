@@ -2261,7 +2261,7 @@ const Plug = o({
   enabled: b.describe("True when the plugin is currently active."),
   uiEntry: opt.describe("Control HTTP path serving the plugin's UI bundle, if any."),
   cssEntry: opt.describe("Control HTTP path serving the plugin's theme CSS, if any."),
-  theme: ThemeMetaSchema.optional().describe("Theme display metadata for CSS theme plugins."),
+  theme: ThemeMetaSchema.optional().describe("Theme display metadata for theme plugins."),
   seededByDefault: ob.describe("True when enabled automatically in fresh workspaces."),
   core: ob.describe("True for core bundled Control plugins."),
   bundled: ob.describe("True when shipped inside the Control distribution."),

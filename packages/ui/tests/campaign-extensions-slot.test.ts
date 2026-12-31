@@ -212,10 +212,20 @@ describe("Wave C REQ-103: 12th plugin UI slot campaign.advanced.section & extens
     assert.equal(pluginBridgeMod.getSlots("campaign.advanced.section").length, 0);
   });
 
-  it("unregisterPlugin runs a plugin's cleanups once, past a faulty one, and leaves other plugins alone", (t) => {
+  it("unregisterPlugin runs a plugin's cleanups once, past a faulty one, tears down slots/tabs, and validates inputs", (t) => {
     const errors = t.mock.method(console, "error", () => {});
     const ran: string[] = [];
-    const { registerCleanup, unregisterPlugin } = pluginBridgeMod;
+    const { registerCleanup, registerSlot, getSlots, unregisterPlugin } = pluginBridgeMod;
+
+    assert.throws(() => registerCleanup("temp-ext", null as unknown as () => void), TypeError);
+    assert.throws(() => registerCleanup("   ", () => {}), TypeError);
+
+    registerSlot({
+      id: "temp-ext-cleanup-slot",
+      pluginName: "temp-ext",
+      slot: "campaign.advanced.section",
+      render: () => createElement("div", null, "temp"),
+    });
     registerCleanup("temp-ext", () => {
       ran.push("faulty");
       throw new Error("boom");
@@ -227,11 +237,175 @@ describe("Wave C REQ-103: 12th plugin UI slot campaign.advanced.section & extens
     unregisterPlugin("temp-ext");
     assert.deepEqual(ran, ["faulty", "second"]);
     assert.equal(errors.mock.callCount(), 1);
+    assert.equal(
+      getSlots("campaign.advanced.section").length,
+      0,
+      "throwing cleanup must not prevent slot teardown",
+    );
 
     unregisterPlugin("temp-ext");
     assert.equal(ran.length, 2, "a second disable must not run them again");
     unregisterPlugin("other-ext");
     assert.deepEqual(ran, ["faulty", "second", "other"]);
+  });
+
+  it("createPluginUiLoader handles disable->re-enable in-flight race, rejected-load partial cleanup, and sign-out cleanup", async () => {
+    const { getSlots, getTabs, registerCleanup, registerSlot, registerTab } = pluginBridgeMod;
+
+    const makePlugin = (name: string, enabled: boolean, uiEntry: string) => ({
+      name,
+      version: "1.0.0",
+      description: `${name} test plugin`,
+      enabled,
+      uiEntry,
+    });
+
+    function deferred<T = void>() {
+      let resolve!: (value: T) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    }
+
+    // 1. Disable -> re-enable while Load #1 is still in flight: Load #1 is cleaned up without wiping Load #2
+    const events: string[] = [];
+    const loadedUrls: string[] = [];
+    const load1Gate = deferred<void>();
+    let loadCalls = 0;
+
+    const loader1 = pluginBridgeMod.createPluginUiLoader({
+      loadModule: async (url) => {
+        loadedUrls.push(url);
+        const call = ++loadCalls;
+        if (call === 1) {
+          await load1Gate.promise;
+          registerCleanup("race-theme", () => events.push("cleanup-1"));
+          registerSlot({
+            id: "race-slot-1",
+            pluginName: "race-theme",
+            slot: "shell.corner",
+            render: () => null,
+          });
+          return;
+        }
+        registerCleanup("race-theme", () => events.push("cleanup-2"));
+        registerSlot({
+          id: "race-slot-2",
+          pluginName: "race-theme",
+          slot: "shell.corner",
+          render: () => null,
+        });
+      },
+    });
+
+    const sync1 = loader1.sync([makePlugin("race-theme", true, "/v1/plugins/race-theme/ui.js")]);
+    // Disable then immediately re-enable while Load #1 is still pending
+    await loader1.sync([makePlugin("race-theme", false, "/v1/plugins/race-theme/ui.js")]);
+    const sync2 = loader1.sync([makePlugin("race-theme", true, "/v1/plugins/race-theme/ui.js")]);
+
+    load1Gate.resolve();
+    await Promise.all([sync1, sync2]);
+
+    assert.equal(loadedUrls.length, 2);
+    assert.equal(loadedUrls[0], "/v1/plugins/race-theme/ui.js");
+    assert.match(loadedUrls[1] ?? "", /^\/v1\/plugins\/race-theme\/ui\.js\?reload=\d+$/);
+    assert.deepEqual(events, ["cleanup-1"]);
+    assert.deepEqual(
+      getSlots("shell.corner")
+        .filter((s) => s.pluginName === "race-theme")
+        .map((s) => s.id),
+      ["race-slot-2"],
+      "stale Load #1 slot must be removed while Load #2 slot stays active",
+    );
+    assert.equal(loader1.active.get("race-theme"), "/v1/plugins/race-theme/ui.js");
+
+    // Final disable cleans up Load #2 cleanly
+    await loader1.sync([]);
+    assert.deepEqual(events, ["cleanup-1", "cleanup-2"]);
+    assert.equal(getSlots("shell.corner").filter((s) => s.pluginName === "race-theme").length, 0);
+
+    // 2. Rejected load cleans up partial registerCleanup / registerSlot / registerTab registrations
+    const partialCleanups: string[] = [];
+    const loggedErrors: Array<{ name: string; url: string; err: unknown }> = [];
+    const loader2 = pluginBridgeMod.createPluginUiLoader({
+      onError: (name, url, err) => loggedErrors.push({ name, url, err }),
+      loadModule: async () => {
+        registerCleanup("broken-theme", () => partialCleanups.push("partial-cleanup"));
+        registerSlot({
+          id: "broken-slot",
+          pluginName: "broken-theme",
+          slot: "shell.corner",
+          render: () => null,
+        });
+        registerTab({
+          id: "broken-tab",
+          pluginName: "broken-theme",
+          label: "Broken",
+          render: () => null,
+        });
+        throw new Error("module evaluation failed");
+      },
+    });
+
+    await loader2.sync([makePlugin("broken-theme", true, "/v1/plugins/broken-theme/ui.js")]);
+    assert.deepEqual(partialCleanups, ["partial-cleanup"]);
+    assert.equal(getSlots("shell.corner").filter((s) => s.pluginName === "broken-theme").length, 0);
+    assert.equal(getTabs().filter((t) => t.pluginName === "broken-theme").length, 0);
+    assert.equal(loader2.active.has("broken-theme"), false);
+    assert.equal(loggedErrors.length, 1);
+
+    // 3. Sign-out (unregisterAll) cleans both active and still-in-flight plugins and preserves reload cache-busting
+    const signOutEvents: string[] = [];
+    const signOutUrls: string[] = [];
+    const slowGate = deferred<void>();
+    const loader3 = pluginBridgeMod.createPluginUiLoader({
+      loadModule: async (url) => {
+        signOutUrls.push(url);
+        if (url.startsWith("/v1/plugins/slow-theme/")) {
+          await slowGate.promise;
+          registerCleanup("slow-theme", () => signOutEvents.push("slow-cleaned"));
+          registerSlot({
+            id: "slow-slot",
+            pluginName: "slow-theme",
+            slot: "shell.corner",
+            render: () => null,
+          });
+          return;
+        }
+        registerCleanup("fast-theme", () => signOutEvents.push("fast-cleaned"));
+        registerSlot({
+          id: "fast-slot",
+          pluginName: "fast-theme",
+          slot: "shell.corner",
+          render: () => null,
+        });
+      },
+    });
+
+    await loader3.sync([makePlugin("fast-theme", true, "/v1/plugins/fast-theme/ui.js")]);
+    const slowSync = loader3.sync([
+      makePlugin("fast-theme", true, "/v1/plugins/fast-theme/ui.js"),
+      makePlugin("slow-theme", true, "/v1/plugins/slow-theme/ui.js"),
+    ]);
+
+    loader3.unregisterAll();
+    assert.deepEqual(signOutEvents, ["fast-cleaned"]);
+    assert.equal(loader3.active.size, 0);
+    assert.equal(getSlots("shell.corner").filter((s) => s.pluginName === "fast-theme").length, 0);
+
+    slowGate.resolve();
+    await slowSync;
+    assert.deepEqual(signOutEvents, ["fast-cleaned", "slow-cleaned"]);
+    assert.equal(getSlots("shell.corner").filter((s) => s.pluginName === "slow-theme").length, 0);
+
+    // Re-signing in reloads previously seen entry with ?reload= so ESM re-evaluates cleanly
+    await loader3.sync([makePlugin("fast-theme", true, "/v1/plugins/fast-theme/ui.js")]);
+    assert.match(signOutUrls.at(-1) ?? "", /^\/v1\/plugins\/fast-theme\/ui\.js\?reload=\d+$/);
+    loader3.unregisterAll();
+    assert.deepEqual(signOutEvents, ["fast-cleaned", "slow-cleaned", "fast-cleaned"]);
   });
 
   it("serializes campaign extensions into thermite.yaml across all 3 modes when overridden and omits them when inheriting defaults", () => {

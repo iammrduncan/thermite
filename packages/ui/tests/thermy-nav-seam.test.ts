@@ -253,6 +253,9 @@ describe("Plugin-agnostic UI view & intra-RunView read-only navigation seam", ()
     try {
       const runtime = pluginBridgeMod.installPluginRuntimeBridge(MOCK_CLIENT);
       assert.strictEqual(fakeWindow.__THERMITE_PLUGIN_RUNTIME__, runtime);
+      assert.equal(Object.isFrozen(runtime), true);
+      assert.equal(typeof runtime.registerCleanup, "function");
+      assert.strictEqual(runtime.registerCleanup, pluginBridgeMod.registerCleanup);
       assert.equal(typeof runtime.getUiView, "function");
       assert.equal(typeof runtime.subscribeUiView, "function");
       assert.equal(typeof runtime.dispatchUiNavigation, "function");

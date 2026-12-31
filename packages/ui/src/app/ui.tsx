@@ -578,6 +578,7 @@ export const ElapsedTime = memo(function ElapsedTime({
 export function useAsync<T>(
   loader: (signal?: AbortSignal) => Promise<T>,
   key: string | number = 0,
+  initialData?: T,
 ) {
   const ref = useRef(loader);
   ref.current = loader;
@@ -587,8 +588,8 @@ export function useAsync<T>(
   const trailingRefreshRef = useRef(false);
   const mountedRef = useRef(true);
   const [st, setSt] = useState<{ data: T | null; loading: boolean; error: string }>({
-    data: null,
-    loading: true,
+    data: initialData ?? null,
+    loading: initialData === undefined,
     error: "",
   });
 

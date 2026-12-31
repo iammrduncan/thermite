@@ -5,6 +5,7 @@
   "description": "Thermite Sans-I/O core reducers, bus contracts, API registry, policy, and plugin interfaces.",
   "license": "Apache-2.0",
   "type": "module",
+  "sideEffects": false,
   "engines": {
     "node": ">=22.19"
   },
