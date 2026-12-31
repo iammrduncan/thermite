@@ -54,6 +54,8 @@ Complete reference for environment variables, network ports, and filesystem path
 | `THERMITE_PLUGINS_DIR` | *(bundled `plugins/`)* | Optional override directory scanned by `thermite-runner` and `thermite join` for runner-capable device, transport, and artifact provider plugins (`availableArtifactProviders`). |
 | `THERMITE_NATS_PREFER_WS` | `0` | Set `1` to prefer `wss://<control>/nats` over direct NATS TCP `:4222`. |
 | `THERMITE_WS_FALLBACK_URL` | *(from `runner.json`)* | Optional `ws://` or `wss://` NATS WebSocket fallback URL override (credentials in URL rejected). |
+| `THERMITE_WALL_IMAGE` | `docker.io/library/alpine:3.20` | Container wall self-test image pre-pulled by `join.sh` when installing `--wall container`. |
+| `THERMITE_LOCAL_HOST_JSON` | `/var/lib/thermite/data/local-host.json` | Optional path override used by `join.sh` when syncing an enrolled local runner's `machineId` and wall metadata back into Control's local-host descriptor. |
 
 > Note: Runner-local policy options live in `runner.json` under `runtimePolicy` (never campaign YAML), including `allowHostHiddenInputs` (`false` by default — must be set to `true` on the runner host to permit `judge.hidden.*` inputs on unsandboxed `wall-host`), `allowDockerfileBuild`, `requireDigestPin`, `imagePolicyMode`, `allowedImages`, `allowedHostEnv`, `artifactPlugins`, `lockArtifactPlugins`, and `allowNotebookEgress`. On `setup.sh` Control hosts, set runner-specific environment overrides (`THERMITE_PLUGINS_DIR`, `THERMITE_NATS_PREFER_WS`, `THERMITE_WS_FALLBACK_URL`) in `/etc/thermite/runner.env` (`0600 root:root`), not `/etc/thermite/thermite.env`.
 

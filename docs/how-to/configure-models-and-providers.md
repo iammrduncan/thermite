@@ -24,9 +24,9 @@ Choose any entry from the provider catalog:
 | **LM Studio** | `lmstudio` | `http://127.0.0.1:1234/v1` | Keyless LAN HTTP (optional key) |
 | **Custom OpenAI-compatible** | `local-openai` | User-specified URL | Optional API key |
 
-1. Fill in the API key, complete the browser/device-code sign-in flow, or confirm the local LAN base URL.
-2. Click **Test** to run an SSRF-hardened live check from Control before saving.
-3. Click **Connect**. Control seals credentials at rest with `/etc/thermite/secret.key` (AES-256-GCM).
+1. Fill in the API key (or optional key for local HTTP servers), complete the browser/device-code sign-in flow, or confirm the local LAN base URL.
+2. Click **Add**. Control seals credentials at rest with `/etc/thermite/secret.key` (AES-256-GCM).
+3. Click **Test** on the connected provider row to run an SSRF-hardened live check from Control and refresh discovered models.
 
 ### Manage connected providers in place
 
