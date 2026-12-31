@@ -33,36 +33,41 @@ function isSameOrInside(root: string, target: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
-async function canonicalizeWithAncestorWalk(rawFsPath: string, hops = 0): Promise<string> {
-  if (hops > MAX_SYMLINK_HOPS) throw forb("Local Git path exceeds symlink resolution limit.");
-  const abs = path.resolve(rawFsPath);
-  const tail: string[] = [];
-  for (let cur = abs; ; ) {
-    try {
-      const real = await fs.realpath(cur);
-      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code !== "ENOENT") {
-        throw forb(`Local Git path cannot be resolved safely (${code ?? "error"}).`);
-      }
-      // Catch dangling symlinks pointing at restricted paths rather than walking past them.
-      const lst = await fs.lstat(cur).catch((lerr: unknown) => {
-        const lcode = (lerr as NodeJS.ErrnoException | null)?.code;
-        if (lcode === "ENOENT") return null;
-        throw forb(`Local Git path cannot be inspected safely (${lcode ?? "error"}).`);
-      });
-      if (lst?.isSymbolicLink()) {
-        const target = path.resolve(path.dirname(cur), await fs.readlink(cur));
-        const nextPath = tail.length > 0 ? path.join(target, ...tail.reverse()) : target;
-        return canonicalizeWithAncestorWalk(nextPath, hops + 1);
-      }
-      const parent = path.dirname(cur);
-      if (parent === cur) return tail.length > 0 ? path.join(cur, ...tail.reverse()) : cur;
-      tail.push(path.basename(cur));
-      cur = parent;
+/**
+ * POSIX-exact canonicalizer that resolves existing and dangling symlinks segment-by-segment
+ * against the real parent directory before collapsing `..` segments, preventing bypasses via
+ * relative dangling symlinks or `..` traversals through symlinked parent directories.
+ */
+async function canonicalizePosixPath(rawFsPath: string): Promise<string> {
+  const base = path.isAbsolute(rawFsPath) ? "" : await fs.realpath(process.cwd());
+  const queue = [...(base ? base.split("/") : []), ...rawFsPath.split("/")].filter(Boolean);
+  let cur = "/";
+  let hops = 0;
+  while (queue.length > 0) {
+    const seg = queue.shift() ?? "";
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      cur = path.dirname(cur);
+      continue;
     }
+    const next = path.join(cur, seg);
+    const lst = await fs.lstat(next).catch((err: unknown) => {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT") return null;
+      throw forb(`Local Git path cannot be resolved safely (${code ?? "error"}).`);
+    });
+    if (lst?.isSymbolicLink()) {
+      hops += 1;
+      if (hops > MAX_SYMLINK_HOPS) throw forb("Local Git path exceeds symlink resolution limit.");
+      const target = await fs.readlink(next);
+      const targetSegs = target.split("/").filter(Boolean);
+      if (path.isAbsolute(target)) cur = "/";
+      queue.unshift(...targetSegs);
+      continue;
+    }
+    cur = next;
   }
+  return cur;
 }
 
 async function collectBlockedRoots(dataDir: string): Promise<string[]> {
@@ -72,7 +77,7 @@ async function collectBlockedRoots(dataDir: string): Promise<string[]> {
     roots.add(abs);
     const canon =
       (await fs.realpath(abs).catch(() => null)) ??
-      (await canonicalizeWithAncestorWalk(abs).catch(() => null));
+      (await canonicalizePosixPath(abs).catch(() => null));
     if (canon) roots.add(canon);
   }
   return [...roots];
@@ -105,7 +110,7 @@ export async function assertSafeLocalGitPath(
     throw forb("Local filesystem Git paths are not permitted by policy.");
   }
 
-  const canonical = await canonicalizeWithAncestorWalk(fsPath);
+  const canonical = await canonicalizePosixPath(fsPath);
   for (const blocked of await collectBlockedRoots(opts.dataDir)) {
     if (isSameOrInside(blocked, canonical)) {
       throw forb(`Local Git path resolves inside restricted directory ("${blocked}").`);

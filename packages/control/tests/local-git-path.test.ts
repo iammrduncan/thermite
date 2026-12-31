@@ -94,6 +94,30 @@ describe("Wave 0: assertSafeLocalGitPath confinement (B3 / REQ-198)", () => {
       await expectCode(() => assertSafeLocalGitPath(p, { dataDir }), "FORBIDDEN", p);
     }
 
+    // Relative dangling symlink inside symlinked parent dir & `..` traversal through symlinked dir
+    const realBase = path.join(tmpRoot, "real");
+    const nestedData = path.join(realBase, "control-data");
+    const realX = path.join(realBase, "x");
+    await Promise.all([
+      fs.mkdir(nestedData, { recursive: true }),
+      fs.mkdir(realX, { recursive: true }),
+    ]);
+    await fs.symlink("../control-data/missing", path.join(realX, "b"));
+    await fs.symlink(realX, path.join(tmpRoot, "a"));
+    await expectCode(
+      () => assertSafeLocalGitPath(path.join(tmpRoot, "a", "b"), { dataDir: nestedData }),
+      "FORBIDDEN",
+      "relative dangling symlink inside symlinked parent dir",
+    );
+    await expectCode(
+      () =>
+        assertSafeLocalGitPath(`${path.join(tmpRoot, "a")}/../control-data/missing`, {
+          dataDir: nestedData,
+        }),
+      "FORBIDDEN",
+      "dot-dot traversal across symlinked dir into nested dataDir",
+    );
+
     await expectCode(
       () => assertSafeLocalGitPath(safeRepoDir, { dataDir, allowLocal: false }),
       "FORBIDDEN",
@@ -115,6 +139,9 @@ describe("Wave 0: assertSafeLocalGitPath confinement (B3 / REQ-198)", () => {
       "/tmp/a\nb",
       "file://evil.example/r.git",
       "file://127.0.0.1/r.git",
+      "file:///tmp/safe#/../secret.git",
+      "file:///tmp/safe?../secret.git",
+      "file:///%76ar/lib/thermite/data/repos/%ZZ/..",
       "https://github.com/o/r.git",
       "ssh://git@github.com/o/r.git",
     ]) {

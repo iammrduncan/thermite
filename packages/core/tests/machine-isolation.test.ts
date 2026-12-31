@@ -494,6 +494,11 @@ describe("Wave 0: Auditor directives, API/wall contracts, campaign overlaps & fi
       "file://localhost:8080/repo.git",
       "file://user:pass@localhost/repo.git",
       "file:///srv/demo%00.git",
+      "file:///tmp/safe#/../secret.git",
+      "file:///tmp/safe?../secret.git",
+      "file:///tmp/safe#",
+      "file:///tmp/safe?",
+      "file:///%76ar/lib/thermite/data/repos/%ZZ/..",
     ]) {
       assert.equal(parseGitRemoteUrl(bad), null, bad);
       assert.equal(validateSafeRepoUrl(bad).ok, false, bad);

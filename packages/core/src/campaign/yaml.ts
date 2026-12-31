@@ -50,6 +50,7 @@ import {
   CampaignExtensionsSchema,
 } from "../plugin/agent-extensions.ts";
 import { type CampaignPlugin, resolveModeRuntimeRequirements } from "../plugin/types.ts";
+import { matchSafeGlob } from "./goal-select.ts";
 
 export type { CampaignExtensionOverride, CampaignExtensions };
 export {
@@ -1325,264 +1326,99 @@ export function isPathBlockedByRuntime(
   return target === blocked || target.startsWith(`${blocked}/`);
 }
 
-const MAX_OV_LEN = 512;
 const SCRIPT_EXT_RE =
-  /\.(?:sh|bash|zsh|ksh|ash|py|mjs|cjs|js|ts|mts|cts|rb|pl|awk|lua|ps1|mk|cmake)$/i;
-const SCRIPT_BASES = new Set([
-  "makefile",
-  "gnumakefile",
-  "cmakelists.txt",
-  "justfile",
-  "rakefile",
-  "conftest.py",
-]);
+  /(?:^|\/)(?:(?:gnu)?makefile|cmakelists\.txt|justfile|rakefile|conftest\.py)$|\.(?:sh|bash|zsh|py|mjs|cjs|js|ts|mts|rb|pl|awk|lua|ps1|mk|cmake)$/i;
 const INTERP_RE =
-  /^(?:python(?:\d+(?:\.\d+)*)?|pypy3?|node|deno|bun|tsx|ts-node|sh|bash|zsh|dash|ksh|ash|perl|ruby|php|lua|g?awk|pwsh|powershell)$/i;
-const TEST_RUNNERS = new Set(["pytest", "py.test", "vitest", "jest", "mocha", "bats"]);
-const COMPILERS = new Set([
-  "cc",
-  "gcc",
-  "g++",
-  "c++",
-  "clang",
-  "clang++",
-  "nvcc",
-  "hipcc",
-  "rustc",
-  "zig",
-  "javac",
-  "ld",
-  "ar",
-  "as",
-]);
-const VAL_FLAGS = new Set([
-  "-m",
-  "-c",
-  "-e",
-  "-w",
-  "-x",
-  "-r",
-  "-i",
-  "-o",
-  "--eval",
-  "--require",
-  "--loader",
-  "--import",
-  "--out",
-  "--output",
-  "--config",
-]);
+  /^(?:python(?:\d+(?:\.\d+)*)?|pypy3?|node|deno|bun|tsx|ts-node|sh|bash|zsh|dash|perl|ruby|php|lua|g?awk|pwsh)$/i;
+const TEST_RE = /^(?:pytest|py\.test|vitest|jest|mocha|bats)$/i;
+const COMPILER_RE = /^(?:cc|g?cc|g\+\+|c\+\+|clang(?:\+\+)?|nvcc|hipcc|rustc|zig|javac)$/i;
+const SHELL_TOK_RE = /'(?:[^']*)'|"(?:\\[\s\S]|[^"\\])*"|(?:&&|\|\||[;|\n])|[^\s'"|;&\n]+/g;
 
 const normRel = (raw: S): S => {
   const s = raw
     .trim()
     .replaceAll("\\", "/")
     .replace(/\/{2,}/g, "/")
-    .replace(/^(?:\.\/)+/, "")
-    .replace(/\/+$/, "");
-  if (!s || s.includes("\0") || s.length > MAX_OV_LEN || s.startsWith("/")) return "";
+    .replace(/^(?:\.\/)+|\/+$/g, "");
+  if (!s || s.includes("\0") || s.length > 512 || s.startsWith("/")) return "";
   return s.split("/").some((seg) => BAD_EDITABLE_SEG.has(seg.toLowerCase())) ? "" : s;
 };
-function matchWildSeg(pat: S, str: S): boolean {
-  let [pi, si, sp, ss] = [0, 0, -1, 0];
-  while (si < str.length) {
-    if (pi < pat.length && (pat[pi] === "?" || pat[pi] === str[si])) [pi, si] = [pi + 1, si + 1];
-    else if (pi < pat.length && pat[pi] === "*") [sp, ss] = [pi++, si];
-    else if (sp !== -1) [pi, si] = [sp + 1, ++ss];
-    else return false;
-  }
-  while (pi < pat.length && pat[pi] === "*") pi += 1;
-  return pi === pat.length;
-}
-function matchEditablePattern(relPath: S, rawPat: S): boolean {
+const matchEditablePattern = (relPath: S, rawPat: S): boolean => {
   const [p, pat] = [normRel(relPath), normalizeEditablePath(rawPat)];
-  if (!p || !pat || pat.length > MAX_OV_LEN) return false;
-  if ([...pat].filter((c) => c === "*" || c === "?").length > 32) return false;
+  if (!p || !pat) return false;
   if (pat === "**") return true;
-  if (!/[*?]/.test(pat)) return p === pat || p.startsWith(`${pat}/`);
-  const [ps, ss]: [S[], S[]] = [[], p.split("/")];
-  for (const seg of pat.split("/")) if (!(seg === "**" && ps.at(-1) === "**")) ps.push(seg);
-  let [pi, si, dp, ds] = [0, 0, -1, 0];
-  while (si < ss.length) {
-    if (pi < ps.length && ps[pi] === "**") [dp, ds] = [pi++, si];
-    else if (pi < ps.length && matchWildSeg(ps[pi] ?? "", ss[si] ?? ""))
-      [pi, si] = [pi + 1, si + 1];
-    else if (dp !== -1) [pi, si] = [dp + 1, ++ds];
-    else return false;
-  }
-  while (pi < ps.length && ps[pi] === "**") pi += 1;
-  return pi === ps.length;
-}
-const isScriptTok = (rel: S) => {
-  const b0 = rel.split("/").pop()?.toLowerCase() ?? "";
-  return SCRIPT_EXT_RE.test(b0) || SCRIPT_BASES.has(b0);
+  return /[*?]/.test(pat)
+    ? matchSafeGlob(`r/${pat}`, `r/${p}`)
+    : p === pat || p.startsWith(`${pat}/`);
 };
-function splitWords(input: S, splitCmds = false): S[][] {
-  const segs: S[][] = [];
-  let [words, cur, inW, q] = [[] as S[], "", false, null as "'" | '"' | null];
-  const pw = () => {
-    if (inW) words.push(cur);
-    [cur, inW] = ["", false];
-  };
-  const ps = () => {
-    pw();
-    if (words.length) segs.push(words);
-    words = [];
-  };
-  for (let i = 0; i < input.length; i += 1) {
-    const ch = input[i] ?? "";
-    if (q === "'") {
-      if (ch === "'") q = null;
-      else cur += ch;
-      inW = true;
-    } else if (q === '"') {
-      if (ch === "\\" && i + 1 < input.length) cur += input[++i] ?? "";
-      else if (ch === '"') q = null;
-      else cur += ch;
-      inW = true;
-    } else if (ch === "\\" && i + 1 < input.length) {
-      cur += input[++i] ?? "";
-      inW = true;
-    } else if (ch === "'" || ch === '"') {
-      q = ch;
-      inW = true;
-    } else if (splitCmds && (ch === ";" || ch === "\n" || ch === "|")) {
-      ps();
-      if (ch === "|" && input[i + 1] === "|") i += 1;
-    } else if (splitCmds && ch === "&" && input[i + 1] === "&") {
-      ps();
-      i += 1;
-    } else if (/\s/.test(ch)) pw();
-    else {
-      cur += ch;
-      inW = true;
-    }
-  }
-  ps();
-  return segs;
-}
-const cleanCand = (raw: S): S | null => {
-  const t = raw.trim();
-  return !t ||
-    /^[-/~${]/.test(t) ||
-    t.includes("${") ||
-    t.includes("$(") ||
-    t.includes("://") ||
-    t.includes("..")
-    ? null
-    : normRel(t) || null;
-};
+const unquote = (w: S) =>
+  w[0] === "'" && w.at(-1) === "'"
+    ? w.slice(1, -1)
+    : w[0] === '"' && w.at(-1) === '"'
+      ? w.slice(1, -1).replace(/\\(.)/g, "$1")
+      : w;
+const cleanCand = (raw: S): S | null =>
+  !/^[-/~${]/.test(raw.trim()) && !/\$\{|\$\(|:\/\/|\.\./.test(raw) ? normRel(raw) || null : null;
+
 function collectScriptTokens(command: S, out: Set<S>, depth = 0): void {
   if (depth > 2) return;
-  for (const rawSeg of splitWords(command, true)) {
+  const segs: S[][] = [[]];
+  for (const [t] of command.matchAll(SHELL_TOK_RE)) {
+    if (/^(?:&&|\|\||[;|\n])$/.test(t)) segs.push([]);
+    else segs[segs.length - 1]?.push(unquote(t));
+  }
+  for (const rawSeg of segs) {
     const words: S[] = [];
     for (let i = 0; i < rawSeg.length; i += 1) {
       const w = rawSeg[i] ?? "";
-      if (/^(?:\d*(?:>>?|<<?|<>)|&>>?)$/.test(w)) {
-        i += 1;
-        continue;
-      }
-      if (!/^(?:\d*(?:>>?|<<?)|&>>?)\S+/.test(w)) words.push(w);
+      if (/^(?:\d*(?:>>?|<<?|<>)|&>>?)$/.test(w)) i += 1;
+      else if (!/^(?:\d*(?:>>?|<<?)|&>>?)\S+/.test(w)) words.push(w);
     }
     let idx = 0;
-    while (idx < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[idx] ?? "")) idx += 1;
-    for (let u = 0; u < 4 && idx < words.length; u += 1) {
-      const c = (words[idx] ?? "").split("/").pop()?.toLowerCase() ?? "";
-      if (c === "env") {
+    while (idx < words.length) {
+      const cur = words[idx] ?? "";
+      const c = cur.split("/").pop()?.toLowerCase() ?? "";
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(cur) || /^(?:env|npx|time|nice|timeout)$/.test(c)) {
         idx += 1;
-        while (idx < words.length) {
-          const w = words[idx] ?? "";
-          if (w === "-u" || w === "--unset") idx += 2;
-          else if (w.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) idx += 1;
-          else break;
-        }
-      } else if (c === "timeout" || c === "time" || c === "nice") {
-        idx += 1;
-        while ((words[idx] ?? "").startsWith("-"))
-          idx += /^-(?:s|k|n|-signal|-kill-after)$/.test(words[idx] ?? "") ? 2 : 1;
         if (c === "timeout" && /^\d+(?:\.\d+)?[smhd]?$/i.test(words[idx] ?? "")) idx += 1;
-      } else if ((c === "uv" || c === "poetry" || c === "pipenv") && words[idx + 1] === "run") {
-        idx += 2;
-        while (c === "uv" && (words[idx] ?? "").startsWith("-")) idx += 1;
-      } else if ((c === "npm" || c === "pnpm") && words[idx + 1] === "exec") {
+      } else if (
+        /^(?:uv|poetry|npm|pnpm)$/.test(c) &&
+        /^(?:run|exec)$/.test(words[idx + 1] ?? "")
+      ) {
         idx += words[idx + 2] === "--" ? 3 : 2;
-      } else if (c === "npx") {
-        idx += 1;
-        while ((words[idx] ?? "").startsWith("-")) idx += 1;
       } else break;
     }
     const [cmd, args] = [words[idx], words.slice(idx + 1)];
     if (!cmd) continue;
     const base = cmd.split("/").pop()?.toLowerCase() ?? "";
-    if (/^(?:sh|bash|zsh|dash)$/.test(base)) {
-      const ci = args.findIndex((a) => a === "-c" || a === "-lc" || a === "-ec");
-      if (ci !== -1 && args[ci + 1]) {
-        collectScriptTokens(args[ci + 1] ?? "", out, depth + 1);
-        continue;
-      }
+    const ci = /^(?:sh|bash|zsh|dash)$/.test(base)
+      ? args.findIndex((a) => /^-[le]?c$/.test(a))
+      : -1;
+    if (ci !== -1 && args[ci + 1]) {
+      collectScriptTokens(args[ci + 1] ?? "", out, depth + 1);
+      continue;
     }
-    if (cmd.startsWith("./") || cmd.includes("/") || isScriptTok(cmd)) {
+    if (cmd.startsWith("./") || cmd.includes("/") || SCRIPT_EXT_RE.test(cmd)) {
       const nc = cleanCand(cmd);
       if (nc) out.add(nc);
     }
-    if (COMPILERS.has(base)) continue;
-    if (INTERP_RE.test(base)) {
-      const nodeTest = base === "node" && args.includes("--test");
-      let primary = false;
-      for (
-        let i =
-          (base === "deno" || base === "bun") && (args[0] === "run" || args[0] === "test") ? 1 : 0;
-        i < args.length;
-        i += 1
-      ) {
-        const w = args[i] ?? "";
-        if (w === "--") break;
-        if ((base === "awk" || base === "gawk") && (w === "-f" || w === "--file")) {
-          const f = cleanCand(args[++i] ?? "");
-          if (f) out.add(f);
-          continue;
-        }
-        if (w.startsWith("-")) {
-          if (VAL_FLAGS.has(w.toLowerCase())) i += 1;
-          continue;
-        }
-        const cand = cleanCand(w);
-        if (!primary) {
-          primary = true;
-          if (cand && (cand.includes("/") || isScriptTok(cand) || nodeTest)) out.add(cand);
-        } else if (cand && (nodeTest || isScriptTok(cand))) out.add(cand);
-      }
-      continue;
-    }
-    if (TEST_RUNNERS.has(base)) {
-      for (let i = 0; i < args.length; i += 1) {
-        const w = args[i] ?? "";
-        if (w.startsWith("-")) {
-          if (/^(?:-[kmc]|--rootdir|--junitxml)$/.test(w)) i += 1;
-          continue;
-        }
-        const cand = cleanCand(w.split("::")[0] ?? w);
-        if (cand) out.add(cand);
-      }
-      continue;
-    }
+    if (COMPILER_RE.test(base)) continue;
+    const [isInterp, isTest] = [
+      INTERP_RE.test(base),
+      TEST_RE.test(base) || (base === "node" && args.includes("--test")),
+    ];
+    let primary = false;
     for (let i = 0; i < args.length; i += 1) {
       const w = args[i] ?? "";
-      if (
-        ((base === "make" || base === "gmake") && (w === "-f" || w === "--file")) ||
-        (base === "cmake" && w === "-P")
-      ) {
-        const c = cleanCand(args[++i] ?? "");
-        if (c) out.add(c);
-      } else if ((base === "make" || base === "gmake") && /^--(?:file|makefile)=/.test(w)) {
-        const c = cleanCand(w.slice(w.indexOf("=") + 1));
-        if (c) out.add(c);
-      } else if (w.startsWith("-")) {
-        if (VAL_FLAGS.has(w.toLowerCase())) i += 1;
-      } else {
-        const c = cleanCand(w);
-        if (c && isScriptTok(c)) out.add(c);
+      if (w === "--") break;
+      if (w.startsWith("-")) {
+        if (/^(?:-[mcero]|--(?:eval|require|out|output|config))$/.test(w.toLowerCase())) i += 1;
+        continue;
       }
+      const c = cleanCand(isTest ? (w.split("::")[0] ?? w) : w);
+      if (!c) continue;
+      if (isTest || SCRIPT_EXT_RE.test(c) || (isInterp && !primary && c.includes("/"))) out.add(c);
+      primary = true;
     }
   }
 }
@@ -1611,10 +1447,10 @@ export function findEditableJudgeScriptOverlaps(
   opts?: FindEditableJudgeScriptOverlapsOptions,
 ): readonly EditableJudgeScriptOverlap[] {
   const h = manifest.judge?.hidden;
-  if (h && (h.repo || h.mounts?.length || h.dynamic)) return [];
-  const patterns = normalizeEditablePaths(
-    manifest.editable_paths ?? manifest.editablePaths ?? ["**"],
-  );
+  const patterns =
+    h && (h.repo || h.mounts?.length || h.dynamic)
+      ? []
+      : normalizeEditablePaths(manifest.editable_paths ?? manifest.editablePaths ?? ["**"]);
   if (!patterns.length) return [];
   const panel = manifest.reviewPanel === true;
   const steps: Array<{ step: EditableJudgeScriptOverlapStep; cmd?: S; reviewed: boolean }> = [
@@ -1658,20 +1494,16 @@ export type EditableDockerfileCopyOverlap = R<{
 }>;
 export type FindEditableDockerfileCopyOverlapsOptions = R<{ context?: S }>;
 
-function dockerfileOverlaps(src: S, ep: S): boolean {
+const dockerfileOverlaps = (src: S, ep: S): boolean => {
   if (ep === "**" || src === "**") return true;
-  const [sb, eb] = [
-    src.endsWith("/**") ? src.slice(0, -3) : src,
-    ep.endsWith("/**") ? ep.slice(0, -3) : ep,
-  ];
-  if (
-    (!/(?:[*?])/.test(sb) && matchEditablePattern(sb, ep)) ||
-    (!/(?:[*?])/.test(eb) && matchEditablePattern(eb, src))
-  )
-    return true;
-  const sample = (v: S) => v.replaceAll("**", "x").replaceAll("*", "x").replaceAll("?", "x");
-  return matchEditablePattern(sample(sb), ep) || matchEditablePattern(sample(eb), src);
-}
+  const sample = (v: S) =>
+    v
+      .replace(/\/\*\*$/, "")
+      .replaceAll("**", "x")
+      .replaceAll("*", "x")
+      .replaceAll("?", "x");
+  return matchEditablePattern(sample(src), ep) || matchEditablePattern(sample(ep), src);
+};
 
 export function findEditableDockerfileCopyOverlaps(
   dockerfileText: S,
@@ -1680,35 +1512,27 @@ export function findEditableDockerfileCopyOverlaps(
 ): readonly EditableDockerfileCopyOverlap[] {
   const patterns = dockerfileText.trim() ? normalizeEditablePaths(editablePaths) : [];
   if (!patterns.length) return [];
-  const ctx = opts?.context ? normRel(opts.context) : "";
-  const logical: Array<{ line: number; text: S }> = [];
-  let [buf, startLine] = ["", 0];
-  for (const [idx, raw] of dockerfileText.split(/\r?\n/).entries()) {
-    const t = raw.trim();
-    if (!buf) {
-      if (!t || t.startsWith("#")) continue;
-      startLine = idx + 1;
-    } else if (t.startsWith("#")) continue;
-    const cont = /^(.*?)\\\s*$/.exec(raw);
-    if (cont) buf += `${cont[1] ?? ""} `;
-    else {
-      logical.push({ line: startLine, text: (buf + raw).trim() });
-      [buf, startLine] = ["", 0];
+  const [ctx, out, seen, rawLines] = [
+    opts?.context ? normRel(opts.context) : "",
+    [] as EditableDockerfileCopyOverlap[],
+    new Set<S>(),
+    dockerfileText.split(/\r?\n/),
+  ];
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const start = i + 1;
+    let line = (rawLines[i] ?? "").trim();
+    if (!line || line.startsWith("#")) continue;
+    while (/\\$/.test(line) && i + 1 < rawLines.length) {
+      const next = (rawLines[++i] ?? "").trim();
+      if (!next.startsWith("#")) line = `${line.slice(0, -1)} ${next}`.trim();
     }
-  }
-  if (buf.trim()) logical.push({ line: startLine || 1, text: buf.trim() });
-  const [out, seen] = [[] as EditableDockerfileCopyOverlap[], new Set<S>()];
-  for (const entry of logical) {
-    const m = /^(COPY|ADD)\s+([\s\S]+)$/i.exec(entry.text);
+    const m = /^(COPY|ADD)\s+([\s\S]+)$/i.exec(line);
     if (!m) continue;
     const instruction = (m[1] ?? "COPY").toUpperCase() as "COPY" | "ADD";
-    let [rest, fromStage] = [(m[2] ?? "").trim(), false];
-    while (rest.startsWith("--")) {
-      const sp = rest.search(/\s/);
-      if (/^--from=/i.test(sp === -1 ? rest : rest.slice(0, sp))) fromStage = true;
-      rest = sp === -1 ? "" : rest.slice(sp).trimStart();
-    }
-    if (fromStage || !rest || rest.startsWith("<<")) continue;
+    let rest = (m[2] ?? "").trim();
+    if (/^(?:--\S+\s+)*--from=/i.test(rest)) continue;
+    rest = rest.replace(/^(?:--\S+\s+)+/, "");
+    if (!rest || rest.startsWith("<<")) continue;
     let args: S[] = [];
     if (rest.startsWith("[")) {
       try {
@@ -1717,38 +1541,27 @@ export function findEditableDockerfileCopyOverlaps(
       } catch {
         continue;
       }
-    } else args = splitWords(rest)[0] ?? [];
+    } else args = [...rest.matchAll(SHELL_TOK_RE)].map((x) => unquote(x[0]));
     for (const rawSrc of args.slice(0, -1)) {
       const src = rawSrc.trim();
-      if (
-        !src ||
-        src.startsWith("<<") ||
-        src.startsWith("$") ||
-        src.includes("${") ||
-        /^(?:https?|ssh|git):\/\//i.test(src) ||
-        /^git@/i.test(src)
-      )
+      if (!src || /^(?:<<|\$|(?:https?|ssh|git):\/\/|git@)/i.test(src) || src.includes("${"))
         continue;
       const sl = src.replaceAll("\\", "/").replace(/\/{2,}/g, "/");
-      const clean = sl
-        .replace(/^\/+/, "")
-        .replace(/^(?:\.\/)+/, "")
-        .replace(/\/+$/, "");
-      let eff: S;
-      if (!clean || clean === ".") eff = ctx ? `${ctx}/**` : "**";
-      else {
-        if (clean.split("/").some((seg) => BAD_EDITABLE_SEG.has(seg.toLowerCase()))) continue;
-        const joined = ctx ? `${ctx}/${clean}` : clean;
-        eff =
-          (sl === "." || sl === "./" || sl.endsWith("/")) && !joined.endsWith("/**")
-            ? `${joined}/**`
-            : joined;
-      }
+      const clean = sl.replace(/^\/+|^(?:\.\/)+|\/+$/g, "");
+      const joined = !clean || clean === "." ? "" : ctx ? `${ctx}/${clean}` : clean;
+      if (joined && clean.split("/").some((seg) => BAD_EDITABLE_SEG.has(seg.toLowerCase())))
+        continue;
+      const eff = !joined
+        ? ctx
+          ? `${ctx}/**`
+          : "**"
+        : /(?:^\.\/?$)|\/$/.test(sl) && !joined.endsWith("/**")
+          ? `${joined}/**`
+          : joined;
       const matchedEditablePath = patterns.find((ep) => dockerfileOverlaps(eff, ep));
-      const key = `${entry.line}\0${instruction}\0${src}`;
-      if (!matchedEditablePath || seen.has(key)) continue;
-      seen.add(key);
-      out.push({ line: entry.line, instruction, source: src, matchedEditablePath });
+      if (!matchedEditablePath || seen.has(`${start}\0${instruction}\0${src}`)) continue;
+      seen.add(`${start}\0${instruction}\0${src}`);
+      out.push({ line: start, instruction, source: src, matchedEditablePath });
     }
   }
   return out;

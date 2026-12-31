@@ -119,14 +119,6 @@ function extractRawAuthority(urlWithScheme: string): string {
   return authEnd === -1 ? afterScheme : afterScheme.slice(0, authEnd);
 }
 
-function safeDecodePathname(pathname: string): string {
-  try {
-    return decodeURIComponent(pathname);
-  } catch {
-    return pathname;
-  }
-}
-
 export function parseGitRemoteUrl(raw: string): ParsedGitRemote | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -135,13 +127,16 @@ export function parseGitRemoteUrl(raw: string): ParsedGitRemote | null {
   }
 
   if (/^file:\/\//i.test(trimmed)) {
+    if (trimmed.includes("?") || trimmed.includes("#") || /%(?![0-9A-Fa-f]{2})/.test(trimmed)) {
+      return null;
+    }
     try {
       const u = new URL(trimmed);
       if (u.protocol !== "file:") return null;
-      if (u.username || u.password || u.port) return null;
+      if (u.username || u.password || u.port || u.search || u.hash) return null;
       const host = normalizeGitHost(u.host);
       if (host && host !== "localhost") return null;
-      const repoPath = safeDecodePathname(u.pathname);
+      const repoPath = decodeURIComponent(u.pathname);
       if (!repoPath || hasControlChars(repoPath)) return null;
       return {
         transport: "local",
