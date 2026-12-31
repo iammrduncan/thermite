@@ -86,7 +86,7 @@ Existing credited works above and below also informed Campaign-Customizable Run 
 
 ### Thermite v1 Campaign Runtime Environments & Device-Plugin Walls (Prior Art Studied)
 
-Declarative per-campaign `runtime:` specs, two-phase online `prepare_runtime` vs. offline `--network=none` execution, vendor-neutral `DevicePlugin` → `WallPlugin` passthrough, named read-only runner artifact mounts, and single-build shared-workspace Goal runs in `packages/{core,runner,control,cli,ui}` and `plugins/device-{rocm,vulkan}` drew on the following public specifications and systems (studied from public docs only; zero code copied, zero new runtime npm dependencies):
+Declarative per-campaign `runtime:` specs, two-phase online `prepare` vs. offline `--network=none` execution, vendor-neutral `DevicePlugin` → `WallPlugin` passthrough, named read-only runner artifact mounts, and single-build shared-workspace Goal runs in `packages/{core,runner,control,cli,ui}` and `plugins/device-{rocm,vulkan}` drew on the following public specifications and systems (studied from public docs only; zero code copied, zero new runtime npm dependencies):
 
 | Work | By | Licence | How Thermite v1 draws on it |
 | --- | --- | --- | --- |

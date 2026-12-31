@@ -99,16 +99,16 @@ Use this table to audit firewall egress rules and replace or disable every exter
 | `https://usethermite.com/{setup.sh,join.sh}` | Host install/upgrade commands printed by Control | Set `THERMITE_INSTALL_URL` to an internal mirror, or deploy directly from Compose / Git checkout. |
 | `ghcr.io/iammrduncan/thermite` | Control container pulls (`deploy/compose.yaml`, `thermite update`) | Mirror the image to an internal registry and set `THERMITE_IMAGE=<internal-registry>/thermite:v1.0.0`. |
 | `github.com/iammrduncan/thermite` | Release tarball downloads during `setup.sh` / `join.sh` | Set `THERMITE_APP_TARBALL_URL` to an internal mirror, or pass `THERMITE_SOURCE_DIR=/path/to/thermite` to `join.sh --upgrade`. |
-| `docker.io/library/alpine:3.20` & campaign `runtime.image` | Runner `wall-container` self-test & `prepare_runtime` phase | Pre-load OCI images onto each runner (`docker load` / `podman load`) or reference an internal registry mirror in `runtime.image` so `prepare_runtime` never needs internet access. |
+| `docker.io/library/alpine:3.20` & campaign `runtime.image` | Runner `wall-container` self-test & `prepare` phase (`executionRole: "prepare"`) | Pre-load OCI images onto each runner (`docker load` / `podman load`) or reference an internal registry mirror in `runtime.image` so Phase 1 `prepare` never needs internet access. |
 | Cloud LLM APIs (`api.anthropic.com`, `api.openai.com`, `openrouter.ai`, `router.huggingface.co`, OAuth hosts) | Control `HarnessPlugin` & Thermy turns | Configure local **Ollama**, **llama.cpp**, or **vLLM** endpoints only in **Setup › Providers**. |
 | `mcp.parallel.ai` & configured web search/fetch backends | Bundled `web` plugin (Parallel Free MCP is OFF by default) | Keep all external providers OFF and enable `offlineMode: true`. |
 | `wss://signal.usethermite.com`, `stun.l.google.com:19302`, `stun.cloudflare.com:3478` | Optional `p2p-webrtc` plugin during runner pairing | Disable `p2p-webrtc` (or point `signalingUrl` / `stunServers` to self-hosted LAN servers) and connect runners via direct LAN NATS or WSS `/nats`. |
 | `huggingface.co` | Optional `machinelearning-models` downloads | Pre-stage weight files on runner disks and mount them read-only (`runtime.mounts`). |
 | External Git forges (`github.com`, `gitlab.com`, etc.) | Control repo mirroring & `git-sync` | Use local bare repositories or an internal LAN GitLab/Gitea mirror with `git.onChampion: none` (pull via `thermite pull`). |
 
-### Step 3: Pre-build offline container images (avoiding online `prepare_runtime`)
+### Step 3: Pre-build offline container images (avoiding online `prepare`)
 
-By default, `wall-container` runs a two-phase lifecycle: online `prepare_runtime` (pulling/building images with zero secrets/GPUs) followed by `--network=none` offline execution. In an air-gapped environment:
+By default, `wall-container` runs a two-phase lifecycle: online `prepare` (`executionRole: "prepare"`, pulling/building immutable epoch-base images with zero secrets, zero GPUs, and zero hidden judge mounts) followed by `--network=none` offline execution. In an air-gapped environment:
 
 1. Build and tag your campaign container image in your internal CI pipeline (or pre-load `docker.io/library/alpine:3.20` plus your campaign base image onto each runner with `docker load` / `podman load`).
 2. Reference the pre-loaded image by internal registry name and digest in `thermite.yaml`:
@@ -116,7 +116,7 @@ By default, `wall-container` runs a two-phase lifecycle: online `prepare_runtime
    runtime:
      image: registry.internal.example/bench/cuda-toolchain@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
    ```
-3. Avoid `runtime.dockerfile` builds that fetch packages from PyPI, apt, or crates.io at prepare time unless your internal mirror is reachable from the runner during `prepare_runtime`.
+3. Avoid `runtime.dockerfile` builds that fetch packages from PyPI, apt, or crates.io at prepare time unless your internal mirror is reachable from the runner during `prepare`.
 
 ### Step 4: Deploy without `setup.sh` (Compose in air-gapped environments)
 

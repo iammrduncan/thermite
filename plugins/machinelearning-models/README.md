@@ -22,7 +22,7 @@ To enable `machinelearning-models` on compute runners so they can stage, cache, 
     --artifact-plugins '["machinelearning-models"]' --json
   ```
 
-- **Host-level configuration / lock:** You can also configure `runtimePolicy.artifactPlugins` directly in `/var/lib/thermite/runner/runner.json`, or set `"lockArtifactPlugins": true` under `runtimePolicy` to block remote updates from Control (`403 FORBIDDEN`). See [Configure runtimes and artifacts](../../docs/how-to/configure-runtimes-and-artifacts.md) for runner artifact policies.
+- **Host-level configuration / lock:** You can also configure `runtimePolicy.artifactPlugins` directly in `runner.json` (`/var/lib/thermite-runner/runner.json` on a `setup.sh` local host runner, or `/var/lib/thermite/runner/runner.json` on standalone `join.sh` runners), or set `"lockArtifactPlugins": true` under `runtimePolicy` to block remote updates from Control (`403 FORBIDDEN`). See [Configure runtimes and artifacts](../../docs/how-to/configure-runtimes-and-artifacts.md) for runner artifact policies.
 
 ## Configuration & secrets
 

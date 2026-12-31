@@ -22,7 +22,7 @@ To start a standalone notebook instead:
 2. Click **New notebook**, choose a starter template (such as `champion_inspect` or `gpu_benchmark`), and pick a target runner and device.
 3. Work inside the embedded **Jupyter Notebook 7** canvas (automatically synced to your Light/Dark mode).
 
-Active notebook kernels register device leases with Control's scheduler so exclusive Hill-Climb Judge evaluations never collide with an interactive GPU notebook. By default, container kernels execute with `--network=none`, persist `/workspace` in a per-notebook volume (`thermite-nbws-<id>`), and auto-stop after `30m` idle (`idleTimeoutSec: 1800`).
+Active notebook kernels register device leases with Control's scheduler so exclusive Hill-Climb Judge evaluations never collide with an interactive GPU notebook. When `machineId` is omitted, Control prefers isolated runners (`wall-container`, `wall-os`, or `wall-microsandbox`) and excludes `wall-host` machines whenever any isolated notebook-capable runner is online. By default, container kernels execute with `--network=none`, persist `/workspace` in a per-notebook volume (`thermite-nbws-<id>`), and auto-stop after `30m` idle (`idleTimeoutSec: 1800`).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/plugin-notebooks-dark.webp" />

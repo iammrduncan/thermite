@@ -76,13 +76,15 @@ Check **Compute › Machine Detail** to confirm each GPU shows **Ready** before 
 
 ## Mount named read-only host artifacts
 
-Campaign manifests never reference arbitrary host filesystem paths. Instead, map logical artifact names on each runner in `runner.json` (`/var/lib/thermite/runner/runner.json` on standalone `join.sh` runners, or `/var/lib/thermite-runner/runner.json` on a `setup.sh` local host runner):
+Campaign manifests never reference arbitrary host filesystem paths. Instead, map logical artifact names on each runner under `runtimePolicy.artifacts` in `runner.json` (`/var/lib/thermite/runner/runner.json` on standalone `join.sh` runners, or `/var/lib/thermite-runner/runner.json` on a `setup.sh` local host runner):
 
 ```json
 {
-  "artifacts": {
-    "models/llama-3": "/srv/artifacts/llama-3",
-    "datasets/imagenet-val": "/srv/datasets/imagenet-val"
+  "runtimePolicy": {
+    "artifacts": {
+      "models/llama-3": "/srv/artifacts/llama-3",
+      "datasets/imagenet-val": "/srv/datasets/imagenet-val"
+    }
   }
 }
 ```

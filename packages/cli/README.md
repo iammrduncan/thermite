@@ -82,11 +82,13 @@ All Compose lifecycle commands (`up`, `down`, `logs`, `update`, `backup`, `resto
 
 ### Host lifecycle wrapper (`deploy/thermite`)
 
-On Linux hosts installed with `setup.sh`, `/usr/local/bin/thermite` wraps `@thermite/cli` and adds three host-only maintenance commands:
+On Linux hosts installed with `setup.sh`, `/usr/local/bin/thermite` wraps `@thermite/cli` and adds host-only maintenance commands:
 
 - **`thermite apply`** — Atomically processes validated JSON control requests (`update`, `backup`, `enroll-local-runner`) queued in `/var/lib/thermite/control/requests/` into root-owned `processed/` and `receipts/` (triggered by `thermite-control.path`).
+- **`thermite mint-local-token`** — Mints a short-lived local runner join token via Control.
+- **`thermite upgrade-local-runner [--no-start]`** — Privileged host migration creating the dedicated `thermite-runner` user, `/var/lib/thermite-runner` (`0700`), `/etc/thermite/runner.env` (`0600 root:root`), rootless Podman prerequisites, and hardened `thermite-runner.service`.
 - **`thermite rotate-key [--force]`** — Safely rotates `/etc/thermite/secret.key`.
-- **`thermite uninstall [--purge]`** — Stops Thermite services and removes service units with canonical path guards.
+- **`thermite uninstall [--purge]`** — Stops Thermite services and removes service units with canonical path guards (preserving `/var/lib/thermite`, `/var/lib/thermite-runner`, and `/etc/thermite` unless `--purge` is passed).
 
 Host installs also back up and restore both the `thermite` Control database and the companion `thermy_fxbot` database when bundled Thermy is enabled.
 

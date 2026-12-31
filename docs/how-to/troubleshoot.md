@@ -177,7 +177,7 @@ Use this symptom-to-fix checklist when a runner fails to join or pass its wall s
 - **Cause:** The enrolled machine is running a pre-`v1.0.0-alpha.4` `thermite-runner` build that does not recognize the live `set_artifact_plugins` artifact operation.
 - **Fix:**
   1. Fetch the exact upgrade command from Control (`thermite system updates --json`) or copy it directly from the error callout in **Compute › Machine Detail**.
-  2. Run `join.sh --upgrade` on the target runner host. Upgrading preserves `/var/lib/thermite/runner/{runner.json,runner.nk}` without re-enrolling, and enables live artifact provider toggling immediately after the service restarts.
+  2. Run `join.sh --upgrade` on the target runner host. Upgrading preserves `runner.json` and `runner.nk` (`/var/lib/thermite/runner/` on standalone `join.sh` runners, or `/var/lib/thermite-runner/` on a `setup.sh` local host runner) without re-enrolling, and enables live artifact provider toggling immediately after the service restarts.
 
 ## Thermy `offlineMode` and disabled web tools
 
