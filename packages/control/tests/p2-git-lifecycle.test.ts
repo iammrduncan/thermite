@@ -1433,8 +1433,8 @@ test("4. Bundled git-sync 3-mode syncChampion + git-sync.push_to_remote (local p
     });
 
     try {
-      const { door, api } = await mountGitSync({});
-      const pushAction = door.getAction("git-sync.push_to_remote");
+      const { door: defaultDoor, api } = await mountGitSync({});
+      const pushAction = defaultDoor.getAction("git-sync.push_to_remote");
       assert.ok(pushAction);
       assert.equal(pushAction.http.method, "POST");
       assert.equal(pushAction.http.path, "/v1/plugins/git-sync/push-to-remote");
@@ -1459,7 +1459,23 @@ test("4. Bundled git-sync 3-mode syncChampion + git-sync.push_to_remote (local p
         cMg.commitRef,
       );
 
-      // B. Real push_to_remote to local bare remote (via Door!)
+      // B0. REQ-198 (B3): Default settings (allowLocalPush unset / "false") deny local filesystem push targets (403 FORBIDDEN).
+      await assert.rejects(
+        () =>
+          defaultDoor.execute(
+            "git-sync.push_to_remote",
+            {
+              runId: "run-mg",
+              targetRemoteUrl: targetLocalBare,
+              branch: "published/run-mg-denied",
+            },
+            authOf(delegateGrant),
+          ),
+        (err: unknown) => isThermiteError(err) && err.code === "FORBIDDEN",
+      );
+
+      // B. Real push_to_remote to local bare remote when allowLocalPush="true" is explicitly configured (via Door!)
+      const { door } = await mountGitSync({ allowLocalPush: "true" });
       const pushLocalRes = (await door.execute(
         "git-sync.push_to_remote",
         {
@@ -1500,8 +1516,8 @@ test("4. Bundled git-sync 3-mode syncChampion + git-sync.push_to_remote (local p
         cIm.commitRef,
       );
 
-      // C. Real push_to_remote over authenticated HTTP via GitCredentialStore
-      const pushHttpRes = (await door.execute(
+      // C. Real push_to_remote over authenticated HTTP via GitCredentialStore (works with default allowLocalPush="false")
+      const pushHttpRes = (await defaultDoor.execute(
         "git-sync.push_to_remote",
         {
           runId: "run-im",

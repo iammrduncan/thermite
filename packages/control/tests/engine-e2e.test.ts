@@ -362,6 +362,7 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
           manifest: gitSync.manifest,
           setup: gitSync.setup,
           secrets: makeMemorySecrets({ github_token: "test-github-token-e2e" }),
+          settings: { allowLocalPush: "true" },
         });
 
         // Scripted libfx harness: attempts to breach judge snapshot via read_file (blocked!) then writes optimized kernel,
@@ -840,7 +841,11 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
           goalGitSyncApi = api;
         },
       });
-      await pluginHost.load({ manifest: gitSync.manifest, setup: gitSync.setup });
+      await pluginHost.load({
+        manifest: gitSync.manifest,
+        setup: gitSync.setup,
+        settings: { allowLocalPush: "true" },
+      });
 
       let call = 0;
       const harness = createLibfxHarnessPlugin({
@@ -2417,6 +2422,11 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
           });
         },
       });
+      await rt.server.door.execute(
+        "plugins.install",
+        { source: "git-sync", settings: { allowLocalPush: "true" } },
+        auth,
+      );
       await rt.server.door.execute("promotions.approve", { runId, attemptId: "att-c34" }, auth);
       await waitUntil(
         () =>

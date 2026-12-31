@@ -303,6 +303,11 @@ resources:
         if (modelId === "auditor-override") {
           const tool = spec.tools.find((t) => t.name === "submit_advisor_output");
           assert.ok(tool);
+          assert.equal(
+            (tool.inputSchema.properties as Record<string, unknown> | undefined)?.directives,
+            undefined,
+            "REQ-199 (B8): Auditor submit_advisor_output schema must omit directives",
+          );
           await tool.execute(
             {
               finding: { kind: "clean", summary: "Verified no benchmark gaming.", severity: "low" },
@@ -440,7 +445,8 @@ resources:
       assert.ok(audRes);
       assert.equal(audRes.finding?.kind, "clean");
       assert.equal(audRes.model?.modelId, "auditor-override");
-      assert.equal(audRes.directives?.length, 1);
+      // REQ-199 (B8/Q6A): Auditor must never emit worker directives even if attempted in tool args.
+      assert.equal(audRes.directives?.length ?? 0, 0);
 
       // 2. Multi-teacher round with 1 failed teacher + 2 succeeded + combiner + anti-loss invariant
       const tRes = await runner.runTeacherRound(
@@ -2022,7 +2028,7 @@ objective: Pass the correctness verifier and bring matmul latency <= 50 ms
       const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-med03-boot-"));
       try {
         const sampleRepo = await createMatmulSampleBareRepo(
-          path.join(tmp, "mirrors"),
+          path.join(tmp, "upstream"),
           "matmul-cpu",
         );
         const worktrees = createWorktreeManager({
@@ -2109,7 +2115,7 @@ objective: Pass the correctness verifier and bring matmul latency <= 50 ms
       const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-boot-bcache-"));
       try {
         const sampleRepo = await createMatmulSampleBareRepo(
-          path.join(tmp, "mirrors"),
+          path.join(tmp, "upstream"),
           "gpu-goal-bootstrap",
         );
         const worktrees = createWorktreeManager({

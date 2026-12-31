@@ -365,6 +365,7 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
     "-/run/podman",
     "-/var/lib/docker",
     "-/run/docker.sock",
+    "-/var/lib/thermite-runner",
   ]) {
     assert.ok(controlSvc.includes(rwPath), `Missing Podman/Docker ReadWritePath ${rwPath}`);
   }
@@ -372,13 +373,25 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   const runnerSvc = await readFile(repoFile("deploy/systemd/thermite-runner.service"), "utf8");
   assert.match(
     runnerSvc,
-    /\[Unit\][\s\S]*^ConditionPathExists=\/var\/lib\/thermite\/runner\/runner\.json$/m,
-    "thermite-runner.service must gate startup on ConditionPathExists=/var/lib/thermite/runner/runner.json under [Unit]",
+    /\[Unit\][\s\S]*^ConditionPathExists=\/var\/lib\/thermite-runner\/runner\.json$/m,
+    "thermite-runner.service must gate startup on ConditionPathExists=/var/lib/thermite-runner/runner.json under [Unit]",
   );
+  assert.match(runnerSvc, /^User=thermite-runner$/m);
+  assert.match(runnerSvc, /^Group=thermite-runner$/m);
+  assert.match(runnerSvc, /^WorkingDirectory=\/var\/lib\/thermite-runner$/m);
   assert.ok(
     runnerSvc.includes(
       'Environment="PATH=/opt/thermite/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"',
     ),
+  );
+  assert.ok(
+    runnerSvc.includes('Environment="THERMITE_RUNNER_CONFIG_DIR=/var/lib/thermite-runner"'),
+  );
+  assert.ok(runnerSvc.includes("EnvironmentFile=-/etc/thermite/runner.env"));
+  assert.equal(
+    runnerSvc.includes("/etc/thermite/thermite.env"),
+    false,
+    "thermite-runner.service must never source Control's /etc/thermite/thermite.env",
   );
   assert.ok(runnerSvc.includes("ExecStart=/usr/local/bin/thermite runner"));
   assert.ok(runnerSvc.includes("KillMode=control-group"));
@@ -2634,6 +2647,7 @@ test("deploy/thermite mint-local-token and apply enroll-local-runner (unconstrai
   const dir = await mkdtemp(join(tmpdir(), "thermite-enroll-apply-test-"));
   const homeDir = join(dir, "thermite-home");
   const dataDir = join(dir, "thermite-data");
+  const runnerDataDir = join(dir, "thermite-runner");
   const etcDir = join(dir, "thermite-etc");
   const fakeBinDir = join(dir, "fake-bin");
   const cliLog = join(dir, "cli.log");
@@ -2644,6 +2658,7 @@ test("deploy/thermite mint-local-token and apply enroll-local-runner (unconstrai
   await mkdir(join(dataDir, "control", "requests"), { recursive: true });
   await mkdir(join(dataDir, "control", "receipts"), { recursive: true });
   await mkdir(join(dataDir, "data"), { recursive: true });
+  await mkdir(runnerDataDir, { recursive: true });
   await mkdir(etcDir, { recursive: true });
   await mkdir(fakeBinDir, { recursive: true });
 
@@ -2704,6 +2719,9 @@ exit 0
   await writeFile(
     fakeCompose,
     `#!/usr/bin/env bash
+if [[ "\${1:-}" == "info" ]]; then
+  [[ "\${FAKE_DOCKER_INFO_OK:-0}" == "1" ]] && exit 0 || exit 1
+fi
 printf '%s\\n' "$*" >> "${composeLog}"
 if [[ "$*" == *"--mint-local-join-token"* ]]; then
   printf '%s\\n' "\${FAKE_MINTED_TOKEN:-thm_join_minted_valid_123456}"
@@ -2715,11 +2733,16 @@ exit 0
   );
   await chmod(fakeCompose, 0o755);
 
+  const fakePodman = join(fakeBinDir, "podman");
+  await writeFile(fakePodman, "#!/usr/bin/env bash\nexit 1\n", "utf8");
+  await chmod(fakePodman, 0o755);
+
   const baseEnv: NodeJS.ProcessEnv = {
     ...process.env,
     PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
     THERMITE_HOME: homeDir,
     THERMITE_DATA: dataDir,
+    THERMITE_RUNNER_DATA: runnerDataDir,
     THERMITE_ETC: etcDir,
     THERMITE_CLI_ENTRY: fakeCliEntry,
     THERMITE_COMPOSE_BIN: fakeCompose,
@@ -2765,7 +2788,7 @@ exit 0
       "--token",
       secretTok1,
       "--config-dir",
-      join(dataDir, "runner"),
+      runnerDataDir,
       "--wall",
       "host",
       "--skip-service",
@@ -2823,7 +2846,7 @@ exit 0
       "--token",
       secretTok2,
       "--config-dir",
-      join(dataDir, "runner"),
+      runnerDataDir,
       "--wall",
       "container",
       "--skip-service",
@@ -2916,10 +2939,15 @@ exit 0
 test("setup.sh probes detect-devices into local-host.json and auto-enrolls local runner via mint-local-token", async () => {
   const dir = await mkdtemp(join(tmpdir(), "thermite-setup-local-runner-test-"));
   const dataDir = join(dir, "thermite-data");
+  const runnerDataDir = join(dir, "thermite-runner");
+  const etcDir = join(dir, "thermite-etc");
+  const systemdDir = join(dir, "systemd");
   const fakeBinDir = join(dir, "bin");
   const actionLog = join(dir, "actions.log");
   await mkdir(join(dataDir, "data"), { recursive: true });
-  await mkdir(join(dataDir, "runner"), { recursive: true });
+  await mkdir(runnerDataDir, { recursive: true });
+  await mkdir(etcDir, { recursive: true });
+  await mkdir(systemdDir, { recursive: true });
   await mkdir(fakeBinDir, { recursive: true });
 
   const fakeThermite = join(fakeBinDir, "thermite");
@@ -2943,18 +2971,18 @@ if [[ "\${1:-}" == "mint-local-token" ]]; then
 fi
 if [[ "\${1:-}" == "join" ]]; then
   if [[ "\${FAKE_FAIL_JOIN:-0}" == "1" ]]; then
-    mkdir -p "${dataDir}/runner"
-    printf 'SU_PARTIAL_SEED\\n' > "${dataDir}/runner/runner.nk"
+    mkdir -p "${runnerDataDir}"
+    printf 'SU_PARTIAL_SEED\\n' > "${runnerDataDir}/runner.nk"
     printf 'join error: preflight rejected token thm_join_auto_minted_123456\\n' >&2
     exit 1
   fi
-  if [[ -e "${dataDir}/runner/runner.nk" ]]; then
+  if [[ -e "${runnerDataDir}/runner.nk" ]]; then
     printf 'stale runner.nk should have been cleared before join\\n' >&2
     exit 1
   fi
-  mkdir -p "${dataDir}/runner"
-  printf 'SU_FRESH_SEED\\n' > "${dataDir}/runner/runner.nk"
-  printf '{"machineId":"m_auto_1"}\\n' > "${dataDir}/runner/runner.json"
+  mkdir -p "${runnerDataDir}"
+  printf 'SU_FRESH_SEED\\n' > "${runnerDataDir}/runner.nk"
+  printf '{"machineId":"m_auto_1"}\\n' > "${runnerDataDir}/runner.json"
   exit 0
 fi
 exit 0
@@ -2962,6 +2990,12 @@ exit 0
     "utf8",
   );
   await chmod(fakeThermite, 0o755);
+
+  for (const engine of ["podman", "docker"]) {
+    const stub = join(fakeBinDir, engine);
+    await writeFile(stub, "#!/usr/bin/env bash\nexit 1\n", "utf8");
+    await chmod(stub, 0o755);
+  }
 
   const fakeSystemctl = join(fakeBinDir, "systemctl");
   await writeFile(
@@ -3003,6 +3037,9 @@ exit 0
     ...process.env,
     PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
     THERMITE_DATA: dataDir,
+    THERMITE_RUNNER_DATA: runnerDataDir,
+    THERMITE_ETC: etcDir,
+    THERMITE_SYSTEMD_DIR: systemdDir,
     THERMITE_BIN_LINK: fakeThermite,
     THERMITE_PORT: "8812",
     THERMITE_RUNNER_VERIFY_INTERVAL: "0.01",
@@ -3034,7 +3071,7 @@ exit 0
     );
 
     // 2. start_and_verify with NO_RUNNER=0 and stale runner.nk (no runner.json) clears stale key, auto-mints token, joins unconstrained, and verifies active service.
-    await writeFile(join(dataDir, "runner", "runner.nk"), "STALE_KEY\n", { mode: 0o400 });
+    await writeFile(join(runnerDataDir, "runner.nk"), "STALE_KEY\n", { mode: 0o400 });
     await writeFile(actionLog, "", "utf8");
     const autoRes = await runCmd(
       "bash",
@@ -3044,7 +3081,7 @@ exit 0
     assert.equal(autoRes.status, 0, autoRes.stderr);
     assert.ok(
       autoRes.stdout.includes(
-        "local host runner enrolled and started (thermite-runner.service; all detected devices available)",
+        "local host runner enrolled and started (thermite-runner.service; wall=host, user=thermite-runner)",
       ),
     );
     const autoLines = (await readFile(actionLog, "utf8")).trim().split("\n");
@@ -3052,9 +3089,10 @@ exit 0
     assert.ok(autoLines.includes("thermite mint-local-token"));
     assert.ok(
       autoLines.includes(
-        `thermite join http://127.0.0.1:8812 --token thm_join_auto_minted_123456 --config-dir ${join(dataDir, "runner")} --wall host --skip-service`,
+        `thermite join http://127.0.0.1:8812 --token thm_join_auto_minted_123456 --config-dir ${runnerDataDir} --wall host --skip-service`,
       ),
     );
+    assert.ok(autoLines.includes("thermite upgrade-local-runner --sync-unit host"));
     assert.equal(
       autoLines.some((l) => l.includes("--devices")),
       false,
@@ -3104,8 +3142,8 @@ exit 0
     );
 
     // 4. Non-fatal fallback when mint-local-token fails logs a clear warning + stderr detail instead of failing setup.sh.
-    await rm(join(dataDir, "runner", "runner.json"), { force: true });
-    await rm(join(dataDir, "runner", "runner.nk"), { force: true });
+    await rm(join(runnerDataDir, "runner.json"), { force: true });
+    await rm(join(runnerDataDir, "runner.nk"), { force: true });
     await writeFile(actionLog, "", "utf8");
     const fallbackRes = await runCmd(
       "bash",
@@ -3132,7 +3170,7 @@ exit 0
       "join token must be redacted from failure output",
     );
     assert.equal(
-      existsSync(join(dataDir, "runner", "runner.nk")),
+      existsSync(join(runnerDataDir, "runner.nk")),
       false,
       "partial runner.nk must be cleaned up when join fails without writing runner.json",
     );

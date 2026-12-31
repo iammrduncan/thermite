@@ -247,6 +247,7 @@ import {
 } from "./plugins/dashboards/src/index.ts";
 import {
   createGitSyncPlugin,
+  GIT_SYNC_MANIFEST,
   type GitSyncProvidedApi,
   type LiveGitSettings,
 } from "./plugins/git-sync/index.ts";
@@ -10948,11 +10949,14 @@ export async function bootControlRuntime(
           repo.repoId === "matmul-cpu" ||
           run.repoId === "matmul-cpu" ||
           (!run.repoId && manifest.name === "matmul-cpu");
-        const rejudgeRepoRef = await resolveBaseCommitForRepo(
-          repo,
-          manifest,
-          run.epochBaseCommitRef,
-        );
+        const pinnedRejudgeBase =
+          (run.epochBaseCommitRef && run.epochBaseCommitRef !== "HEAD"
+            ? run.epochBaseCommitRef
+            : undefined) ??
+          (run.epochBaseline?.baseCommitRef && run.epochBaseline.baseCommitRef !== "HEAD"
+            ? run.epochBaseline.baseCommitRef
+            : undefined);
+        const rejudgeRepoRef = await resolveBaseCommitForRepo(repo, manifest, pinnedRejudgeBase);
         snapshot = await createJudgeSnapshot(manifest, {
           snapshotRoot: snapshotsDir,
           repoBarePath: repo.bareRepoPath,
@@ -11502,11 +11506,14 @@ export async function bootControlRuntime(
             repo.repoId === "matmul-cpu" ||
             liveRun.repoId === "matmul-cpu" ||
             (!liveRun.repoId && parsedMf.name === "matmul-cpu");
-          reattachRepoRef = await resolveBaseCommitForRepo(
-            repo,
-            parsedMf,
-            liveRun.epochBaseCommitRef,
-          );
+          const pinnedReattachBase =
+            (liveRun.epochBaseCommitRef && liveRun.epochBaseCommitRef !== "HEAD"
+              ? liveRun.epochBaseCommitRef
+              : undefined) ??
+            (liveRun.epochBaseline?.baseCommitRef && liveRun.epochBaseline.baseCommitRef !== "HEAD"
+              ? liveRun.epochBaseline.baseCommitRef
+              : undefined);
+          reattachRepoRef = await resolveBaseCommitForRepo(repo, parsedMf, pinnedReattachBase);
           snapshot = await createJudgeSnapshot(parsedMf, {
             snapshotRoot: snapshotsDir,
             repoBarePath: repo.bareRepoPath,
@@ -11890,6 +11897,7 @@ export async function bootControlRuntime(
       manifest: PluginManifest;
       defaultEnabled: boolean;
       core?: boolean;
+      defaultSettings?: Readonly<Record<string, string>>;
       create: () => { manifest: PluginManifest; setup: PluginSetup };
     }>;
     const getPrincipalDirectory = async (): Promise<readonly NatsPrincipalEntry[]> => {
@@ -12123,7 +12131,7 @@ export async function bootControlRuntime(
           setup: def.setup,
           ...(pluginSql ? { sql: pluginSql } : {}),
           secrets: secrets.forPlugin(def.manifest.name),
-          settings: toStringSettings(sealed.publicSettings),
+          settings: { ...(spec.defaultSettings ?? {}), ...toStringSettings(sealed.publicSettings) },
           log: (...parts: unknown[]) =>
             log(`[plugin:${def.manifest.name}] ${parts.map(String).join(" ")}`),
         });
@@ -12165,6 +12173,101 @@ export async function bootControlRuntime(
       }
     };
 
+    const resolveBareRepoPath = (run: RunState): string | null => {
+      try {
+        const perRun = worktrees.resolveRunBareRepoPath(run.runId);
+        if (existsSync(join(perRun, "HEAD"))) return perRun;
+      } catch {
+        // Ignore invalid runId segment
+      }
+      if (run.repoId) {
+        const pinned = join(reposDir, `${sanitizeId(run.repoId, "repo")}.git`);
+        return existsSync(join(pinned, "HEAD")) ? pinned : null;
+      }
+      const cached = campaignRepos.get(run.campaignId);
+      if (cached && existsSync(join(cached.bareRepoPath, "HEAD"))) return cached.bareRepoPath;
+      return null;
+    };
+    const resolveRunRemoteUrl = (run: RunState): string | null => {
+      if (run.remoteUrl?.trim()) return run.remoteUrl.trim();
+      const cached = campaignRepos.get(run.campaignId)?.remoteUrl?.trim();
+      if (cached) return cached;
+      if (run.campaignYaml) {
+        const parsed = parseCampaignYaml(run.campaignYaml);
+        const yamlRepo = parsed.manifest?.repo?.trim();
+        if (yamlRepo) return yamlRepo;
+      }
+      return null;
+    };
+    const getLiveGitSettings = async (): Promise<LiveGitSettings | null> => {
+      const [row] = await sql<{ value: unknown }>`
+        SELECT value FROM thermite_settings WHERE section = 'git'
+      `.catch(() => []);
+      if (!row) return null;
+      let parsed: unknown = row.value;
+      if (typeof parsed === "string") {
+        try {
+          parsed = JSON.parse(parsed);
+        } catch {
+          return null;
+        }
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      const rec = parsed as Record<string, unknown>;
+      const rawMode = typeof rec.mode === "string" ? rec.mode.trim() : undefined;
+      const mode =
+        rawMode === "push" || rawMode === "pr" || rawMode === "tag" || rawMode === "none"
+          ? rawMode
+          : undefined;
+      const remote =
+        typeof rec.remote === "string" && rec.remote.trim() ? rec.remote.trim() : undefined;
+      return {
+        ...(mode !== undefined ? { mode } : {}),
+        ...(remote !== undefined ? { remote } : {}),
+      };
+    };
+    const getRunGitCredentialId = async (run: RunState): Promise<string | null> => {
+      const [row] = await sql<{ git_credential_id: string | null }>`
+        SELECT git_credential_id FROM thermite_campaigns WHERE campaign_id = ${run.campaignId}
+      `.catch(() => []);
+      return row?.git_credential_id ?? campaignRepos.get(run.campaignId)?.gitCredentialId ?? null;
+    };
+    const gitSyncSpec: BundledPluginSpec = {
+      manifest: GIT_SYNC_MANIFEST,
+      defaultEnabled: true,
+      defaultSettings: { bundlesDir },
+      create: () =>
+        createGitSyncPlugin({
+          getRun: (id) => server?.record.getState().runs[id],
+          getAttempt: (id) => server?.record.getState().attempts[id],
+          hasInvalidatedAttempt: (runId) => {
+            const st = server?.record.getState();
+            if (!st) return false;
+            if (st.runs[runId]?.hasInvalidatedAttempt) return true;
+            return Object.values(st.attempts).some(
+              (a) => a.runId === runId && a.status === "invalidated",
+            );
+          },
+          getBareRepoPath: resolveBareRepoPath,
+          getRemoteUrl: resolveRunRemoteUrl,
+          getGitCredentialId: getRunGitCredentialId,
+          resolveAuth: (repoUrl, explicitCredId) =>
+            gitCredentialStore.resolveAuth(repoUrl, explicitCredId),
+          getGitSettings: getLiveGitSettings,
+          ...(opts.allowLoopbackGit !== undefined ? { allowLoopback: opts.allowLoopbackGit } : {}),
+          ...(opts.resolveHost ? { resolveHost: opts.resolveHost } : {}),
+          dispatchEvent: (ev) => {
+            if (!server) throw new ThermiteError("INTERNAL", "Control server closed.");
+            return server.record.dispatch(ev);
+          },
+          bundlesDir,
+          fetch: opts.fetch,
+          onReady: (api) => {
+            gitSyncApi = api;
+          },
+        }),
+    };
+
     const onPluginInstall = async ({
       source,
       settings,
@@ -12175,7 +12278,7 @@ export async function bootControlRuntime(
       if (!realPluginHost) return null;
       const slug = deriveBundledOrDiskSlug(source);
       if (!slug) return null;
-      const bundled = BUNDLED_PLUGINS.get(slug);
+      const bundled = BUNDLED_PLUGINS.get(slug) ?? (slug === "git-sync" ? gitSyncSpec : undefined);
       if (bundled) {
         const wasLoaded = Boolean(realPluginHost.getPlugin(bundled.manifest.name));
         const prevSettings = wasLoaded ? await readPriorPluginSettings(bundled.manifest.name) : {};
@@ -12272,7 +12375,8 @@ export async function bootControlRuntime(
       `;
       if (!row) return;
       const rawSettings = parseRowSettings(row.settings);
-      const bundled = BUNDLED_PLUGINS.get(pluginName);
+      const bundled =
+        BUNDLED_PLUGINS.get(pluginName) ?? (pluginName === "git-sync" ? gitSyncSpec : undefined);
       if (bundled) {
         await loadBundledPlugin(bundled, rawSettings);
         return;
@@ -12712,99 +12816,9 @@ export async function bootControlRuntime(
       );
     }
 
-    // 12. Load bundled git-sync plugin & warm campaign repo cache (including remote repos, #12)
-    const resolveBareRepoPath = (run: RunState): string | null => {
-      try {
-        const perRun = worktrees.resolveRunBareRepoPath(run.runId);
-        if (existsSync(join(perRun, "HEAD"))) return perRun;
-      } catch {
-        // Ignore invalid runId segment
-      }
-      if (run.repoId) {
-        const pinned = join(reposDir, `${sanitizeId(run.repoId, "repo")}.git`);
-        return existsSync(join(pinned, "HEAD")) ? pinned : null;
-      }
-      const cached = campaignRepos.get(run.campaignId);
-      if (cached && existsSync(join(cached.bareRepoPath, "HEAD"))) return cached.bareRepoPath;
-      return null;
-    };
-    const resolveRunRemoteUrl = (run: RunState): string | null => {
-      if (run.remoteUrl?.trim()) return run.remoteUrl.trim();
-      const cached = campaignRepos.get(run.campaignId)?.remoteUrl?.trim();
-      if (cached) return cached;
-      if (run.campaignYaml) {
-        const parsed = parseCampaignYaml(run.campaignYaml);
-        const yamlRepo = parsed.manifest?.repo?.trim();
-        if (yamlRepo) return yamlRepo;
-      }
-      return null;
-    };
-    const getLiveGitSettings = async (): Promise<LiveGitSettings | null> => {
-      const [row] = await sql<{ value: unknown }>`
-        SELECT value FROM thermite_settings WHERE section = 'git'
-      `.catch(() => []);
-      if (!row) return null;
-      let parsed: unknown = row.value;
-      if (typeof parsed === "string") {
-        try {
-          parsed = JSON.parse(parsed);
-        } catch {
-          return null;
-        }
-      }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-      const rec = parsed as Record<string, unknown>;
-      const rawMode = typeof rec.mode === "string" ? rec.mode.trim() : undefined;
-      const mode =
-        rawMode === "push" || rawMode === "pr" || rawMode === "tag" || rawMode === "none"
-          ? rawMode
-          : undefined;
-      const remote =
-        typeof rec.remote === "string" && rec.remote.trim() ? rec.remote.trim() : undefined;
-      return {
-        ...(mode !== undefined ? { mode } : {}),
-        ...(remote !== undefined ? { remote } : {}),
-      };
-    };
-    const getRunGitCredentialId = async (run: RunState): Promise<string | null> => {
-      const [row] = await sql<{ git_credential_id: string | null }>`
-        SELECT git_credential_id FROM thermite_campaigns WHERE campaign_id = ${run.campaignId}
-      `.catch(() => []);
-      return row?.git_credential_id ?? campaignRepos.get(run.campaignId)?.gitCredentialId ?? null;
-    };
-    await pluginHost.load({
-      ...createGitSyncPlugin({
-        getRun: (id) => server?.record.getState().runs[id],
-        getAttempt: (id) => server?.record.getState().attempts[id],
-        hasInvalidatedAttempt: (runId) => {
-          const st = server?.record.getState();
-          if (!st) return false;
-          if (st.runs[runId]?.hasInvalidatedAttempt) return true;
-          return Object.values(st.attempts).some(
-            (a) => a.runId === runId && a.status === "invalidated",
-          );
-        },
-        getBareRepoPath: resolveBareRepoPath,
-        getRemoteUrl: resolveRunRemoteUrl,
-        getGitCredentialId: getRunGitCredentialId,
-        resolveAuth: (repoUrl, explicitCredId) =>
-          gitCredentialStore.resolveAuth(repoUrl, explicitCredId),
-        getGitSettings: getLiveGitSettings,
-        ...(opts.allowLoopbackGit !== undefined ? { allowLoopback: opts.allowLoopbackGit } : {}),
-        ...(opts.resolveHost ? { resolveHost: opts.resolveHost } : {}),
-        dispatchEvent: (ev) => {
-          if (!server) throw new ThermiteError("INTERNAL", "Control server closed.");
-          return server.record.dispatch(ev);
-        },
-        bundlesDir,
-        fetch: opts.fetch,
-        onReady: (api) => {
-          gitSyncApi = api;
-        },
-      }),
-      secrets: secrets.forPlugin("git-sync"),
-      settings: { bundlesDir },
-    });
+    // 12. Load bundled git-sync plugin (preserving any persisted plugin settings such as allowLocalPush)
+    const priorGitSyncSettings = await readPriorPluginSettings("git-sync");
+    await loadBundledPlugin(gitSyncSpec, priorGitSyncSettings);
 
     // 12b. Seed initial optional & bundled plugins once per database & load enabled plugins
     const [bootRow] = await sql<{ value: unknown }>`
