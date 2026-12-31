@@ -316,6 +316,13 @@ describe("W2 Control (REQ-169): recentShelved prompts, polish mode, and discard_
               yield { type: "turn_end", stopReason: "end_turn" };
               return;
             }
+            const wr = spec.tools.find((t) => t.name === "write_file");
+            if (wr) {
+              await wr.execute(
+                { path: "src/matmul.mjs", content: `// polish draft ${seenTurns.length}\n` },
+                { callId: `wr-${seenTurns.length}`, signal: new AbortController().signal },
+              );
+            }
             const disc = spec.tools.find((t) => t.name === "discard_wip");
             if (disc) {
               await disc.execute(

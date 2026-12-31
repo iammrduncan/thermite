@@ -17,6 +17,7 @@ export interface LaneHandle {
   /** Set when `ensureLaneSpawned` arrives while this lane handle is mid-exit after pausing on a Need. */
   respawnRequested?: boolean;
   activeTurn?: AbortController;
+  activeTrialDone?: Promise<void>;
   done: Promise<void>;
 }
 
@@ -125,4 +126,21 @@ export function abortSlotTurns(
   for (const ac of slot.fallbackTurns.values()) {
     ac.abort(reason);
   }
+}
+
+export function setSlotTrialDone(
+  slot: RunCoordinatorSlot | undefined,
+  laneId: string,
+  done: Promise<void> | undefined,
+): void {
+  if (slot?.state !== "running") return;
+  const lane = slot.lanes.get(laneId);
+  if (lane) lane.activeTrialDone = done;
+}
+
+export function getSlotTrialDone(
+  slot: RunCoordinatorSlot | undefined,
+  laneId: string,
+): Promise<void> | undefined {
+  return slot?.state === "running" ? slot.lanes.get(laneId)?.activeTrialDone : undefined;
 }

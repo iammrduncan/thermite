@@ -52,7 +52,11 @@ import {
   STATISTICAL_JUDGE_ID,
 } from "./judge.ts";
 import * as Res from "./research.ts";
-import { createSessionContextTracker, type SessionRotateReason } from "./session-context-health.ts";
+import {
+  createSessionContextTracker,
+  type PriorSessionCompactionState,
+  type SessionRotateReason,
+} from "./session-context-health.ts";
 import {
   computeHillClimbLooks,
   evaluateBlock2OffRamp,
@@ -331,6 +335,27 @@ export class RunSteeringRegistry {
       atMs: item.atMs,
       ...(item.laneId !== undefined ? { laneId: item.laneId } : {}),
     }));
+  }
+
+  queuePendingSteer(
+    runId: string,
+    input: {
+      readonly data: string;
+      readonly laneId?: string;
+      readonly actor?: ActorRef | string;
+      readonly atMs?: number;
+    },
+  ): void {
+    const targetLane = input.laneId?.trim() || undefined;
+    const actorStr =
+      typeof input.actor === "string" ? input.actor : (input.actor?.principalId ?? "operator");
+    this.#enqueue(runId, {
+      data: input.data,
+      actor: actorStr,
+      atMs: input.atMs ?? Date.now(),
+      ...(targetLane !== undefined ? { laneId: targetLane } : {}),
+      deliveredLaneIds: new Set(),
+    });
   }
 
   async steer(input: SteerRunInput): Promise<SteerRunResult> {
@@ -655,6 +680,7 @@ type TrialBase = TB1 &
     campaignExtensions?: P.CampaignExtensions;
     heldOutCases?: Strs;
     hasHiddenJudge?: boolean;
+    priorSessionCompaction?: PriorSessionCompactionState;
   };
 type MS1 = {
   snapshotDir: string;
@@ -790,6 +816,7 @@ type TR1 = MR1 & {
   ws?: string;
   resume?: boolean;
   turnId?: string;
+  priorSessionCompaction?: PriorSessionCompactionState;
 };
 type Sigs = { turnSignal?: AbortSignal; runSignal?: AbortSignal };
 type TurnReq = TR1 &
@@ -2831,6 +2858,10 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const sig = outerSig && turnSig ? AbortSignal.any([outerSig, turnSig]) : (outerSig ?? turnSig);
     const sw = (e?: TurnEndEvent) =>
       Boolean(turnSig?.aborted && !outerSig?.aborted && e?.stopReason !== "end_turn");
+    const getTurnAbortReason = (): string | undefined => {
+      if (!turnSig?.aborted || outerSig?.aborted) return undefined;
+      return typeof turnSig.reason === "string" ? turnSig.reason : undefined;
+    };
     const oc = onCredentials ? { onCredentials } : {};
     const rl = refreshLock ? { refreshLock } : {};
     const s1 = {
@@ -2856,6 +2887,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         ? createSessionContextTracker({
             ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
             modelId: model.id,
+            ...(t.priorSessionCompaction ? { priorSession: t.priorSessionCompaction } : {}),
           })
         : null;
     let compactionThrashCancelled = false;
@@ -2927,8 +2959,12 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         deps.steering?.unregisterSession(t.runId, session.sessionId);
         await session.close();
       }
+      const abortReasonStr = getTurnAbortReason();
+      const skipRequeue =
+        abortReasonStr === "lane_reset_discard" || abortReasonStr === "lane_reset_pause";
       if (
         consumedSteers.length > 0 &&
+        !skipRequeue &&
         (sw(turnEnd) || (outerSig?.aborted && turnEnd?.stopReason !== "end_turn"))
       ) {
         deps.steering?.requeuePendingSteers(t.runId, consumedSteers);
@@ -2951,19 +2987,24 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       throw thrown;
     }
     const ctxHealth = ctxTracker?.snapshot();
+    const cancelRotateReason: SessionRotateReason = ctxHealth?.rotateReason ?? "compaction_thrash";
     const effectiveTurnEnd: TurnEndEvent | undefined = compactionThrashCancelled
       ? {
           ...(turnEnd ?? { type: "turn_end" as const }),
           stopReason: "context_full",
-          error: "Session compaction thrash detected; rotating to a fresh WIP handoff session.",
+          error:
+            cancelRotateReason === "tool_loop"
+              ? "Repeated read-only tool loop detected; rotating to a fresh WIP handoff session."
+              : "Session compaction thrash detected; rotating to a fresh WIP handoff session.",
         }
       : turnEnd;
     const sessionRotateNeeded = Boolean(
       compactionThrashCancelled || ctxHealth?.shouldRotateSession,
     );
     const sessionRotateReason: SessionRotateReason | undefined = compactionThrashCancelled
-      ? "compaction_thrash"
+      ? cancelRotateReason
       : (ctxHealth?.rotateReason ?? undefined);
+    const turnAbortReason = getTurnAbortReason();
     return {
       events,
       text,
@@ -2971,6 +3012,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       provenance,
       usage,
       abortedBySwitch: sw(effectiveTurnEnd),
+      ...(turnAbortReason !== undefined ? { turnAbortReason } : {}),
+      turnCompactions: ctxHealth?.compactions ?? 0,
       sessionRotateNeeded,
       ...(sessionRotateReason ? { sessionRotateReason } : {}),
     };
@@ -5269,19 +5312,36 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                     await deps.worktrees.clearWipDraftRef?.(repoId, runId, laneId);
                     wipBaseCommitRef = resetRes.commitRef;
                     wipBaseAttemptId = bestId;
-                    await dispatch({
-                      type: "lane.wip_shelved",
-                      runId,
-                      laneId,
-                      shelved: {
-                        seq,
-                        ref: shelved.shelved ? shelveRef : resetRes.commitRef,
-                        reason: `Goal "${goalId}" already met on frontier ${bestId}`,
-                        deviceLabel: workerDeviceLabel,
-                        at: now(),
-                      },
-                      clearActiveGoal: true,
-                    });
+                    if (shelved.shelved) {
+                      await dispatch({
+                        type: "lane.wip_shelved",
+                        runId,
+                        laneId,
+                        shelved: {
+                          seq,
+                          ref: shelveRef,
+                          reason: `Goal "${goalId}" already met on frontier ${bestId}`,
+                          deviceLabel: workerDeviceLabel,
+                          at: now(),
+                        },
+                        clearActiveGoal: true,
+                      });
+                    } else {
+                      await dispatch({
+                        type: "lane.wip_updated",
+                        runId,
+                        laneId,
+                        workingPhase: "idle",
+                        wipRef: null,
+                        wipCommitRef: null,
+                        wipTreeHash: null,
+                        wipBaseCommitRef,
+                        wipBaseAttemptId: bestId,
+                        wipSummary: null,
+                        lastPreview: null,
+                        previewErrorHash: null,
+                      });
+                    }
                     const afterShelveRun = st().runs[runId];
                     const nextSel = selectNextGoalForLane({
                       goals: req.goals ?? [],
@@ -5300,7 +5360,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                     });
                     return notReady(
                       "GOAL_ALREADY_MET_BY_FRONTIER",
-                      `Goal "${goalId}" is already met on frontier attempt ${bestId}. Your draft was shelved to ${shelveRef} and the worktree was reset onto ${bestId}.`,
+                      shelved.shelved
+                        ? `Goal "${goalId}" is already met on frontier attempt ${bestId}. Your draft was shelved to ${shelveRef} and the worktree was reset onto ${bestId}.`
+                        : `Goal "${goalId}" is already met on frontier attempt ${bestId}. The worktree was reset onto ${bestId}.`,
                       nextSel
                         ? `Focus on your newly assigned goal "${nextSel.goalId}" instead.`
                         : "All eligible goals are met or blocked; end your turn.",
@@ -5517,15 +5579,6 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                 message: `Shelved WIP: ${reason.slice(0, 120)}`,
                 ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
               });
-              if (shelved.shelved) {
-                await deps.worktrees.pinShelvedWipRef?.(
-                  repoId,
-                  runId,
-                  laneId,
-                  seq,
-                  shelved.commitRef,
-                );
-              }
               let resetTargetCommit = wipBaseCommitRef;
               let resetTargetAttemptId = wipBaseAttemptId;
               if (run.mode === "hill_climb") {
@@ -5544,36 +5597,96 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                 resetTargetCommit = resolvedCommit;
                 resetTargetAttemptId = resolvedId;
               }
-              const resetRes = await resetWorktreeToCommit(wt.worktreeDir, resetTargetCommit);
-              await deps.worktrees.clearWipDraftRef?.(repoId, runId, laneId);
-              wipBaseCommitRef = resetRes.commitRef;
-              wipBaseAttemptId = resetTargetAttemptId;
-
-              const shelvedEntry: M.LaneShelvedWip = {
-                seq,
-                ref: shelved.shelved ? shelveRef : resetRes.commitRef,
-                reason: reason.slice(0, 500),
-                ...(prevPreview?.primary !== undefined ? { primary: prevPreview.primary } : {}),
-                ...(prevPreview?.baselinePrimary !== undefined
-                  ? { baselinePrimary: prevPreview.baselinePrimary }
-                  : {}),
-                ...(prevPreview?.relativeDeltaPct !== undefined
-                  ? { relativeDeltaPct: prevPreview.relativeDeltaPct }
-                  : {}),
-                ...(prevPreview?.deviceLabel || workerDeviceLabel
-                  ? { deviceLabel: prevPreview?.deviceLabel ?? workerDeviceLabel }
-                  : {}),
-                at: now(),
-              };
-              await dispatch({
-                type: "lane.wip_shelved",
-                runId,
-                laneId,
-                shelved: shelvedEntry,
-                clearActiveIdea: true,
-              });
-
               const targetIdeaId = str(o.ideaId).trim() || activeIdeaId || liveLane?.activeIdeaId;
+              const resolvedResetCommit =
+                resetTargetCommit === wipBaseCommitRef
+                  ? wipBaseCommitRef
+                  : ((await deps.worktrees
+                      .resolveCommitSha?.(repoId, resetTargetCommit)
+                      .catch(() => null)) ?? resetTargetCommit);
+              const isPureCleanNoop =
+                !shelved.shelved &&
+                !liveLane?.wipCommitRef &&
+                !liveLane?.lastPreview &&
+                wipBaseCommitRef === resolvedResetCommit;
+
+              if (isPureCleanNoop && !targetIdeaId) {
+                return {
+                  ok: true,
+                  shelved: false,
+                  noop: true,
+                  message:
+                    "Worktree already matches base commit with zero edits; nothing to shelve. Make an edit or end your turn.",
+                };
+              }
+
+              let resetCommitRef = wipBaseCommitRef;
+              if (shelved.shelved || !isPureCleanNoop) {
+                if (shelved.shelved) {
+                  await deps.worktrees.pinShelvedWipRef?.(
+                    repoId,
+                    runId,
+                    laneId,
+                    seq,
+                    shelved.commitRef,
+                  );
+                }
+                const resetRes = await resetWorktreeToCommit(wt.worktreeDir, resetTargetCommit);
+                await deps.worktrees.clearWipDraftRef?.(repoId, runId, laneId);
+                wipBaseCommitRef = resetRes.commitRef;
+                wipBaseAttemptId = resetTargetAttemptId;
+                resetCommitRef = resetRes.commitRef;
+                if (shelved.shelved) {
+                  const shelvedEntry: M.LaneShelvedWip = {
+                    seq,
+                    ref: shelveRef,
+                    reason: reason.slice(0, 500),
+                    ...(prevPreview?.primary !== undefined ? { primary: prevPreview.primary } : {}),
+                    ...(prevPreview?.baselinePrimary !== undefined
+                      ? { baselinePrimary: prevPreview.baselinePrimary }
+                      : {}),
+                    ...(prevPreview?.relativeDeltaPct !== undefined
+                      ? { relativeDeltaPct: prevPreview.relativeDeltaPct }
+                      : {}),
+                    ...(prevPreview?.deviceLabel || workerDeviceLabel
+                      ? { deviceLabel: prevPreview?.deviceLabel ?? workerDeviceLabel }
+                      : {}),
+                    at: now(),
+                  };
+                  await dispatch({
+                    type: "lane.wip_shelved",
+                    runId,
+                    laneId,
+                    shelved: shelvedEntry,
+                    clearActiveIdea: true,
+                  });
+                } else {
+                  await dispatch({
+                    type: "lane.wip_updated",
+                    runId,
+                    laneId,
+                    workingPhase: "idle",
+                    wipRef: null,
+                    wipCommitRef: null,
+                    wipTreeHash: null,
+                    wipBaseCommitRef: null,
+                    wipBaseAttemptId: null,
+                    wipSummary: null,
+                    lastPreview: null,
+                    previewErrorHash: null,
+                    incrementNoSubmitTurns: true,
+                  });
+                }
+              } else {
+                await dispatch({
+                  type: "lane.wip_updated",
+                  runId,
+                  laneId,
+                  workingPhase: "idle",
+                  incrementNoSubmitTurns: true,
+                });
+              }
+
               if (targetIdeaId) {
                 const liveIdea = st().ideas[targetIdeaId];
                 if (
@@ -5634,7 +5747,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               turnAction = {
                 kind: "discarded",
                 ...(shelved.shelved ? { shelvedRef: shelveRef } : {}),
-                resetToCommitRef: resetRes.commitRef,
+                resetToCommitRef: resetCommitRef,
                 ...(resetTargetAttemptId !== undefined
                   ? { resetToAttemptId: resetTargetAttemptId }
                   : {}),
@@ -5643,12 +5756,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                 ok: true,
                 shelved: shelved.shelved,
                 shelvedRef: shelved.shelved ? shelveRef : null,
-                resetToCommitRef: resetRes.commitRef,
+                resetToCommitRef: resetCommitRef,
                 ...(resetTargetAttemptId !== undefined
                   ? { resetToAttemptId: resetTargetAttemptId }
                   : {}),
                 judgeJobsUsed: 0,
-                nextAction: "WIP shelved and worktree reset at 0 Judge cost. End your turn now.",
+                nextAction: shelved.shelved
+                  ? "WIP shelved and worktree reset at 0 Judge cost. End your turn now."
+                  : "Worktree cleaned and active idea released at 0 Judge cost. End your turn now.",
               };
             },
           });
@@ -6017,6 +6132,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           turnSignal: req.turnSignal,
           runSignal: req.runSignal,
           ...(req.specOverride ? { specOverride: req.specOverride } : {}),
+          ...(req.priorSessionCompaction
+            ? { priorSessionCompaction: req.priorSessionCompaction }
+            : {}),
         });
       } finally {
         await zone.destroy();
@@ -6058,11 +6176,86 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           model: turn.provenance,
           usage: turn.usage,
         });
+        let checkpointedWip = false;
+        let shelvedWip: M.LaneShelvedWip | undefined;
+        if (
+          turn.turnAbortReason === "lane_reset_fresh" ||
+          turn.turnAbortReason === "lane_reset_pause"
+        ) {
+          const treeState = await computeWorktreeTreeState(wt.worktreeDir, {
+            editablePaths: allowedPaths,
+            baseCommitRef: wipBaseCommitRef,
+            includePatch: false,
+            ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+          }).catch(() => null);
+          if (treeState?.ok && treeState.dirty) {
+            const cp = await checkpointWorktreeToRef(wt.worktreeDir, draftRefName, {
+              editablePaths: allowedPaths,
+              baseCommitRef: wipBaseCommitRef,
+              message: `Auto-checkpoint WIP (${turn.turnAbortReason})`,
+              ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+            }).catch(() => null);
+            if (cp) {
+              if (cp.changedFiles.length > 0) {
+                await deps.worktrees.pinWipDraftRef?.(repoId, runId, laneId, cp.commitRef);
+              }
+              await dispatch({
+                type: "lane.wip_updated",
+                runId,
+                laneId,
+                workingPhase: "working",
+                wipRef: draftRefName,
+                wipCommitRef: cp.commitRef,
+                wipTreeHash: cp.treeHash,
+                wipBaseCommitRef,
+                ...(wipBaseAttemptId !== undefined ? { wipBaseAttemptId } : {}),
+              });
+              checkpointedWip = true;
+            }
+          }
+        } else if (turn.turnAbortReason === "lane_reset_discard") {
+          const liveLane = st().runs[runId]?.lanes[laneId];
+          const prevPreview = liveLane?.lastPreview;
+          const seq = (liveLane?.shelvedCount ?? 0) + 1;
+          const shelveRef = runShelvedWipRefName(runId, laneId, seq);
+          const shelved = await shelveWorktreeToRef(wt.worktreeDir, shelveRef, {
+            editablePaths: allowedPaths,
+            baseCommitRef: wipBaseCommitRef,
+            message: "Shelved WIP (lane_reset_discard)",
+            ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+          }).catch(() => null);
+          if (shelved?.shelved) {
+            await deps.worktrees.pinShelvedWipRef?.(repoId, runId, laneId, seq, shelved.commitRef);
+            shelvedWip = {
+              seq,
+              ref: shelveRef,
+              reason: "lane.reset (discard_wip)",
+              ...(prevPreview?.primary !== undefined ? { primary: prevPreview.primary } : {}),
+              ...(prevPreview?.baselinePrimary !== undefined
+                ? { baselinePrimary: prevPreview.baselinePrimary }
+                : {}),
+              ...(prevPreview?.relativeDeltaPct !== undefined
+                ? { relativeDeltaPct: prevPreview.relativeDeltaPct }
+                : {}),
+              ...(prevPreview?.deviceLabel || workerDeviceLabel
+                ? { deviceLabel: prevPreview?.deviceLabel ?? workerDeviceLabel }
+                : {}),
+              at: now(),
+            };
+          }
+          await deps.worktrees.clearWipDraftRef?.(repoId, runId, laneId);
+        }
         await wt.destroy();
         return {
           kind: "aborted_by_switch" as const,
           abortedBySwitch: true as const,
           harnessEvents: turn.events,
+          ...(turn.turnAbortReason ? { turnAbortReason: turn.turnAbortReason } : {}),
+          turnCompactions: turn.turnCompactions,
+          ...(shelvedWip ? { shelvedWip } : {}),
+          ...(checkpointedWip ? { checkpointedWip: true } : {}),
+          ...(turn.sessionRotateNeeded ? { sessionRotateNeeded: true } : {}),
+          ...(turn.sessionRotateReason ? { sessionRotateReason: turn.sessionRotateReason } : {}),
         };
       }
 
@@ -6084,6 +6277,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           shelvedRef: turnAction.shelvedRef,
           resetToCommitRef: turnAction.resetToCommitRef,
           changedFiles: [] as string[],
+          turnCompactions: turn.turnCompactions,
           ...(turn.sessionRotateNeeded ? { sessionRotateNeeded: true } : {}),
           ...(turn.sessionRotateReason ? { sessionRotateReason: turn.sessionRotateReason } : {}),
         };
@@ -6107,6 +6301,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           needId: turnAction.needId,
           deduplicated: turnAction.deduplicated,
           changedFiles: [] as string[],
+          turnCompactions: turn.turnCompactions,
           ...(turn.sessionRotateNeeded ? { sessionRotateNeeded: true } : {}),
           ...(turn.sessionRotateReason ? { sessionRotateReason: turn.sessionRotateReason } : {}),
         };
@@ -6204,6 +6399,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         stopReason,
         contextFull: stopReason === "context_full" || turn.sessionRotateNeeded === true,
         ...(turn.sessionRotateReason ? { sessionRotateReason: turn.sessionRotateReason } : {}),
+        turnCompactions: turn.turnCompactions,
         wipCommitRef: cpCommitRef ?? postLane?.wipCommitRef,
         wipTreeHash: cpTreeHash ?? postLane?.wipTreeHash,
         changedFiles: cpChangedFiles,
@@ -6758,21 +6954,45 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       ...(runtimeCacheHit !== undefined ? { runtimeCacheHit } : {}),
     };
   }
-  const switchedBase = (attemptId: string, harnessEvents: P.HarnessEvent[]) => {
+  const switchedBase = (
+    attemptId: string,
+    trial: {
+      readonly harnessEvents: P.HarnessEvent[];
+      readonly turnAbortReason?: string;
+      readonly turnCompactions: number;
+      readonly shelvedWip?: M.LaneShelvedWip;
+      readonly checkpointedWip?: boolean;
+      readonly sessionRotateNeeded?: boolean;
+      readonly sessionRotateReason?: SessionRotateReason;
+    },
+  ) => {
     const a = { attemptId, commitRef: "", promoted: false, held: false };
-    return { ...a, abortedBySwitch: true as const, harnessEvents, changedFiles: [] as string[] };
+    return {
+      ...a,
+      abortedBySwitch: true as const,
+      harnessEvents: trial.harnessEvents,
+      changedFiles: [] as string[],
+      ...(trial.turnAbortReason ? { turnAbortReason: trial.turnAbortReason } : {}),
+      turnCompactions: trial.turnCompactions,
+      ...(trial.shelvedWip ? { shelvedWip: trial.shelvedWip } : {}),
+      ...(trial.checkpointedWip ? { checkpointedWip: true } : {}),
+      ...(trial.sessionRotateNeeded ? { sessionRotateNeeded: true } : {}),
+      ...(trial.sessionRotateReason ? { sessionRotateReason: trial.sessionRotateReason } : {}),
+    };
   };
   const doneTail = (
     ev: P.HarnessEvent[],
     changedFiles: string[],
     sessionRotateNeeded?: boolean,
     sessionRotateReason?: SessionRotateReason,
+    turnCompactions?: number,
   ) => ({
     abortedBySwitch: false as const,
     harnessEvents: ev,
     changedFiles,
     ...(sessionRotateNeeded ? { sessionRotateNeeded: true } : {}),
     ...(sessionRotateReason ? { sessionRotateReason } : {}),
+    ...(turnCompactions !== undefined ? { turnCompactions } : {}),
   });
   async function runHillClimbAttempt(req: HillClimbAttemptRequest) {
     const [judge, deviceIds] = [requireJudge(req.judgeId), req.deviceIds ?? []];
@@ -6786,7 +7006,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     }
     const trial = await runWorkerTrial(req);
     if (trial.kind === "aborted_by_switch") {
-      const sb = switchedBase(req.attemptId, trial.harnessEvents);
+      const sb = switchedBase(req.attemptId, trial);
       return {
         ...sb,
         blockSchedule: [] as BlockOrder[],
@@ -6805,6 +7025,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         harnessEvents: trial.harnessEvents,
         changedFiles: trial.changedFiles,
         turnOutcome: trial.kind,
+        turnCompactions: trial.turnCompactions,
         ...(trial.kind === "wip_checkpointed"
           ? {
               contextFull: trial.contextFull,
@@ -6853,6 +7074,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           commit.changedFiles,
           turn.sessionRotateNeeded,
           turn.sessionRotateReason,
+          turn.turnCompactions,
         );
         if (!meas.ok) {
           if (
@@ -7057,6 +7279,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           commit.changedFiles,
           turn.sessionRotateNeeded,
           turn.sessionRotateReason,
+          turn.turnCompactions,
         ),
       };
     }
@@ -7504,7 +7727,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const trial = await runWorkerTrial(req);
     if (trial.kind === "aborted_by_switch")
       return {
-        ...switchedBase(attemptId, trial.harnessEvents),
+        ...switchedBase(attemptId, trial),
         verdict: { outcome: "invalid" as const, summary: "aborted_by_switch" },
       };
     if (trial.kind !== "submitted") {
@@ -7519,6 +7742,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         harnessEvents: trial.harnessEvents,
         changedFiles: trial.changedFiles,
         turnOutcome: trial.kind,
+        turnCompactions: trial.turnCompactions,
         ...(trial.kind === "wip_checkpointed"
           ? {
               contextFull: trial.contextFull,
@@ -8017,6 +8241,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                 commit.changedFiles,
                 turn.sessionRotateNeeded,
                 turn.sessionRotateReason,
+                turn.turnCompactions,
               );
               const goalChecks = finalGoalChecks.length
                 ? finalGoalChecks
@@ -8367,6 +8592,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           commit.changedFiles,
           turn.sessionRotateNeeded,
           turn.sessionRotateReason,
+          turn.turnCompactions,
         );
         const goalChecks = finalGoalChecks.length ? finalGoalChecks : (evalRes?.goalChecks ?? []);
         if (abortedOutcome !== null) {
@@ -8544,6 +8770,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           commit.changedFiles,
           turn.sessionRotateNeeded,
           turn.sessionRotateReason,
+          turn.turnCompactions,
         ),
       };
     }
