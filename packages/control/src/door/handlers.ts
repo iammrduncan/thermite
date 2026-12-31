@@ -7179,24 +7179,6 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           `Attempt "${attemptId}" is awaiting an in-flight Auditor review; wait for the audit to finish or resolve any resulting audit_hold Need before calling promotions.approve.`,
         );
       }
-      const runEpoch = run.judgeEpoch ?? 1;
-      const attEpoch = a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1;
-      if (
-        (a.status === "judged" || a.status === "promoted") &&
-        a.verdicts.length > 0 &&
-        attEpoch !== runEpoch
-      ) {
-        fail(
-          "CONFLICT",
-          `Attempt "${attemptId}" was judged under Epoch ${attEpoch}; rejudge under current Epoch ${runEpoch} (attempts.rejudge) before promoting.`,
-        );
-      }
-      if (run.mode === "goal" && run.championAttemptId !== undefined) {
-        fail(
-          "CONFLICT",
-          `Goal run "${runId}" already has champion attempt "${run.championAttemptId}"; invalidate it before promoting "${attemptId}".`,
-        );
-      }
       if (a.status === "promoted" && run.championAttemptId === attemptId) {
         fail(
           "CONFLICT",
@@ -7207,6 +7189,20 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         fail(
           "CONFLICT",
           `Attempt "${attemptId}" has no Judge verdict yet (status: "${a.status}"); wait for judging to finish before promoting.`,
+        );
+      }
+      const runEpoch = run.judgeEpoch ?? 1;
+      const attEpoch = a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1;
+      if ((a.status === "judged" || a.status === "promoted") && attEpoch !== runEpoch) {
+        fail(
+          "CONFLICT",
+          `Attempt "${attemptId}" was judged under Epoch ${attEpoch}; rejudge under current Epoch ${runEpoch} (attempts.rejudge) before promoting.`,
+        );
+      }
+      if (run.mode === "goal" && run.championAttemptId !== undefined) {
+        fail(
+          "CONFLICT",
+          `Goal run "${runId}" already has champion attempt "${run.championAttemptId}"; invalidate it before promoting "${attemptId}".`,
         );
       }
       const canPromoteStatus =

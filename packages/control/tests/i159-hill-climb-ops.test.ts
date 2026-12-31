@@ -17,12 +17,11 @@ import { createGrantFromProfile } from "@thermite/core/policy";
 import {
   bootControlRuntime,
   createCampaignEngine,
-  createControlRecord,
   createControlServer,
   createKbBridge,
   createWallToolsPlugin,
   createWorktreeManager,
-  migrateControlDb,
+  type PendingJudgeWaitsMap,
   registerDefaultJudge,
 } from "../src/index.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
@@ -810,11 +809,16 @@ describe("Issue #159 hill-climb operational fixes (Items #1-#5)", () => {
       assert.equal(page2.truncated, false);
       assert.equal(page2.item?.content, longBody.slice(10_000));
 
-      // Validation errors for bad offset / maxChars
+      // Validation errors for bad offset / maxChars (including blank whitespace strings)
       const badOff = (await kbRead.execute({ itemId: kbItemId, offset: -1 }, makeToolCtx())) as {
         error?: string;
       };
       assert.match(badOff.error ?? "", /offset/i);
+      const blankOff = (await kbRead.execute(
+        { itemId: kbItemId, offset: "   " },
+        makeToolCtx(),
+      )) as { error?: string };
+      assert.match(blankOff.error ?? "", /offset/i);
       const badMax = (await kbRead.execute({ itemId: kbItemId, maxChars: 0 }, makeToolCtx())) as {
         error?: string;
       };
@@ -959,6 +963,91 @@ describe("Issue #159 hill-climb operational fixes (Items #1-#5)", () => {
       });
       await assert.rejects(
         () => ctl.door.execute("promotions.approve", { runId, attemptId: "att-sub" }, auth),
+        (err) =>
+          isThermiteError(err) && err.code === "CONFLICT" && /no Judge verdict/i.test(err.message),
+      );
+
+      // Verify Goal run: re-approving active champion reports "already the active champion"
+      // (not "invalidate it before promoting att-goal-champ"), AND unjudged Epoch 1 attempt on
+      // an Epoch 2 run reports "no Judge verdict" (not "judged under Epoch 1").
+      const goalRunId = "run_i159_goal_promo";
+      await ctl.record.dispatch({
+        type: "run.created",
+        runId: goalRunId,
+        campaignId: "cmp_i159_goal_promo",
+        mode: "goal",
+        config: { mode: "goal", live: false, gitPolicy: { onChampion: "none" } },
+      });
+      await ctl.record.dispatch({
+        type: "attempt.submitted",
+        runId: goalRunId,
+        laneId: "lane-1",
+        attemptId: "att-goal-champ",
+        commitRef: "c".repeat(40),
+        summary: "goal pass",
+      });
+      await ctl.record.dispatch({
+        type: "attempt.judged",
+        runId: goalRunId,
+        attemptId: "att-goal-champ",
+        verdict: { outcome: "pass", summary: "passed" },
+        judgePlugin: "statistical",
+        judgeVersion: "1.0.0",
+      });
+      await ctl.record.dispatch({
+        type: "advisor.completed",
+        runId: goalRunId,
+        role: "auditor",
+        targetId: "att-goal-champ",
+        finding: { kind: "clean", summary: "ok" },
+      });
+      await ctl.door.execute(
+        "promotions.approve",
+        { runId: goalRunId, attemptId: "att-goal-champ" },
+        auth,
+      );
+      await assert.rejects(
+        () =>
+          ctl.door.execute(
+            "promotions.approve",
+            { runId: goalRunId, attemptId: "att-goal-champ" },
+            auth,
+          ),
+        (err) =>
+          isThermiteError(err) &&
+          err.code === "CONFLICT" &&
+          /already the active champion/i.test(err.message),
+      );
+      await ctl.record.dispatch({
+        type: "attempt.submitted",
+        runId: goalRunId,
+        laneId: "lane-1",
+        attemptId: "att-goal-unjudged-e1",
+        commitRef: "d".repeat(40),
+        summary: "unjudged e1",
+      });
+      await ctl.record.dispatch({
+        type: "run.campaign_updated",
+        runId: goalRunId,
+        yaml: "name: goal-promo\nmode: goal\ngoals:\n  - { id: g1, run: 'true' }\n",
+        yamlSha256: "e".repeat(64),
+        revision: 1,
+        expectedRevision: 0,
+        tier: "judge",
+        changedFields: ["goals"],
+        judgeEpoch: 2,
+        epochBumped: true,
+        judgeContractDigest: "sha256:e2",
+        requiresRebaseline: true,
+        actor: OWNER_ACTOR,
+      });
+      await assert.rejects(
+        () =>
+          ctl.door.execute(
+            "promotions.approve",
+            { runId: goalRunId, attemptId: "att-goal-unjudged-e1" },
+            auth,
+          ),
         (err) =>
           isThermiteError(err) && err.code === "CONFLICT" && /no Judge verdict/i.test(err.message),
       );
@@ -1302,6 +1391,536 @@ describe("Issue #159 hill-climb operational fixes (Items #1-#5)", () => {
         (results.explicitSubmitBlocked as { reasonCode?: string }).reasonCode,
         "WORKER_REGRESSION",
       );
+    } finally {
+      await ctl.close();
+      await bus.close();
+      await sql.end();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("#2 regressions (B1/B2/M1): device-scoped drainGraceMs avoids 2-GPU livelock, shared pendingJudgeWaits lets rejudge preempt live preview, and judgeConcurrencyBusy does not starve idle GPU previews", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-i159-b1b2m1-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const pluginHost = createPluginHost({
+      thermiteVersion: "1.0.0",
+      callAction: async () => {
+        throw new Error("unused");
+      },
+    });
+    await registerDefaultJudge(pluginHost, {
+      aaBlocks: Array.from({ length: 5 }, () => ({ a1: [1.0, 1.0], a2: [1.0, 1.0] })),
+    });
+    const ctl = await createControlServer({
+      sql,
+      bus,
+      pluginHost,
+      port: 0,
+      noAuthLoopback: true,
+    });
+    try {
+      const repo = await initTempRepo(tmp, "repo-multi", { "src/kernel.cu": "// base\n" });
+      const worktrees = createWorktreeManager({
+        mirrorsDir: path.join(tmp, "mirrors"),
+        worktreesDir: path.join(tmp, "worktrees"),
+        allowLoopback: true,
+      });
+      await worktrees.ensureBareMirror(repo.repoId, repo.bareDir);
+      const snapshotDir = path.join(tmp, "snapshot");
+      const scratchRoot = path.join(tmp, "scratch");
+      await fs.mkdir(snapshotDir, { recursive: true });
+      await fs.mkdir(scratchRoot, { recursive: true });
+
+      // --- Part 1 (B1): 2-GPU machine where cuda-0 is externally undrained while cuda-1 runs worker_preview ---
+      const mach2Gpu = "gpu-dual-b1";
+      await ctl.record.dispatch({
+        type: "machine.enrolled",
+        machineId: mach2Gpu,
+        devices: [
+          { id: "cuda-0", kind: "cuda", name: "RTX 4090" },
+          { id: "cuda-1", kind: "cuda", name: "RTX 4090" },
+        ],
+        wallPlugin: "wall-container",
+        wallVersion: "1.0.0",
+      });
+      await ctl.record.dispatch({
+        type: "machine.wall_checked",
+        machineId: mach2Gpu,
+        passed: true,
+        proofDigest: "sha256:i159-b1",
+      });
+      const runB1 = "run_i159_b1";
+      await ctl.record.dispatch({
+        type: "run.created",
+        runId: runB1,
+        campaignId: "cmp_i159_b1",
+        mode: "hill_climb",
+        devicePool: "cuda",
+        config: {
+          mode: "hill_climb",
+          live: false,
+          gitPolicy: { onChampion: "none" },
+          resources: {
+            pools: [
+              { poolId: "j0", role: "judge", machineId: mach2Gpu, deviceIds: ["cuda-0"] },
+              { poolId: "w1", role: "worker", machineId: mach2Gpu, deviceIds: ["cuda-1"] },
+            ],
+          },
+        },
+      });
+      // Active worker_preview holds cuda-1, while cuda-0 has 0 active Thermite jobs and external drained: false!
+      await ctl.record.dispatch({
+        type: "job.dispatched",
+        jobId: `preview:${runB1}:lane-2:cuda1-active`,
+        runId: runB1,
+        laneId: "lane-2",
+        machineId: mach2Gpu,
+        deviceIds: ["cuda-1"],
+        kind: "worker_preview",
+        executionRole: "worker_preview",
+        resourceLease: {
+          poolId: "w1",
+          deviceIds: ["cuda-1"],
+          gpuMilliShare: M.WHOLE_GPU_MILLI_SHARE,
+          exclusive: true,
+        },
+        deadlineAt: Date.now() + 60_000,
+      });
+      await ctl.record.dispatch({
+        type: "machine.heartbeat",
+        machineId: mach2Gpu,
+        devices: [
+          { id: "cuda-0", drained: false },
+          { id: "cuda-1", drained: false },
+        ],
+        activeJobs: [`preview:${runB1}:lane-2:cuda1-active`],
+      });
+      const submitHarness = makeScriptedHarness(async (spec, prompt) => {
+        const writeTool = getTool(spec.tools, "write_file");
+        const proposeTool = getTool(spec.tools, "propose_idea");
+        const submitTool = getTool(spec.tools, "submit_attempt");
+        if (prompt.includes("DO_PREVIEW")) {
+          const previewTool = getTool(spec.tools, "run_experiment");
+          const prop = (await proposeTool.execute(
+            { title: `Prev ${prompt}`, hypothesis: "Preview", claimForSelf: true },
+            makeToolCtx(),
+          )) as { ideaId: string };
+          await writeTool.execute(
+            { path: "src/kernel.cu", content: `// ${prompt}\n` },
+            makeToolCtx(),
+          );
+          await previewTool.execute({ ideaId: prop.ideaId }, makeToolCtx());
+          return { text: "preview done" };
+        }
+        const prop = (await proposeTool.execute(
+          { title: `Sub ${prompt}`, hypothesis: "Opt", claimForSelf: true },
+          makeToolCtx(),
+        )) as { ideaId: string };
+        await writeTool.execute(
+          { path: "src/kernel.cu", content: `// ${prompt}\n` },
+          makeToolCtx(),
+        );
+        await submitTool.execute({ ideaId: prop.ideaId, summary: "Submit" }, makeToolCtx());
+        return { text: "submitted" };
+      });
+      const b1Engine = createCampaignEngine({
+        record: ctl.record,
+        pluginHost,
+        harness: submitHarness,
+        wall: createWallToolsPlugin(),
+        worktrees,
+        modelConfig: MODEL_CFG,
+        scratchRoot,
+        drainGraceMs: 120,
+        runJob: async () => ({ outcome: "ok", passed: true, metrics: { primary: 1.0 } }),
+      });
+      const tStart = Date.now();
+      const b1Out = await b1Engine.runHillClimbAttempt({
+        runId: runB1,
+        laneId: "lane-1",
+        attemptId: "att-b1-undrained",
+        repoId: repo.repoId,
+        machineId: mach2Gpu,
+        deviceIds: ["cuda-0"],
+        resourceLease: {
+          poolId: "j0",
+          deviceIds: ["cuda-0"],
+          gpuMilliShare: M.WHOLE_GPU_MILLI_SHARE,
+          exclusive: true,
+        },
+        workerPreviewMachineId: mach2Gpu,
+        workerPreviewLease: {
+          poolId: "w1",
+          deviceIds: ["cuda-1"],
+          gpuMilliShare: M.WHOLE_GPU_MILLI_SHARE,
+          exclusive: true,
+        },
+        editablePaths: ["src/**"],
+        instructions: "Optimize",
+        prompt: "B1_SUBMIT",
+        snapshotDir,
+        enableWorkerPreview: false,
+        direction: "min",
+        blocks: 2,
+      });
+      const elapsedMs = Date.now() - tStart;
+      assert.equal(b1Out.verdict, undefined);
+      assert.ok(elapsedMs < 5_000, `B1 Judge must fail after drainGraceMs, took ${elapsedMs}ms`);
+      assert.match(
+        ctl.record.getState().attempts["att-b1-undrained"]?.abortedReason ?? "",
+        /Device "cuda-0" on "gpu-dual-b1" not drained/i,
+      );
+      await ctl.record.dispatch({
+        type: "job.finished",
+        jobId: `preview:${runB1}:lane-2:cuda1-active`,
+        runId: runB1,
+        machineId: mach2Gpu,
+        outcome: "ok",
+      });
+
+      // --- Part 2 (B2): Separate rejudge engine sharing pendingJudgeWaits preempts live run worker_preview ---
+      const sharedWaits: PendingJudgeWaitsMap = new Map();
+      const machB2 = "gpu-shared-b2";
+      await ctl.record.dispatch({
+        type: "machine.enrolled",
+        machineId: machB2,
+        devices: [{ id: "cuda-0", kind: "cuda", name: "RTX 4090" }],
+        wallPlugin: "wall-container",
+        wallVersion: "1.0.0",
+      });
+      await ctl.record.dispatch({
+        type: "machine.wall_checked",
+        machineId: machB2,
+        passed: true,
+        proofDigest: "sha256:i159-b2",
+      });
+      const runB2 = "run_i159_b2";
+      const leaseB2: M.ResourceLease = {
+        poolId: "shared-b2",
+        deviceIds: ["cuda-0"],
+        gpuMilliShare: M.WHOLE_GPU_MILLI_SHARE,
+        exclusive: true,
+      };
+      await ctl.record.dispatch({
+        type: "run.created",
+        runId: runB2,
+        campaignId: "cmp_i159_b2",
+        mode: "hill_climb",
+        devicePool: "cuda",
+        config: {
+          mode: "hill_climb",
+          live: false,
+          gitPolicy: { onChampion: "none" },
+          resources: {
+            pools: [
+              {
+                poolId: "shared-b2",
+                role: "shared",
+                machineId: machB2,
+                deviceIds: ["cuda-0"],
+                isolationPreference: "exclusive",
+              },
+            ],
+          },
+        },
+      });
+      await ctl.record.dispatch({
+        type: "attempt.submitted",
+        runId: runB2,
+        laneId: "lane-1",
+        attemptId: "att-b2-rj",
+        commitRef: repo.headSha,
+        summary: "rejudge candidate",
+      });
+      // Active preview #1 holds cuda-0 while rejudge starts on a SEPARATE engine instance sharing sharedWaits
+      await ctl.record.dispatch({
+        type: "job.dispatched",
+        jobId: `preview:${runB2}:lane-2:initial`,
+        runId: runB2,
+        laneId: "lane-2",
+        machineId: machB2,
+        deviceIds: ["cuda-0"],
+        kind: "worker_preview",
+        executionRole: "worker_preview",
+        resourceLease: leaseB2,
+        deadlineAt: Date.now() + 60_000,
+      });
+      await ctl.record.dispatch({
+        type: "machine.heartbeat",
+        machineId: machB2,
+        devices: [{ id: "cuda-0", drained: false }],
+        activeJobs: [`preview:${runB2}:lane-2:initial`],
+      });
+      const b2Order: string[] = [];
+      const liveRunEngine = createCampaignEngine({
+        record: ctl.record,
+        pluginHost,
+        harness: submitHarness,
+        wall: createWallToolsPlugin(),
+        worktrees,
+        modelConfig: MODEL_CFG,
+        scratchRoot,
+        pendingJudgeWaits: sharedWaits,
+        drainGraceMs: 2_000,
+        runJob: async (job) => {
+          b2Order.push(`live:${job.kind}`);
+          return { outcome: "ok", passed: true, metrics: { primary: 10.0 } };
+        },
+      });
+      const rejudgeEngine = createCampaignEngine({
+        record: ctl.record,
+        pluginHost,
+        harness: submitHarness,
+        wall: createWallToolsPlugin(),
+        worktrees,
+        modelConfig: MODEL_CFG,
+        scratchRoot,
+        pendingJudgeWaits: sharedWaits,
+        drainGraceMs: 2_000,
+        runJob: async (_job, ctx) => {
+          b2Order.push(`rejudge:${ctx.role}`);
+          return {
+            outcome: "ok",
+            passed: true,
+            metrics: { primary: ctx.role === "candidate" ? 7.0 : 10.0 },
+          };
+        },
+      });
+      const rejDisp = await ctl.record.dispatch({
+        type: "attempt.rejudge_requested",
+        runId: runB2,
+        attemptId: "att-b2-rj",
+        reason: "verify cross-engine preemption",
+        actor: OWNER_ACTOR,
+      });
+      const rejEf = rejDisp.effects.find((e) => e.kind === "dispatch_job");
+      assert.ok(rejEf && rejEf.kind === "dispatch_job");
+      const rejudgeP = rejudgeEngine.executeRejudgeJob({
+        runId: runB2,
+        attemptId: "att-b2-rj",
+        machineId: machB2,
+        job: rejEf.job,
+        reason: "verify cross-engine preemption",
+        snapshotDir,
+        baselineCommitRef: repo.headSha,
+        blocks: 2,
+        direction: "min",
+      });
+      await new Promise((r) => setTimeout(r, 100));
+      const previewP = liveRunEngine.runHillClimbAttempt({
+        runId: runB2,
+        laneId: "lane-2",
+        attemptId: "att-b2-prev",
+        repoId: repo.repoId,
+        machineId: machB2,
+        deviceIds: ["cuda-0"],
+        resourceLease: leaseB2,
+        workerPreviewMachineId: machB2,
+        workerPreviewLease: leaseB2,
+        editablePaths: ["src/**"],
+        instructions: "Optimize",
+        prompt: "DO_PREVIEW",
+        snapshotDir,
+        enableWorkerPreview: true,
+        direction: "min",
+        blocks: 2,
+      });
+      await new Promise((r) => setTimeout(r, 100));
+      await ctl.record.dispatch({
+        type: "job.finished",
+        jobId: `preview:${runB2}:lane-2:initial`,
+        runId: runB2,
+        machineId: machB2,
+        outcome: "ok",
+      });
+      await ctl.record.dispatch({
+        type: "machine.heartbeat",
+        machineId: machB2,
+        devices: [{ id: "cuda-0", drained: true }],
+        activeJobs: [],
+      });
+      const [rejOut] = await Promise.all([rejudgeP, previewP]);
+      assert.ok(rejOut.verdict);
+      const firstLivePreviewIdx = b2Order.findIndex((x) => x.startsWith("live:"));
+      const lastRejudgeIdx = b2Order.reduce(
+        (acc, x, idx) => (x.startsWith("rejudge:") ? idx : acc),
+        -1,
+      );
+      assert.ok(lastRejudgeIdx >= 3, `expected 4 rejudge legs, got ${JSON.stringify(b2Order)}`);
+      assert.ok(
+        firstLivePreviewIdx > lastRejudgeIdx,
+        `rejudgeEngine must preempt liveRunEngine previews via shared pendingJudgeWaits; order=${JSON.stringify(b2Order)}`,
+      );
+
+      // --- Part 3 (M1): judgeConcurrencyBusy does NOT starve worker_preview on idle GPU ---
+      const runM1 = "run_i159_m1";
+      await ctl.record.dispatch({
+        type: "machine.heartbeat",
+        machineId: mach2Gpu,
+        devices: [
+          { id: "cuda-0", drained: true },
+          { id: "cuda-1", drained: true },
+        ],
+        activeJobs: [],
+      });
+      await ctl.record.dispatch({
+        type: "run.created",
+        runId: runM1,
+        campaignId: "cmp_i159_m1",
+        mode: "hill_climb",
+        devicePool: "cuda",
+        config: {
+          mode: "hill_climb",
+          live: false,
+          gitPolicy: { onChampion: "none" },
+          resources: {
+            pools: [
+              {
+                poolId: "shared-2gpu",
+                role: "shared",
+                machineId: mach2Gpu,
+                deviceIds: ["cuda-0", "cuda-1"],
+                isolationPreference: "exclusive",
+              },
+            ],
+          },
+          parallelism: { workerLanes: 2, judgeConcurrency: 1 },
+        },
+      });
+      // Active Judge #1 saturates judgeConcurrency=1 on cuda-0, leaving cuda-1 completely idle!
+      await ctl.record.dispatch({
+        type: "job.dispatched",
+        jobId: `job:${runM1}:active-judge-1`,
+        runId: runM1,
+        laneId: "lane-0",
+        machineId: mach2Gpu,
+        deviceIds: ["cuda-0"],
+        kind: "measure",
+        executionRole: "judge",
+        resourceLease: {
+          poolId: "shared-2gpu",
+          deviceIds: ["cuda-0"],
+          gpuMilliShare: M.WHOLE_GPU_MILLI_SHARE,
+          exclusive: true,
+        },
+        deadlineAt: Date.now() + 60_000,
+      });
+      const m1Waits: PendingJudgeWaitsMap = new Map();
+      let previewCompletedWhileJudgeCapped = false;
+      const m1Engine = createCampaignEngine({
+        record: ctl.record,
+        pluginHost,
+        harness: submitHarness,
+        wall: createWallToolsPlugin(),
+        worktrees,
+        modelConfig: MODEL_CFG,
+        scratchRoot,
+        pendingJudgeWaits: m1Waits,
+        onAdvisor: async () => ({ finding: { kind: "clean", summary: "ok" } }),
+        resolveJudgeCandidates: () => [
+          {
+            machineId: mach2Gpu,
+            deviceIds: ["cuda-0"],
+            resourceLease: {
+              poolId: "shared-2gpu",
+              deviceIds: ["cuda-0"],
+              gpuMilliShare: M.WHOLE_GPU_MILLI_SHARE,
+              exclusive: true,
+            },
+          },
+          {
+            machineId: mach2Gpu,
+            deviceIds: ["cuda-1"],
+            resourceLease: {
+              poolId: "shared-2gpu",
+              deviceIds: ["cuda-1"],
+              gpuMilliShare: M.WHOLE_GPU_MILLI_SHARE,
+              exclusive: true,
+            },
+          },
+        ],
+        runJob: async (job) => {
+          if (job.kind === "worker_preview") {
+            previewCompletedWhileJudgeCapped = true;
+          }
+          return { outcome: "ok", passed: true, metrics: { primary: 10.0 } };
+        },
+      });
+      // Queue a Hill-Climb Judge via asyncJudge while judgeConcurrency=1 is saturated on cuda-0.
+      const cappedTurn = await m1Engine.runHillClimbAttempt({
+        runId: runM1,
+        laneId: "lane-1",
+        attemptId: "att-m1-j2",
+        repoId: repo.repoId,
+        machineId: mach2Gpu,
+        deviceIds: ["cuda-1"],
+        resourceLease: {
+          poolId: "shared-2gpu",
+          deviceIds: ["cuda-1"],
+          gpuMilliShare: M.WHOLE_GPU_MILLI_SHARE,
+          exclusive: true,
+        },
+        workerPreviewMachineId: mach2Gpu,
+        workerPreviewLease: {
+          poolId: "shared-2gpu",
+          deviceIds: ["cuda-1"],
+          gpuMilliShare: M.WHOLE_GPU_MILLI_SHARE,
+          exclusive: true,
+        },
+        editablePaths: ["src/**"],
+        instructions: "Work",
+        prompt: "M1_SUBMIT",
+        snapshotDir,
+        enableWorkerPreview: false,
+        asyncJudge: true,
+        direction: "min",
+        blocks: 2,
+      });
+      assert.ok("asyncJudgePending" in cappedTurn && cappedTurn.asyncJudgePending === true);
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(
+        m1Waits.size,
+        0,
+        "concurrency-capped Hill-Climb Judge must not hold pendingJudgeWaits entries",
+      );
+      // Worker preview on idle cuda-1 MUST complete promptly while cappedTurn.judgeDone waits on judgeConcurrencyBusy!
+      await m1Engine.runHillClimbAttempt({
+        runId: runM1,
+        laneId: "lane-2",
+        attemptId: "att-m1-prev",
+        repoId: repo.repoId,
+        machineId: mach2Gpu,
+        deviceIds: ["cuda-1"],
+        workerPreviewMachineId: mach2Gpu,
+        workerPreviewLease: {
+          poolId: "shared-2gpu",
+          deviceIds: ["cuda-1"],
+          gpuMilliShare: M.WHOLE_GPU_MILLI_SHARE,
+          exclusive: true,
+        },
+        editablePaths: ["src/**"],
+        instructions: "Work",
+        prompt: "DO_PREVIEW",
+        snapshotDir,
+        enableWorkerPreview: true,
+        direction: "min",
+        blocks: 2,
+      });
+      assert.equal(
+        previewCompletedWhileJudgeCapped,
+        true,
+        "worker_preview on idle cuda-1 must not be starved while Judge #2 waits on judgeConcurrencyBusy",
+      );
+      // Release Judge #1 so cappedTurn.judgeDone finishes cleanly
+      await ctl.record.dispatch({
+        type: "job.finished",
+        jobId: `job:${runM1}:active-judge-1`,
+        runId: runM1,
+        machineId: mach2Gpu,
+        outcome: "ok",
+      });
+      await cappedTurn.judgeDone;
     } finally {
       await ctl.close();
       await bus.close();

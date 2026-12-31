@@ -366,13 +366,15 @@ export function createKbBridge(kb: KnowledgeStore) {
         if (typeof inp.itemId === "string" && isAttemptLogPath(inp.itemId)) {
           return { error: 'Virtual "attempt-log/" paths are not readable via agent kb_read.' };
         }
-        const rawId = typeof inp.itemId === "string" ? Number(inp.itemId) : inp.itemId;
+        const parseStrictNum = (v: unknown): unknown =>
+          typeof v === "string" ? (v.trim() === "" ? Number.NaN : Number(v)) : v;
+        const rawId = parseStrictNum(inp.itemId);
         if (typeof rawId !== "number" || !Number.isSafeInteger(rawId) || rawId <= 0) {
           return { error: "itemId must be a positive integer." };
         }
         let offset = 0;
         if (inp.offset !== undefined) {
-          const rawOff = typeof inp.offset === "string" ? Number(inp.offset) : inp.offset;
+          const rawOff = parseStrictNum(inp.offset);
           if (typeof rawOff !== "number" || !Number.isSafeInteger(rawOff) || rawOff < 0) {
             return { error: "offset must be a non-negative integer." };
           }
@@ -380,7 +382,7 @@ export function createKbBridge(kb: KnowledgeStore) {
         }
         let maxChars = MAX_READ_CHARS;
         if (inp.maxChars !== undefined) {
-          const rawMax = typeof inp.maxChars === "string" ? Number(inp.maxChars) : inp.maxChars;
+          const rawMax = parseStrictNum(inp.maxChars);
           if (
             typeof rawMax !== "number" ||
             !Number.isSafeInteger(rawMax) ||

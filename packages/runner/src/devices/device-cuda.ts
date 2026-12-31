@@ -354,10 +354,8 @@ export function checkPodmanCdiCompatibility(
   const podmanVersion = formatSemver(podman);
   const podmanPre5 = compareSemver(podman, [5, 0, 0]) < 0;
   const cdiAtLeast070 = compareSemver(cdi.semver, [0, 7, 0]) >= 0;
-  const cdi060WithAdditionalGids =
-    compareSemver(cdi.semver, [0, 6, 0]) >= 0 && cdi.hasAdditionalGids;
 
-  if (podmanPre5 && (cdiAtLeast070 || cdi060WithAdditionalGids)) {
+  if (podmanPre5 && (cdiAtLeast070 || cdi.hasAdditionalGids)) {
     const reason = cdiAtLeast070
       ? `CDI spec version ${cdi.version} requires Podman >= 5.0`
       : `CDI spec version ${cdi.version} includes additionalGids (unsupported by Podman < 5.0)`;
@@ -367,7 +365,7 @@ export function checkPodmanCdiCompatibility(
       podmanVersion,
       hasAdditionalGids: cdi.hasAdditionalGids,
       probeValue: `incompatible (${cdi.version} with podman ${podmanVersion})`,
-      detail: `CUDA CDI spec incompatible with Podman ${podmanVersion}: ${reason}. Set cdiVersion to 0.5.0 and remove any additionalGids entries in ${cdiPath}, upgrade Podman >= 5.0, or switch the container engine to Docker (THERMITE_ENGINE=docker).`,
+      detail: `CUDA CDI spec incompatible with Podman ${podmanVersion}: ${reason}. Set cdiVersion to 0.5.0 and remove any additionalGids entries in ${cdiPath}, upgrade Podman >= 5.0, or use Docker on a host where Podman is not active for the runner user.`,
     };
   }
 

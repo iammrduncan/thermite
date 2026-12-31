@@ -566,6 +566,13 @@ export type ResolveJudgeCandidates = (
     excludeJobId?: string;
   }>,
 ) => readonly JudgeCandidate[];
+export type JudgeWaitEntry = R<{
+  machineId: string;
+  deviceIds: readonly string[];
+  poolId?: string;
+  cpusetOnly: boolean;
+}>;
+export type PendingJudgeWaitsMap = Map<symbol, readonly JudgeWaitEntry[]>;
 type D5 = {
   getTurnSignal?: TurnSigFn;
   onTurnDone?: (runId: string, laneId?: string, signal?: AbortSignal) => void;
@@ -574,6 +581,7 @@ type D5 = {
   awaitPendingAudit?: (runId: string, attemptId: string) => Promise<void>;
   awaitPendingAdvisor?: (runId: string, role: M.AdvisorRole, targetId: string) => Promise<void>;
   resolveJudgeCandidates?: ResolveJudgeCandidates;
+  pendingJudgeWaits?: PendingJudgeWaitsMap;
 };
 export type ReadAttemptDiffInput = R<{
   runId: string;
@@ -864,7 +872,7 @@ export function hasUnpinnedCpuWorkloadOnMachine(
     if (job.machineId !== machineId) continue;
     if (job.status !== "running" && job.status !== "cancelling") continue;
     if (excludeJobId && job.jobId === excludeJobId) continue;
-    if (job.jobId.startsWith("rejudge:")) continue;
+    if (M.isControlPlaceholderJobId(job.jobId)) continue;
     const lease = job.resourceLease;
     if (lease) {
       if (lease.gpuMilliShare === 0 && !lease.cpusetCpus) return true;
@@ -947,6 +955,44 @@ function findUndrainedDevice(
     if (tel && tel.drained === false) return id;
   }
   return null;
+}
+
+function hasActiveThermiteWorkloadOnDevice(
+  state: M.ControlState,
+  machineId: string,
+  deviceId: string,
+  excludeJobId?: string,
+  externalLeases?: readonly M.ExternalMachineLease[],
+): boolean {
+  if (externalLeases?.length) {
+    for (const ext of externalLeases) {
+      if (ext.machineId !== machineId) continue;
+      const extIds = ext.resourceLease.deviceIds ?? [];
+      if (extIds.length === 0 || extIds.includes(deviceId)) return true;
+    }
+  }
+  for (const job of Object.values(state.jobs)) {
+    if (
+      job.machineId !== machineId ||
+      job.status === "finished" ||
+      job.jobId === excludeJobId ||
+      M.isControlPlaceholderJobId(job.jobId)
+    ) {
+      continue;
+    }
+    const jobIds = job.resourceLease?.deviceIds?.length
+      ? job.resourceLease.deviceIds
+      : job.deviceIds;
+    if (jobIds.length === 0 || jobIds.includes(deviceId)) return true;
+  }
+  const m = state.machines[machineId];
+  if (m) {
+    for (const activeId of m.activeJobs) {
+      if (activeId === excludeJobId || M.isControlPlaceholderJobId(activeId)) continue;
+      if (!state.jobs[activeId]) return true;
+    }
+  }
+  return false;
 }
 
 function hasActiveThermiteWorkloadOnMachine(
@@ -3197,13 +3243,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     }
     return Math.max(1, Math.floor(budget / concurrency));
   };
-  type JudgeWaitEntry = Readonly<{
-    machineId: string;
-    deviceIds: readonly string[];
-    poolId?: string;
-    cpusetOnly: boolean;
-  }>;
-  const pendingJudgeWaits = new Map<symbol, readonly JudgeWaitEntry[]>();
+  const pendingJudgeWaits: PendingJudgeWaitsMap = deps.pendingJudgeWaits ?? new Map();
   const hasPendingJudgeWait = (
     machineId: string,
     deviceIds: readonly string[],
@@ -3271,7 +3311,12 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       }, ms);
       signal?.addEventListener("abort", onAbort, { once: true });
     });
-  async function execJob(rawSpec: JobIn, machineId: string, ctx: JobRunContext) {
+  async function execJob(
+    rawSpec: JobIn,
+    machineId: string,
+    ctx: JobRunContext,
+    execOpts?: R<{ onDispatched?: () => void }>,
+  ) {
     const { customJobId, ...spec } = rawSpec;
     let jobId = customJobId || `job:${spec.runId}:${++jobSeq}`;
     while (st().jobs[jobId]) {
@@ -3312,7 +3357,17 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const reconnectGraceDeadline = now() + reconnectGraceMs;
     const previewReconnectDeadline = Math.min(previewSlotWaitDeadline, reconnectGraceDeadline);
     const drainGraceMs = Math.max(0, deps.drainGraceMs ?? 15_000);
-    const drainWaitStartedAtByMachine = new Map<string, number>();
+    const drainWaitStartedAtByDevice = new Map<string, number>();
+    const clearDrainWaitsForMachine = (mid: string, devIds?: readonly string[]) => {
+      if (devIds && devIds.length > 0) {
+        for (const id of devIds) drainWaitStartedAtByDevice.delete(`${mid}:${id}`);
+        return;
+      }
+      const pfx = `${mid}:`;
+      for (const k of drainWaitStartedAtByDevice.keys()) {
+        if (k.startsWith(pfx)) drainWaitStartedAtByDevice.delete(k);
+      }
+    };
     const judgeWaitToken = !isPreviewJob ? Symbol(jobId) : undefined;
     const isTransientReconnectable = (m: M.MachineState | undefined): boolean =>
       m !== undefined &&
@@ -3378,29 +3433,6 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                 },
               ];
 
-        if (judgeWaitToken) {
-          pendingJudgeWaits.set(
-            judgeWaitToken,
-            candidates.map((c) => {
-              const cDevIds = c.resourceLease?.deviceIds?.length
-                ? [...c.resourceLease.deviceIds]
-                : [...c.deviceIds];
-              const cPoolId = c.resourceLease?.poolId ?? c.poolId;
-              return {
-                machineId: c.machineId,
-                deviceIds: cDevIds,
-                ...(cPoolId !== undefined ? { poolId: cPoolId } : {}),
-                cpusetOnly: isDisjointCpuPinnedLease(
-                  curState,
-                  c.machineId,
-                  c.resourceLease,
-                  spec.runId,
-                ),
-              };
-            }),
-          );
-        }
-
         // Check run-level judgeConcurrencyLimit ONCE (excluding rejudge:* placeholder jobs!).
         let judgeConcurrencyBusy = false;
         if (
@@ -3421,6 +3453,36 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           ).length;
           if (activeRunJudges >= judgeConcurrencyLimit) {
             judgeConcurrencyBusy = true;
+          }
+        }
+
+        // Only register Judge preemption when this Judge is eligible to dispatch (not capped by
+        // judgeConcurrencyLimit), so a concurrency-capped Judge never starves idle GPUs in
+        // multi-GPU shared pools.
+        if (judgeWaitToken) {
+          if (judgeConcurrencyBusy) {
+            pendingJudgeWaits.delete(judgeWaitToken);
+          } else {
+            pendingJudgeWaits.set(
+              judgeWaitToken,
+              candidates.map((c) => {
+                const cDevIds = c.resourceLease?.deviceIds?.length
+                  ? [...c.resourceLease.deviceIds]
+                  : [...c.deviceIds];
+                const cPoolId = c.resourceLease?.poolId ?? c.poolId;
+                return {
+                  machineId: c.machineId,
+                  deviceIds: cDevIds,
+                  ...(cPoolId !== undefined ? { poolId: cPoolId } : {}),
+                  cpusetOnly: isDisjointCpuPinnedLease(
+                    curState,
+                    c.machineId,
+                    c.resourceLease,
+                    spec.runId,
+                  ),
+                };
+              }),
+            );
           }
         }
 
@@ -3620,9 +3682,10 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                 }
               }
             }
-            // Active Thermite sibling jobs do not consume device drain grace.
-            if (candBusyReason || hasActiveMachineJobs) {
-              drainWaitStartedAtByMachine.delete(candMachineId);
+            // Active Thermite sibling jobs on THIS candidate's device(s) do not consume drain grace,
+            // while unrelated jobs on sibling GPUs (e.g. worker_preview on cuda-1) never reset cuda-0's grace timer.
+            if (candBusyReason) {
+              clearDrainWaitsForMachine(candMachineId, candDeviceIds);
             }
             if (!candBusyReason && !isPreviewJob) {
               const undrainedId = findUndrainedDevice(
@@ -3637,13 +3700,22 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                 },
               );
               if (undrainedId !== null) {
-                if (hasActiveMachineJobs) {
+                const drainKey = `${candMachineId}:${undrainedId}`;
+                const deviceHasActiveJob = hasActiveThermiteWorkloadOnDevice(
+                  curState,
+                  candMachineId,
+                  undrainedId,
+                  ctx.excludeJobId,
+                  externalLeases,
+                );
+                if (deviceHasActiveJob) {
+                  drainWaitStartedAtByDevice.delete(drainKey);
                   candBusyReason = `device_not_drained:${undrainedId}`;
                 } else {
-                  let waitStart = drainWaitStartedAtByMachine.get(candMachineId);
+                  let waitStart = drainWaitStartedAtByDevice.get(drainKey);
                   if (waitStart === undefined) {
                     waitStart = now();
-                    drainWaitStartedAtByMachine.set(candMachineId, waitStart);
+                    drainWaitStartedAtByDevice.set(drainKey, waitStart);
                   }
                   if (drainGraceMs > 0 && now() - waitStart < drainGraceMs) {
                     candBusyReason = `device_not_drained:${undrainedId}`;
@@ -3655,7 +3727,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                   }
                 }
               } else {
-                drainWaitStartedAtByMachine.delete(candMachineId);
+                clearDrainWaitsForMachine(candMachineId, candDeviceIds);
               }
             }
             if (candBusyReason) {
@@ -3688,6 +3760,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               dispatchedDeviceIds = candDeviceIds;
               dispatchedLease =
                 dispRes.state.jobs[dispatchedJobId]?.resourceLease ?? candAttemptLease;
+              execOpts?.onDispatched?.();
               break;
             }
             const m = dispRes.state.machines[candMachineId];
@@ -5454,7 +5527,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                       return notReady(
                         "WORKER_REGRESSION",
                         `Worker preview regressed by ${Math.abs(lp.relativeDeltaPct).toFixed(2)}% vs cached worker baseline (limit: ${maxRegressPctPts.toFixed(1)}%).`,
-                        "Improve the change, call discard_wip({ reason, ideaId }) to shelve this dead-end at 0 Judge cost, or re-submit with allowRegressionOverride: true and overrideReason (>= 16 chars).",
+                        "Improve the change, re-run run_experiment({ ideaId, refreshBaseline: true }) if host load drifted, call discard_wip({ reason, ideaId }) to shelve this dead-end at 0 Judge cost, or re-submit with allowRegressionOverride: true and overrideReason (>= 16 chars).",
                         {
                           relativeDeltaPct: lp.relativeDeltaPct,
                           baselinePrimary: lp.baselinePrimary,
@@ -6955,14 +7028,17 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     };
 
     const interleavedWaitToken = Symbol(`interleaved:${runId}:${attemptId}`);
-    pendingJudgeWaits.set(interleavedWaitToken, [
-      {
-        machineId,
-        deviceIds,
-        ...(pinnedLease?.poolId !== undefined ? { poolId: pinnedLease.poolId } : {}),
-        cpusetOnly: isDisjointCpuPinnedLease(st(), machineId, pinnedLease, runId),
-      },
-    ]);
+    const armInterleavedWait = () => {
+      if (pendingJudgeWaits.has(interleavedWaitToken)) return;
+      pendingJudgeWaits.set(interleavedWaitToken, [
+        {
+          machineId,
+          deviceIds,
+          ...(pinnedLease?.poolId !== undefined ? { poolId: pinnedLease.poolId } : {}),
+          cpusetOnly: isDisjointCpuPinnedLease(st(), machineId, pinnedLease, runId),
+        },
+      ]);
+    };
     try {
       if (opts.deterministic) {
         const cachedBase = resolveCachedDeterministicBaseline(
@@ -6995,7 +7071,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               ? { runSignal: opts.runSignal as AbortSignal }
               : {}),
           };
-          const bRes = await execJob({ ...jBase, commitRef: opts.baselineRef }, machineId, bCtx);
+          const bRes = await execJob({ ...jBase, commitRef: opts.baselineRef }, machineId, bCtx, {
+            onDispatched: armInterleavedWait,
+          });
           if (bRes.runtimeImageDigest !== undefined) {
             runtimeImageDigest = bRes.runtimeImageDigest;
             if (bRes.runtimeCacheHit !== undefined) runtimeCacheHit = bRes.runtimeCacheHit;
@@ -7032,7 +7110,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             ? { runSignal: opts.runSignal as AbortSignal }
             : {}),
         };
-        const cRes = await execJob({ ...jBase, commitRef: opts.candidateRef }, machineId, cCtx);
+        const cRes = await execJob({ ...jBase, commitRef: opts.candidateRef }, machineId, cCtx, {
+          onDispatched: armInterleavedWait,
+        });
         if (cRes.runtimeImageDigest !== undefined) {
           runtimeImageDigest = cRes.runtimeImageDigest;
           if (cRes.runtimeCacheHit !== undefined) runtimeCacheHit = cRes.runtimeCacheHit;
@@ -7119,7 +7199,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               ? { runSignal: opts.runSignal as AbortSignal }
               : {}),
           };
-          const res = await execJob({ ...jBase, commitRef }, machineId, c);
+          const res = await execJob({ ...jBase, commitRef }, machineId, c, {
+            onDispatched: armInterleavedWait,
+          });
           if (res.runtimeImageDigest !== undefined) {
             runtimeImageDigest = res.runtimeImageDigest;
             if (res.runtimeCacheHit !== undefined) runtimeCacheHit = res.runtimeCacheHit;

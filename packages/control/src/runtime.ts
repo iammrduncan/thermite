@@ -209,6 +209,7 @@ import {
   loadAgentExtensionApprovals,
   loadOfflineMode,
   MAX_ARCHIVED_SOURCES_PER_RUN,
+  type PendingJudgeWaitsMap,
   type PriorSessionCompactionState,
   parseArchivedSourceFromKb,
   planResearchLanes,
@@ -4435,6 +4436,7 @@ export async function bootControlRuntime(
       close: () => rawBus.close(),
     };
 
+    const sharedPendingJudgeWaits: PendingJudgeWaitsMap = new Map();
     const devicesDrained = (machineId: string, deviceIds: readonly string[]): boolean => {
       const m = recordRef?.getState().machines[machineId];
       if (!m) return false;
@@ -6390,6 +6392,7 @@ export async function bootControlRuntime(
           tid: string,
         ) =>
           effectRouterRef ? effectRouterRef.awaitPendingAdvisor(rid, role, tid) : Promise.resolve(),
+        pendingJudgeWaits: sharedPendingJudgeWaits,
       };
 
       let needsCoordinatorRestart = false;
@@ -8052,19 +8055,29 @@ export async function bootControlRuntime(
           const baseDeviceIds = baseLease.deviceIds?.length
             ? [...baseLease.deviceIds]
             : rawBaseDeviceIds;
-          if (
-            !(
-              baseLease.gpuMilliShare === 0 &&
+          const skipBaseDrainWait =
+            isNonExclusiveFractionalLease(baseLease) ||
+            (baseLease.gpuMilliShare === 0 &&
               baseLease.cpusetCpus !== undefined &&
               !hasUnpinnedCpuWorkloadOnMachine(
                 rec.getState(),
                 baselineMachine.machineId,
                 undefined,
                 realPluginHost?.getExternalMachineLeases(baselineMachine.machineId),
-              )
-            )
-          ) {
-            await waitForDevicesDrained(baselineMachine.machineId, baseDeviceIds, signal);
+              ));
+          if (!skipBaseDrainWait) {
+            const drained = await waitForDevicesDrained(
+              baselineMachine.machineId,
+              baseDeviceIds,
+              signal,
+            );
+            if (signal.aborted || closed) return;
+            if (!drained) {
+              await failEpochBaselineEarly(
+                `Device(s) [${baseDeviceIds.join(", ")}] on "${baselineMachine.machineId}" not drained before epoch baseline.`,
+              );
+              return;
+            }
           }
           if (signal.aborted || closed) return;
 
@@ -11752,6 +11765,7 @@ export async function bootControlRuntime(
           scratchRoot: scratchDir,
           runSignal: signal,
           effectsManagedByRecord: true,
+          pendingJudgeWaits: sharedPendingJudgeWaits,
           awaitPendingAudit: (rid, aid) =>
             effectRouterRef ? effectRouterRef.awaitPendingAudit(rid, aid) : Promise.resolve(),
         });
@@ -12244,6 +12258,7 @@ export async function bootControlRuntime(
           scratchRoot: scratchDir,
           runSignal: reattachAc.signal,
           effectsManagedByRecord: true,
+          pendingJudgeWaits: sharedPendingJudgeWaits,
           awaitPendingAudit: (rid, aid) =>
             effectRouterRef ? effectRouterRef.awaitPendingAudit(rid, aid) : Promise.resolve(),
         });

@@ -2143,6 +2143,7 @@ export function classifyWorkerPreviewComparability(
       (input.workerPool !== undefined &&
         (input.workerPool.role === "worker" || input.workerPool.role === "shared") &&
         input.workerPool.cpuSmtPolicy !== "one_thread_per_core" &&
+        input.workerLease?.cpuSmtExclusive !== true &&
         (input.workerLanes ?? 1) > 1);
     if (workerCpuShared) {
       sharedPool = true;

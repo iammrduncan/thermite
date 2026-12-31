@@ -832,6 +832,43 @@ test("parseCdiSpecVersion, parsePodmanVersion, and checkPodmanCdiCompatibility c
   assert.match(incompat08.detail, /0\.5\.0/);
   assert.match(incompat08.detail, /Podman >= 5\.0/i);
   assert.match(incompat08.detail, /Docker/i);
+  assert.equal(
+    incompat08.detail.includes("THERMITE_ENGINE=docker"),
+    false,
+    "remediation must not cite THERMITE_ENGINE=docker which wall-container ignores",
+  );
+
+  // Double-digit semver comparisons (0.10.0 vs 0.7.0; 4.10.0 vs 5.0.0; 5.10.0 vs 5.0.0)
+  const incompat010 = checkPodmanCdiCompatibility(
+    "cdiVersion: 0.10.0\nkind: nvidia.com/gpu\n",
+    "podman version 4.9.3\n",
+  );
+  assert.equal(incompat010.compatible, false);
+  assert.equal(incompat010.probeValue, "incompatible (0.10.0 with podman 4.9.3)");
+
+  const incompat410 = checkPodmanCdiCompatibility(
+    "cdiVersion: 0.8.0\nkind: nvidia.com/gpu\n",
+    "podman version 4.10.0\n",
+  );
+  assert.equal(incompat410.compatible, false);
+  assert.equal(incompat410.probeValue, "incompatible (0.8.0 with podman 4.10.0)");
+
+  const compat510 = checkPodmanCdiCompatibility(
+    "cdiVersion: 0.10.0\ncontainerEdits:\n  additionalGids:\n    - 44\n",
+    "podman version 5.10.0\n",
+  );
+  assert.equal(compat510.compatible, true);
+  assert.equal(compat510.cdiVersion, "0.10.0");
+  assert.equal(compat510.podmanVersion, "5.10.0");
+
+  // Half-applied downgrade: cdiVersion lowered to 0.5.0 while leftover additionalGids: remains
+  const incompat05Gids = checkPodmanCdiCompatibility(
+    "cdiVersion: 0.5.0\ncontainerEdits:\n  additionalGids:\n    - 44\n",
+    "podman version 4.9.3\n",
+  );
+  assert.equal(incompat05Gids.compatible, false);
+  assert.equal(incompat05Gids.probeValue, "incompatible (0.5.0 with podman 4.9.3)");
+  assert.match(incompat05Gids.detail, /additionalGids/);
 
   const incompat06Gids = checkPodmanCdiCompatibility(
     "cdiVersion: 0.6.0\ncontainerEdits:\n  additionalGids:\n    - 44\n",
@@ -947,7 +984,7 @@ test("device-cuda selfTest flags Podman < 5.0 vs CDI >= 0.7.0 or additionalGids 
   assert.equal(rep06Gids.probes.cdi_version, "incompatible (0.6.0 with podman 4.9.3)");
   assert.match(rep06Gids.detail ?? "", /additionalGids/);
 
-  // 4. Podman 4.9.3 + cdiVersion 0.5.0 -> passes with cdi_version probe recorded
+  // 4. Podman 4.9.3 + cdiVersion 0.5.0 -> passes with cdi_version probe recorded (unless leftover additionalGids remains)
   const cuda05 = makeCuda({
     cdiText: "cdiVersion: 0.5.0\nkind: nvidia.com/gpu\n",
     podmanStdout: "podman version 4.9.3\n",
@@ -960,6 +997,20 @@ test("device-cuda selfTest flags Podman < 5.0 vs CDI >= 0.7.0 or additionalGids 
   assert.ok(rep05);
   assert.equal(rep05.ok, true);
   assert.equal(rep05.probes.cdi_version, "0.5.0");
+
+  const cuda05Gids = makeCuda({
+    cdiText: "cdiVersion: 0.5.0\ncontainerEdits:\n  additionalGids:\n    - 44\n",
+    podmanStdout: "podman version 4.9.3\n",
+  });
+  const rep05Gids = await cuda05Gids.selfTest?.({
+    wallId: "wall-container",
+    wallBoundary: "container",
+    containerEngine: "podman",
+  });
+  assert.ok(rep05Gids);
+  assert.equal(rep05Gids.ok, false);
+  assert.equal(rep05Gids.probes.cdi_version, "incompatible (0.5.0 with podman 4.9.3)");
+  assert.match(rep05Gids.detail ?? "", /additionalGids/);
 
   // 5. Podman 5.2.0 + cdiVersion 0.8.0 (with additionalGids) -> passes with cdi_version probe recorded
   const cudaPodman5 = makeCuda({
