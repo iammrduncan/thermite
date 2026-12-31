@@ -1233,6 +1233,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   const inspectWorktreeManager = createWorktreeManager({
     mirrorsDir: inspectMirrorsDir,
     worktreesDir: inspectWorktreesDir,
+    ...(effectiveDataDir ? { dataDir: effectiveDataDir } : {}),
     ...(deps.gitCredentialStore
       ? {
           resolveAuth: (repoUrl: S, explicitCredId?: S | null) =>
@@ -3664,6 +3665,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         requireRemotePush,
         allowLoopback: deps.allowLoopbackGit,
         resolveHost: deps.resolveGitHost,
+        ...(effectiveDataDir ? { dataDir: effectiveDataDir } : {}),
       });
       const gitWarnings = [...(probe.warnings ?? [])];
       let ok = probe.readable && !probe.blockedByRequireRemotePush;
@@ -4988,6 +4990,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             requireRemotePush: effectiveRequireRemotePush,
             allowLoopback: deps.allowLoopbackGit,
             resolveHost: deps.resolveGitHost,
+            ...(effectiveDataDir ? { dataDir: effectiveDataDir } : {}),
           });
         } catch (err) {
           if (isThermiteError(err)) throw err;

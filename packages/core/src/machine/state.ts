@@ -342,7 +342,7 @@ export const isMachineEligible = (m: MachineState | undefined): m is MachineStat
 export const isContainerIsolatedMachine = (
   m: Pick<MachineState, "wallBoundary" | "wallPassed" | "wallPlugin">,
 ): boolean =>
-  m.wallBoundary ? m.wallBoundary !== "app" : m.wallPassed && m.wallPlugin !== "wall-host";
+  m.wallPassed && (m.wallBoundary ? m.wallBoundary !== "app" : m.wallPlugin !== "wall-host");
 
 export function getPinnedMachineIds(res?: T.ResourceAllocation): readonly string[] {
   if (!res) return [];

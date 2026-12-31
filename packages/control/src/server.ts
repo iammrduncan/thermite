@@ -1359,6 +1359,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
   };
   rest = createRestHandler({
     ...r1,
+    dataDir: opts.dataDir,
     noAuthLoopback,
     now,
     devDemoTokens: opts.devDemoTokens,

@@ -2374,6 +2374,7 @@ export function createRestHandler(opts: RestHandlerOptions) {
         const out = await testGitConnection(b.repoUrl, authCtx, {
           allowLoopback: opts.allowLoopbackGit,
           resolveHost: opts.resolveGitHost ?? opts.resolveProviderHost,
+          ...(opts.dataDir ? { dataDir: opts.dataDir } : {}),
         });
         await recordAudit("git.credentials_test", "settings:write", auth);
         return send(200, out, { "cache-control": "no-store" });

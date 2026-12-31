@@ -333,6 +333,34 @@ describe("Boundary hardening: runtime, Door, REST, notebooks & Thermy (REQ-196..
           /wall-host/i.test(w),
         ),
       );
+      // A failed-self-test container runner must NOT classify as isolated or suppress wall-host warnings
+      const badTok = await door.execute("machines.token_create", { label: "c-unverified" }, AUTH());
+      const badEnr = await door.execute(
+        "machines.enroll",
+        {
+          token: badTok.token,
+          publicKey: createUser().getPublicKey(),
+          name: "c-unverified",
+          wallPlugin: "wall-container",
+          wallVersion: "1.0.0",
+          wallBoundary: "container",
+          devices: [{ id: "cpu-0", kind: "cpu", name: "CPU", cpuCores: 4 }],
+        },
+        AUTH(),
+      );
+      await record.dispatch({
+        type: "machine.wall_checked",
+        machineId: badEnr.machineId,
+        passed: false,
+        proofDigest: "sha256:bad",
+        wallBoundary: "container",
+      });
+      assert.ok(
+        (await door.execute("campaigns.dry_run", { yaml }, AUTH())).runtimeWarnings?.some((w) =>
+          /wall-host/i.test(w),
+        ),
+        "failed-self-test container machine must not suppress wall-host dry_run warning",
+      );
       await enrollViaDoor(door, record, { name: "c1" });
       assert.ok(
         !((await door.execute("campaigns.dry_run", { yaml }, AUTH())).runtimeWarnings ?? []).some(
@@ -975,10 +1003,140 @@ describe("Boundary hardening: runtime, Door, REST, notebooks & Thermy (REQ-196..
           body: JSON.stringify({ repoUrl: bad }),
         });
         assert.equal(r.status, 403);
+        // Live createControlServer REST handler must also propagate opts.dataDir without THERMITE_DATA_DIR env
+        const rLive = await fetch(`${ctl.url}/v1/git/credentials/test`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ repoUrl: bad }),
+        });
+        assert.equal(rLive.status, 403);
       }
     } finally {
       await new Promise<void>((r) => restSrv.close(() => r()));
       await ctl.close();
+      await sql.end();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("W3 (B3) + git-sync lifecycle: bootControlRuntime propagates custom dataDir to worktrees/git-sync and persists git-sync enabled=false across restart", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-bnd-ddir-"));
+    const dataDir = path.join(tmp, "custom-control-data");
+    const repo = await initBareRepo(tmp, "alt-escape", { "src/a.txt": "v0\n" });
+    const snapLeakDir = path.join(dataDir, "snapshots", "leak-objs");
+    const snapPushTarget = path.join(dataDir, "snapshots", "push-target.git");
+    await fs.mkdir(snapLeakDir, { recursive: true });
+    await execFileAsync("git", ["init", "--bare", snapPushTarget]);
+    await fs.mkdir(path.join(repo.bare, "objects", "info"), { recursive: true });
+    await fs.writeFile(path.join(repo.bare, "objects", "info", "alternates"), `${snapLeakDir}\n`);
+    const cleanRepo = await initBareRepo(tmp, "clean-push", { "src/a.txt": "v0\n" });
+    const sql = await createTestPgSql();
+    const bus1 = createTestBus();
+    const prevEnvDataDir = process.env.THERMITE_DATA_DIR;
+    delete process.env.THERMITE_DATA_DIR;
+    let rt1: Awaited<ReturnType<typeof bootControlRuntime>> | null = null;
+    let rt2: Awaited<ReturnType<typeof bootControlRuntime>> | null = null;
+    const bus2 = createTestBus();
+    try {
+      rt1 = await bootControlRuntime({
+        dataDir,
+        sql,
+        bus: bus1,
+        port: 0,
+        noAuthLoopback: true,
+        connectRetries: 1,
+        retryDelayMs: 10,
+        onLog: () => {},
+      });
+      // 1. Live server REST /v1/git/credentials/test blocks custom dataDir/snapshots even without THERMITE_DATA_DIR env
+      const liveTestRes = await fetch(`${rt1.url}/v1/git/credentials/test`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ repoUrl: snapPushTarget }),
+      });
+      assert.equal(liveTestRes.status, 403);
+
+      // 2. inspect_repo blocks local source repo whose objects/info/alternates points into custom dataDir/snapshots
+      const door1 = rt1.server.door;
+      await assert.rejects(
+        () => door1.execute("campaigns.inspect_repo", { repoUrl: repo.bare }, AUTH()),
+        /restricted|FORBIDDEN/i,
+      );
+
+      // 3. Even with allowLocalPush="true", git-sync blocks local pushes into custom dataDir/snapshots
+      await door1.execute(
+        "plugins.install",
+        { source: "git-sync", settings: { allowLocalPush: "true" } },
+        AUTH(),
+      );
+      const runId = "run-ddir-push";
+      const mirrorBare = path.join(dataDir, "repos", `${runId}.git`);
+      await execFileAsync("git", ["clone", "--bare", cleanRepo.bare, mirrorBare]);
+      await rt1.server.record.dispatch({
+        type: "run.created",
+        runId,
+        campaignId: "cmp-ddir",
+        mode: "hill_climb",
+        repoId: runId,
+        config: { mode: "hill_climb", live: false, gitPolicy: { onChampion: "none" } },
+      });
+      await rt1.server.record.dispatch({
+        type: "attempt.submitted",
+        runId,
+        laneId: "lane-1",
+        attemptId: "att-ddir-1",
+        commitRef: cleanRepo.headSha,
+        summary: "seed",
+      });
+      await rt1.server.record.dispatch({
+        type: "attempt.promoted",
+        runId,
+        attemptId: "att-ddir-1",
+        commitRef: cleanRepo.headSha,
+        metricDelta: 1,
+        actor: { principalId: "owner:bnd", principalKind: "owner_session" },
+      });
+      await assert.rejects(
+        () =>
+          door1.execute(
+            "git-sync.push_to_remote",
+            { runId, targetRemoteUrl: snapPushTarget, branch: "leak" },
+            AUTH(),
+          ),
+        /restricted|FORBIDDEN/i,
+      );
+
+      // 4. Disabling git-sync via plugins.set_enabled persists across bootControlRuntime restart
+      await rt1.server.door.execute(
+        "plugins.set_enabled",
+        { name: "git-sync", enabled: false },
+        AUTH(),
+      );
+      assert.equal(rt1.pluginHost.getPlugin("git-sync"), null);
+      await rt1.close();
+      rt1 = null;
+
+      rt2 = await bootControlRuntime({
+        dataDir,
+        sql,
+        bus: bus2,
+        port: 0,
+        noAuthLoopback: true,
+        connectRetries: 1,
+        retryDelayMs: 10,
+        onLog: () => {},
+      });
+      assert.equal(
+        rt2.pluginHost.getPlugin("git-sync"),
+        null,
+        "disabled git-sync must remain unloaded after Control restart",
+      );
+    } finally {
+      if (prevEnvDataDir !== undefined) process.env.THERMITE_DATA_DIR = prevEnvDataDir;
+      await rt1?.close();
+      await rt2?.close();
+      await bus1.close();
+      await bus2.close();
       await sql.end();
       await fs.rm(tmp, { recursive: true, force: true });
     }

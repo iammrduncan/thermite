@@ -128,6 +128,13 @@ describe("Wave 0: wallBoundary stamping, isolation preference & pinning (REQ-196
         isContainerIsolatedMachine(mkMachine(b, { wallPlugin: "custom", wallBoundary: b })),
         true,
       );
+      assert.equal(
+        isContainerIsolatedMachine(
+          mkMachine(`${b}-fail`, { wallPlugin: "custom", wallBoundary: b, wallPassed: false }),
+        ),
+        false,
+        `unverified wallPassed=false machine with wallBoundary=${b} must not classify as isolated`,
+      );
     }
     assert.equal(
       isContainerIsolatedMachine(

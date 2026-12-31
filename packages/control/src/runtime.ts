@@ -2995,6 +2995,7 @@ export async function bootControlRuntime(
     const worktrees = createWorktreeManager({
       mirrorsDir: reposDir,
       worktreesDir,
+      dataDir,
       resolveAuth: (repoUrl, explicitCredId) =>
         gitCredentialStore.resolveAuth(repoUrl, explicitCredId),
       ...(opts.allowLoopbackGit !== undefined ? { allowLoopback: opts.allowLoopbackGit } : {}),
@@ -4895,6 +4896,21 @@ export async function bootControlRuntime(
         return entry;
       }
       return null;
+    };
+
+    const resolvePinnedEpochBaseCommitRef = (
+      run: Pick<RunState, "epochBaseCommitRef" | "epochBaseline" | "judgeEpoch"> | undefined,
+    ): string | undefined => {
+      if (!run) return undefined;
+      if (run.epochBaseCommitRef && run.epochBaseCommitRef !== "HEAD") {
+        return run.epochBaseCommitRef;
+      }
+      const curEpoch = run.judgeEpoch ?? 1;
+      const bl = run.epochBaseline;
+      if (bl && bl.judgeEpoch === curEpoch && bl.baseCommitRef && bl.baseCommitRef !== "HEAD") {
+        return bl.baseCommitRef;
+      }
+      return undefined;
     };
 
     const resolveBaseCommitForRepo = async (
@@ -6880,7 +6896,7 @@ export async function bootControlRuntime(
       const startupBaseRef = await resolveBaseCommitForRepo(
         repo,
         epochManifest,
-        initialRun.epochBaseCommitRef,
+        resolvePinnedEpochBaseCommitRef(initialRun),
       );
       const matmulJudge =
         repo.repoId === "matmul-cpu" ||
@@ -7165,10 +7181,7 @@ export async function bootControlRuntime(
               ? { maxProcs: epochManifest.runtime.maxProcs }
               : {}),
           };
-          const epochBaseForPrepare =
-            curRun?.epochBaseline?.baseCommitRef && curRun.epochBaseline.baseCommitRef !== "HEAD"
-              ? curRun.epochBaseline.baseCommitRef
-              : curRun?.epochBaseCommitRef || startupBaseRef;
+          const epochBaseForPrepare = resolvePinnedEpochBaseCommitRef(curRun) || startupBaseRef;
           const hasMultiSteps = Boolean(ctx.steps?.length);
           const builtCmd = hasMultiSteps ? null : buildJobCommand(epochManifest, ctx, matmulJudge);
           const env: Record<string, string> = builtCmd
@@ -7618,12 +7631,8 @@ export async function bootControlRuntime(
               })
               .catch(() => {});
 
-            const pendingSyncBaseRef = rec.getState().runs[runId]?.epochBaseline?.baseCommitRef;
             const syncCommitRef =
-              (pendingSyncBaseRef && pendingSyncBaseRef !== "HEAD"
-                ? pendingSyncBaseRef
-                : undefined) ||
-              initialRun.epochBaseCommitRef ||
+              resolvePinnedEpochBaseCommitRef(rec.getState().runs[runId] ?? initialRun) ||
               startupBaseRef;
             const basePrepareTimeoutMs =
               epochManifest.runtime?.prepareTimeoutMs ??
@@ -10949,14 +10958,11 @@ export async function bootControlRuntime(
           repo.repoId === "matmul-cpu" ||
           run.repoId === "matmul-cpu" ||
           (!run.repoId && manifest.name === "matmul-cpu");
-        const pinnedRejudgeBase =
-          (run.epochBaseCommitRef && run.epochBaseCommitRef !== "HEAD"
-            ? run.epochBaseCommitRef
-            : undefined) ??
-          (run.epochBaseline?.baseCommitRef && run.epochBaseline.baseCommitRef !== "HEAD"
-            ? run.epochBaseline.baseCommitRef
-            : undefined);
-        const rejudgeRepoRef = await resolveBaseCommitForRepo(repo, manifest, pinnedRejudgeBase);
+        const rejudgeRepoRef = await resolveBaseCommitForRepo(
+          repo,
+          manifest,
+          resolvePinnedEpochBaseCommitRef(run),
+        );
         snapshot = await createJudgeSnapshot(manifest, {
           snapshotRoot: snapshotsDir,
           repoBarePath: repo.bareRepoPath,
@@ -11506,14 +11512,11 @@ export async function bootControlRuntime(
             repo.repoId === "matmul-cpu" ||
             liveRun.repoId === "matmul-cpu" ||
             (!liveRun.repoId && parsedMf.name === "matmul-cpu");
-          const pinnedReattachBase =
-            (liveRun.epochBaseCommitRef && liveRun.epochBaseCommitRef !== "HEAD"
-              ? liveRun.epochBaseCommitRef
-              : undefined) ??
-            (liveRun.epochBaseline?.baseCommitRef && liveRun.epochBaseline.baseCommitRef !== "HEAD"
-              ? liveRun.epochBaseline.baseCommitRef
-              : undefined);
-          reattachRepoRef = await resolveBaseCommitForRepo(repo, parsedMf, pinnedReattachBase);
+          reattachRepoRef = await resolveBaseCommitForRepo(
+            repo,
+            parsedMf,
+            resolvePinnedEpochBaseCommitRef(liveRun),
+          );
           snapshot = await createJudgeSnapshot(parsedMf, {
             snapshotRoot: snapshotsDir,
             repoBarePath: repo.bareRepoPath,
@@ -12260,6 +12263,7 @@ export async function bootControlRuntime(
             if (!server) throw new ThermiteError("INTERNAL", "Control server closed.");
             return server.record.dispatch(ev);
           },
+          dataDir,
           bundlesDir,
           fetch: opts.fetch,
           onReady: (api) => {
@@ -12816,9 +12820,13 @@ export async function bootControlRuntime(
       );
     }
 
-    // 12. Load bundled git-sync plugin (preserving any persisted plugin settings such as allowLocalPush)
-    const priorGitSyncSettings = await readPriorPluginSettings("git-sync");
-    await loadBundledPlugin(gitSyncSpec, priorGitSyncSettings);
+    // 12. Load bundled git-sync plugin (preserving persisted settings and respecting enabled=FALSE across restarts)
+    const [gitSyncRow] = await sql<{ enabled: boolean; settings: unknown }>`
+      SELECT enabled, settings FROM thermite_plugins WHERE name = 'git-sync'
+    `.catch(() => []);
+    if (gitSyncRow?.enabled !== false) {
+      await loadBundledPlugin(gitSyncSpec, gitSyncRow ? parseRowSettings(gitSyncRow.settings) : {});
+    }
 
     // 12b. Seed initial optional & bundled plugins once per database & load enabled plugins
     const [bootRow] = await sql<{ value: unknown }>`
