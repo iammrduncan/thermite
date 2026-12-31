@@ -164,7 +164,7 @@ describe("Bug 1: non-teacher advisor directive scoping & superseding", () => {
     assert.equal(selectActiveDirectives(afterClean, "hyp_beta", 100_100).length, 4);
   });
 
-  it("supersedes prior reviewer and auditor directives in goal mode and preserves sticky owner directives", () => {
+  it("supersedes prior reviewer directives, ignores auditor directives (B8), and preserves sticky owner directives", () => {
     let s = createInitialState();
     s = reduce(
       s,
@@ -241,7 +241,7 @@ describe("Bug 1: non-teacher advisor directive scoping & superseding", () => {
     assert.ok(run);
     assert.deepEqual(
       run.activeDirectives.map((d) => d.id),
-      ["own-1", "rev-15", "aud-10"],
+      ["own-1", "rev-15"],
     );
   });
 

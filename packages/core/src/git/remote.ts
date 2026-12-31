@@ -138,8 +138,11 @@ export function parseGitRemoteUrl(raw: string): ParsedGitRemote | null {
     try {
       const u = new URL(trimmed);
       if (u.protocol !== "file:") return null;
+      if (u.username || u.password || u.port) return null;
+      const host = normalizeGitHost(u.host);
+      if (host && host !== "localhost") return null;
       const repoPath = safeDecodePathname(u.pathname);
-      if (!repoPath) return null;
+      if (!repoPath || hasControlChars(repoPath)) return null;
       return {
         transport: "local",
         host: "",

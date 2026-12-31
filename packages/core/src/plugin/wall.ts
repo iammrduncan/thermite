@@ -55,6 +55,7 @@ type Zs2 = {
   workspaceVolume?: WorkspaceVolumeMount;
   egressProxySocket?: EgressProxySocketMount;
   proxySocketOrUrl?: string;
+  assertWritePath?: (relPath: string) => Promise<void>;
   limits: ZoneLimits;
 };
 export type ZoneSpec = Zs1 & Zs2;
@@ -63,7 +64,13 @@ type Res1 = { exitCode: number | null; signal: string | null; stdout: string };
 export type ZoneExecResult = Res1 & { stderr: string; killedFor?: Killed };
 type ReadOpts = { offset?: number; limit?: number };
 type WriteOpts = { executable?: boolean };
-type ExecOpts = { timeoutMs?: number; env?: Record<string, string>; signal?: AbortSignal };
+export type ZoneExecOptions = {
+  timeoutMs?: number;
+  env?: Record<string, string>;
+  signal?: AbortSignal;
+  assertWritePath?: (relPath: string) => Promise<void>;
+};
+export type ExecOpts = ZoneExecOptions;
 type Z1 = { readonly id: string; readonly workspaceDir: string };
 type Z2 = {
   readFile(r: string, o?: ReadOpts): P<string>;

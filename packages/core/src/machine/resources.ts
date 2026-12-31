@@ -2,7 +2,9 @@ import {
   type ControlState,
   canonicalDevicePool,
   deviceMatchesPool,
+  filterMachinesByIsolationPreference,
   getAllocationForMachine,
+  isContainerIsolatedMachine,
   isGpuDevicePool,
   isMachineEligible,
   type MachineState,
@@ -972,16 +974,28 @@ export interface SelectedJudgeMachinePool {
   readonly deviceIds: readonly string[];
 }
 
+export type SelectJudgeMachinePoolOptions = R<{
+  hasHeadroom?: (machine: MachineState, pool?: ResourcePoolEntry) => boolean;
+}>;
+
 /**
- * Pure Sans-I/O Judge pool & machine selector (REQ-170):
- * Respects `resolvePoolPrecedence(pools, { role: "judge" })` (never picking worker-only
- * machines or mixing worker+judge `deviceIds`), falling back to `selectEligibleMachine`
- * when no resource pools are configured.
+ * Pure Sans-I/O Judge pool & machine selector (REQ-170, REQ-196):
+ * - Respects `resolvePoolPrecedence(pools, { role: "judge" })` (never picking worker-only
+ *   machines or mixing worker+judge `deviceIds`), falling back to `selectEligibleMachine`
+ *   when no resource pools are configured.
+ * - Counts `resources.pools[*].machineId` alongside `resources.machineId` / `resources.machines[*]`
+ *   as explicit pinning.
+ * - Evaluates `isContainerIsolatedMachine` across physically matching eligible machines BEFORE
+ *   checking `opts.hasHeadroom` so unpinned jobs never spill onto `wall-host` when any isolated
+ *   runner matches (solo/macOS `wall-host` clusters with zero matching isolated runners continue
+ *   scheduling seamlessly).
+ * - Ranks `isContainerIsolatedMachine(m)` first (`true` before `false`) ahead of load and IDs.
  */
 export function selectJudgeMachineAndPool(
   state: ControlState,
   run: RunState | undefined,
   devicePool?: string,
+  opts?: SelectJudgeMachinePoolOptions,
 ): SelectedJudgeMachinePool | undefined {
   const poolName =
     devicePool ??
@@ -994,21 +1008,34 @@ export function selectJudgeMachineAndPool(
     const candidatePools = hasDedicatedJudge
       ? orderedPools.filter((p) => p.role === "judge")
       : orderedPools;
+    const nonPoolPinned = new Set<string>();
+    const resMachineId = run?.config.resources?.machineId?.trim();
+    if (resMachineId) nonPoolPinned.add(resMachineId);
+    for (const alloc of run?.config.resources?.machines ?? []) {
+      const mid = alloc.machineId.trim();
+      if (mid) nonPoolPinned.add(mid);
+    }
     const candidates: Array<{
       machine: MachineState;
       pool: ResourcePoolEntry;
       deviceIds: string[];
     }> = [];
     for (const pool of candidatePools) {
-      const machines = pool.machineId
+      const pinnedPoolMachineId = pool.machineId?.trim() || undefined;
+      const machines = pinnedPoolMachineId
         ? (() => {
-            const m = state.machines[pool.machineId];
+            const m = state.machines[pinnedPoolMachineId];
             return m ? [m] : [];
           })()
         : Object.values(state.machines);
-      for (const m of machines) {
-        if (!isMachineEligible(m)) continue;
-        if (poolName && !machineMatchesDevicePool(m, poolName)) continue;
+      const physicalMatches = machines.filter(
+        (m) => isMachineEligible(m) && (!poolName || machineMatchesDevicePool(m, poolName)),
+      );
+      const poolPinned = new Set<string>(nonPoolPinned);
+      if (pinnedPoolMachineId) poolPinned.add(pinnedPoolMachineId);
+      const isolationFiltered = filterMachinesByIsolationPreference(physicalMatches, poolPinned);
+      for (const m of isolationFiltered) {
+        if (opts?.hasHeadroom && !opts.hasHeadroom(m, pool)) continue;
         const rawPoolIds: string[] = [];
         const seen = new Set<string>();
         for (const d of pool.devices ?? []) {
@@ -1039,14 +1066,24 @@ export function selectJudgeMachineAndPool(
     if (candidates.length === 0) return undefined;
     candidates.sort(
       (a, b) =>
+        Number(isContainerIsolatedMachine(b.machine)) -
+          Number(isContainerIsolatedMachine(a.machine)) ||
         a.machine.activeJobs.length - b.machine.activeJobs.length ||
         a.machine.machineId.localeCompare(b.machine.machineId) ||
         a.pool.poolId.localeCompare(b.pool.poolId),
     );
-    const chosen = candidates[0]!;
+    const chosen = candidates[0];
+    if (!chosen) return undefined;
     return { machine: chosen.machine, pool: chosen.pool, deviceIds: chosen.deviceIds };
   }
-  const m = selectEligibleMachine(state, run, devicePool);
+  const m = selectEligibleMachine(
+    state,
+    run,
+    devicePool,
+    opts?.hasHeadroom
+      ? { hasHeadroom: (mach) => opts.hasHeadroom?.(mach, undefined) ?? true }
+      : undefined,
+  );
   if (!m) return undefined;
   const slice =
     getAllocationForMachine(run?.config.resources, m.machineId) ??

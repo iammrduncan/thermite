@@ -1,3 +1,4 @@
+import type { WallBoundary } from "../plugin/wall.ts";
 import type { ActorRef } from "../policy/index.ts";
 import type * as I from "./ideas.ts";
 import type * as T from "./types.ts";
@@ -327,6 +328,7 @@ export type DomainEvent =
         devices: Devs;
         wallPlugin: string;
         wallVersion: string;
+        wallBoundary?: WallBoundary;
         runnerVersion?: string;
         deviceProbes?: readonly T.MachineDeviceProbe[];
         runtimeCapabilities?: T.MachineRuntimeCapabilities;
@@ -349,6 +351,7 @@ export type DomainEvent =
       {
         passed: boolean;
         proofDigest: string;
+        wallBoundary?: WallBoundary;
         detail?: string;
         runnerVersion?: string;
         devices?: Devs;

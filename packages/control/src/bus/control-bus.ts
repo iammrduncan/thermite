@@ -27,6 +27,9 @@ import type {
   CampaignRuntimeMount,
   DeviceInfo,
   DeviceTelemetry,
+  JobDispatchRuntime,
+  JobDispatchRuntimeBuildCache,
+  JobDispatchRuntimeMount,
   JobOutcome,
   JobSpec,
   JobStepResult,
@@ -37,7 +40,7 @@ import type {
   MetricSamples,
   UploadedAttemptArtifact,
 } from "@thermite/core/machine";
-import type { MachineArtifactOpSpec } from "@thermite/core/plugin";
+import type { MachineArtifactOpSpec, WallBoundary } from "@thermite/core/plugin";
 import { type NatsUsersConfigOptions, renderNatsUsersConfig } from "./nats-config.ts";
 
 type R<T> = Readonly<T>;
@@ -50,30 +53,7 @@ export type JobDispatchLimits = R<{
   gpuCount?: number;
   gpuMemoryMb?: number;
 }>;
-export type JobDispatchRuntimeMount = CampaignRuntimeMount;
-export type JobDispatchRuntimeBuildCache = R<{
-  enabled?: boolean;
-  paths?: readonly string[];
-  env?: R<Record<string, string>>;
-  maxGb?: number;
-}>;
-export type JobDispatchRuntime = R<{
-  image?: string;
-  dockerfile?: string;
-  dockerfileBytes?: string;
-  context?: string;
-  buildArgs?: R<Record<string, string>>;
-  tmpfsMb?: number;
-  tmpfsExec?: boolean;
-  maxProcs?: number;
-  prepareTimeoutMs?: number;
-  mounts?: readonly JobDispatchRuntimeMount[];
-  env?: R<Record<string, string>>;
-  hostEnvAllowlist?: readonly string[];
-  buildCache?: JobDispatchRuntimeBuildCache;
-  artifactPrepToken?: string;
-  controlUrl?: string;
-}>;
+export type { JobDispatchRuntime, JobDispatchRuntimeBuildCache, JobDispatchRuntimeMount };
 export type JobDispatchPayload = JobSpec &
   R<{
     repoUrl?: string;
@@ -116,6 +96,7 @@ export type JobResultMessage = R<{
   artifacts?: readonly MachineArtifactInfo[];
   artifactOpData?: R<Record<string, unknown>>;
   selfTestNonce?: string;
+  wallBoundary?: WallBoundary;
   runnerVersion?: string;
 }>;
 export type MachineHeartbeatMessage = R<{

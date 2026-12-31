@@ -381,6 +381,7 @@ export type MachineRuntimeCapabilities = R<{
   ctrlLane?: boolean;
   notebooksSupported?: boolean;
   allowNotebookEgress?: boolean;
+  allowHostHiddenInputs?: boolean;
 }>;
 export type MachineArtifactInfo = R<{
   name: string;
@@ -484,6 +485,27 @@ export type CampaignBuildCacheSpec = R<{
   paths?: Strs;
   env?: Readonly<Record<string, string>>;
   maxGb?: number;
+}>;
+export type JobDispatchRuntimeMount = CampaignRuntimeMount;
+export type JobDispatchRuntimeBuildCache = CampaignBuildCacheSpec;
+export type JobDispatchRuntime = R<{
+  image?: string;
+  dockerfile?: string;
+  dockerfileBytes?: string;
+  context?: string;
+  buildArgs?: Readonly<Record<string, string>>;
+  tmpfsMb?: number;
+  tmpfsExec?: boolean;
+  maxProcs?: number;
+  prepareTimeoutMs?: number;
+  mounts?: readonly JobDispatchRuntimeMount[];
+  hiddenArtifactMounts?: readonly JobDispatchRuntimeMount[];
+  env?: Readonly<Record<string, string>>;
+  hostEnvAllowlist?: Strs;
+  buildCache?: JobDispatchRuntimeBuildCache;
+  artifactPrepToken?: string;
+  artifactPrepTokens?: Readonly<Record<string, string>>;
+  controlUrl?: string;
 }>;
 export type CampaignRuntimeSpec = R<{
   image?: string;

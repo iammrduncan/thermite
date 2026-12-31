@@ -146,9 +146,13 @@ const ItemKindBase = e([
   "transcript",
 ]);
 const ItemKind = ItemKindBase.default("note");
+export const WallBoundarySchema = e(["app", "wasm", "os", "container", "microvm"]);
 const wall = {
   wallPlugin: id.describe("Execution wall plugin name (for example wall-container or wall-host)."),
   wallVersion: id.describe("Semantic version of the execution wall plugin."),
+  wallBoundary: WallBoundarySchema.optional().describe(
+    "Execution isolation boundary reported by the wall plugin self-test (app, wasm, os, container, or microvm).",
+  ),
 };
 const pNum = z.number().positive().optional();
 const pInt = z.number().int().positive().optional();
@@ -1482,6 +1486,9 @@ export const MachineRuntimeCapabilitiesSchema = o({
   ctrlLane: ob,
   notebooksSupported: ob,
   allowNotebookEgress: ob,
+  allowHostHiddenInputs: ob.describe(
+    "True when runner host policy explicitly permits hidden judge inputs on unsandboxed wall-host execution.",
+  ),
 });
 export const MachineArtifactInfoSchema = o({
   name: s,

@@ -2287,6 +2287,7 @@ function reducePersisted(
       const m1 = { machineId, status: "online" as const, degraded: false, wallPlugin, wallVersion };
       const m2 = { wallPassed: false, devices, telemetry: [], activeJobs: [], infraCrashStreak: 0 };
       const mOpt = {
+        ...(e.wallBoundary !== undefined ? { wallBoundary: e.wallBoundary } : {}),
         ...(runnerVersion !== undefined ? { runnerVersion } : {}),
         ...(e.deviceProbes !== undefined ? { deviceProbes: e.deviceProbes } : {}),
         ...(e.runtimeCapabilities !== undefined
@@ -2316,6 +2317,7 @@ function reducePersisted(
         ...recovered,
         wallPassed: e.passed,
         wallProofDigest: e.proofDigest,
+        ...(e.wallBoundary !== undefined ? { wallBoundary: e.wallBoundary } : {}),
         ...(runnerVersion !== undefined ? { runnerVersion } : {}),
         ...(e.detail !== undefined ? { wallDetail: e.detail } : {}),
         ...(e.devices !== undefined ? { devices: e.devices } : {}),
@@ -3374,7 +3376,10 @@ function reducePersisted(
       if (!run) return noop(s);
       const cur = run.activeDirectives;
       let dirs = cur;
-      if (e.role === "teacher") {
+      if (e.role === "auditor") {
+        // B8 (REQ-199): Auditor observes hidden judge excerpts alongside untrusted diffs;
+        // ignore incoming directives so Auditor feedback never leaks via activeDirectives.
+      } else if (e.role === "teacher") {
         if (e.directives !== undefined) {
           dirs = S.mergeDirectives(cur, e.directives, "teacher", now, {
             replaceRoles: ["teacher"],

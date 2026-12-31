@@ -1,3 +1,4 @@
+import type { WallBoundary } from "../plugin/wall.ts";
 import type { ActorRef } from "../policy/index.ts";
 import { scrubDiagnosticSecrets } from "./diagnostics.ts";
 import type { IdeaState } from "./ideas.ts";
@@ -147,6 +148,7 @@ type M1 = {
 };
 type M2 = {
   wallVersion: string;
+  wallBoundary?: WallBoundary;
   wallPassed: boolean;
   wallProofDigest?: string;
   wallDetail?: string;
@@ -337,6 +339,50 @@ export const isTerminalAttemptStatus = (status: AttemptStatus): boolean =>
 export const isMachineEligible = (m: MachineState | undefined): m is MachineState =>
   m !== undefined && m.status === "online" && m.wallPassed && !m.degraded;
 
+export const isContainerIsolatedMachine = (
+  m: Pick<MachineState, "wallBoundary" | "wallPassed" | "wallPlugin">,
+): boolean =>
+  m.wallBoundary ? m.wallBoundary !== "app" : m.wallPassed && m.wallPlugin !== "wall-host";
+
+export function getPinnedMachineIds(res?: T.ResourceAllocation): readonly string[] {
+  if (!res) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const add = (raw: string | undefined) => {
+    const id = raw?.trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  };
+  if (res.machineId) add(res.machineId);
+  if (res.machines?.length) {
+    for (const m of res.machines) add(m.machineId);
+  }
+  if (res.pools?.length) {
+    for (const p of res.pools) add(p.machineId);
+  }
+  return out;
+}
+
+export function filterMachinesByIsolationPreference(
+  physicalMatches: readonly MachineState[],
+  pinnedMachineIds?: ReadonlySet<string> | readonly string[],
+): MachineState[] {
+  const hasIsolated = physicalMatches.some((m) => isContainerIsolatedMachine(m));
+  if (!hasIsolated) return [...physicalMatches];
+  const pinned: ReadonlySet<string> | null = !pinnedMachineIds
+    ? null
+    : "has" in pinnedMachineIds
+      ? pinnedMachineIds
+      : pinnedMachineIds.length > 0
+        ? new Set(pinnedMachineIds)
+        : null;
+  return physicalMatches.filter(
+    (m) => isContainerIsolatedMachine(m) || (pinned?.has(m.machineId) ?? false),
+  );
+}
+
 export function sanitizeJobError(raw: string | undefined, maxLen = 160): string | undefined {
   if (typeof raw !== "string") return undefined;
   const cleaned = scrubDiagnosticSecrets(raw).replace(/\s+/g, " ").trim();
@@ -345,31 +391,49 @@ export function sanitizeJobError(raw: string | undefined, maxLen = 160): string 
   return cleaned.length > lim ? `${cleaned.slice(0, lim - 1)}…` : cleaned;
 }
 const cmpM = (a: MachineState, b: MachineState) =>
-  a.activeJobs.length - b.activeJobs.length || a.machineId.localeCompare(b.machineId);
-export const selectEligibleMachine = (s: ControlState, run?: RunState, devicePool?: string) => {
+  Number(isContainerIsolatedMachine(b)) - Number(isContainerIsolatedMachine(a)) ||
+  a.activeJobs.length - b.activeJobs.length ||
+  a.machineId.localeCompare(b.machineId);
+
+export type SelectEligibleMachineOptions = R<{
+  hasHeadroom?: (m: MachineState) => boolean;
+}>;
+
+export const selectEligibleMachine = (
+  s: ControlState,
+  run?: RunState,
+  devicePool?: string,
+  opts?: SelectEligibleMachineOptions,
+) => {
   const allocs = run ? getMachineAllocations(run.config.resources) : [];
-  const allowed = allocs.length > 0 ? new Set(allocs.map((a) => a.machineId)) : null;
+  const pinnedIds = run ? getPinnedMachineIds(run.config.resources) : [];
+  const pinnedSet = pinnedIds.length > 0 ? new Set(pinnedIds) : null;
+  const allowed = allocs.length > 0 ? new Set(allocs.map((a) => a.machineId)) : pinnedSet;
   const pool =
     devicePool ??
     run?.devicePool ??
     (run?.config.resources?.gpuCount && run.config.resources.gpuCount > 0 ? "gpu" : undefined);
-  return Object.values(s.machines)
-    .filter((m) => {
-      if (!isMachineEligible(m)) return false;
-      if (allowed && !allowed.has(m.machineId)) return false;
-      if (pool && !machineMatchesDevicePool(m, pool)) return false;
-      const slice =
-        getAllocationForMachine(run?.config.resources, m.machineId) ??
-        (getMachineAllocations(run?.config.resources).length === 0
-          ? run?.config.resources
-          : undefined);
-      if (slice) {
-        const errs = checkSliceAgainstMachine(m, m.machineId, pool ?? "cpu", slice, false);
-        if (errs.length > 0) return false;
-      }
-      return true;
-    })
-    .sort(cmpM)[0];
+  const physicalMatches = Object.values(s.machines).filter((m) => {
+    if (!isMachineEligible(m)) return false;
+    if (allowed && !allowed.has(m.machineId)) return false;
+    if (pool && !machineMatchesDevicePool(m, pool)) return false;
+    const slice =
+      getAllocationForMachine(run?.config.resources, m.machineId) ??
+      (allocs.length === 0 ? run?.config.resources : undefined);
+    if (slice) {
+      const errs = checkSliceAgainstMachine(m, m.machineId, pool ?? "cpu", slice, false);
+      if (errs.length > 0) return false;
+    }
+    return true;
+  });
+  const isolationFiltered = filterMachinesByIsolationPreference(
+    physicalMatches,
+    pinnedSet ?? undefined,
+  );
+  const admitted = opts?.hasHeadroom
+    ? isolationFiltered.filter((m) => opts.hasHeadroom?.(m))
+    : isolationFiltered;
+  return admitted.sort(cmpM)[0];
 };
 export const NON_WORKER_LANE_IDS: ReadonlySet<string> = new Set([
   "epoch-baseline",
@@ -602,6 +666,7 @@ export const selectActiveDirectives = (run: RunState, laneId: string | undefined
   const dismissed = rawDismissed?.length ? new Set(rawDismissed) : null;
   return run.activeDirectives.filter(
     (d) =>
+      d.sourceRole !== "auditor" &&
       (!d.expiresAt || d.expiresAt > now) &&
       !dismissed?.has(d.id) &&
       (!laneId || !d.laneId || d.laneId === laneId),
@@ -1207,6 +1272,8 @@ export type ComputeMachineRef = R<{
   machineId: string;
   name?: string;
   status: T.MachineStatus;
+  wallPlugin?: string;
+  wallBoundary?: WallBoundary;
   wallPassed?: boolean;
   degraded?: boolean;
   devices: Devs;
