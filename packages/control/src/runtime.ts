@@ -1434,8 +1434,9 @@ export function buildCacheVolumeNameForEpoch(
   domain: BuildCacheDomain = "j",
 ): string {
   const domTag: BuildCacheDomain = domain === "w" ? "w" : "j";
+  const cacheDomainLabel = domTag === "w" ? "worker" : "judge";
   const digest = createHash("sha256")
-    .update(`${runId}\0${String(judgeEpoch)}\0${domTag}\0${slot}`)
+    .update(`${runId}\0${String(judgeEpoch)}\0${cacheDomainLabel}\0${slot}`)
     .digest("hex")
     .slice(0, 12);
   const rSeg = safeBuildCacheSeg(runId, 24, "run");
@@ -1675,10 +1676,19 @@ export async function buildJobSecurityEnvelope(
     ? (i.manifest.judge?.hidden?.mounts ?? []).map((m) => ({ ...m }))
     : [];
   if (hiddenArtifactMounts.length && i.manifest.runtime?.mounts?.length) {
-    const pubTargets = new Set(i.manifest.runtime.mounts.map((m) => m.target.replace(/\/+$/, "")));
-    const collision = hiddenArtifactMounts.find((hm) =>
-      pubTargets.has(hm.target.replace(/\/+$/, "")),
-    );
+    const norm = (t: string) => t.replace(/\/+$/, "") || "/";
+    const pubTargets = i.manifest.runtime.mounts.map((m) => norm(m.target));
+    const collision = hiddenArtifactMounts.find((hm) => {
+      const ht = norm(hm.target);
+      return pubTargets.some(
+        (pt) =>
+          ht === pt ||
+          ht === "/" ||
+          pt === "/" ||
+          ht.startsWith(`${pt}/`) ||
+          pt.startsWith(`${ht}/`),
+      );
+    });
     if (collision) {
       return {
         ok: false,
@@ -4692,14 +4702,14 @@ export async function bootControlRuntime(
             jobId: wireJobId,
             controlBaseUrl: controlBase,
             ...(preparedImage ? { preparedImage } : {}),
-            issueHiddenGitToken: (t) => srv.jobTokens.issue(t),
+            issueHiddenGitToken: (t) => srv.jobTokens.issue({ ...t, jobId: p.jobId }),
             issueArtifactPrepToken: realPluginHost ? issuePrepTokenFromHost : undefined,
           });
           if (!envRes.ok) return { ok: false, outcome: "invalid", error: envRes.error };
           hiddenJobToken = envRes.hiddenJobToken;
           if (p.repoId) {
             jobToken = srv.jobTokens.issue({
-              jobId: wireJobId,
+              jobId: p.jobId,
               machineId: targetMid,
               repoId: p.repoId,
               executionRole: p.executionRole,
@@ -4722,7 +4732,7 @@ export async function bootControlRuntime(
             ...(allowArtifactUpload
               ? {
                   controlUrl: controlBase,
-                  artifactUploadUrl: `${controlBase}/v1/jobs/${encodeURIComponent(wireJobId)}/artifacts`,
+                  artifactUploadUrl: `${controlBase}/v1/jobs/${encodeURIComponent(p.jobId)}/artifacts`,
                 }
               : {}),
             ...(jobToken ? { jobToken } : {}),
@@ -11187,7 +11197,7 @@ export async function bootControlRuntime(
             deviceIds: resolvedRejudgeDeviceIds,
             executionRole: rejudgeExecRole,
             isCleanRoom: isRejudgeCleanRoom,
-            includeHidden: ctx.includeHidden !== false,
+            includeHidden: ctx.includeHidden === true,
             finalLease,
             limits: rejudgeLimits,
             timeoutMs,

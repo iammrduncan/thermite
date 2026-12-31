@@ -424,9 +424,20 @@ describe("Boundary hardening: runtime, Door, REST, notebooks & Thermy (REQ-196..
       buildJobCacheMounts(plain, "run-abc", 2, false, { executionRole: "clean_room" }),
       [],
     );
-    assert.notEqual(
-      buildCacheVolumeNameForEpoch("run-abc", 2, "primary", "w"),
-      buildCacheVolumeNameForEpoch("run-abc", 2, "primary", "j"),
+    const wVol = buildCacheVolumeNameForEpoch("run-abc", 2, "primary", "w");
+    const jVol = buildCacheVolumeNameForEpoch("run-abc", 2, "primary", "j");
+    assert.notEqual(wVol, jVol);
+    assert.ok(
+      wVol.endsWith(
+        `-w-${createHash("sha256").update(["run-abc", "2", "worker", "primary"].join("\0")).digest("hex").slice(0, 12)}`,
+      ),
+      "worker volume digest must hash full domain label 'worker' matching runner",
+    );
+    assert.ok(
+      jVol.endsWith(
+        `-j-${createHash("sha256").update(["run-abc", "2", "judge", "primary"].join("\0")).digest("hex").slice(0, 12)}`,
+      ),
+      "judge volume digest must hash full domain label 'judge' matching runner",
     );
 
     // 2. Judge envelope: logical hiddenArtifactMounts + multi-provider artifactPrepTokens + stripCache
@@ -485,21 +496,23 @@ describe("Boundary hardening: runtime, Door, REST, notebooks & Thermy (REQ-196..
       }
     }
 
-    // 5. wall-host refusal unless allowHostHiddenInputs + mount target collision denial
+    // 5. wall-host refusal unless allowHostHiddenInputs + exact & prefix mount target collision denial
     const denied = await buildJobSecurityEnvelope(mkIn({ targetMachine: hostDeny }));
     assert.equal(denied.ok, false);
     if (!denied.ok) assert.match(denied.error, /wall-host.*allowHostHiddenInputs/i);
     assert.equal((await buildJobSecurityEnvelope(mkIn({ targetMachine: hostOk }))).ok, true);
-    const collided = await buildJobSecurityEnvelope(
-      mkIn({
-        manifest: {
-          ...mf,
-          judge: { hidden: { mounts: [{ artifact: "hid-ds", target: "/data/pub/" }] } },
-        },
-      }),
-    );
-    assert.equal(collided.ok, false);
-    if (!collided.ok) assert.match(collided.error, /collides/i);
+    for (const badTarget of ["/data/pub/", "/data/pub/sub", "/data"]) {
+      const collided = await buildJobSecurityEnvelope(
+        mkIn({
+          manifest: {
+            ...mf,
+            judge: { hidden: { mounts: [{ artifact: "hid-ds", target: badTarget }] } },
+          },
+        }),
+      );
+      assert.equal(collided.ok, false, `hidden target ${badTarget} must collide with /data/pub`);
+      if (!collided.ok) assert.match(collided.error, /collides/i);
+    }
   });
 
   test("W2 (B2): evaluateRuntimeReadiness validates judge.hidden.mounts strictly against Judge-eligible machines", async () => {
@@ -517,17 +530,38 @@ describe("Boundary hardening: runtime, Door, REST, notebooks & Thermy (REQ-196..
         artifacts: ["pub-ds"],
       });
       const mkYaml = (target = "/data/hid") =>
-        `name: rd\nmode: goal\ndevice: cpu\neditable_paths: [src/**]\nresources:\n  pools:\n    - { poolId: pw, role: worker, machineId: ${wMid} }\n    - { poolId: pj, role: judge, machineId: ${jMid} }\nruntime:\n  mounts: [{ artifact: pub-ds, target: /data/pub }]\njudge:\n  hidden:\n    mounts: [{ artifact: hid-ds, target: ${target} }]\ngoals: [{ id: g1, run: "true" }]\n`;
+        `name: rd\nmode: goal\ndevice: cpu\neditable_paths: [src/**]\nresources:\n  pools:\n    - { poolId: pw, role: worker, machineId: ${wMid} }\n    - { poolId: pj, role: judge, machineId: ${jMid} }\nruntime:\n  mounts: [{ artifact: pub-ds, target: /data/pub/nested }]\njudge:\n  hidden:\n    mounts: [{ artifact: hid-ds, target: ${target} }]\ngoals: [{ id: g1, run: "true" }]\n`;
       const missing = await door.execute("campaigns.dry_run", { yaml: mkYaml() }, AUTH());
       assert.equal(missing.readiness?.ready, false);
       assert.ok(missing.readiness?.issues?.some((x) => /hid-ds/i.test(x)));
-      const collide = await door.execute(
-        "campaigns.dry_run",
-        { yaml: mkYaml("/data/pub") },
-        AUTH(),
+      for (const badTarget of ["/data/pub/nested", "/data/pub/nested/sub", "/data/pub"]) {
+        const collide = await door.execute(
+          "campaigns.dry_run",
+          { yaml: mkYaml(badTarget) },
+          AUTH(),
+        );
+        assert.equal(collide.readiness?.ready, false);
+        assert.ok(collide.readiness?.issues?.some((x) => /collides/i.test(x)));
+      }
+      // Worker-only wall-host pin alongside unpinned judge pool must NOT bleed wall-host into judge readiness
+      const hostWorker = await enrollViaDoor(door, record, {
+        name: "worker-host",
+        wallPlugin: "wall-host",
+        artifacts: ["pub-ds"],
+      });
+      await enrollViaDoor(door, record, {
+        name: "judge-ready",
+        artifacts: ["pub-ds", "hid-ds"],
+      });
+      const mixedPoolsYaml = `name: rd-mix\nmode: goal\ndevice: cpu\neditable_paths: [src/**]\nresources:\n  pools:\n    - { poolId: pw, role: worker, machineId: ${hostWorker} }\n    - { poolId: pj, role: judge }\nruntime:\n  mounts: [{ artifact: pub-ds, target: /data/pub }]\njudge:\n  hidden:\n    mounts: [{ artifact: hid-ds, target: /data/hid }]\ngoals: [{ id: g1, run: "true" }]\n`;
+      const mixedRes = await door.execute("campaigns.dry_run", { yaml: mixedPoolsYaml }, AUTH());
+      assert.equal(mixedRes.readiness?.ready, true);
+      const hostCheck = mixedRes.readiness?.machines?.find((m) => m.machineId === hostWorker);
+      assert.equal(
+        hostCheck?.ready,
+        true,
+        "worker-only wall-host must not be graded for hidden judge mounts",
       );
-      assert.equal(collide.readiness?.ready, false);
-      assert.ok(collide.readiness?.issues?.some((x) => /collides/i.test(x)));
     } finally {
       await sql.end();
     }
@@ -563,8 +597,15 @@ describe("Boundary hardening: runtime, Door, REST, notebooks & Thermy (REQ-196..
       onLog: () => {},
     });
     const orig = bus.dispatchJob.bind(bus);
+    let retriedTokenValidForCanonical = false;
     bus.dispatchJob = async (machineId, payload, opts) => {
       dispatched.push(payload);
+      if (payload.jobId.endsWith("_r1") && payload.jobToken) {
+        const canonicalId = payload.jobId.slice(0, -3);
+        retriedTokenValidForCanonical = Boolean(
+          rt.server.jobTokens.validateForJob(payload.jobToken, canonicalId),
+        );
+      }
       const res = await orig(machineId, payload, opts);
       const port = bus.createRunnerPort(machineId);
       setTimeout(() => {
@@ -732,7 +773,19 @@ describe("Boundary hardening: runtime, Door, REST, notebooks & Thermy (REQ-196..
         assert.deepEqual(cj.cacheMounts ?? [], []);
         assert.equal(cj.runtime?.buildCache, undefined);
       }
-      // Cold-peer rejudge auto-prepares on epochBaseCommitRef + shares buildJobSecurityEnvelope
+      // Retried judge after LRU eviction must target canonical jobId on artifactUploadUrl & jobToken
+      const retriedJudge = evals.find((j) => j.jobId.endsWith("_r1"));
+      assert.ok(retriedJudge, "expected _r1 retried judge job after RUNTIME_PREPARE_REQUIRED");
+      const canonicalJudgeId = retriedJudge.jobId.slice(0, -3);
+      assert.ok(
+        retriedJudge.artifactUploadUrl?.endsWith(
+          `/v1/jobs/${encodeURIComponent(canonicalJudgeId)}/artifacts`,
+        ),
+        `retried artifactUploadUrl must target canonical ${canonicalJudgeId}, got ${retriedJudge.artifactUploadUrl}`,
+      );
+      assert.equal(retriedTokenValidForCanonical, true);
+
+      // Cold-peer rejudge auto-prepares on epochBaseCommitRef & omits hidden mounts when includeHidden is not true
       await enrollIso("iso-2-cold");
       await rt.server.door.execute("machines.drain", { machineId: m1, drained: true }, AUTH());
       const att = Object.values(rt.server.record.getState().attempts).find(
@@ -754,11 +807,11 @@ describe("Boundary hardening: runtime, Door, REST, notebooks & Thermy (REQ-196..
       assert.equal(rjJudge?.runtime?.image, pinnedTag);
       assert.equal(rjJudge?.runtime?.dockerfileBytes, undefined);
       assert.equal(rjJudge?.hiddenMounts, undefined);
-      assert.deepEqual(rjJudge?.runtime?.hiddenArtifactMounts, [
-        { artifact: "hid-art", target: "/data/hid" },
-      ]);
-      assert.deepEqual(rjJudge?.cacheMounts ?? [], []);
-      assert.equal(rjJudge?.runtime?.buildCache, undefined);
+      assert.equal(
+        rjJudge?.runtime?.hiddenArtifactMounts,
+        undefined,
+        "rejudge without includeHidden=true must not leak hidden mounts",
+      );
     } finally {
       await rt.close();
       await bus.close();
@@ -1080,12 +1133,30 @@ describe("Boundary hardening: runtime, Door, REST, notebooks & Thermy (REQ-196..
       assert.equal(val.valid, true);
       assert.ok(val.warnings.some((w) => /src\/eval\.py/i.test(w)));
       assert.ok(val.runtimeWarnings?.some((w) => /COPY/i.test(w)));
-      const valRev = await door.execute(
+      // Both review_panel: true AND per-goal review: true genuinely suppress the B11 warning
+      const valPanel = await door.execute(
         "campaigns.validate",
-        { yaml: `${baseYaml}review:\n  enabled: true\n  prompt: Check honesty\n` },
+        { yaml: `${baseYaml}review_panel: true\n` },
         AUTH(),
       );
-      assert.match(valRev.warnings.find((w) => /src\/eval\.py/i.test(w)) ?? "", /review/i);
+      assert.equal(
+        valPanel.warnings.some((w) => /src\/eval\.py/i.test(w)),
+        false,
+      );
+      const valGoalRev = await door.execute(
+        "campaigns.validate",
+        {
+          yaml: baseYaml.replace(
+            'run: "python3 src/eval.py"',
+            'run: "python3 src/eval.py", review: true',
+          ),
+        },
+        AUTH(),
+      );
+      assert.equal(
+        valGoalRev.warnings.some((w) => /src\/eval\.py/i.test(w)),
+        false,
+      );
       const dryLocal = await door.execute(
         "campaigns.dry_run",
         {
@@ -1094,6 +1165,22 @@ describe("Boundary hardening: runtime, Door, REST, notebooks & Thermy (REQ-196..
         AUTH(),
       );
       assert.ok(dryLocal.runtimeWarnings?.some((w) => /COPY/i.test(w)));
+      // Oversized (>= 64 KiB) local Dockerfile is safely skipped by lstat size check
+      await fs.writeFile(
+        path.join(repoDir, "Dockerfile.huge"),
+        `FROM alpine\nCOPY src/ /app/\n${"#".repeat(70 * 1024)}\n`,
+      );
+      const dryHuge = await door.execute(
+        "campaigns.dry_run",
+        {
+          yaml: `name: adv-huge\nmode: goal\nrepo: "${repoDir}"\ndevice: cpu\neditable_paths: [src/**]\nruntime: { dockerfile: Dockerfile.huge }\ngoals: [{ id: g1, run: "true" }]\n`,
+        },
+        AUTH(),
+      );
+      assert.equal(
+        (dryHuge.runtimeWarnings ?? []).some((w) => /COPY/i.test(w)),
+        false,
+      );
     } finally {
       await sql.end();
       await fs.rm(tmp, { recursive: true, force: true });

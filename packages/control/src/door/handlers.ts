@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readdir, readFile, realpath } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { fromPublic } from "@nats-io/nkeys";
@@ -1119,6 +1119,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const realFile = await realpath(resolve(realRoot, cleanRel));
       const rel = relative(realRoot, realFile);
       if (!rel || rel.startsWith("..") || rel.startsWith("/")) return undefined;
+      const fst = await lstat(realFile);
+      if (!fst.isFile() || fst.size <= 0 || fst.size >= 64 * 1024) return undefined;
       const buf = await readFile(realFile);
       return buf.byteLength > 0 && buf.byteLength < 64 * 1024 ? buf.toString("utf8") : undefined;
     } catch {
@@ -2383,15 +2385,37 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         const ordered = M.resolvePoolPrecedence(pools, { role: "judge" });
         const dedicated = ordered.filter((p) => p.role === "judge");
         const judgePools = dedicated.length > 0 ? dedicated : ordered;
+        const judgePoolIds = new Set(
+          judgePools.map((p) => p.machineId?.trim()).filter((id): id is string => Boolean(id)),
+        );
         if (judgePools.every((p) => Boolean(p.machineId?.trim()))) {
-          const ids = new Set(judgePools.map((p) => p.machineId?.trim() ?? ""));
-          return matched.filter((m) => ids.has(m.machineId));
+          return matched.filter((m) => judgePoolIds.has(m.machineId));
         }
+        const judgePinnedIds = new Set<string>(judgePoolIds);
+        if (manifest.resources?.machineId?.trim()) {
+          judgePinnedIds.add(manifest.resources.machineId.trim());
+        }
+        for (const ma of manifest.resources?.machines ?? []) {
+          if (ma.machineId?.trim()) judgePinnedIds.add(ma.machineId.trim());
+        }
+        return M.filterMachinesByIsolationPreference(matched, judgePinnedIds);
       }
       return M.filterMachinesByIsolationPreference(matched, pinnedIds);
     })();
     const judgeEligibleIds = new Set(judgeEligibleMachines.map((m) => m.machineId));
-    const publicTargetSet = new Set(mounts.map((x) => x.target.replace(/\/+$/, "")));
+    const normMountTarget = (t: S) => t.replace(/\/+$/, "") || "/";
+    const publicTargets = mounts.map((x) => normMountTarget(x.target));
+    const overlapsPublicTarget = (t: S) => {
+      const nt = normMountTarget(t);
+      return publicTargets.some(
+        (pt) =>
+          nt === pt ||
+          nt === "/" ||
+          pt === "/" ||
+          nt.startsWith(`${pt}/`) ||
+          pt.startsWith(`${nt}/`),
+      );
+    };
     const gpuPool = M.isGpuDevicePool(manifest.device);
     const devNorm = manifest.device.trim().toLowerCase();
     const wantsDockerfileBuild = Boolean(rt?.dockerfile || rt?.dockerfileInline);
@@ -2436,7 +2460,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const cachedArtifacts: S[] = [];
       let estimatedDownloadBytes = 0;
       const checkMount = (mt: (typeof mounts)[number], hidden: boolean) => {
-        if (hidden && publicTargetSet.has(mt.target.replace(/\/+$/, ""))) {
+        if (hidden && overlapsPublicTarget(mt.target)) {
           issues.push(
             `Hidden judge mount target '${mt.target}' collides with a runtime.mounts target.`,
           );
