@@ -43,6 +43,14 @@ Use this symptom-to-fix checklist when a runner fails to join or pass its wall s
   3. For AMD ROCm (`/dev/kfd`, `/dev/dri`) or Vulkan devices, ensure the runner user (`thermite-runner` on `setup.sh` Linux hosts) belongs to the `video` and `render` groups and restart `thermite-runner.service` (`sudo thermite upgrade-local-runner` configures `video`/`render` automatically on the Control host).
   4. On Apple Silicon macOS, use native `--wall host` (default on macOS `join.sh`) so `device-metal` accesses Metal/MLX directly without Linux container limitations.
 
+### Symptom: `device-cuda` `selfTest()` reports `cdi_version: incompatible (... with podman 4.9.x)` or Podman fails to parse `/etc/cdi/nvidia.yaml`
+
+- **Cause:** Newer `nvidia-ctk` releases emit NVIDIA CDI specs with `cdiVersion: 0.8.0` or `1.0.0` (and `additionalGids:` entries from CDI `>= 0.6.0`), while Podman `< 5.0` (such as Podman `4.9.3` on Ubuntu 24.04) rejects CDI `>= 0.7.0` unconditionally and rejects `additionalGids` at any CDI version. Because `nvidia-ctk cdi list` still succeeds on those specs, the mismatch surfaces either in `device-cuda` `selfTest()` (`cdi_version`) or at container launch.
+- **Fix:** Apply one of the following on the runner host and restart `thermite-runner.service`:
+  1. **Downgrade `/etc/cdi/nvidia.yaml` for Podman `4.9.x`:** Edit `/etc/cdi/nvidia.yaml` to set `cdiVersion: 0.5.0` and remove any `additionalGids:` blocks, then confirm `nvidia-ctk cdi list` still lists `nvidia.com/gpu=` entries (re-apply after any future `nvidia-ctk cdi generate` run).
+  2. **Upgrade Podman to `>= 5.0`:** Podman `5.0+` supports CDI `>= 0.7.0` and `additionalGids` natively.
+  3. **Use Docker instead of Podman:** On hosts where Docker is configured for the runner user and Podman is not active on `PATH`, the runner's `wall-container` automatically selects Docker, which supports CDI `>= 0.7.0` and `additionalGids`.
+
 ## `wall.selfTest()` failures
 
 ### Symptom: `missing: git binary not found on runner host`

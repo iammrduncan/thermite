@@ -1931,6 +1931,9 @@ export const LaneLastPreviewSchema = o({
   primary: fin,
   baselinePrimary: fin,
   relativeDeltaPct: fin,
+  baselineCaveat: opt.describe(
+    "Caveat noting when worker preview runs on an asymmetric or shared/contended pool relative to Judge.",
+  ),
   guardsOk: ob,
   metricUnit: opt,
   metricDirection: MetricDir.optional(),
@@ -2773,6 +2776,9 @@ const stO = o({
   runId: s.describe("Unique ID of the newly started run."),
   campaignId: s.describe("Parent campaign ID."),
   status: RunSt.describe("Initial run lifecycle status (running or bootstrapping)."),
+  warnings: arr(s)
+    .optional()
+    .describe("Non-fatal configuration or briefing warnings detected at run launch."),
 });
 const cbI = o({
   runId: id.describe("Run ID currently in awaiting_confirmation status."),
@@ -2900,6 +2906,9 @@ const cfI = o({
 const cfO = o({
   runId: s.describe("Updated run identifier."),
   config: rec.describe("Full effective run configuration after applying the patch."),
+  warnings: arr(s)
+    .optional()
+    .describe("Non-fatal configuration warnings detected after applying the config patch."),
 });
 export const CampaignEditTierSchema = e(["none", "runtime", "scope", "judge", "immutable"]);
 export const CampaignRevisionSummarySchema = o({
@@ -3383,8 +3392,10 @@ const iv = o({
   invalidated: lit(true).describe("Confirmation flag (always true)."),
 });
 const pmI = o({
-  runId: id.describe("Run ID owning the held candidate attempt."),
-  attemptId: id.describe("Candidate attempt ID to approve for promotion."),
+  runId: id.describe("Run ID owning the judged candidate attempt."),
+  attemptId: id.describe(
+    'Judged candidate attempt ID to approve for promotion (must have status "judged" with no open blocking Need or pending audit).',
+  ),
   note: opt.describe("Optional operator note recorded with the promotion approval."),
 });
 const pmO = o({
@@ -3407,7 +3418,9 @@ const nlO = o({ needs: arr(Need).describe("Matching operator Needs.") });
 const nrI = o({
   needId: id.describe("Unique Need identifier to resolve."),
   runId: opt.describe("Optional run ID for disambiguation or scoped token enforcement."),
-  resolution: Res.describe("Resolution action (approve, decline, override, resume, or dismiss)."),
+  resolution: Res.describe(
+    'Resolution action: for attempt holds (audit_hold, audit_timeout, approval), "approve" or "override" clears the hold (held -> judged so promotions.approve can promote it) while "decline" or "dismiss" upholds the hold and rejects the attempt (held -> declined); for pause/blocker Needs, "resume" or "override" resumes the paused scope and "dismiss" acknowledges or settles it.',
+  ),
   note: opt.describe("Optional operator note explaining the resolution decision."),
 });
 const nrO = o({
@@ -5341,7 +5354,7 @@ export const CORE_ACTIONS = [
     `POST ${AP}/promote|promotions:approve|Approve promotion.`,
     pmI,
     pmO,
-    "Approves promoting a held candidate attempt to run champion and triggers configured champion delivery (such as Git push, pull request, or tag).",
+    'Promotes a judged candidate attempt (status "judged" with no open blocking Need or pending audit) to run champion and triggers configured champion delivery (such as Git push, pull request, or tag). For held attempts (such as audit_hold, audit_timeout, or approval), call needs.resolve with resolution "approve" or "override" (needs:resolve) first to move held -> judged, then call promotions.approve (promotions:approve).',
   ),
   mk({ idempotent: true, mcp: { readOnly: true }, deferScopeToHandler: true })(
     "needs.list",
@@ -5354,7 +5367,7 @@ export const CORE_ACTIONS = [
     "POST /needs/:needId/resolve|needs:resolve|Resolve open need.",
     nrI,
     nrO,
-    "Resolves an open operator Need (such as an audit hold, build loop, worker blocker, or research question proposal) with approve, decline, override, resume, or dismiss and an optional note.",
+    'Resolves an open operator Need (such as audit_hold, audit_timeout, approval, build_loop, worker_blocked, or research_question_proposal). For attempt holds (audit_hold, audit_timeout, approval), "approve" and "override" clear the hold and move the attempt from held -> judged (ready for a subsequent promotions.approve call), whereas "decline" and "dismiss" uphold the hold and move the attempt to declined.',
   ),
   roScoped("machines.list", "GET /machines|compute:read|List enrolled machines.", mlI, mlO),
   roNoStore(

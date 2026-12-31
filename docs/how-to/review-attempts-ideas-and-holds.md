@@ -135,12 +135,19 @@ thermite runs update-config <runId> \
 
 Thermite never deletes or overwrites historical verdicts — every correction appends a new auditable record:
 
-- **Approve a held promotion directly:** Click **Override hold & allow attempt** (`audit_hold`), **Allow attempt (skip audit)** (`audit_timeout`), or **Approve attempt** (`approval`) on the `NeedCard` or Inbox item, or run:
-  ```sh
-  thermite promotions approve --run-id <runId> --attempt-id <attemptId> \
-    --note "Confirmed diff and independent validation" --json
-  ```
-  *(Requires `promotions:approve` — granted to `owner` and `autonomous_delegate`, not default `operator`.)*
+- **Clear a hold and approve promotion (two-step `PolicyGrant` boundary):** Holding Needs (`audit_hold`, `audit_timeout`, `approval`) keep the attempt in `status: "held"` until resolved:
+  1. **Clear the hold (`held` → `judged`, requires `needs:resolve`):** Click **Override hold & allow attempt** (`audit_hold`), **Allow attempt (skip audit)** (`audit_timeout`), or **Approve attempt** (`approval`) on the `NeedCard` or Inbox item, or run:
+     ```sh
+     thermite needs resolve <needId> --run-id <runId> \
+       --resolution approve --note "Verified diff and hidden-case metrics" --json
+     ```
+     *(Both `approve` and `override` clear the hold to `judged`; `decline` and `dismiss` uphold the hold and move the attempt to `declined`.)*
+  2. **Promote the judged attempt (`judged` → `promoted`, requires `promotions:approve`):** Once the hold is cleared (or for any unheld `judged` candidate), run:
+     ```sh
+     thermite promotions approve --run-id <runId> --attempt-id <attemptId> \
+       --note "Confirmed diff and independent validation" --json
+     ```
+     *(Requires `promotions:approve` — granted to `owner` and `autonomous_delegate`, not default `operator`.)*
 - **Rejudge an attempt (`attempts.rejudge`):** When you suspect thermal throttling, host noise, or a transient glitch, dispatch a fresh independent Judge measurement without mutating the original verdict record (`rejudgeOf` links the new verdict to the original):
   - **Web UI:** Select the attempt on **Attempts**, enter an optional reason in the Inspector, and click **Rejudge**.
   - **CLI:**
@@ -157,7 +164,7 @@ Thermite never deletes or overwrites historical verdicts — every correction ap
 ## Verify it worked
 
 - `thermite needs list --run-id <runId> --status open --json` returns an empty list once holds and blockers are resolved.
-- Approved candidates move from `held` to `promoted` on **Attempts** and update the active champion on **Summary** and **Results**.
+- Cleared and approved candidates move from `held` → `judged` → `promoted` on **Attempts** and update the active champion on **Summary** and **Results**.
 - Rejudged or invalidated attempts retain their full prior verdict history alongside the new `rejudgeOf` or `invalidated` record.
 
 ## Next steps

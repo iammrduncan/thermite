@@ -970,6 +970,31 @@ function sanitizeMachineSlice(
   }
   return out;
 }
+const BRIEFING_KB_ITEM_MAX_CHARS = 8_000;
+const BRIEFING_INLINE_MAX_CHARS = 16_000;
+
+function sliceBriefingContent(
+  raw: S,
+  maxChars: number,
+  opts?: Readonly<{ itemId?: number; title?: S }>,
+): { content: S; warning?: S } {
+  if (raw.length <= maxChars) return { content: raw };
+  const total = raw.length;
+  const label = opts?.title?.trim() || "Run briefing";
+  if (opts?.itemId !== undefined) {
+    const footer = `\n\n[TRUNCATED at ${maxChars} / ${total} chars — call kb_read({ itemId: ${opts.itemId}, offset: ${maxChars} }) (or kb.item_get via MCP/CLI) for remainder]`;
+    return {
+      content: `${raw.slice(0, maxChars)}${footer}`,
+      warning: `Briefing KB item #${opts.itemId} ("${label}") was truncated from ${total} to ${maxChars} chars; agents can read the remainder with kb_read({ itemId: ${opts.itemId}, offset: ${maxChars} }).`,
+    };
+  }
+  const footer = `\n\n[TRUNCATED at ${maxChars} / ${total} chars]`;
+  return {
+    content: `${raw.slice(0, maxChars)}${footer}`,
+    warning: `Inline briefing "${label}" was truncated from ${total} to ${maxChars} chars.`,
+  };
+}
+
 function sanitizeResources(raw: unknown): M.ResourceAllocation | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (typeof raw !== "object" || Array.isArray(raw)) {
@@ -3316,6 +3341,13 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       parallelism,
       machines: allMachines,
     });
+    const sharedContentionWarnings = M.checkSharedExclusivePoolContentionWarnings({
+      mode: manifest.mode,
+      pools: pools.length ? pools : undefined,
+      parallelism,
+      machines: matched.length ? matched : allMachines,
+      devicePool: manifest.device,
+    });
     const cpuValidation = validateCpuPoolsAcrossTargets({
       curState,
       mode: manifest.mode,
@@ -3329,6 +3361,10 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     const poolWarnings: S[] = [...timingGuard.warnings];
     for (const w of timingGuard.warnings) if (!warnings.includes(w)) warnings.push(w);
     for (const e of timingGuard.errors) if (!errors.includes(e)) errors.push(e);
+    for (const w of sharedContentionWarnings) {
+      if (!poolWarnings.includes(w)) poolWarnings.push(w);
+      if (!warnings.includes(w)) warnings.push(w);
+    }
     for (const w of cpuValidation.warnings) {
       if (!poolWarnings.includes(w)) poolWarnings.push(w);
       if (!warnings.includes(w)) warnings.push(w);
@@ -4691,6 +4727,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
                   ...(finNum(lp.relativeDeltaPct) !== undefined
                     ? { relativeDeltaPct: lp.relativeDeltaPct }
                     : {}),
+                  ...(lp.baselineCaveat !== undefined ? { baselineCaveat: lp.baselineCaveat } : {}),
                   ...(lp.guardsOk !== undefined ? { guardsOk: lp.guardsOk } : {}),
                   ...(metricUnit !== undefined ? { metricUnit } : {}),
                   ...(metricDirection !== undefined ? { metricDirection } : {}),
@@ -5000,6 +5037,16 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         machines: Object.values(curState.machines),
       });
       check(timingGuard.ok, "VALIDATION_ERROR", timingGuard.errors.join(" "));
+      const startWarnings: S[] = [];
+      for (const w of M.checkSharedExclusivePoolContentionWarnings({
+        mode: baseCfg.mode,
+        pools: baseCfg.resources?.pools,
+        parallelism: baseCfg.parallelism,
+        machines: Object.values(curState.machines),
+        devicePool: dev,
+      })) {
+        if (!startWarnings.includes(w)) startWarnings.push(w);
+      }
       const cpuPoolCheck = validateCpuPoolsAcrossTargets({
         curState,
         mode: baseCfg.mode,
@@ -5100,11 +5147,18 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           `Transcript KB item "${itemId}" cannot be attached as a run briefing.`,
         );
         seenItemIds.add(item.itemId);
+        const slicedItem = sliceBriefingContent(item.content, BRIEFING_KB_ITEM_MAX_CHARS, {
+          itemId: item.itemId,
+          title: item.title,
+        });
+        if (slicedItem.warning && !startWarnings.includes(slicedItem.warning)) {
+          startWarnings.push(slicedItem.warning);
+        }
         briefing.push({
           itemId: item.itemId,
           collectionId: item.collectionId,
           title: item.title,
-          content: item.content.slice(0, 8_000),
+          content: slicedItem.content,
           kind: item.kind,
           version: item.version,
         });
@@ -5114,19 +5168,32 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         if (entry.itemId !== undefined && seenItemIds.has(entry.itemId)) continue;
         const c = entry.content.trim();
         if (!c || (trimmedBrief && c === trimmedBrief)) continue;
+        const slicedEntry = sliceBriefingContent(c, BRIEFING_INLINE_MAX_CHARS, {
+          ...(entry.itemId !== undefined ? { itemId: entry.itemId } : {}),
+          title: entry.title,
+        });
+        if (slicedEntry.warning && !startWarnings.includes(slicedEntry.warning)) {
+          startWarnings.push(slicedEntry.warning);
+        }
         briefing.push({
           ...(entry.itemId !== undefined ? { itemId: entry.itemId } : {}),
           ...(entry.collectionId !== undefined ? { collectionId: entry.collectionId } : {}),
           title: entry.title,
-          content: c.slice(0, 16_000),
+          content: slicedEntry.content,
           ...(entry.kind !== undefined ? { kind: entry.kind } : { kind: "note" }),
           ...(entry.version !== undefined ? { version: entry.version } : {}),
         });
       }
       if (trimmedBrief) {
+        const slicedText = sliceBriefingContent(trimmedBrief, BRIEFING_INLINE_MAX_CHARS, {
+          title: "Run briefing",
+        });
+        if (slicedText.warning && !startWarnings.includes(slicedText.warning)) {
+          startWarnings.push(slicedText.warning);
+        }
         briefing.push({
           title: "Run briefing",
-          content: trimmedBrief.slice(0, 16_000),
+          content: slicedText.content,
           kind: "note",
         });
       }
@@ -5226,7 +5293,12 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         launchedRunId: runId,
         nowMs,
       });
-      return { runId, campaignId, status: initialStatus };
+      return {
+        runId,
+        campaignId,
+        status: initialStatus,
+        ...(startWarnings.length > 0 ? { warnings: startWarnings } : {}),
+      };
     },
     "runs.pause": (i, c) => setRun(i.runId, "paused", c.actor, i.reason),
     "runs.resume": (i, c) => setRun(i.runId, "running", c.actor, i.reason),
@@ -5346,6 +5418,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         nextPatch.parallelism = sanitizedPar ?? null;
         effectiveNextParallelism = sanitizedPar;
       }
+      const configWarnings: S[] = [];
       if (Object.hasOwn(nextPatch, "resources") || Object.hasOwn(nextPatch, "parallelism")) {
         const curStateForPatch = st();
         const timingGuard = M.checkHillClimbJudgeTimingGuard({
@@ -5359,6 +5432,15 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           resolvedDeviceForPatch ??
           (await resolveRunCampaign(run).catch(() => null))?.parsed.manifest?.device ??
           "cpu";
+        for (const w of M.checkSharedExclusivePoolContentionWarnings({
+          mode: run.mode,
+          pools: effectiveNextResources?.pools,
+          parallelism: effectiveNextParallelism,
+          machines: Object.values(curStateForPatch.machines),
+          devicePool: patchDev,
+        })) {
+          if (!configWarnings.includes(w)) configWarnings.push(w);
+        }
         const cpuPoolCheck = validateCpuPoolsAcrossTargets({
           curState: curStateForPatch,
           mode: run.mode,
@@ -5383,7 +5465,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         actor,
       });
       deps.onRunConfigUpdated?.(runId, applyMode);
-      return { runId, config: { ...(res.state.runs[runId]?.config ?? {}) } };
+      return {
+        runId,
+        config: { ...(res.state.runs[runId]?.config ?? {}) },
+        ...(configWarnings.length > 0 ? { warnings: configWarnings } : {}),
+      };
     },
     "runs.get_campaign": async ({ runId, includeHistory }, { actor, auth, grant, nowMs }) => {
       const curState = st();
@@ -5771,6 +5857,15 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
               fail("VALIDATION_ERROR", timingGuard.errors.join(" "));
             }
           }
+          for (const w of M.checkSharedExclusivePoolContentionWarnings({
+            mode: run.mode,
+            pools: effRes?.pools,
+            parallelism: effPar,
+            machines: Object.values(curState.machines),
+            devicePool: nextManifest.device,
+          })) {
+            if (!warnings.includes(w)) warnings.push(w);
+          }
           const cpuPoolCheck = validateCpuPoolsAcrossTargets({
             curState,
             mode: run.mode,
@@ -5840,11 +5935,18 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
               `Transcript KB item "${itemId}" cannot be attached as a run briefing.`,
             );
             seenItemIds.add(item.itemId);
+            const slicedItem = sliceBriefingContent(item.content, BRIEFING_KB_ITEM_MAX_CHARS, {
+              itemId: item.itemId,
+              title: item.title,
+            });
+            if (slicedItem.warning && !warnings.includes(slicedItem.warning)) {
+              warnings.push(slicedItem.warning);
+            }
             briefing.push({
               itemId: item.itemId,
               collectionId: item.collectionId,
               title: item.title,
-              content: item.content.slice(0, 8_000),
+              content: slicedItem.content,
               kind: item.kind,
               version: item.version,
             });
@@ -5853,11 +5955,18 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             if (entry.itemId !== undefined && seenItemIds.has(entry.itemId)) continue;
             const content = entry.content.trim();
             if (!content) continue;
+            const slicedEntry = sliceBriefingContent(content, BRIEFING_INLINE_MAX_CHARS, {
+              ...(entry.itemId !== undefined ? { itemId: entry.itemId } : {}),
+              title: entry.title,
+            });
+            if (slicedEntry.warning && !warnings.includes(slicedEntry.warning)) {
+              warnings.push(slicedEntry.warning);
+            }
             briefing.push({
               ...(entry.itemId !== undefined ? { itemId: entry.itemId } : {}),
               ...(entry.collectionId !== undefined ? { collectionId: entry.collectionId } : {}),
               title: entry.title,
-              content: content.slice(0, 16_000),
+              content: slicedEntry.content,
               ...(entry.kind !== undefined ? { kind: entry.kind } : { kind: "note" }),
               ...(entry.version !== undefined ? { version: entry.version } : {}),
             });
@@ -7050,16 +7159,50 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     "promotions.approve": async ({ runId, attemptId }, { actor }) => {
       const run = reqRun(runId);
       const a = reqAtt(runId, attemptId);
+      if (M.isTerminalRun(run)) {
+        fail(
+          "CONFLICT",
+          `Run "${runId}" is ${run.status}; attempts cannot be promoted on a terminal run.`,
+        );
+      }
+      if (a.pendingNeedId) {
+        const need = st().needs[a.pendingNeedId];
+        const kindLabel = need ? need.kind : "hold";
+        fail(
+          "CONFLICT",
+          `Attempt "${attemptId}" is held by open Need "${a.pendingNeedId}" (${kindLabel}). First call needs.resolve({ needId: "${a.pendingNeedId}", runId: "${runId}", resolution: "approve" }) (or resolution: "override") to clear the hold to status "judged", then call promotions.approve({ runId: "${runId}", attemptId: "${attemptId}" }).`,
+        );
+      }
+      if (run.pendingAudits[attemptId]) {
+        fail(
+          "CONFLICT",
+          `Attempt "${attemptId}" is awaiting an in-flight Auditor review; wait for the audit to finish or resolve any resulting audit_hold Need before calling promotions.approve.`,
+        );
+      }
+      if (a.status === "promoted" && run.championAttemptId === attemptId) {
+        fail(
+          "CONFLICT",
+          `Attempt "${attemptId}" is already the active champion of run "${runId}".`,
+        );
+      }
+      if (a.verdicts.length === 0) {
+        fail(
+          "CONFLICT",
+          `Attempt "${attemptId}" has no Judge verdict yet (status: "${a.status}"); wait for judging to finish before promoting.`,
+        );
+      }
       const runEpoch = run.judgeEpoch ?? 1;
       const attEpoch = a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1;
-      if (
-        (a.status === "judged" || a.status === "promoted") &&
-        a.verdicts.length > 0 &&
-        attEpoch !== runEpoch
-      ) {
+      if ((a.status === "judged" || a.status === "promoted") && attEpoch !== runEpoch) {
         fail(
           "CONFLICT",
           `Attempt "${attemptId}" was judged under Epoch ${attEpoch}; rejudge under current Epoch ${runEpoch} (attempts.rejudge) before promoting.`,
+        );
+      }
+      if (run.mode === "goal" && run.championAttemptId !== undefined) {
+        fail(
+          "CONFLICT",
+          `Goal run "${runId}" already has champion attempt "${run.championAttemptId}"; invalidate it before promoting "${attemptId}".`,
         );
       }
       const canPromoteStatus =
@@ -7067,19 +7210,25 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         (a.status === "promoted" &&
           run.championAttemptId !== attemptId &&
           a.rejudges.some((rj) => rj.judgeEpoch === runEpoch));
-      const ok =
-        canPromoteStatus &&
-        a.verdicts.length > 0 &&
-        !a.pendingNeedId &&
-        !run.pendingAudits[attemptId];
-      check(ok, "CONFLICT", `Attempt "${attemptId}" cannot be promoted.`);
+      if (!canPromoteStatus) {
+        fail(
+          "CONFLICT",
+          a.status === "promoted"
+            ? `Attempt "${attemptId}" is already promoted and has no rejudge verdict under current Epoch ${runEpoch}; run attempts.rejudge first before re-promoting.`
+            : `Attempt "${attemptId}" has status "${a.status}" and cannot be promoted (must have status "judged" with no blocking Need or pending audit).`,
+        );
+      }
       const ev1 = { type: "attempt.promoted" as const, runId, attemptId, commitRef: a.commitRef };
       await disp({ ...ev1, metricDelta: a.metricDelta ?? a.verdict?.metricDelta ?? 0, actor });
       const postState = st();
       const promoted =
         postState.attempts[attemptId]?.status === "promoted" &&
         postState.runs[runId]?.championAttemptId === attemptId;
-      check(promoted, "CONFLICT", `Attempt "${attemptId}" cannot be promoted.`);
+      check(
+        promoted,
+        "CONFLICT",
+        `Attempt "${attemptId}" could not be promoted (attempt status: "${postState.attempts[attemptId]?.status ?? a.status}", run status: "${postState.runs[runId]?.status ?? run.status}").`,
+      );
       return { attemptId, runId, promoted: true as const };
     },
     "needs.list": async (

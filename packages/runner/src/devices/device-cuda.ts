@@ -1,4 +1,4 @@
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import type { DeviceInfo, DeviceTelemetry, GpuIsolationMode } from "@thermite/core/machine";
 import { MIN_GPU_MILLI_SHARE, WHOLE_GPU_MILLI_SHARE } from "@thermite/core/machine";
@@ -27,11 +27,35 @@ export type CudaDeviceOptions = Readonly<{
   execProbe?: ExecProbe;
   drainMaxUtilPct?: number;
   exists?: (p: string) => boolean;
+  readFile?: (p: string) => string | null;
   cdiPaths?: readonly string[];
   mpsPipeDir?: string;
   statPath?: (p: string) => CudaPathStat | null;
   env?: Readonly<Record<string, string | undefined>>;
 }>;
+
+export type CdiSemverTuple = readonly [major: number, minor: number, patch: number];
+
+export type ParsedCdiSpecVersion = Readonly<{
+  version: string;
+  semver: CdiSemverTuple;
+  hasAdditionalGids: boolean;
+}>;
+
+export type PodmanCdiCompatibilityResult =
+  | Readonly<{
+      compatible: true;
+      cdiVersion?: string;
+      podmanVersion?: string;
+    }>
+  | Readonly<{
+      compatible: false;
+      cdiVersion: string;
+      podmanVersion: string;
+      hasAdditionalGids: boolean;
+      probeValue: string;
+      detail: string;
+    }>;
 
 export type ParsedMigInstance = Readonly<{
   id: string;
@@ -96,6 +120,7 @@ type ParsedCudaId =
     }>;
 
 const DEFAULT_CDI_PATHS = ["/etc/cdi/nvidia.yaml", "/var/run/cdi/nvidia.yaml"] as const;
+const MAX_CDI_SPEC_BYTES = 1024 * 1024; // 1 MiB mechanical bound for CDI spec inspection
 const DEFAULT_MPS_PIPE_DIR = "/tmp/nvidia-mps";
 const CUDA_RUNTIME_HINTS: DeviceRuntimeHints = {
   baseImages: [
@@ -185,6 +210,172 @@ const parseCsv = (stdout: string): Row[] =>
     return [{ index, id: `cuda-${index}`, name, mem, used, util, temp, driver }];
   });
 
+function compareSemver(a: CdiSemverTuple, b: CdiSemverTuple): number {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  if (a[1] !== b[1]) return a[1] - b[1];
+  return a[2] - b[2];
+}
+
+const formatSemver = (v: CdiSemverTuple): string => `${v[0]}.${v[1]}.${v[2]}`;
+
+function parseSemverString(raw: string): { version: string; semver: CdiSemverTuple } | null {
+  const m = /^v?(\d+)\.(\d+)\.(\d+)((?:[-+][A-Za-z0-9.+-]+)?)$/.exec(raw.trim());
+  if (!m?.[1] || !m[2] || !m[3]) return null;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  if (
+    !Number.isSafeInteger(major) ||
+    !Number.isSafeInteger(minor) ||
+    !Number.isSafeInteger(patch)
+  ) {
+    return null;
+  }
+  const suffix = m[4] ?? "";
+  return {
+    version: `${major}.${minor}.${patch}${suffix}`,
+    semver: [major, minor, patch],
+  };
+}
+
+function objectHasKey(value: unknown, key: string, depth = 0): boolean {
+  if (depth > 16 || value === null || typeof value !== "object") return false;
+  if (Array.isArray(value)) {
+    return value.some((item) => objectHasKey(item, key, depth + 1));
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (k === key) return true;
+    if (objectHasKey(v, key, depth + 1)) return true;
+  }
+  return false;
+}
+
+/**
+ * Extracts `cdiVersion` and detects `additionalGids:` entries from a YAML or JSON CDI spec.
+ */
+export function parseCdiSpecVersion(yamlText: string): ParsedCdiSpecVersion | null {
+  const trimmed = yamlText.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const rawVer = (parsed as Record<string, unknown>).cdiVersion;
+        if (typeof rawVer === "string") {
+          const semver = parseSemverString(rawVer);
+          if (semver) {
+            return {
+              version: semver.version,
+              semver: semver.semver,
+              hasAdditionalGids: objectHasKey(parsed, "additionalGids"),
+            };
+          }
+        }
+      }
+    } catch {
+      // Fall through to line-by-line YAML parsing when input is not valid JSON.
+    }
+  }
+
+  let parsedVersion: { version: string; semver: CdiSemverTuple } | null = null;
+  let hasAdditionalGids = false;
+
+  for (const rawLine of yamlText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (parsedVersion === null) {
+      const verMatch =
+        /^(?:"cdiVersion"|'cdiVersion'|cdiVersion)\s*:\s*["']?([^"'\s,#]+)["']?(?:\s*,)?\s*(?:#.*)?$/.exec(
+          line,
+        );
+      if (verMatch?.[1]) {
+        parsedVersion = parseSemverString(verMatch[1]);
+      }
+    }
+    if (/^(?:"additionalGids"|'additionalGids'|additionalGids)\s*:/.test(line)) {
+      hasAdditionalGids = true;
+    }
+  }
+
+  if (!parsedVersion) return null;
+  return {
+    version: parsedVersion.version,
+    semver: parsedVersion.semver,
+    hasAdditionalGids,
+  };
+}
+
+/**
+ * Parses `podman --version` output into a `[major, minor, patch]` semver tuple.
+ */
+export function parsePodmanVersion(stdout: string): CdiSemverTuple | null {
+  const podmanMatch = /\bpodman(?:-remote)?\s+version\s+v?(\d+)\.(\d+)\.(\d+)/i.exec(stdout);
+  const rawMatch = podmanMatch ?? /^\s*v?(\d+)\.(\d+)\.(\d+)(?:[-+][^\s]*)?\s*$/.exec(stdout);
+  if (!rawMatch?.[1] || !rawMatch[2] || !rawMatch[3]) return null;
+  const major = Number(rawMatch[1]);
+  const minor = Number(rawMatch[2]);
+  const patch = Number(rawMatch[3]);
+  if (
+    !Number.isSafeInteger(major) ||
+    !Number.isSafeInteger(minor) ||
+    !Number.isSafeInteger(patch)
+  ) {
+    return null;
+  }
+  return [major, minor, patch];
+}
+
+/**
+ * Checks whether an NVIDIA CDI spec is compatible with the detected Podman version.
+ * Podman < 5.0.0 (such as 4.9.x on Ubuntu 24.04) rejects CDI >= 0.7.0 specs and
+ * `additionalGids` entries even when `nvidia-ctk cdi list` succeeds.
+ */
+export function checkPodmanCdiCompatibility(
+  cdiText: string,
+  podmanStdout: string,
+  cdiPath = "/etc/cdi/nvidia.yaml",
+): PodmanCdiCompatibilityResult {
+  const cdi = parseCdiSpecVersion(cdiText);
+  const podman = parsePodmanVersion(podmanStdout);
+  if (!cdi) {
+    return {
+      compatible: true,
+      ...(podman ? { podmanVersion: formatSemver(podman) } : {}),
+    };
+  }
+  if (!podman) {
+    return {
+      compatible: true,
+      cdiVersion: cdi.version,
+    };
+  }
+
+  const podmanVersion = formatSemver(podman);
+  const podmanPre5 = compareSemver(podman, [5, 0, 0]) < 0;
+  const cdiAtLeast070 = compareSemver(cdi.semver, [0, 7, 0]) >= 0;
+
+  if (podmanPre5 && (cdiAtLeast070 || cdi.hasAdditionalGids)) {
+    const reason = cdiAtLeast070
+      ? `CDI spec version ${cdi.version} requires Podman >= 5.0`
+      : `CDI spec version ${cdi.version} includes additionalGids (unsupported by Podman < 5.0)`;
+    return {
+      compatible: false,
+      cdiVersion: cdi.version,
+      podmanVersion,
+      hasAdditionalGids: cdi.hasAdditionalGids,
+      probeValue: `incompatible (${cdi.version} with podman ${podmanVersion})`,
+      detail: `CUDA CDI spec incompatible with Podman ${podmanVersion}: ${reason}. Set cdiVersion to 0.5.0 and remove any additionalGids entries in ${cdiPath}, upgrade Podman >= 5.0, or use Docker on a host where Podman is not active for the runner user.`,
+    };
+  }
+
+  return {
+    compatible: true,
+    cdiVersion: cdi.version,
+    podmanVersion,
+  };
+}
+
 const defaultStatPath = (p: string): CudaPathStat | null => {
   try {
     return statSync(p);
@@ -193,9 +384,20 @@ const defaultStatPath = (p: string): CudaPathStat | null => {
   }
 };
 
+const defaultReadFile = (p: string): string | null => {
+  try {
+    const st = statSync(p);
+    if (!st.isFile() || st.size > MAX_CDI_SPEC_BYTES) return null;
+    return readFileSync(p, "utf8");
+  } catch {
+    return null;
+  }
+};
+
 export function createCudaDevicePlugin(opts?: CudaDeviceOptions): DevicePluginWithTelemetry {
   const [exec, maxUtil] = [opts?.execProbe ?? defaultExecProbe, opts?.drainMaxUtilPct ?? 15];
   const exists = opts?.exists ?? existsSync;
+  const readFile = opts?.readFile ?? defaultReadFile;
   const statPath = opts?.statPath ?? defaultStatPath;
   const hostEnv = opts?.env ?? process.env;
   const cdiPaths = opts?.cdiPaths ?? DEFAULT_CDI_PATHS;
@@ -658,6 +860,35 @@ export function createCudaDevicePlugin(opts?: CudaDeviceOptions): DevicePluginWi
             "CUDA CDI spec invalid or incomplete. Run 'sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml' and reverify.",
         };
       }
+      let cdiText: string | null = null;
+      try {
+        cdiText = readFile(foundCdi);
+      } catch {
+        cdiText = null;
+      }
+      const parsedCdi = cdiText !== null ? parseCdiSpecVersion(cdiText) : null;
+
+      if (ctx.containerEngine === "podman" && cdiText !== null && parsedCdi !== null) {
+        const podmanRes = await exec(["podman", "--version"]).catch(() => null);
+        if (podmanRes?.ok) {
+          const compat = checkPodmanCdiCompatibility(cdiText, podmanRes.stdout, foundCdi);
+          if (!compat.compatible) {
+            return {
+              ok: false,
+              devicePluginId: "device-cuda",
+              probes: {
+                nvidia_smi: smiVal,
+                cdi_spec: foundCdi,
+                cdi_list: "ok",
+                cdi_version: compat.probeValue,
+                fractional_isolation: fractionalProbe,
+              },
+              detail: compat.detail,
+            };
+          }
+        }
+      }
+
       return {
         ok: true,
         devicePluginId: "device-cuda",
@@ -665,6 +896,7 @@ export function createCudaDevicePlugin(opts?: CudaDeviceOptions): DevicePluginWi
           nvidia_smi: smiVal,
           cdi_spec: foundCdi,
           cdi_list: "ok",
+          ...(parsedCdi ? { cdi_version: parsedCdi.version } : {}),
           fractional_isolation: fractionalProbe,
         },
         detail: driver ? `CDI ready · driver ${driver}` : "CDI ready",

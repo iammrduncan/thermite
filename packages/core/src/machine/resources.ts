@@ -170,7 +170,8 @@ export type PoolSlotBottleneck =
 
 export type PoolSlotComputationInput = R<{
   pool: ResourcePoolEntry;
-  machine?: Pick<MachineState, "machineId" | "devices" | "status" | "wallPassed" | "degraded">;
+  machine?: Pick<MachineState, "machineId" | "devices"> &
+    Partial<Pick<MachineState, "status" | "wallPassed" | "degraded">>;
   demand?: ExperimentDemand;
   devicePool?: string;
   maxSlotsPerRunner?: number;
@@ -459,6 +460,10 @@ function isUnpinnedCpuLease(
   return !lease.deviceIds.some((id) => isDeviceIdGpu(id, devById));
 }
 
+export function isControlPlaceholderJobId(jobId: string): boolean {
+  return jobId.startsWith("rejudge:");
+}
+
 function collectActiveMachineLeases(
   machineId: string,
   opts: R<{
@@ -475,7 +480,7 @@ function collectActiveMachineLeases(
       if (job.machineId !== machineId || job.status === "finished") continue;
       // Control-side `rejudge:*` parent placeholders never execute on a runner; their inner
       // dispatched `job:*` runner jobs carry the real `resourceLease`.
-      if (!job.resourceLease && job.jobId.startsWith("rejudge:")) continue;
+      if (isControlPlaceholderJobId(job.jobId)) continue;
       if (job.resourceLease) {
         leases.push(job.resourceLease);
       } else if (!job.deviceIds.some((id) => isDeviceIdGpu(id, devMap))) {
@@ -1498,6 +1503,7 @@ export function deriveDeviceLeaseSummary(
   const activeJobIds: string[] = [];
   for (const job of Object.values(state.jobs)) {
     if (job.machineId !== machineId || job.status === "finished") continue;
+    if (isControlPlaceholderJobId(job.jobId)) continue;
     const leasedIds = job.resourceLease?.deviceIds?.length
       ? job.resourceLease.deviceIds
       : job.deviceIds;
@@ -1559,11 +1565,14 @@ export function canAdmitJobOnMachine(
   if (machine.status !== "online" || !machine.wallPassed || machine.degraded) {
     return { ok: false, reason: "machine_ineligible" };
   }
-  const activeJobIds = new Set<string>(machine.activeJobs);
+  const activeJobIds = new Set<string>(
+    machine.activeJobs.filter((id) => !isControlPlaceholderJobId(id)),
+  );
   let activeCpu = 0;
   let activeMemoryMb = 0;
   for (const job of Object.values(state.jobs)) {
     if (job.machineId !== machine.machineId || job.status === "finished") continue;
+    if (isControlPlaceholderJobId(job.jobId)) continue;
     activeJobIds.add(job.jobId);
     if (job.resourceLease?.cpuCores) activeCpu += job.resourceLease.cpuCores;
     if (job.resourceLease?.memoryMb) activeMemoryMb += job.resourceLease.memoryMb;
@@ -1802,4 +1811,365 @@ export function checkHillClimbJudgeTimingGuard(
   }
 
   return { ok: true, requiresOptIn: false, warnings, errors };
+}
+
+export type SharedExclusivePoolContentionInput = R<{
+  mode: RunMode;
+  pools?: readonly ResourcePoolEntry[];
+  parallelism?: RunParallelismConfig;
+  machines?: readonly Pick<MachineState, "machineId" | "devices">[];
+  devicePool?: string;
+}>;
+
+/**
+ * Pure Sans-I/O contention advisory for single-GPU exclusive `role: "shared"` pools
+ * paired with `workerLanes > 1` + `laneSubmitPolicy: "async_continue"`.
+ */
+export function checkSharedExclusivePoolContentionWarnings(
+  input: SharedExclusivePoolContentionInput,
+): Strs {
+  if (input.mode === "research") return [];
+  const workerLanes = input.parallelism?.workerLanes ?? 1;
+  if (workerLanes <= 1 || input.parallelism?.laneSubmitPolicy !== "async_continue") {
+    return [];
+  }
+  const judgeDemand = input.parallelism?.judgeDemand ?? input.parallelism?.experimentDemand;
+  const demandMilli =
+    judgeDemand?.gpuShare !== undefined
+      ? toGpuMilliShare(judgeDemand.gpuShare)
+      : WHOLE_GPU_MILLI_SHARE;
+  const machineById = new Map((input.machines ?? []).map((m) => [m.machineId, m]));
+  const pools = input.pools ?? [];
+  const isDeviceExclusiveMode = (
+    pref: PoolIsolationPreference | undefined,
+    milli: number,
+    dev?: DeviceInfo,
+  ): boolean => {
+    if (judgeDemand?.exclusiveDevice === true || pref === "exclusive") return true;
+    if (pref === "mps" || pref === "time_slice") return false;
+    if (milli >= WHOLE_GPU_MILLI_SHARE) return true;
+    return dev !== undefined && dev.fractionalCapabilities?.supported !== true;
+  };
+
+  if (pools.length > 0) {
+    if (pools.some((p) => p.role === "judge")) return [];
+    const sharedPools = pools.filter((p) => p.role === "shared");
+    if (sharedPools.length === 0) return [];
+    const hasWorkerPool = pools.some((p) => p.role === "worker");
+    const lanePoolCount = pools.filter((p) => isLanePoolRole(p.role)).length;
+    if (hasWorkerPool || lanePoolCount >= workerLanes) return [];
+
+    let sharedGpuCount = 0;
+    let anyExclusive = false;
+    const poolLabels: string[] = [];
+    for (const pool of sharedPools) {
+      const m = pool.machineId ? machineById.get(pool.machineId) : input.machines?.[0];
+      const slotRes = computePoolSlots({
+        pool,
+        ...(m ? { machine: m } : {}),
+        demand: judgeDemand,
+        devicePool: input.devicePool,
+      });
+      if (slotRes.gpuSlots === null) continue;
+      const devCount = slotRes.devices.length > 0 ? slotRes.devices.length : slotRes.gpuSlots;
+      if (devCount <= 0) continue;
+      sharedGpuCount += devCount;
+      poolLabels.push(pool.poolId);
+      for (const d of slotRes.devices) {
+        const info = m?.devices.find((x) => x.id === d.deviceId);
+        if (
+          isDeviceExclusiveMode(pool.isolationPreference, demandMilli, info) &&
+          d.isolationMode !== "mps_soft" &&
+          d.isolationMode !== "unisolated_time_slice"
+        ) {
+          anyExclusive = true;
+        }
+      }
+      if (
+        slotRes.devices.length === 0 &&
+        isDeviceExclusiveMode(pool.isolationPreference, demandMilli)
+      ) {
+        anyExclusive = true;
+      }
+    }
+    if (sharedGpuCount === 1 && anyExclusive) {
+      return [
+        `Run configures workerLanes=${workerLanes} with laneSubmitPolicy="async_continue" on a single exclusive shared GPU pool (${poolLabels.join(", ")}); queued Judge measurements will preempt worker previews and serialize on the GPU. Consider laneSubmitPolicy="await_verdict" or a dedicated Judge GPU pool to reduce queue contention.`,
+      ];
+    }
+    return [];
+  }
+
+  if (!input.devicePool || !isGpuDevicePool(input.devicePool)) return [];
+  const gpuMachines = (input.machines ?? []).filter((m) =>
+    m.devices.some((d) => deviceMatchesPool(d, input.devicePool as string)),
+  );
+  if (gpuMachines.length !== 1) return [];
+  const onlyMachine = gpuMachines[0] as Pick<MachineState, "machineId" | "devices">;
+  const matchingGpus = onlyMachine.devices.filter((d) =>
+    deviceMatchesPool(d, input.devicePool as string),
+  );
+  if (matchingGpus.length === 1 && isDeviceExclusiveMode(undefined, demandMilli, matchingGpus[0])) {
+    return [
+      `Run configures workerLanes=${workerLanes} with laneSubmitPolicy="async_continue" on a single exclusive shared GPU (${onlyMachine.machineId}:${matchingGpus[0]!.id}); queued Judge measurements will preempt worker previews and serialize on the GPU. Consider laneSubmitPolicy="await_verdict" or a dedicated Judge GPU pool to reduce queue contention.`,
+    ];
+  }
+  return [];
+}
+
+export type WorkerPreviewComparabilityInput = R<{
+  workerMachineId: string;
+  judgeMachineId?: string;
+  workerDeviceIds?: Strs;
+  judgeDeviceIds?: Strs;
+  workerLease?: ResourceLease;
+  judgeLease?: ResourceLease;
+  workerPool?: ResourcePoolEntry;
+  judgePool?: ResourcePoolEntry;
+  workerMachine?: Pick<MachineState, "machineId" | "devices">;
+  judgeMachine?: Pick<MachineState, "machineId" | "devices">;
+  workerLanes?: number;
+}>;
+
+export type WorkerPreviewComparabilityResult = R<{
+  comparable: boolean;
+  asymmetricPool: boolean;
+  sharedPool: boolean;
+  reasons: Strs;
+  caveat?: string;
+}>;
+
+function inferCoreClassFromPoolOrLease(
+  pool: ResourcePoolEntry | undefined,
+  lease: ResourceLease | undefined,
+  machine: Pick<MachineState, "devices"> | undefined,
+): "p_core" | "e_core" | "mixed" | undefined {
+  if (pool?.cpuCoreClass === "p_core" || pool?.cpuCoreClass === "e_core") {
+    return pool.cpuCoreClass;
+  }
+  const spec = lease?.cpusetCpus ?? pool?.cpuSet;
+  const topo = getMachineCpuTopology(machine);
+  if (!spec || !topo?.hybrid) return undefined;
+  const parsed = tryParseCpuSet(spec);
+  if (!parsed.ok || parsed.cpus.length === 0) return undefined;
+  const kinds = new Set<"p_core" | "e_core">();
+  for (const cpu of parsed.cpus) {
+    for (const g of topo.groups) {
+      if ((g.kind === "p_core" || g.kind === "e_core") && g.logicalCpus.includes(cpu)) {
+        kinds.add(g.kind);
+      }
+    }
+  }
+  if (kinds.size === 1) return [...kinds][0];
+  if (kinds.size > 1) return "mixed";
+  return undefined;
+}
+
+function inferCpuCountFromPoolOrLease(
+  pool: ResourcePoolEntry | undefined,
+  lease: ResourceLease | undefined,
+): number | undefined {
+  if (lease?.cpuCores !== undefined && lease.cpuCores > 0) return lease.cpuCores;
+  if (lease?.cpusetCpus) {
+    const parsed = tryParseCpuSet(lease.cpusetCpus);
+    if (parsed.ok && parsed.cpus.length > 0) return parsed.cpus.length;
+  }
+  if (pool?.cpuCores !== undefined && pool.cpuCores > 0) return pool.cpuCores;
+  if (pool?.cpuSet) {
+    const parsed = tryParseCpuSet(pool.cpuSet);
+    if (parsed.ok && parsed.cpus.length > 0) return parsed.cpus.length;
+  }
+  return undefined;
+}
+
+function inferCpuSmtExclusive(
+  pool: ResourcePoolEntry | undefined,
+  lease: ResourceLease | undefined,
+): boolean | undefined {
+  if (lease?.cpuSmtExclusive !== undefined) return lease.cpuSmtExclusive;
+  if (pool?.cpuSmtPolicy !== undefined) return pool.cpuSmtPolicy === "one_thread_per_core";
+  return undefined;
+}
+
+/**
+ * Pure Sans-I/O classifier determining whether a Hill-Climb worker preview pool is
+ * directly comparable to the Judge pool (so default 5% `WORKER_REGRESSION` soft-blocking
+ * applies) vs asymmetric or shared/contended (advisory delta with caveat; paired Judge decides).
+ *
+ * Exclusive identical-class dual-GPU setups on the same machine (`cuda-1` vs `cuda-0`,
+ * both exclusive whole-GPU) remain `comparable: true`.
+ */
+export function classifyWorkerPreviewComparability(
+  input: WorkerPreviewComparabilityInput,
+): WorkerPreviewComparabilityResult {
+  const reasons: string[] = [];
+  let asymmetricPool = false;
+  let sharedPool = false;
+  const addReason = (reason: string) => {
+    if (!reasons.includes(reason)) reasons.push(reason);
+  };
+
+  if (input.judgeMachineId && input.workerMachineId !== input.judgeMachineId) {
+    asymmetricPool = true;
+    addReason("different_machine");
+  }
+
+  const workerDevIds = input.workerLease?.deviceIds?.length
+    ? input.workerLease.deviceIds
+    : (input.workerDeviceIds ?? []);
+  const judgeDevIds = input.judgeLease?.deviceIds?.length
+    ? input.judgeLease.deviceIds
+    : (input.judgeDeviceIds ?? []);
+  const resolveDevices = (
+    machine: Pick<MachineState, "devices"> | undefined,
+    ids: Strs,
+  ): DeviceInfo[] => {
+    if (!machine) return [];
+    if (ids.length === 0) return [...machine.devices];
+    const byId = new Map(machine.devices.map((d) => [d.id, d]));
+    return ids.map((id) => byId.get(id)).filter((d): d is DeviceInfo => d !== undefined);
+  };
+  const workerDevices = resolveDevices(input.workerMachine, workerDevIds);
+  const judgeDevices = resolveDevices(input.judgeMachine, judgeDevIds);
+  if (workerDevices.length > 0 && judgeDevices.length > 0) {
+    const workerKinds = new Set(workerDevices.map((d) => canonicalDevicePool(d.kind)));
+    const judgeKinds = new Set(judgeDevices.map((d) => canonicalDevicePool(d.kind)));
+    if (workerKinds.size !== judgeKinds.size || [...workerKinds].some((k) => !judgeKinds.has(k))) {
+      asymmetricPool = true;
+      addReason("device_kind_mismatch");
+    }
+  }
+
+  const workerGpuMilli =
+    input.workerLease?.gpuMilliShare ??
+    (input.workerPool?.gpuShare !== undefined
+      ? toGpuMilliShare(input.workerPool.gpuShare)
+      : undefined);
+  const judgeGpuMilli =
+    input.judgeLease?.gpuMilliShare ??
+    (input.judgePool?.gpuShare !== undefined
+      ? toGpuMilliShare(input.judgePool.gpuShare)
+      : undefined);
+  const isGpuPreview =
+    (workerGpuMilli !== undefined && workerGpuMilli > 0) ||
+    workerDevices.some((d) => isGpuDevice(d)) ||
+    (workerDevices.length === 0 && workerDevIds.some((id) => !id.toLowerCase().startsWith("cpu")));
+
+  const workerCoreClass = inferCoreClassFromPoolOrLease(
+    input.workerPool,
+    input.workerLease,
+    input.workerMachine,
+  );
+  const judgeCoreClass = inferCoreClassFromPoolOrLease(
+    input.judgePool,
+    input.judgeLease,
+    input.judgeMachine,
+  );
+  const hybridHost =
+    getMachineCpuTopology(input.workerMachine)?.hybrid === true ||
+    getMachineCpuTopology(input.judgeMachine)?.hybrid === true;
+  if (workerCoreClass && judgeCoreClass && workerCoreClass !== judgeCoreClass) {
+    asymmetricPool = true;
+    addReason("cpu_core_class_mismatch");
+  } else if (
+    hybridHost &&
+    (workerCoreClass === "p_core" || workerCoreClass === "e_core") !==
+      (judgeCoreClass === "p_core" || judgeCoreClass === "e_core")
+  ) {
+    asymmetricPool = true;
+    addReason("cpu_core_class_mismatch");
+  }
+
+  const workerCpuCount = inferCpuCountFromPoolOrLease(input.workerPool, input.workerLease);
+  const judgeCpuCount = inferCpuCountFromPoolOrLease(input.judgePool, input.judgeLease);
+  if (
+    workerCpuCount !== undefined &&
+    judgeCpuCount !== undefined &&
+    workerCpuCount !== judgeCpuCount
+  ) {
+    asymmetricPool = true;
+    addReason("cpu_core_count_mismatch");
+  }
+
+  const workerSmtExcl = inferCpuSmtExclusive(input.workerPool, input.workerLease);
+  const judgeSmtExcl = inferCpuSmtExclusive(input.judgePool, input.judgeLease);
+  if (workerSmtExcl !== undefined && judgeSmtExcl !== undefined && workerSmtExcl !== judgeSmtExcl) {
+    asymmetricPool = true;
+    addReason("cpu_smt_policy_mismatch");
+  }
+
+  if (
+    workerGpuMilli !== undefined &&
+    judgeGpuMilli !== undefined &&
+    workerGpuMilli !== judgeGpuMilli
+  ) {
+    asymmetricPool = true;
+    addReason("gpu_share_mismatch");
+  }
+
+  if (isGpuPreview) {
+    const workerGpuShared =
+      input.workerLease?.exclusive === false ||
+      (workerGpuMilli !== undefined &&
+        workerGpuMilli > 0 &&
+        workerGpuMilli < WHOLE_GPU_MILLI_SHARE &&
+        input.workerLease?.isolationMode !== "mig") ||
+      input.workerLease?.isolationMode === "mps_soft" ||
+      input.workerLease?.isolationMode === "unisolated_time_slice" ||
+      input.workerPool?.isolationPreference === "mps" ||
+      input.workerPool?.isolationPreference === "time_slice";
+    const judgeGpuExclusive =
+      input.judgeLease?.exclusive === true ||
+      input.judgePool?.isolationPreference === "exclusive" ||
+      (judgeGpuMilli !== undefined &&
+        judgeGpuMilli >= WHOLE_GPU_MILLI_SHARE &&
+        input.judgeLease?.exclusive !== false);
+    if (workerGpuShared) {
+      sharedPool = true;
+      addReason("worker_gpu_shared");
+      if (judgeGpuExclusive) {
+        asymmetricPool = true;
+        addReason("exclusivity_mismatch");
+      }
+    }
+  } else {
+    const workerCpuShared =
+      input.workerPool?.cpuSmtPolicy === "allow_smt" ||
+      input.workerLease?.cpuSmtExclusive === false ||
+      (input.workerLease?.exclusive === false &&
+        input.workerLease.cpusetCpus === undefined &&
+        !input.workerPool?.cpuSet &&
+        (!input.workerPool?.cpuCoreClass || input.workerPool.cpuCoreClass === "any")) ||
+      (input.workerPool !== undefined &&
+        (input.workerPool.role === "worker" || input.workerPool.role === "shared") &&
+        input.workerPool.cpuSmtPolicy !== "one_thread_per_core" &&
+        input.workerLease?.cpuSmtExclusive !== true &&
+        (input.workerLanes ?? 1) > 1);
+    if (workerCpuShared) {
+      sharedPool = true;
+      addReason("worker_cpu_shared");
+    }
+    if (input.workerLease?.exclusive === false && input.judgeLease?.exclusive === true) {
+      asymmetricPool = true;
+      addReason("exclusivity_mismatch");
+    }
+  }
+
+  const comparable = !asymmetricPool && !sharedPool && reasons.length === 0;
+  if (comparable) {
+    return { comparable: true, asymmetricPool: false, sharedPool: false, reasons: [] };
+  }
+  const poolDesc =
+    asymmetricPool && sharedPool
+      ? "an asymmetric, shared"
+      : asymmetricPool
+        ? "an asymmetric"
+        : "a shared/contended";
+  return {
+    comparable: false,
+    asymmetricPool,
+    sharedPool,
+    reasons,
+    caveat: `Worker preview runs on ${poolDesc} pool relative to Judge (${reasons.join(", ")}); cached worker baseline delta is advisory only and paired Judge AB/BA decides promotion.`,
+  };
 }
