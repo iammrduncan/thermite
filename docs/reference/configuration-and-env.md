@@ -47,12 +47,15 @@ Complete reference for environment variables, network ports, and filesystem path
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `THERMITE_RUNNER_CONFIG_DIR` (`THERMITE_RUNNER_DIR`) | `/var/lib/thermite/runner` *(systemd/launchd)* | Directory storing `runner.json`, `runner.nk` (`0600` Ed25519 NKey seed), and local state. |
+| `THERMITE_RUNNER_CONFIG_DIR` (`THERMITE_RUNNER_DIR`) | `/var/lib/thermite-runner` *(`setup.sh` local runner)* / `/var/lib/thermite/runner` *(standalone `join.sh`)* | Directory storing `runner.json`, `runner.nk` (`0600` Ed25519 NKey seed), `bus-ca.pem` (`0600`), and local state. |
 | `THERMITE_RUNNER_WORK_DIR` | *(temp/config work root)* | Root directory for per-job worktrees and scratch directories. |
 | `THERMITE_RUNNER_WALL` | `container` *(Linux)* / `host` *(macOS)* | Runner execution wall (`container` or `host`). |
 | `THERMITE_RUNNER_HEARTBEAT_MS` | *(runner default)* | Positive integer interval in milliseconds between runner heartbeats. |
 | `THERMITE_PLUGINS_DIR` | *(bundled `plugins/`)* | Optional override directory scanned by `thermite-runner` and `thermite join` for runner-capable device, transport, and artifact provider plugins (`availableArtifactProviders`). |
 | `THERMITE_NATS_PREFER_WS` | `0` | Set `1` to prefer `wss://<control>/nats` over direct NATS TCP `:4222`. |
+| `THERMITE_WS_FALLBACK_URL` | *(from `runner.json`)* | Optional `ws://` or `wss://` NATS WebSocket fallback URL override (credentials in URL rejected). |
+
+> Note: Runner-local policy options live in `runner.json` under `runtimePolicy` (never campaign YAML), including `allowHostHiddenInputs` (`false` by default — must be set to `true` on the runner host to permit `judge.hidden.*` inputs on unsandboxed `wall-host`), `allowDockerfileBuild`, `requireDigestPin`, `imagePolicyMode`, `allowedImages`, `allowedHostEnv`, `artifactPlugins`, `lockArtifactPlugins`, and `allowNotebookEgress`. On `setup.sh` Control hosts, set runner-specific environment overrides (`THERMITE_PLUGINS_DIR`, `THERMITE_NATS_PREFER_WS`, `THERMITE_WS_FALLBACK_URL`) in `/etc/thermite/runner.env` (`0600 root:root`), not `/etc/thermite/thermite.env`.
 
 > Note: When a runner executes a CPU-pinned job lease, `thermite-runner` also injects `THERMITE_CPUSET_CPUS` (assigned logical CPU list) and `THERMITE_CPU_PINNED=1` into the job container/process environment alongside pinned thread-count variables (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `RAYON_NUM_THREADS`). See [Campaign YAML reference](campaign-yaml.md#metric-reporting-contract-build-run-check-and-goalsrun).
 
@@ -73,8 +76,10 @@ Complete reference for environment variables, network ports, and filesystem path
 | Variable | Default | Description |
 | --- | --- | --- |
 | `THERMITE_HOME` | `/opt/thermite` | Stack install directory (`compose.yaml`, `nats.conf`, `.env`, `thermite`, `app/`). |
-| `THERMITE_DATA` | `/var/lib/thermite` | Persistent host data root (`data/`, `nats/`, `backups/`, `runner/`, `control/`). |
-| `THERMITE_ETC` | `/etc/thermite` | Host config root (`secret.key`, `thermite.env`, `packages`). |
+| `THERMITE_DATA` | `/var/lib/thermite` | Persistent Control host data root (`0750 root:thermite`: `data/`, `nats/`, `backups/`, `control/`). |
+| `THERMITE_RUNNER_DATA` | `/var/lib/thermite-runner` | Persistent co-located local runner state root (`0700 thermite-runner:thermite-runner`: `runner.json`, `runner.nk`, `bus-ca.pem`, `dedup.json`). |
+| `THERMITE_ETC` | `/etc/thermite` | Host config root (`0750 root:thermite`: `secret.key`, `thermite.env`, optional `runner.env`, `packages`). |
+| `THERMITE_LOCAL_WALL` | *(auto-probed as `thermite-runner`)* | Optional wall override (`container` or `host`) for `setup.sh` local runner auto-enrollment; when unset, probes `podman info`/`docker info` as `thermite-runner` and falls back to `host`. |
 | `THERMITE_IMAGE` | `ghcr.io/iammrduncan/thermite:v1.0.0` | Control container image tag managed by `thermite update`. |
 | `THERMITE_PG_PASSWORD` | *(required in `.env`)* | Password for the `thermite` PostgreSQL role. |
 | `THERMY_PG_PASSWORD` | *(auto-generated 48-hex)* | Password for the dedicated `thermy_fxbot` PostgreSQL role. |
@@ -104,14 +109,17 @@ Complete reference for environment variables, network ports, and filesystem path
 
 ## Standard Linux host filesystem layout (`setup.sh`)
 
-| Path | Mode | Purpose |
+| Path | Owner & Mode | Purpose |
 | --- | --- | --- |
-| `/etc/thermite/secret.key` | `0400` | AES-256-GCM master key for sealed secrets. |
-| `/etc/thermite/thermite.env` | `0644` | Non-secret host environment overrides. |
-| `/etc/thermite/packages` | `0644` | Record of distro packages installed by `setup.sh`. |
+| `/etc/thermite/` | `root:thermite` `0750` | Control configuration root (unreadable by `thermite-runner`). |
+| `/etc/thermite/secret.key` | `thermite:thermite` `0400` | AES-256-GCM master key for sealed secrets. |
+| `/etc/thermite/thermite.env` | `root:thermite` `0640` | Non-secret Control host environment overrides (never loaded by `thermite-runner.service`). |
+| `/etc/thermite/runner.env` | `root:root` `0600` | Optional runner-only environment overrides loaded by `thermite-runner.service` (migrated from `thermite.env` by `setup.sh` / `sudo thermite upgrade-local-runner`). |
+| `/etc/thermite/packages` | `root:root` `0644` | Record of distro packages installed by `setup.sh`. |
 | `/opt/thermite/{compose.yaml,nats.conf,.env,thermite,app/}` | `.env`: `0600` | Compose stack, host wrapper (symlinked to `/usr/local/bin/thermite`), and Node CLI/runner bundle. |
-| `/var/lib/thermite/data/` | `0755` | Mirrored Git repositories, Judge snapshots, and local blobs. |
-| `/var/lib/thermite/nats/users.conf` | `0644` | Generated NATS `SYS` and `THERMITE` account NKey authorization config. |
-| `/var/lib/thermite/backups/` | `0700` | Atomic `0600` PostgreSQL backups (`*.sql.gz` and `*.thermy.sql.gz`). |
-| `/var/lib/thermite/runner/` | `0700` | Auto-enrolled local runner config and `runner.nk` (`0600`). |
-| `/var/lib/thermite/control/{requests,processed,receipts}/` | `processed`/`receipts`: `0700` root | Host-side dropbox for `thermite-control.path` → `thermite apply`. |
+| `/var/lib/thermite/` | `root:thermite` `0750` | Persistent Control data root (unreadable by `thermite-runner`). |
+| `/var/lib/thermite/data/` | `thermite:thermite` | Mirrored Git repositories, Judge snapshots, and local blobs (protected inside `0750` `/var/lib/thermite/`). |
+| `/var/lib/thermite/nats/users.conf` | `thermite:thermite` `0644` | Generated NATS `SYS` and `THERMITE` account NKey authorization config. |
+| `/var/lib/thermite/backups/` | `thermite:thermite` `0700` | Atomic `0600` PostgreSQL backups (`*.sql.gz` and `*.thermy.sql.gz`). |
+| `/var/lib/thermite-runner/` | `thermite-runner:thermite-runner` `0700` | Dedicated co-located local runner state (`runner.json`, `runner.nk`, and `bus-ca.pem` at `0600`). |
+| `/var/lib/thermite/control/{requests,processed,receipts}/` | `requests`: `0770 thermite:thermite`; `processed`/`receipts`: `0700 root:root` | Host-side dropbox for `thermite-control.path` → `thermite apply`. |

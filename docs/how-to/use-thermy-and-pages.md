@@ -145,6 +145,7 @@ When you enable an optional plugin on Control, Thermy updates its live tool cata
 Interactive Thermy sessions (Workbench, `⌘J` overlay, Home, and Inbox replies) enforce a **mandatory per-call human approval hold** on high-impact operations:
 
 - **Tier 3 judge/evaluation edits** (`runs.update_campaign` changing `goals`, `build`/`run`/`check`, `score`, `guards`, `cases`, `runtime.*`, or `judge.*`, which also require `runs:edit_judge` on the caller's grant — allowed for `owner` or custom grants combining `runs:edit_judge` with `thermy:{chat,approve}`, denied `403` for default `operator`)
+- **Hidden judge contracts at creation or bootstrap** (`campaigns.create` and `runs.confirm_bootstrap` whenever the manifest YAML declares `judge.hidden.repo`, `judge.hidden.mounts`, or `judge.hidden.dynamic`, failing closed if the YAML cannot be read or parsed)
 - **Runner join token minting** (`machines.token_create`)
 - **Local host runner configuration** (`machines.local_host_configure`)
 - **Runner artifact provider changes** (`machines.set_artifact_plugins`), plus any opted-in plugin action declaring `thermy: { exposed: true, mandatoryHold: true }`

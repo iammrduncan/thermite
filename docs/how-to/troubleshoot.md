@@ -40,7 +40,7 @@ Use this symptom-to-fix checklist when a runner fails to join or pass its wall s
      sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
      ls -la /etc/cdi/nvidia.yaml
      ```
-  3. For AMD ROCm (`/dev/kfd`, `/dev/dri`) or Vulkan devices, ensure the runner user belongs to the `video` and `render` groups and restart `thermite-runner.service`.
+  3. For AMD ROCm (`/dev/kfd`, `/dev/dri`) or Vulkan devices, ensure the runner user (`thermite-runner` on `setup.sh` Linux hosts) belongs to the `video` and `render` groups and restart `thermite-runner.service` (`sudo thermite upgrade-local-runner` configures `video`/`render` automatically on the Control host).
   4. On Apple Silicon macOS, use native `--wall host` (default on macOS `join.sh`) so `device-metal` accesses Metal/MLX directly without Linux container limitations.
 
 ## `wall.selfTest()` failures
@@ -50,13 +50,33 @@ Use this symptom-to-fix checklist when a runner fails to join or pass its wall s
 - **Cause:** Both `wall-container` and `wall-host` probe `git --version` during `selfTest()` because runners fetch candidate commits via Control's read-only Git Smart HTTP mirror.
 - **Fix:** Install `git` on the runner host (`apt install git`, `dnf install git`, or Xcode Command Line Tools on macOS) and re-run `thermite join` or restart `thermite-runner.service`.
 
-### Symptom: `wall-container` fails `selfTest()` with engine or image errors
+### Symptom: `wall-container` fails `selfTest()` with engine, `subuid`, or permission errors
 
-- **Cause:** Podman or Docker daemon is not running, the runner user cannot access the container engine, rootless subuid/subgid mappings are missing, or the default wall image (`docker.io/library/alpine:3.20`) cannot be pulled.
+- **Cause:** Podman or Docker is unreachable under the active runner UID (`podman info` / `docker info` fails), rootless Podman `subuid`/`subgid`, user linger, `XDG_RUNTIME_DIR`, or systemd `Delegate=yes` is missing, `NoNewPrivileges=yes` is blocking `newuidmap`/`newgidmap`, the host runs Docker-only (where `thermite-runner` is intentionally kept out of the host-root-equivalent `docker` group), or the default wall image (`docker.io/library/alpine:3.20`) cannot be pulled.
 - **Fix:**
-  1. Verify `podman info` or `docker info` succeeds as the runner user (check `systemctl status thermite-runner.service`).
-  2. Pre-pull the base wall image on restricted networks (`podman pull docker.io/library/alpine:3.20`) or set a local mirror image.
-  3. If the machine genuinely has no container engine (for example bare-metal macOS Apple Silicon) and you accept host-level execution, enroll explicitly with `--wall host`. Note that `wall-host` honestly reports `boundary: "app"` and `unisolated_host` probes alongside scrubbed env and `-pgid` process-group cleanup.
+  1. On a `setup.sh` Linux Control host, run `sudo thermite upgrade-local-runner` to provision the `thermite-runner` user, `/var/lib/thermite-runner` (`0700`), `/etc/subuid` and `/etc/subgid`, `loginctl enable-linger thermite-runner`, `Delegate=yes` (omitting `NoNewPrivileges=yes` only when `--wall container` is active), and `video`/`render` groups.
+  2. Verify `podman info` succeeds as the runner user (`sudo -u thermite-runner env XDG_RUNTIME_DIR="/run/user/$(id -u thermite-runner)" podman info`) and inspect `systemctl status thermite-runner.service` and `journalctl -u thermite-runner.service -n 50`.
+  3. Pre-pull the base wall image on restricted networks (`podman pull docker.io/library/alpine:3.20`) or set a local mirror image.
+  4. On Docker-only Linux hosts without rootless Podman (or bare-metal macOS Apple Silicon), `setup.sh` and **Attach this machine** automatically fall back to `--wall host` (still running under dedicated `User=thermite-runner` on Linux). To enroll manually with host execution, pass `--wall host`. Note that `wall-host` honestly reports `boundary: "app"` and `unisolated_host` probes, scrubs host env, enforces `-pgid` cleanup, and refuses hidden judge inputs by default.
+
+### Symptom: `FORBIDDEN` refusing hidden judge inputs on a `wall-host` runner
+
+- **Cause:** Both Control and Runner refuse `judge.hidden.repo`, `judge.hidden.mounts`, and hidden files on `wall-host` (`boundary: "app"`) by default so untrusted host-level runs cannot inspect held-out assets.
+- **Fix:**
+  1. **Recommended:** Run hidden-input campaigns on a `wall-container` runner (Control automatically prefers isolated runners ahead of `wall-host` on mixed clusters).
+  2. **Explicit opt-in (trusted single-user host only):** Set `"runtimePolicy": { "allowHostHiddenInputs": true }` inside the runner's local `runner.json` (`/var/lib/thermite-runner/runner.json` on a `setup.sh` Control host, or `/var/lib/thermite/runner/runner.json` on standalone runners) and restart `thermite-runner.service`. This is intentionally a runner-local host setting, never a campaign YAML field.
+
+### Symptom: Unpinned campaign waits for compute even though a `wall-host` machine is idle
+
+- **Cause:** Mixed-cluster non-spillover excludes `wall-host` runners whenever at least one container-, OS-, or microVM-isolated runner matches the campaign's `device` pool, even if the isolated runners are currently busy.
+- **Fix:** Wait for an isolated runner slot to free up, add another container runner, or explicitly pin the `wall-host` machine in `thermite.yaml` via `resources.machine_id`, `resources.machines[].machine_id`, or `resources.pools[].machine_id`.
+
+### Symptom: `FORBIDDEN` local Git path or `git-sync` local push rejected
+
+- **Cause:** Control's `assertSafeLocalGitPath` blocks any local Git path or `file://` URL (including symlinks and `objects/info/alternates`) resolving inside Control `dataDir`, `/var/lib/thermite`, `/etc/thermite`, `/proc`, `/sys`, or `/dev`. Separately, `git-sync` denies local filesystem push targets by default (`allowLocalPush` defaults to `"false"`) across both `push_to_remote` and `sync_now`.
+- **Fix:**
+  1. Keep user-owned local Git repositories outside Control and system directories (for example under `/srv/repos/...`), and use empty or `localhost` authority for `file://` URLs.
+  2. To push champions to a user-owned local bare repository via `git-sync`, explicitly enable `allowLocalPush: "true"` in the `git-sync` plugin settings (`push_to_remote` also requires `allowedHosts` to be unset for local targets).
 
 ### Symptom: Control `wall-os` reports `bwrap unprivileged userns disabled`
 
@@ -149,7 +169,7 @@ Use this symptom-to-fix checklist when a runner fails to join or pass its wall s
        --artifact-plugins '["machinelearning-models"]' --json
      ```
   2. **`409 CONFLICT` (active jobs):** Wait for active jobs holding `:ro` mounts to finish, then retry the toggle.
-  3. **`403 FORBIDDEN` (locked on host):** The runner host explicitly sets `"lockArtifactPlugins": true` under `runtimePolicy` in `/var/lib/thermite/runner/runner.json`. Update `runner.json` on the host if you want remote Control management.
+  3. **`403 FORBIDDEN` (locked on host):** The runner host explicitly sets `"lockArtifactPlugins": true` under `runtimePolicy` in `runner.json` (`/var/lib/thermite-runner/runner.json` on a `setup.sh` Control host, or `/var/lib/thermite/runner/runner.json` on standalone runners). Update `runner.json` on the host if you want remote Control management.
   4. **`404 NOT_FOUND` (not installed on runner disk):** Runners never download arbitrary plugin code from Control. Re-stage the thin runner bundle with `join.sh --upgrade` (or install the plugin package under `THERMITE_PLUGINS_DIR`) so `availableArtifactProviders` advertises it.
 
 ### Symptom: Updating runner artifact providers returns `409 CONFLICT` asking for `join.sh --upgrade`

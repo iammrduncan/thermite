@@ -11,12 +11,12 @@ Keep your compute runners generic (`git`, `podman`, CDI drivers, and `thermite-r
 Pick at most **one** container source in `runtime:` — `image`, `dockerfile`, or `dockerfile_inline` (mutually exclusive):
 
 - **`image`** — pull a prebuilt OCI image (pin `@sha256:...` digests when runner policy sets `requireDigestPin: true`).
-- **`dockerfile`** — build from a `Dockerfile` inside the campaign repository (Control automatically excludes `runtime.dockerfile` from worker `editable_paths` and builds from the epoch's immutable Judge snapshot). Optional `context` defaults to `"."`.
+- **`dockerfile`** — build from a `Dockerfile` inside the campaign repository (Control automatically excludes `runtime.dockerfile` from worker `editable_paths`, snapshots the bytes into the epoch Judge snapshot, and builds strictly from the immutable `(epochBaseCommitRef, snapshot.dockerfileBytes)` with `fs.realpath` containment — never from worker candidate edits). Optional `context` defaults to `"."`.
 - **`dockerfile_inline`** — embed a compact Dockerfile directly in `thermite.yaml` (`<= 16 KiB` UTF-8).
 
 **Choosing between `runtime.dockerfile_inline` and `runtime.mounts[]`:**
 
-- Use **`runtime.dockerfile_inline`** (or repo `runtime.dockerfile`) for compilers, toolchains, language runtimes, and build SDKs on container runners (`allowDockerfileBuild: true`). Phase 1 online `prepare_runtime` downloads, SHA-256-verifies, and installs those tools into a content-addressed local image (`localhost/thermite-rt:<hash16>`) with zero host edits or `runner.json` changes, then Phase 2 executes workers and Judge strictly offline (`--network=none`).
+- Use **`runtime.dockerfile_inline`** (or repo `runtime.dockerfile`) for compilers, toolchains, language runtimes, and build SDKs on container runners (`allowDockerfileBuild: true`). Phase 1 online `prepare` downloads, SHA-256-verifies, and installs those tools from the immutable epoch base commit into a content-addressed local image (`localhost/thermite-rt:<hash16>`) with zero host edits or `runner.json` changes, then Phase 2 executes workers and Judge strictly offline (`--network=none`).
 - Reserve **`runtime.mounts[]`** for multi-GB reusable assets (model weights, large datasets) staged via an artifact provider (`provider:` + `source:` + `digest:`) or pre-configured host aliases already advertised by `thermite machines get <machineId>`.
 
 You can also tune container limits (`tmpfs_mb`, `tmpfs_exec`, `max_procs`), non-secret runtime `env`, and read-only `mounts`:
@@ -55,8 +55,8 @@ When Thermy (or another `campaign.guided` assistant) is enabled in the Web UI, t
 
 Under `--wall container`, runners strictly separate network-enabled preparation from network-isolated candidate and Judge execution:
 
-1. **Phase 1 — Online `prepare_runtime` (zero secrets, zero GPU devices):** Runs on fresh starts, bootstrap confirmation, and Tier 3 runtime edits (with a `30`-minute minimum upfront staging timeout floor). Pulls/inspects `runtime.image`, builds the Judge-snapshotted `Dockerfile` / `dockerfile_inline` into a content-addressed local digest (`localhost/thermite-rt:<hash16>`), and stages pinned `runtime.mounts` while streaming progress to the Run Initialization screen before workers start.
-2. **Phase 2 — Offline execution (`--network=none`):** Every worker build, correctness check, and Judge evaluation runs strictly offline against the pinned `@sha256:...` image digest with `--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges`.
+1. **Phase 1 — Online `prepare` (`executionRole: "prepare"`, zero secrets, zero GPU devices, zero hidden judge mounts):** Runs on fresh starts, bootstrap confirmation, Tier 3 runtime edits, and automatically on cold peer runners after LRU eviction, mid-epoch join, failover, or `rejudge` (with a `30`-minute minimum upfront staging timeout floor). Pulls/inspects `runtime.image`, builds the immutable `(epochBaseCommitRef, snapshot.dockerfileBytes)` `Dockerfile` / `dockerfile_inline` into a content-addressed local tag (`localhost/thermite-rt:<hash16>`, exempted from remote registry allowlist/pull checks) with `fs.realpath` containment on `dockerfile` and `context`, and stages public `runtime.mounts` while streaming progress to the Run Initialization screen before workers start.
+2. **Phase 2 — Offline execution (`--network=none`):** Every worker build, correctness check, and Judge evaluation runs strictly offline against the pinned `@sha256:...` or epoch-built local image with `--network=none --cap-drop=ALL --security-opt=no-new-privileges`. Non-CDI container jobs also enforce `--read-only` rootfs; NVIDIA CDI GPU jobs run in an ephemeral writable container overlay so `nvidia-cdi-hook` can mount device symlinks and update `ldcache`, while still enforcing `--network=none`, dropped capabilities, and `:ro` mounts. Candidate jobs never rebuild `runtime.dockerfile` from worker-edited files.
 
 Under `--wall host` (such as macOS Apple Silicon), container builds are skipped and `runtime.host_env_allowlist` forwards non-secret host environment variables only when also permitted by the runner's local `allowedHostEnv` list in `runner.json`.
 
@@ -76,7 +76,7 @@ Check **Compute › Machine Detail** to confirm each GPU shows **Ready** before 
 
 ## Mount named read-only host artifacts
 
-Campaign manifests never reference arbitrary host filesystem paths. Instead, map logical artifact names on each runner in `/var/lib/thermite/runner/runner.json`:
+Campaign manifests never reference arbitrary host filesystem paths. Instead, map logical artifact names on each runner in `runner.json` (`/var/lib/thermite/runner/runner.json` on standalone `join.sh` runners, or `/var/lib/thermite-runner/runner.json` on a `setup.sh` local host runner):
 
 ```json
 {
@@ -94,6 +94,21 @@ Runners advertise only logical metadata (`name`, `kind`, `sizeBytes`, `available
 - **`optional: true`** allows a job to run if a runner does not advertise that artifact; otherwise `campaigns.dry_run` blocks launch until every target machine has the artifact ready.
 
 All mounts attach `:ro` (read-only) inside the offline execution container.
+
+### Hidden judge mounts (`judge.hidden.mounts`)
+
+`judge.hidden.mounts` uses the same logical artifact contract as `runtime.mounts[]` (`artifact`, `target` under `/artifacts/`, `/models/`, or `/data/`, optional `provider`/`source`/`revision`/`digest`, and no target collisions with `runtime.mounts[]`) — raw host bind paths are rejected (`FORBIDDEN`).
+
+- **Preflight readiness:** `campaigns.dry_run` checks `judge.hidden.mounts` against Judge-eligible machines alongside `runtime.mounts[]`.
+- **On-demand Judge/Clean-Room staging only:** Because runners dynamically serve both worker and judge jobs, Control never attaches `judge.hidden.mounts` to upfront `prepare` jobs (and runs no judge-only prepare pass). Instead, Control issues per-provider `artifactPrepTokens` and stages hidden logical mounts strictly **on-demand inside `judge` and `clean_room` jobs** across `runJob`, `rejudge`, and `reattach`.
+- **`wall-host` default refusal:** Runners on `wall-host` (`boundary: "app"`) refuse hidden judge inputs (`judge.hidden.repo`, `judge.hidden.mounts`, and hidden files) unless `runtimePolicy.allowHostHiddenInputs: true` is explicitly configured in `runner.json`.
+
+### Trust-domain build caches (`runtime.build_cache`)
+
+When `runtime.build_cache` is enabled (on by default in `goal` mode; opt-in for `hill_climb`), Control and Runner isolate persistent `:rw` build-cache volumes by execution trust domain:
+
+- **Separate `worker` and `judge` volumes:** `worker_preview` jobs mount `w`-domain volumes (`thermite.cache_domain=worker`), `judge` and `baseline` jobs mount `j`-domain volumes (`thermite.cache_domain=judge`), and `prepare` / `clean_room` jobs forbid build-cache mounts entirely. Runners verify both the volume name domain tag and the on-disk `volume inspect` `thermite.cache_domain` label before mounting.
+- **Full strip on hidden-input & Clean-Room jobs:** Any `clean_room` job or job carrying hidden inputs (`hiddenRepo`, `hiddenArtifactMounts`, or `hiddenFiles`) strips **both** `cacheMounts` (`[]`) and `buildCache.env` (`CCACHE_DIR`, `CARGO_TARGET_DIR`, etc.) on Control and Runner so hidden evaluations never share `:rw` cache state or fail writing to an unmounted cache path.
 
 ## Provision pinned weights with `machinelearning-models`
 

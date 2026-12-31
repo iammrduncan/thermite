@@ -82,7 +82,7 @@ questions:
 | --- | --- | --- | --- |
 | `name` | `string` (required) | — | Campaign display name. |
 | `mode` | `"hill_climb" \| "goal" \| "research"` | `"hill_climb"` | Evaluation and completion rule. See [Campaign modes](../explanation/campaign-modes.md). |
-| `repo` | `string` | *(optional)* | Git repository URL (`https://`, `ssh://`, or local path). |
+| `repo` | `string` | *(optional)* | Git repository URL (`https://`, `ssh://`, or local path / `file://` with empty or `localhost` host). Local paths resolving inside Control `dataDir`, `/var/lib/thermite`, `/etc/thermite`, `/proc`, `/sys`, or `/dev` are rejected (`FORBIDDEN`). |
 | `base_ref` (`baseRef`) | `string` (1–256 chars) | *(upstream `HEAD`)* | Git commit SHA, tag, or branch pinned as the starting commit for run worktrees, read-only Judge snapshots, baselines, and Teacher bootstrap. Fails closed at launch if the ref cannot be resolved in the mirrored repository. |
 | `device` (`target`) | `string` | `"cpu"` | Target runner hardware pool (e.g. `cpu`, `cuda`, `metal`, `rocm`, `vulkan-gpu`). Unused in `research` mode. |
 | `objective` | `string` | *(optional)* | Plain-English campaign objective (required for `research` if `topic` is omitted; triggers Teacher bootstrap in headless CLI/MCP and `--no-thermy` code runs when `run`/`goals` are omitted). |
@@ -180,7 +180,7 @@ Each item in `goals[]`:
 | Field | Type | Description |
 | --- | --- | --- |
 | `judge.hidden.repo` | `{ url, ref?, credential_id?, mount_at? }` | Separate private repository mounted read-only strictly during Judge runs (`mount_at` must be an absolute path outside `/workspace` and system roots). |
-| `judge.hidden.mounts` | `RuntimeMount[]` (max `16`) | Additional read-only artifacts mounted only during Judge runs. |
+| `judge.hidden.mounts` | `RuntimeMount[]` (max `16`) | Logical read-only artifacts (`{ artifact, target, env?, optional?, provider?, source?, revision?, files?, digest? }`, `target` under `/artifacts/`, `/data/`, or `/models/`, non-colliding with `runtime.mounts`) resolved via `RuntimeProvisioner` and staged strictly on-demand inside `judge` / `clean_room` jobs (never attached to upfront `prepare`; raw host bind paths rejected). Refused on `wall-host` unless runner-local `runtimePolicy.allowHostHiddenInputs: true` is configured. |
 | `judge.hidden.hidden_feedback` | `"binary" \| "category"` | Controls how much failure signal from hidden checks is surfaced back to workers. |
 | `judge.system1` | `{ mode: "prejudge" \| "replace", target: "reviewer" \| "auditor" \| "both", judge_id?, pass_threshold?, fail_threshold? }` | Configures a fast System-1 Judge plugin (`0 <= fail_threshold <= pass_threshold <= 1`). |
 
@@ -191,9 +191,9 @@ Supported only in code execution modes (`hill_climb` and `goal`; rejected in `re
 | Field | Type | Default | Limits / rules |
 | --- | --- | --- | --- |
 | `image` | `string` (OCI ref) | *(runner default)* | Max `256` chars. Unpinned images (missing `@sha256:...`) emit a warning. |
-| `dockerfile` | `string` | *(unset)* | Repo-relative path (auto-excluded from `editable_paths`; Judge-snapshotted). |
-| `dockerfile_inline` | `string` | *(unset)* | Max `16,384` UTF-8 bytes; must contain `FROM`. |
-| `context` | `string` | `"."` | Repo-relative build context (valid only with `dockerfile` or `dockerfile_inline`). |
+| `dockerfile` | `string` | *(unset)* | Repo-relative path (auto-excluded from `editable_paths`, verified with `fs.realpath` inside the workspace, and built strictly from immutable `(epochBaseCommitRef, snapshot.dockerfileBytes)` — never rebuilt from candidate edits). |
+| `dockerfile_inline` | `string` | *(unset)* | Max `16,384` UTF-8 bytes; must contain `FROM` (built strictly from immutable epoch base commit). |
+| `context` | `string` | `"."` | Repo-relative build context verified with `fs.realpath` inside the workspace (valid only with `dockerfile` or `dockerfile_inline`). |
 | `build_args` | `Record<string, string>` | *(unset)* | Max `32` entries; secret-shaped key names rejected. |
 | `bootstrap` | `boolean` | `false` | Headless CLI/MCP and `--no-thermy` Teacher bootstrap toggle: let Teacher propose the runtime during bootstrap confirmation (hidden and rejected in Guided Campaign Studio when a guided assistant is enabled). |
 | `guidance` | `string` | *(unset)* | Max `2,000` chars; requires `runtime.bootstrap: true`. |
@@ -204,7 +204,7 @@ Supported only in code execution modes (`hill_climb` and `goal`; rejected in `re
 | `env` | `Record<string, string>` | *(unset)* | Max `32` uppercase ASCII keys; rejects `LD_*`, `DYLD_*`, `NODE_OPTIONS`, `BASH_ENV`, and secret-shaped keys. |
 | `host_env_allowlist` | `string[]` | *(unset)* | Max `16` keys; honored only under `--wall host` intersected with runner `allowedHostEnv`. |
 | `mounts` | `RuntimeMount[]` | *(unset)* | Max `16` `:ro` mounts `{ artifact, target, env?, optional?, provider?, source?, revision?, files?, digest? }`. `target` must stay under `/artifacts/`, `/data/`, or `/models/` with unique targets; `digest` must match `sha256:<64-hex>`. |
-| `build_cache` | `{ enabled?, paths?, env?, max_gb? }` | *(unset)* | Persistent cache paths outside `/workspace`, `/judge-hidden`, and system dirs (max `16` paths, `max_gb <= 1024`). |
+| `build_cache` | `{ enabled?, paths?, env?, max_gb? }` | *(unset; on by default in `goal`)* | Persistent `:rw` cache paths outside `/workspace`, `/judge-hidden`, and system dirs (max `16` paths, `max_gb <= 1024`). Partitioned into separate `w` (`worker_preview`) and `j` (`judge`/`baseline`) volumes; forbidden on `prepare`, and both cache mounts and `buildCache.env` are stripped automatically on `clean_room` and hidden-input jobs. |
 
 ## `resources`, `parallelism`, and `limits`
 
@@ -290,6 +290,16 @@ models:
 ### `extensions`
 
 Map of `<pluginSlug>` (max `32` plugins) → `{ enabled?, inherit_workspace_defaults?, enabled_ids?, disabled_ids?, role_overrides? }`. Permits only clean allowlisted entry IDs and booleans (no URLs, shell commands, or inline Markdown). Role `"combiner"` is structurally denied and rejected.
+
+## Validation and dry-run advisories
+
+`campaigns.validate` and `campaigns.dry_run` emit non-blocking advisories in `warnings` / `runtimeWarnings` without preventing launch:
+
+| Advisory | Trigger | Endpoints |
+| --- | --- | --- |
+| **Editable judge-script overlap** | `build`, `run`, `check`, or `goals[*].run` invokes a repo-relative script matched by `editable_paths` when `judge.hidden.*` is unset and neither `review: true` nor `review_panel: true` covers the step. | `campaigns.validate`, `campaigns.dry_run` |
+| **Dockerfile `COPY`/`ADD` overlap** | `runtime.dockerfile` (for accessible local repos in `dry_run`) or `runtime.dockerfile_inline` contains a `COPY`/`ADD` source overlapping `editable_paths` (epoch images build once from immutable `epochBaseCommitRef`, not candidate edits). | `campaigns.validate`, `campaigns.dry_run` |
+| **`wall-host`-only match** | Every matched online machine for the campaign's `device` pool runs `wall-host` (`boundary: "app"`), where hidden judge inputs are refused unless runner-local `allowHostHiddenInputs: true` is set. | `campaigns.dry_run` |
 
 ## 4-tier in-place mutability contract
 

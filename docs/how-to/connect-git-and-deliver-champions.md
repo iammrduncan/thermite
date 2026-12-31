@@ -32,7 +32,12 @@ Open **Setup › Git & Sync** (`#/setup/git`). Under **Add Git credential**, cho
 
 ## 2. Understand Control's read-only Git mirror and `git.onChampion`
 
-Control mirrors your repository into a local bare repository under `/var/lib/thermite/data` and exposes it to runners strictly read-only at `/git/runs/<runId>.git` using short-lived, job-scoped `thm_git_*` bearer tokens and hardened Git flags (`core.hooksPath=/dev/null`, `protocol.ext.allow=never`). Compute runners never receive your SSH key or PAT.
+Control mirrors your repository into a local bare repository under `/var/lib/thermite/data` and exposes it to runners strictly read-only at `/git/runs/<runId>.git` using short-lived, job-scoped `thm_git_*` bearer tokens and hardened Git environment/flags (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_ATTR_NOSYSTEM=1`, `core.hooksPath=/dev/null`, `protocol.ext.allow=never`, `filter.lfs.smudge=`, `filter.lfs.process=`, `core.autocrlf=false`). Compute runners never receive your SSH key or PAT.
+
+### Local Git path confinement and `allowLocalPush`
+
+- **Control local-path confinement:** Across `campaigns.inspect_repo`, `campaigns.validate`, `campaigns.dry_run`, `campaigns.create`, `runs.update_campaign`, `runs.confirm_bootstrap`, `runs.start`, `rejudge`, `/v1/git/credentials/test`, and bare-mirror sync (`--no-local` plus source `objects/info/alternates` inspection), Control canonicalizes local Git paths and `file://` URLs (allowing only empty or `localhost` authorities) and unconditionally rejects (`FORBIDDEN`) any path resolving inside Control `dataDir`, `/var/lib/thermite`, `/etc/thermite`, `/proc`, `/sys`, or `/dev`.
+- **Default-deny local pushes in `git-sync`:** Both `git-sync.push_to_remote` and `git-sync.sync_now` (plus automatic `onChampion` sync) deny local filesystem push targets by default (`allowLocalPush` defaults to `"false"`). To allow pushing champions to a user-owned local bare repository outside Control directories (`bundlesDir` and `dataDir`), explicitly set `allowLocalPush: "true"` in `git-sync` plugin settings (`push_to_remote` also requires `allowedHosts` to be unset for local targets).
 
 > **Pinning a starting commit (`base_ref` vs. `git.base`):** Set top-level `base_ref` in `thermite.yaml` to pin a specific Git commit SHA, tag, or branch as the starting point for worktrees, read-only Judge snapshots, baselines, and Teacher bootstrap (Control fails closed at launch if `base_ref` cannot be resolved in the mirrored repository). By contrast, `git.base` controls only the target branch for Pull Requests when `git.on_champion: pr`. See [Campaign YAML reference](../reference/campaign-yaml.md#top-level-fields).
 

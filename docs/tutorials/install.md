@@ -35,7 +35,7 @@ When you are ready to install on your Linux host, run the interactive installer:
 curl -fsSL https://usethermite.com/setup.sh | sudo bash
 ```
 
-Before downloading images or writing host files, `setup.sh` prints the exact install plan: system packages (if Podman needs installation), Node.js (`>= 22.19`, installed under `/opt/thermite/node` if absent), the host CLI/runner bundle (`/opt/thermite/app`), Compose images (`control`, `nats`, `db`), directories (`/etc/thermite`, `/opt/thermite`, `/var/lib/thermite`), `/usr/local/bin/thermite`, and `systemd` units (`thermite.service`, `thermite-control.path`, `thermite-control.service`, and `thermite-runner.service`).
+Before downloading images or writing host files, `setup.sh` prints the exact install plan: system packages (if Podman needs installation), Node.js (`>= 22.19`, installed under `/opt/thermite/node` if absent), the host CLI/runner bundle (`/opt/thermite/app`), Compose images (`control`, `nats`, `db`), directories (`/etc/thermite`, `/opt/thermite`, `/var/lib/thermite`, `/var/lib/thermite-runner`), `/usr/local/bin/thermite`, and `systemd` units (`thermite.service`, `thermite-control.path`, `thermite-control.service`, and `thermite-runner.service` running under the dedicated `thermite-runner` user).
 
 Enter `y` to confirm the plan.
 
@@ -107,7 +107,7 @@ You should now see **Start your first campaign** with your local machine listed 
 ## What you have built
 
 - A running 3-service Compose stack (`control`, authenticated NATS JetStream, and PostgreSQL 18) managed by `systemd`.
-- An enrolled local host runner (`thermite-runner.service`) ready to execute isolated jobs.
+- An enrolled local host runner (`thermite-runner.service`) running under its dedicated `thermite-runner` system user (`/var/lib/thermite-runner`, isolated from Control's secrets and data), using rootless container isolation when available or falling back cleanly to `--wall host`.
 - An authenticated owner account and a verified model provider connected to Control.
 
 ## Next steps

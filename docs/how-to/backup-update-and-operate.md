@@ -44,8 +44,8 @@ sudo thermite backup --out /var/lib/thermite/backups/manual-backup.sql.gz
 Store encrypted off-host copies of your backups, and back up your encryption key and host configuration **separately** from the SQL dump:
 
 - `/etc/thermite/secret.key` (`0400` AES-256-GCM master key — required to decrypt sealed provider keys and Git credentials in `thermite_secrets`)
-- `/etc/thermite/thermite.env` and `/opt/thermite/.env`
-- `/var/lib/thermite/data` (mirrored Git repositories, Judge snapshots, and local blobs)
+- `/etc/thermite/thermite.env` (`0640 root:thermite`), `/etc/thermite/runner.env` (`0600 root:root`, if created), and `/opt/thermite/.env` (`0600`)
+- `/var/lib/thermite/data` (mirrored Git repositories, Judge snapshots, and local blobs) and `/var/lib/thermite-runner` (`0700 thermite-runner:thermite-runner`, local runner enrollment config and NKey)
 
 ### Verify and run a restore
 
@@ -111,7 +111,15 @@ What `thermite update` (`deploy/thermite`) does:
 
 ### Upgrade the host CLI (`/opt/thermite/app`), local runner, and remote runners
 
-`thermite update` updates only the `control` container image — it does **not** overwrite the host Node bundle at `/opt/thermite/app` or restart `thermite-runner.service`.
+`thermite update` updates **only the `control` container image** — it does **not** overwrite `/opt/thermite/app`, create OS users, edit `/etc/subuid`/`/etc/subgid`, or rewrite `/etc/systemd/system/thermite-runner.service` (by design, `thermite-control.service` runs under `ProtectSystem=strict` so Control-triggered updates cannot mutate host accounts or systemd units).
+
+To migrate an existing pre-`v1.0.0-alpha.5` local runner off Control's `thermite` user onto the dedicated `thermite-runner` system user (or sync rootless Podman prerequisites and `thermite-runner.service`), run the explicit privileged host migration command once on the Control host (or re-run `setup.sh`):
+
+```sh
+sudo thermite upgrade-local-runner
+```
+
+`sudo thermite upgrade-local-runner` creates the `thermite-runner` user (never in groups `thermite` or `docker`), moves local runner state from `/var/lib/thermite/runner` to `/var/lib/thermite-runner` (`0700`), migrates runner-specific env overrides (`THERMITE_PLUGINS_DIR`, `THERMITE_NATS_PREFER_WS`, `THERMITE_WS_FALLBACK_URL`) into `/etc/thermite/runner.env` (`0600 root:root`), configures rootless Podman prerequisites (`/etc/subuid`, `/etc/subgid`, `loginctl enable-linger thermite-runner`, `video`/`render`, and systemd `Delegate=yes` when `--wall container` is active), rewrites `thermite-runner.service`, and restarts the local runner.
 
 After updating Control, inspect `thermite system updates --json` for any `outdated` or `incompatible` runners (including the local host runner) and run the printed upgrade command on each runner machine:
 
@@ -188,7 +196,7 @@ Running without Thermy restores the built-in Home readiness view, opens **Campai
 # Remove systemd units, /usr/local/bin/thermite, and /opt/thermite while keeping data and config
 sudo thermite uninstall
 
-# Remove everything including /var/lib/thermite, /etc/thermite, and Compose volumes
+# Remove everything including /var/lib/thermite, /var/lib/thermite-runner, /etc/thermite, and Compose volumes
 sudo thermite uninstall --purge
 ```
 

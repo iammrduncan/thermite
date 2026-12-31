@@ -25,7 +25,7 @@ flowchart LR
 
   subgraph Runners["Thin Hardware Runners (Shared Pool)"]
     R1["Linux CUDA / ROCm / CPU (wall-container)"]
-    R2["macOS Apple Silicon Metal/MLX (wall-host)"]
+    R2["Local Linux runner (User=thermite-runner) / macOS Metal (wall-host)"]
   end
 
   UI --> DOOR
@@ -47,10 +47,10 @@ Thermite splits operator assistance, candidate authoring, strategic advice, and 
 
 | Role | Job | Can edit repo code? | Can judge or promote? | Where it runs |
 | --- | --- | --- | --- | --- |
-| **Thermy** | Built-in operator copilot across Home, Inbox, `⌘J`, and Campaign Setup; runs read-only background event reactors for ASD-STE100 Inbox and Morning Desk briefings, inspects live runs, answers docs questions offline, drafts manifests, and invokes Core plus enabled optional plugin tools under `callerGrant ∩ thermyGrant` with mandatory per-call holds on Tier 3 judge, machine-token/configuration, and artifact-provider operations. | No | No *(cannot self-approve actions)* | Control (`thermy` bundled plugin) |
+| **Thermy** | Built-in operator copilot across Home, Inbox, `⌘J`, and Campaign Setup; runs read-only background event reactors for ASD-STE100 Inbox and Morning Desk briefings, inspects live runs, answers docs questions offline, drafts manifests, and invokes Core plus enabled optional plugin tools under `callerGrant ∩ thermyGrant` with mandatory per-call holds on Tier 3 judge edits, `campaigns.create`/`runs.confirm_bootstrap` declaring `judge.hidden.*`, machine-token/configuration, and artifact-provider operations. | No | No *(cannot self-approve actions)* | Control (`thermy` bundled plugin) |
 | **Worker** | Proposes code edits (within `editable_paths`) or research findings in an isolated lane worktree, runs previews, and submits attempts; structurally blocked (`403`) from Control Door. | Yes (`editable_paths` only) | No | Control harness + runner wall |
 | **Teacher** | Strategic advisor triggered periodically, on demand, or on worker research requests/stagnation; consults KB/web and writes directives or `research/*.md` notes without touching candidate files. | No | No | Control advisor loop |
-| **Judge** | Independent deterministic/statistical evaluator (plus read-only **Auditor** / **Reviewer**) running read-only snapshots, held-out suites, A/A calibration, and interleaved A/B + B/A blocks. | No | **Yes** *(sole authority on verdicts & promotion)* | Control + isolated runner wall |
+| **Judge** | Independent deterministic/statistical evaluator (plus read-only **Auditor** / **Reviewer**; Auditor never emits worker directives) running read-only snapshots, held-out suites, A/A calibration, and interleaved A/B + B/A blocks. | No | **Yes** *(sole authority on verdicts & promotion)* | Control + isolated runner wall |
 
 ## Central Control plane vs. thin hardware runners
 
@@ -58,6 +58,7 @@ In Thermite v1, a **run** owns its agents, model configuration, campaign snapsho
 
 - **Control (`@thermite/control`)** is the single writer to PostgreSQL 18. It runs the unified Door, schedules worker lanes and Judge jobs, executes agent turns through `HarnessPlugin` (`@thermite/harness-libfx`), seals model provider keys and Git credentials with AES-256-GCM, mirrors Git repositories, and computes verdicts.
 - **Runners (`@thermite/runner`)** are stateless hardware executors. A runner holds **zero PostgreSQL credentials, zero Web UI, and zero model API keys**. It authenticates to NATS JetStream with a machine-local Ed25519 NKey, fetches candidate commits over short-lived read-only Git Smart HTTP tokens, runs isolated build/check/measure jobs (or interactive notebook kernels) inside its execution wall, and streams `LIVE` logs back to Control.
+  - **OS privilege boundary & execution trust domains:** On Linux Control hosts installed by `setup.sh`, the optional co-located local runner runs under a dedicated `thermite-runner` OS user and `/var/lib/thermite-runner` (`0700`) — separated from Control's `thermite` user, `/etc/thermite/secret.key`, and `/var/lib/thermite` data — and never joins the `docker` group. Across all container runners, execution keeps worker and judge trust domains strictly apart: online image builds pin to the immutable epoch base commit (never candidate edits), build caches partition by role (`worker` vs. `judge`, stripped alongside `buildCache.env` on hidden-input and `clean_room` jobs), `judge.hidden.mounts` stages strictly on-demand inside `judge`/`clean_room` jobs (never during upfront `prepare`, because machines dynamically switch roles), and mixed clusters never spill unpinned jobs onto `wall-host` while isolated runners match.
 
 **Why this split instead of monolithic worker nodes?** Keeping credentials and state strictly on Control shrinks the blast radius when agent-authored candidate code runs on a GPU workstation: even a container escape on a runner cannot read your Anthropic/OpenAI keys, modify the PostgreSQL event log, or alter a Judge verdict recorded by Control.
 
