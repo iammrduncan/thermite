@@ -1,9 +1,17 @@
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
+import { THERMITE_VERSION } from "@thermite/core";
 import { runLiveSubject } from "@thermite/core/bus";
 import type * as P from "@thermite/core/plugin";
-import { resolveEffectiveModelCostUsd } from "@thermite/core/providers";
+import {
+  formatOpenCodeGoUserAgent,
+  formatOpenCodeSessionId,
+  isOpenCodeGoProvider,
+  OPENCODE_GO_DEFAULT_BASE_URL,
+  OPENCODE_GO_SESSION_HEADER,
+  resolveEffectiveModelCostUsd,
+} from "@thermite/core/providers";
 import * as Fx from "libfx";
 import { createAnthropicMessagesFetch } from "./anthropic-shim.ts";
 import * as G from "./guards.ts";
@@ -12,7 +20,12 @@ import {
   type LlmExchangeCallback,
   type LlmExchangeRecord,
 } from "./llm-capture.ts";
-import { createSseUsageFetch, isControllerClosedError, type ScannedSseUsage } from "./sse-usage.ts";
+import {
+  createSseUsageFetch,
+  isControllerClosedError,
+  type ScannedSseUsage,
+  stabilizeOpenCodeGoSseStream,
+} from "./sse-usage.ts";
 import * as T from "./transport-errors.ts";
 
 type LiveFn = (subject: string, event: P.AttributedHarnessEvent) => void | Promise<void>;
@@ -153,24 +166,43 @@ function emitTurnEvent(ev: Fx.FxTurnEvent, emit: Emit) {
 }
 type Spec = P.HarnessSessionSpec;
 function buildRouteFetch(spec: Spec, opts: LibfxHarnessOptions, pName: string, st: SessionState) {
-  const { apiShape, authKind, baseUrl: rawUrl, headers: hdrs } = spec.provider;
+  const { apiShape, authKind, baseUrl: rawUrl, headers: hdrs, kind } = spec.provider;
   let route: Fx.FxFetch = opts.fetch ?? ((i, init) => globalThis.fetch(i, init));
-  if (hdrs) {
+  const isAnth = apiShape === "anthropic_messages";
+  const isGw = apiShape === "gateway" || authKind === "gateway";
+  const isPlan = authKind === "chatgpt_plan" || authKind === "grok_plan";
+  const isOpenCodeGo = !isGw && !isPlan && isOpenCodeGoProvider({ kind });
+  const stabilizeOpenCodeGoSse = isOpenCodeGo && apiShape === "openai_chat";
+  const defUrl = isAnth
+    ? "https://api.anthropic.com/v1"
+    : isOpenCodeGo
+      ? OPENCODE_GO_DEFAULT_BASE_URL
+      : "https://api.openai.com/v1";
+  const target = rawUrl ?? defUrl;
+  if (hdrs || isOpenCodeGo) {
     const prev = route;
-    route = (i, init) => {
+    const openCodeSession = isOpenCodeGo ? formatOpenCodeSessionId(spec.sessionId) : undefined;
+    const openCodeUserAgent = isOpenCodeGo
+      ? formatOpenCodeGoUserAgent(THERMITE_VERSION)
+      : undefined;
+    route = async (i, init) => {
       const h = new Headers(init.headers);
-      for (const [k, v] of Object.entries(hdrs)) if (!h.has(k)) h.set(k, v);
-      return prev(i, { ...init, headers: h });
+      if (hdrs) {
+        for (const [k, v] of Object.entries(hdrs)) if (!h.has(k)) h.set(k, v);
+      }
+      if (openCodeSession && !h.has(OPENCODE_GO_SESSION_HEADER)) {
+        h.set(OPENCODE_GO_SESSION_HEADER, openCodeSession);
+      }
+      if (openCodeUserAgent && !h.has("user-agent")) {
+        h.set("user-agent", openCodeUserAgent);
+      }
+      const res = await prev(i, { ...init, headers: h });
+      return stabilizeOpenCodeGoSse ? stabilizeOpenCodeGoSseStream(res) : res;
     };
   }
-  const isAnth = apiShape === "anthropic_messages";
   const onError = (m: string) => st.guard?.trigger("error", m);
   const { effort, maxOutputTokens: defaultMaxTokens } = spec.model;
   if (isAnth) route = createAnthropicMessagesFetch(route, { effort, defaultMaxTokens, onError });
-  const isGw = apiShape === "gateway" || authKind === "gateway";
-  const isPlan = authKind === "chatgpt_plan" || authKind === "grok_plan";
-  const defUrl = isAnth ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1";
-  const target = rawUrl ?? defUrl;
   const prefix = `http://127.0.0.1/thermite-route/${pName}`;
   const useLan = !isGw && !isPlan && isLanHttp(target);
   if (useLan) route = G.createLoopbackRouteFetch(target, prefix, route);

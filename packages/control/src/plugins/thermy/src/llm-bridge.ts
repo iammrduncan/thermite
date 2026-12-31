@@ -1,7 +1,16 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import { THERMITE_VERSION } from "@thermite/core";
 import { ThermiteError } from "@thermite/core/errors";
-import { resolveEffectiveModelCostUsd, resolveModelFamilyMetadata } from "@thermite/core/providers";
+import {
+  formatOpenCodeGoUserAgent,
+  formatOpenCodeSessionId,
+  isOpenCodeGoProvider,
+  OPENCODE_GO_DEFAULT_BASE_URL,
+  OPENCODE_GO_SESSION_HEADER,
+  resolveEffectiveModelCostUsd,
+  resolveModelFamilyMetadata,
+} from "@thermite/core/providers";
 import {
   createAnthropicMessagesFetch,
   extractServerCompletionMs,
@@ -9,6 +18,7 @@ import {
   feedSseLines,
   isControllerClosedError,
   type ScannedSseUsage,
+  stabilizeOpenCodeGoSseStream,
 } from "@thermite/harness-libfx";
 import type { ProviderModelCache } from "../../../providers/cache.ts";
 import { getProviderCatalogEntry, type ProviderModelInfo } from "../../../providers/catalog.ts";
@@ -39,32 +49,37 @@ export type ThermyTurnPurpose =
 export type ThermyTurnOverride = Readonly<{
   effort?: string;
   purpose: ThermyTurnPurpose;
+  sessionId?: string;
 }>;
 
 const THERMY_TURN_NONCE_RE = /[ \t]*\[thermy-turn:([A-Za-z0-9_-]{8,64})\][ \t]*/g;
+const THERMY_SESSION_MARKER_RE = /[ \t]*\[thermy-session:([A-Za-z0-9._-]{1,128})\][ \t]*/g;
 
 export function formatThermyTurnNonceMarker(nonce: string): string {
   return `[thermy-turn:${nonce}]`;
 }
 
-/**
- * Extracts and strips ephemeral `[thermy-turn:<nonce>]` markers strictly from `system` /
- * `developer` messages in a chat request body (never scanning user/tool content so untrusted
- * payloads cannot forge turn overrides).
- */
-export function extractAndStripThermyTurnNonce(parsedReqBody: Record<string, unknown>): {
-  nonce?: string;
-  stripped: boolean;
-} {
-  let nonce: string | undefined;
+export function formatThermySessionMarker(sessionId: string): string {
+  const cleaned = sessionId
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .slice(0, 128);
+  return cleaned ? `[thermy-session:${cleaned}]` : "";
+}
+
+function extractAndStripSystemMarker(
+  parsedReqBody: Record<string, unknown>,
+  markerRe: RegExp,
+): { value?: string; stripped: boolean } {
+  let value: string | undefined;
   let stripped = false;
 
   const stripText = (raw: string): string => {
-    THERMY_TURN_NONCE_RE.lastIndex = 0;
+    markerRe.lastIndex = 0;
     let foundHere = false;
-    const replaced = raw.replace(THERMY_TURN_NONCE_RE, (_match, captured: string) => {
+    const replaced = raw.replace(markerRe, (_match, captured: string) => {
       foundHere = true;
-      if (!nonce && captured) nonce = captured;
+      if (!value && captured) value = captured;
       return "";
     });
     if (!foundHere) return raw;
@@ -119,7 +134,33 @@ export function extractAndStripThermyTurnNonce(parsedReqBody: Record<string, unk
     }
   }
 
-  return { ...(nonce ? { nonce } : {}), stripped };
+  return { ...(value ? { value } : {}), stripped };
+}
+
+/**
+ * Extracts and strips ephemeral `[thermy-turn:<nonce>]` markers strictly from `system` /
+ * `developer` messages in a chat request body (never scanning user/tool content so untrusted
+ * payloads cannot forge turn overrides).
+ */
+export function extractAndStripThermyTurnNonce(parsedReqBody: Record<string, unknown>): {
+  nonce?: string;
+  stripped: boolean;
+} {
+  const { value, stripped } = extractAndStripSystemMarker(parsedReqBody, THERMY_TURN_NONCE_RE);
+  return { ...(value ? { nonce: value } : {}), stripped };
+}
+
+/**
+ * Extracts and strips internal `[thermy-session:<sessionId>]` markers strictly from `system` /
+ * `developer` messages so upstream providers never see the marker while OpenCode Go receives a
+ * stable per-thread `x-opencode-session` header.
+ */
+export function extractAndStripThermySessionMarker(parsedReqBody: Record<string, unknown>): {
+  sessionId?: string;
+  stripped: boolean;
+} {
+  const { value, stripped } = extractAndStripSystemMarker(parsedReqBody, THERMY_SESSION_MARKER_RE);
+  return { ...(value ? { sessionId: value } : {}), stripped };
 }
 
 export function modelSupportsReasoningEffort(
@@ -164,6 +205,7 @@ export type ThermyLlmBridgeOptions = Readonly<{
   resolveHost?: ResolveProviderHost;
   isOfflineMode?: () => boolean | Promise<boolean>;
   getEffort?: () => string | undefined | Promise<string | undefined>;
+  getSessionId?: () => string | undefined | Promise<string | undefined>;
   resolveTurnOverride?: (nonce: string) => ThermyTurnOverride | undefined;
   getDailySpendCapUsd?: () => number | null | undefined | Promise<number | null | undefined>;
   getDailySpendUsd?: (dayStartMs: number) => Promise<number>;
@@ -279,14 +321,14 @@ export function buildThermyModelListEntry(
     positiveContextWindow(cachedModel?.contextWindow) ??
     positiveContextWindow(family?.contextWindow);
 
-  const efforts = family?.supportedEfforts
-    ? [
-        ...new Set(
-          family.supportedEfforts
-            .filter((e) => e !== "default")
-            .map((e) => (e === "off" ? "none" : e)),
-        ),
-      ]
+  const rawEfforts =
+    cachedModel?.supportsReasoning === false
+      ? undefined
+      : cachedModel?.supportedEfforts && cachedModel.supportedEfforts.length > 0
+        ? cachedModel.supportedEfforts
+        : family?.supportedEfforts;
+  const efforts = rawEfforts
+    ? [...new Set(rawEfforts.filter((e) => e !== "default").map((e) => (e === "off" ? "none" : e)))]
     : [];
 
   return {
@@ -345,6 +387,8 @@ export function resolveProviderBaseUrl(
       return "https://api.openai.com/v1";
     case "openrouter":
       return "https://openrouter.ai/api/v1";
+    case "opencode-go":
+      return OPENCODE_GO_DEFAULT_BASE_URL;
     case "google":
       return "https://generativelanguage.googleapis.com/v1beta/openai";
     default:
@@ -1193,6 +1237,9 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
     const nonceInfo = parsedReqBody
       ? extractAndStripThermyTurnNonce(parsedReqBody)
       : { nonce: undefined, stripped: false };
+    const sessionMarkerInfo = parsedReqBody
+      ? extractAndStripThermySessionMarker(parsedReqBody)
+      : { sessionId: undefined, stripped: false };
     const turnOverride = nonceInfo.nonce ? opts.resolveTurnOverride?.(nonceInfo.nonce) : undefined;
     const isToolFreeCompaction =
       parsedReqBody !== null &&
@@ -1211,7 +1258,7 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
     const telemetryPurpose: ThermyTurnPurpose =
       turnOverride?.purpose ?? (isToolFreeCompaction ? "thermy_compact" : "thermy");
 
-    let reqBodyModified = nonceInfo.stripped;
+    let reqBodyModified = nonceInfo.stripped || sessionMarkerInfo.stripped;
     if (
       parsedReqBody &&
       typeof parsedReqBody.reasoning_effort === "string" &&
@@ -1273,6 +1320,35 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
       const creds = await resolveCredentials(forceRefresh);
       const realBase = resolveProviderBaseUrl(provider, creds);
       const token = creds.accessToken ?? creds.apiKey;
+      const isGwOrPlan =
+        provider.apiShape === "gateway" ||
+        provider.authKind === "gateway" ||
+        provider.authKind === "chatgpt_plan" ||
+        provider.authKind === "grok_plan";
+      const isOpenCodeGo = !isGwOrPlan && isOpenCodeGoProvider({ kind: provider.kind });
+      const stabilizeOpenCodeGoSse = isOpenCodeGo && provider.apiShape === "openai_chat";
+      const openCodeUserAgent = isOpenCodeGo
+        ? formatOpenCodeGoUserAgent(THERMITE_VERSION)
+        : undefined;
+      const incomingHeaders = new Headers(init?.headers);
+      const openCodeSessionRaw = isOpenCodeGo
+        ? turnOverride?.sessionId?.trim() ||
+          sessionMarkerInfo.sessionId?.trim() ||
+          (await opts.getSessionId?.())?.trim() ||
+          incomingHeaders.get("x-session-id")?.trim() ||
+          incomingHeaders.get("session-id")?.trim() ||
+          (nonceInfo.nonce ? `thermy-${nonceInfo.nonce}` : "") ||
+          requestId
+        : undefined;
+      const applyOpenCodeGoHeaders = (headers: Headers): void => {
+        if (!isOpenCodeGo) return;
+        if (openCodeSessionRaw && !headers.has(OPENCODE_GO_SESSION_HEADER)) {
+          headers.set(OPENCODE_GO_SESSION_HEADER, formatOpenCodeSessionId(openCodeSessionRaw));
+        }
+        if (openCodeUserAgent && !headers.has("user-agent")) {
+          headers.set("user-agent", openCodeUserAgent);
+        }
+      };
 
       const buildBaseHeaders = (includeAuth: boolean): Headers => {
         const headers = new Headers(init?.headers);
@@ -1307,6 +1383,7 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
         } else if (token) {
           headers.set("authorization", `Bearer ${token}`);
         }
+        applyOpenCodeGoHeaders(headers);
         return headers;
       };
 
@@ -1332,6 +1409,7 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
           if (!finalHeaders.has("anthropic-version")) {
             finalHeaders.set("anthropic-version", "2023-06-01");
           }
+          applyOpenCodeGoHeaders(finalHeaders);
           return safeProviderFetch(u, { ...i, headers: finalHeaders }, allowHttpLan);
         };
         return anthTransportStore.run({ transport }, () =>
@@ -1378,7 +1456,8 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
       const headers = buildBaseHeaders(true);
       if (reqBodyModified) headers.delete("content-length");
       const targetUrl = `${realBase}${bridge.suffix}`;
-      return safeProviderFetch(targetUrl, { ...effectiveInit, headers }, allowHttpLan);
+      const res = await safeProviderFetch(targetUrl, { ...effectiveInit, headers }, allowHttpLan);
+      return stabilizeOpenCodeGoSse ? stabilizeOpenCodeGoSseStream(res) : res;
     };
 
     const emitTelemetry = (params: {

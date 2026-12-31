@@ -185,3 +185,85 @@ export function createSseUsageFetch(inner: FxFetch, onUsage: OnUsage): FxFetch {
     return new Response(res.body.pipeThrough(tee), { status: res.status, headers: res.headers });
   };
 }
+
+/**
+ * Stabilizes the `id` field across SSE `data: {...}` JSON chunks of a single OpenCode Go response.
+ * OpenCode Go can emit an initial proxy chunk ID followed by an upstream model-host chunk ID,
+ * which causes `libfx` to terminate the turn with `ConflictingIdentity`. Locking every subsequent
+ * JSON chunk's `id` to the first chunk's `id` keeps streaming turns intact without altering other
+ * fields or non-SSE responses.
+ */
+export function stabilizeOpenCodeGoSseStream(res: Response): Response {
+  const ct = res.headers.get("content-type") ?? "";
+  if (!res.ok || !res.body || !/text\/event-stream/i.test(ct)) return res;
+  const dec = new TextDecoder();
+  const enc = new TextEncoder();
+  let buf = "";
+  let firstId: string | undefined;
+  let cancelled = false;
+
+  const rewriteLine = (line: string): string => {
+    const hasCr = line.endsWith("\r");
+    const clean = hasCr ? line.slice(0, -1) : line;
+    if (!clean.startsWith("data:")) return line;
+    const payload = clean.slice(5).trimStart();
+    if (!payload.startsWith("{")) return line;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      return line;
+    }
+    const rec = obj(parsed);
+    if (!rec || typeof rec.id !== "string" || rec.id.length === 0) return line;
+    if (firstId === undefined) {
+      firstId = rec.id;
+      return line;
+    }
+    if (rec.id === firstId) return line;
+    return `data: ${JSON.stringify({ ...rec, id: firstId })}${hasCr ? "\r" : ""}`;
+  };
+
+  const enqueueSafe = (ctrl: TransformStreamDefaultController<Uint8Array>, text: string): void => {
+    if (cancelled || !text) return;
+    try {
+      ctrl.enqueue(enc.encode(text));
+    } catch (err) {
+      if (!isControllerClosedError(err)) throw err;
+      cancelled = true;
+    }
+  };
+
+  const xform = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, ctrl) {
+      if (cancelled) return;
+      const lines = (buf + dec.decode(chunk, { stream: true })).split("\n");
+      buf = lines.pop() ?? "";
+      if (lines.length > 0) {
+        enqueueSafe(ctrl, `${lines.map(rewriteLine).join("\n")}\n`);
+      }
+    },
+    flush(ctrl) {
+      if (cancelled) {
+        buf = "";
+        return;
+      }
+      const tail = buf + dec.decode();
+      buf = "";
+      if (tail) enqueueSafe(ctrl, rewriteLine(tail));
+    },
+    cancel() {
+      cancelled = true;
+      buf = "";
+    },
+  });
+
+  const headers = new Headers(res.headers);
+  headers.delete("content-length");
+  headers.delete("content-encoding");
+  return new Response(res.body.pipeThrough(xform), {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  });
+}

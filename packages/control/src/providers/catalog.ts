@@ -1,6 +1,12 @@
 import { readFileSync } from "node:fs";
+import { THERMITE_VERSION } from "@thermite/core";
 import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import type { AuthKind } from "@thermite/core/plugin";
+import {
+  formatOpenCodeGoUserAgent,
+  isOpenCodeGoProvider,
+  resolveOpenCodeGoModelsUrl,
+} from "@thermite/core/providers";
 import { z } from "zod";
 import {
   assertNoRedirectResponse,
@@ -33,7 +39,14 @@ const CONN: Record<S, ConnT> = { "sign-in": "device", key: "key", cloud: "servic
 const AUTH = { device: "gateway", key: "api_key", url: "local_http" } as const;
 const f1 = { id: s, name: s, about: s, group: s, connect: Conn.optional() };
 const f2 = { order: z.number().int().optional(), signIn: ob, keyless: ob };
-const f3 = { models: e(["list", "typed", "none"]).optional(), baseUrl: ou, keyPage: ou, hint: os };
+const f3 = {
+  models: e(["list", "typed", "none"]).optional(),
+  baseUrl: ou,
+  keyPage: ou,
+  steps: arr(s).optional(),
+  docs: ou,
+  hint: os,
+};
 const f4 = { fields: arr(Field).optional(), authKind: AuthKindSchema.optional() };
 const f5 = {
   apiShape: ApiShapeSchema.optional(),
@@ -134,9 +147,15 @@ function parseEfforts(v: unknown): S[] {
   }
   return out;
 }
-function parseReasoning(m: Rec, efforts: readonly S[]): boolean | undefined {
+function parseReasoning(
+  m: Rec,
+  efforts: readonly S[],
+  capReasoning: Rec | boolean | null,
+): boolean | undefined {
   for (const k of ["supportsReasoning", "supports_reasoning", "reasoning"] as const)
     if (typeof m[k] === "boolean") return m[k];
+  if (typeof capReasoning === "boolean") return capReasoning;
+  if (typeof capReasoning?.supported === "boolean") return capReasoning.supported;
   if (efforts.length) return true;
   const params = Array.isArray(m.supported_parameters) ? m.supported_parameters : [];
   if (params.some((p) => p === "reasoning" || p === "include_reasoning")) return true;
@@ -168,16 +187,35 @@ export function parseModels(body: unknown): ProviderModelInfo[] {
     if (!id || seen.has(id)) continue;
     seen.add(id);
     const label = str(m.display_name) || str(m.name);
-    const ctx = m.context_window ?? m.context_length ?? m.max_model_len;
+    const limit = m.limit && typeof m.limit === "object" ? (m.limit as Rec) : null;
+    const ctx = m.context_window ?? m.context_length ?? m.max_model_len ?? limit?.context;
     const cw = typeof ctx === "number" && Number.isFinite(ctx) && ctx > 0 ? Math.trunc(ctx) : 0;
-    const efforts = parseEfforts(
-      m.supported_reasoning_levels ??
-        m.supportedEfforts ??
-        m.supported_efforts ??
-        m.reasoning_efforts ??
-        m.reasoningEfforts,
-    );
-    const reasoning = parseReasoning(m, efforts);
+    const caps =
+      m.capabilities && typeof m.capabilities === "object" ? (m.capabilities as Rec) : null;
+    const capReasoning: Rec | boolean | null =
+      typeof caps?.reasoning === "boolean"
+        ? caps.reasoning
+        : caps?.reasoning && typeof caps.reasoning === "object"
+          ? (caps.reasoning as Rec)
+          : null;
+    const capReasoningObj = capReasoning && typeof capReasoning === "object" ? capReasoning : null;
+    const mReasoning = m.reasoning && typeof m.reasoning === "object" ? (m.reasoning as Rec) : null;
+    let efforts: S[] = [];
+    for (const candidate of [
+      m.supported_reasoning_levels,
+      m.supportedEfforts,
+      m.supported_efforts,
+      m.reasoning_efforts,
+      m.reasoningEfforts,
+      mReasoning?.supported_efforts,
+      m.reasoning_options,
+      capReasoningObj?.effort,
+      capReasoningObj?.supported_efforts,
+    ]) {
+      efforts = parseEfforts(candidate);
+      if (efforts.length > 0) break;
+    }
+    const reasoning = parseReasoning(m, efforts, capReasoning);
     const info: ProviderModelInfo = {
       id,
       ...(label && label !== id ? { name: label } : {}),
@@ -200,12 +238,14 @@ function buildProbeRequest(spec: ProviderProbeSpec) {
   const allowHttpLan = spec.authKind === "local_http";
   const base = assertSafeProviderUrl(spec.baseUrl ?? fb ?? "", allowHttpLan);
   const tok = spec.accessToken ?? spec.apiKey;
-  let url = `${base}/models`;
+  const isOpenCodeGo = isOpenCodeGoProvider({ kind: spec.kind });
+  const openCodeModelsUrl = isOpenCodeGo ? resolveOpenCodeGoModelsUrl(base) : undefined;
+  let url = openCodeModelsUrl ?? `${base}/models`;
   if (spec.apiShape === "anthropic_messages") {
     headers["anthropic-version"] ??= "2023-06-01";
     if (spec.apiKey) headers["x-api-key"] = spec.apiKey;
     else if (spec.accessToken) headers.authorization = `Bearer ${spec.accessToken}`;
-    url = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
+    url = openCodeModelsUrl ?? (base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`);
   } else if (spec.authKind === "chatgpt_plan") {
     if (!url.includes("client_version="))
       url += `${url.includes("?") ? "&" : "?"}client_version=${CODEX_CLIENT_VERSION}`;
@@ -217,6 +257,9 @@ function buildProbeRequest(spec: ProviderProbeSpec) {
     const uid = spec.accountId?.trim() || extractGrokUserId(tok);
     if (uid) headers["x-userid"] = uid;
   } else if (tok) headers.authorization = `Bearer ${tok}`;
+  if (isOpenCodeGo && !Object.keys(headers).some((k) => k.toLowerCase() === "user-agent")) {
+    headers["user-agent"] = formatOpenCodeGoUserAgent(THERMITE_VERSION);
+  }
   return { url, headers, allowHttpLan };
 }
 async function readBoundedText(res: Response, maxBytes: number): Promise<S> {

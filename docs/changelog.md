@@ -4,6 +4,10 @@ description: Release highlights for Thermite v1 and earlier releases.
 diataxis: reference
 ---
 
+## v1.0.0-alpha.6 · Unreleased
+
+- **Native OpenCode Go provider (`opencode-go`, #102):** Added a dedicated **OpenCode Go** catalog preset (`https://opencode.ai/inference/go/openai/v1`) with `/inference/go/v1/models` discovery (`limit.context` and reasoning effort parsing), stable per-conversation `x-opencode-session` and honest `thermite/<version>` `User-Agent` headers across worker, advisor, bootstrap, judge, and Thermy turns, and OpenAI Chat SSE chunk-ID stabilization (thanks to `ThePotatoLordsLaboratory` in [pull request 158](https://github.com/iammrduncan/thermite/pull/158)). See [Configure models and providers](./how-to/configure-models-and-providers.md).
+
 ## v1.0.0-alpha.5 · 31 December 2026
 
 Defense-in-depth isolation hardening across local runners, hidden judge mounts, build caches, Dockerfiles, Git paths, and advisor walls; container-first 1-click local host attachment with a quieter Compute view; permanent deletion of retired machines (`machines.delete`); executable worker scripts and non-blocking stall advisories; and optional API key support for `local_http` / `local-openai` providers (#157).

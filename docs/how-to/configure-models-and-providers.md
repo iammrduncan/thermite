@@ -18,6 +18,7 @@ Choose any entry from the provider catalog:
 | **OpenAI** | `openai` | `https://api.openai.com/v1` | API key |
 | **ChatGPT Plan** | `openai-chatgpt` | `https://chatgpt.com/backend-api/codex` | OAuth / device-code sign-in |
 | **OpenRouter** | `openrouter` | `https://openrouter.ai/api/v1` | API key |
+| **OpenCode Go** | `opencode-go` | `https://opencode.ai/inference/go/openai/v1` | API key |
 | **Ollama** | `ollama` | `http://127.0.0.1:11434/v1` | Keyless LAN HTTP (optional key) |
 | **llama.cpp** | `llamacpp` | `http://127.0.0.1:8080/v1` | Keyless LAN HTTP (optional key) |
 | **vLLM** | `vllm` | `http://127.0.0.1:8000/v1` | Keyless LAN HTTP (optional key) |
@@ -27,6 +28,13 @@ Choose any entry from the provider catalog:
 1. Fill in the API key (or optional key for local HTTP servers), complete the browser/device-code sign-in flow, or confirm the local LAN base URL.
 2. Click **Add**. Control seals credentials at rest with `/etc/thermite/secret.key` (AES-256-GCM).
 3. Click **Test** on the connected provider row to run an SSRF-hardened live check from Control and refresh discovered models.
+
+### OpenCode Go
+
+Select the **OpenCode Go** preset (`provider_kind: opencode-go`, default base URL `https://opencode.ai/inference/go/openai/v1`):
+
+- **Model catalog discovery:** Probing and `/models` refresh automatically query `https://opencode.ai/inference/go/v1/models` when targeting `opencode.ai/inference/go` and read `limit.context` and reasoning effort metadata from the Go catalog.
+- **Session routing & client headers:** Worker, advisor, bootstrap, judge, and Thermy turns automatically attach a stable per-conversation `x-opencode-session` header (`ses_<session>`) and an honest `User-Agent` (`thermite/<version>`), while keeping OpenAI Chat SSE chunk IDs consistent across a reply. Use the dedicated **OpenCode Go** provider rather than **Custom OpenAI-compatible** (`local-openai`), which remains generic and applies no provider-specific headers or stream rewrites.
 
 ### Manage connected providers in place
 
