@@ -1097,7 +1097,10 @@ export function validateLaneResetRequest(
   check(!RESET_BLOCKED.has(run.status), "CONFLICT", `Run "${runId}" is ${run.status}.`);
   check(run.mode !== "research", "CONFLICT", "Lane reset unsupported for research runs.");
   check(mode !== "pause" || note === undefined, "VALIDATION_ERROR", 'No "note" on pause.');
-  const configured = M.resolveConfiguredWorkerLaneIds(run);
+  const wl = run.campaignYaml
+    ? parseCampaignYamlCached(run.campaignYaml).manifest?.parallelism?.workerLanes
+    : undefined;
+  const configured = M.resolveConfiguredWorkerLaneIds(run, wl);
   const isAll = laneId === "all";
   check(isAll || configured.includes(laneId), "VALIDATION_ERROR", `Unknown lane "${laneId}".`);
   const targetLaneIds = isAll ? [...configured] : [laneId];
@@ -1163,10 +1166,11 @@ export async function executeLaneResetPlan(
         );
         const iid = lane?.activeIdeaId ?? claimed?.ideaId;
         const att = Object.values(stNow.attempts);
-        clearActiveIdea =
-          iid !== undefined &&
-          !att.some((a) => a.runId === runId && a.status === "submitted" && a.ideaId === iid);
-        if (clearActiveIdea && claimed?.claimToken !== undefined)
+        const isSub = (id?: S) =>
+          id !== undefined &&
+          att.some((a) => a.runId === runId && a.status === "submitted" && a.ideaId === id);
+        clearActiveIdea = iid !== undefined && !isSub(iid);
+        if (claimed?.claimToken !== undefined && !isSub(claimed.ideaId))
           await record
             .dispatch({
               type: "idea.released",

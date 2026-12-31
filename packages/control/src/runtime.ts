@@ -5216,6 +5216,7 @@ export async function bootControlRuntime(
     const laneCompaction = new Map<string, PriorSessionCompactionState>();
     const wipHandoffLanes = new Set<string>();
     const laneResetBarrier = new Map<string, Promise<void>>();
+    const laneResetAbort = new Map<string, string>();
     const resetShelvedWip = new Map<string, LaneShelvedWip>();
     const zeroWakeAcs = new Map<string, AbortController>();
     const queueEmptyState = new Map<string, { n: number; at: number; t: Map<string, string> }>();
@@ -5259,7 +5260,7 @@ export async function bootControlRuntime(
       const pfx = `${runId}:`;
       for (const c of [laneSessionGen, laneCompaction, resetShelvedWip, zeroWakeAcs])
         delPfx(c, pfx);
-      delPfx(wipHandoffLanes, pfx);
+      for (const c of [wipHandoffLanes, laneResetAbort]) delPfx(c, pfx);
       queueEmptyState.delete(runId);
     };
     const getHiddenGoalIdsForRun = (
@@ -6352,8 +6353,12 @@ export async function bootControlRuntime(
         listAttemptArtifacts,
         callJudgeGeneratorModel,
         runSignal: signal,
-        getTurnSignal: (rid: string, lid?: string) =>
-          registerSlotTurn(runSlots.get(rid), lid)?.signal,
+        getTurnSignal: (rid: string, lid?: string) => {
+          const ac = registerSlotTurn(runSlots.get(rid), lid);
+          const rsn = lid && ac ? laneResetAbort.get(`${rid}:${lid}`) : undefined;
+          if (rsn && ac) ac.abort(rsn);
+          return ac?.signal;
+        },
         onTurnDone,
         steering: steeringRegistry,
         effectsManagedByRecord: true,
@@ -10142,6 +10147,10 @@ export async function bootControlRuntime(
         try {
           if (mode !== "resume" && plan.actionableLaneIds.length > 0) {
             const slot = runSlots.get(runId);
+            const liveRun = rec.getState().runs[runId];
+            const tag = { fresh_session: "fresh", discard_wip: "discard", pause: "pause" }[mode];
+            const abortRsn = `lane_reset_${tag}`;
+            const abortLanes: string[] = [];
             const waits = plan.actionableLaneIds.flatMap((lid) => {
               const td = getSlotTrialDone(slot, lid);
               const fb =
@@ -10149,11 +10158,16 @@ export async function bootControlRuntime(
                   ? slot.fallbackTurns.get(lid)
                   : undefined;
               const at = slot?.state === "running" ? (slot.lanes.get(lid)?.activeTurn ?? fb) : fb;
+              if (!at && liveRun?.lanes[lid]?.workingPhase === "awaiting_verdict") {
+                aborted.set(lid, false);
+                return [];
+              }
+              laneResetAbort.set(`${runId}:${lid}`, abortRsn);
+              abortLanes.push(lid);
               aborted.set(lid, Boolean(td || (at && !at.signal.aborted)));
               return td ? [td] : [];
             });
-            const tag = { fresh_session: "fresh", discard_wip: "discard", pause: "pause" }[mode];
-            abortSlotTurns(slot, `lane_reset_${tag}`, plan.actionableLaneIds);
+            if (abortLanes.length > 0) abortSlotTurns(slot, abortRsn, abortLanes);
             if (waits.length > 0) {
               const ac = new AbortController();
               await Promise.race([Promise.all(waits), clock.sleep(5_000, ac.signal)]);
@@ -10221,6 +10235,7 @@ export async function bootControlRuntime(
           return { runId, mode, lanes };
         } finally {
           for (const [k, rel] of barriers) {
+            laneResetAbort.delete(k);
             laneResetBarrier.delete(k);
             rel();
           }
@@ -13595,6 +13610,7 @@ export async function bootControlRuntime(
           steeringRegistry.clearAll();
           for (const c of [laneCompaction, resetShelvedWip, zeroWakeAcs, queueEmptyState])
             c.clear();
+          laneResetAbort.clear();
           wipHandoffLanes.clear();
           await rootScope.close("shutdown");
           await effectRouter.drain();
