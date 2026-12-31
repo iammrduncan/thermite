@@ -22,6 +22,7 @@ import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
+import { detectHostHardware } from "@thermite/runner";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const repoFile = (...parts: string[]) => join(ROOT, ...parts);
@@ -2649,8 +2650,10 @@ test("deploy/thermite mint-local-token and apply enroll-local-runner (unconstrai
   const dataDir = join(dir, "thermite-data");
   const runnerDataDir = join(dir, "thermite-runner");
   const etcDir = join(dir, "thermite-etc");
+  const systemdDir = join(dir, "systemd");
   const fakeBinDir = join(dir, "fake-bin");
   const cliLog = join(dir, "cli.log");
+  const joinTmpLog = join(dir, "join-tmp.log");
   const sysctlLog = join(dir, "systemctl.log");
   const composeLog = join(dir, "compose.log");
 
@@ -2660,6 +2663,7 @@ test("deploy/thermite mint-local-token and apply enroll-local-runner (unconstrai
   await mkdir(join(dataDir, "data"), { recursive: true });
   await mkdir(runnerDataDir, { recursive: true });
   await mkdir(etcDir, { recursive: true });
+  await mkdir(systemdDir, { recursive: true });
   await mkdir(fakeBinDir, { recursive: true });
 
   await writeFile(join(homeDir, "compose.yaml"), "name: thermite\nservices: {}\n", "utf8");
@@ -2692,10 +2696,24 @@ if (args[0] === "detect-devices") {
   process.exit(0);
 }
 if (args[0] === "join") {
+  const tmpDir = process.env.TMPDIR ?? "";
+  appendFileSync(${JSON.stringify(joinTmpLog)}, tmpDir + "\\n");
+  if (tmpDir) {
+    mkdirSync(join(tmpDir, "thermite-wall-stale-probe"), { recursive: true });
+    writeFileSync(join(tmpDir, "thermite-wall-stale-probe", "probe.txt"), "stale\\n");
+  }
   const cfgIdx = args.indexOf("--config-dir");
+  const wallIdx = args.indexOf("--wall");
+  const wallMode = wallIdx >= 0 ? args[wallIdx + 1] : "host";
   if (cfgIdx >= 0 && args[cfgIdx + 1]) {
     mkdirSync(args[cfgIdx + 1], { recursive: true });
-    writeFileSync(join(args[cfgIdx + 1], "runner.json"), JSON.stringify({ machineId: "m_local_1" }) + "\\n");
+    writeFileSync(
+      join(args[cfgIdx + 1], "runner.json"),
+      JSON.stringify({
+        machineId: "m_local_1",
+        wallPlugin: wallMode === "container" ? "wall-container" : "wall-host",
+      }) + "\\n",
+    );
   }
   process.exit(0);
 }
@@ -2744,6 +2762,7 @@ exit 0
     THERMITE_DATA: dataDir,
     THERMITE_RUNNER_DATA: runnerDataDir,
     THERMITE_ETC: etcDir,
+    THERMITE_SYSTEMD_DIR: systemdDir,
     THERMITE_CLI_ENTRY: fakeCliEntry,
     THERMITE_COMPOSE_BIN: fakeCompose,
   };
@@ -2811,8 +2830,17 @@ exit 0
       await readFile(join(dataDir, "data", "local-host.json"), "utf8"),
     ) as Record<string, unknown>;
     assert.equal(localHost1.hostname, "test-host");
+    assert.equal(localHost1.machineId, "m_local_1");
+    assert.equal(localHost1.wallMode, "host");
     assert.equal(Object.hasOwn(localHost1, "allowedDevices"), false);
     assert.equal((await stat(join(dataDir, "data", "local-host.json"))).mode & 0o777, 0o644);
+    assert.equal((await stat(join(runnerDataDir, "tmp"))).mode & 0o777, 0o700);
+    assert.equal((await readFile(joinTmpLog, "utf8")).trim(), join(runnerDataDir, "tmp"));
+    assert.equal(
+      existsSync(join(runnerDataDir, "tmp", "thermite-wall-stale-probe")),
+      false,
+      "stale thermite-wall-* probe dirs inside runner tmp must be cleaned after join",
+    );
     const constraints1 = JSON.parse(
       await readFile(join(dataDir, "data", "local-host-constraints.json"), "utf8"),
     ) as { allowedDevices: string[] | null };
@@ -2857,8 +2885,10 @@ exit 0
     ]);
     const localHost2 = JSON.parse(
       await readFile(join(dataDir, "data", "local-host.json"), "utf8"),
-    ) as { allowedDevices?: string[] };
+    ) as { allowedDevices?: string[]; machineId?: string; wallMode?: string };
     assert.deepEqual(localHost2.allowedDevices, ["cpu-0"]);
+    assert.equal(localHost2.machineId, "m_local_1");
+    assert.equal(localHost2.wallMode, "container");
     const constraints2 = JSON.parse(
       await readFile(join(dataDir, "data", "local-host-constraints.json"), "utf8"),
     ) as { allowedDevices: string[] | null };
@@ -3624,6 +3654,599 @@ exit 0
     const nonRootLog = await readFile(actionLog, "utf8");
     assert.equal(nonRootLog.includes("systemctl enable"), false);
     assert.equal(nonRootLog.includes("systemctl restart"), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("detectHostHardware containerEngine + wallMode, deploy/thermite TMPDIR/unit/fail-fast/machineId, setup.sh machineId writeback, and join.sh local-host.json sync", async () => {
+  // 1. detectHostHardware reports containerEngine + wallMode accurately across Linux engines and darwin.
+  const quietDevices = {
+    cpu: { loadAvg: () => [0.1] },
+    cuda: {
+      execProbe: async () => ({ ok: false, stdout: "", stderr: "missing", exitCode: 1 }),
+    },
+    metal: { platform: "linux" as const },
+  };
+  const hwPodman = await detectHostHardware({
+    ...quietDevices,
+    platform: "linux",
+    env: {},
+    execProbe: async (argv) =>
+      argv[0] === "podman" && argv[1] === "info"
+        ? { ok: true, stdout: "ok", stderr: "", exitCode: 0 }
+        : { ok: false, stdout: "", stderr: "no", exitCode: 1 },
+  });
+  assert.equal(hwPodman.containerEngine, "podman");
+  assert.equal(hwPodman.wallMode, "container");
+
+  const hwDocker = await detectHostHardware({
+    ...quietDevices,
+    platform: "linux",
+    env: { THERMITE_ENGINE: "docker" },
+    execProbe: async (argv) =>
+      argv[0] === "docker" && argv[1] === "info"
+        ? { ok: true, stdout: "ok", stderr: "", exitCode: 0 }
+        : { ok: false, stdout: "", stderr: "no", exitCode: 1 },
+  });
+  assert.equal(hwDocker.containerEngine, "docker");
+  assert.equal(hwDocker.wallMode, "container");
+
+  const hwNone = await detectHostHardware({
+    ...quietDevices,
+    platform: "linux",
+    env: {},
+    execProbe: async () => ({ ok: false, stdout: "", stderr: "no", exitCode: 1 }),
+  });
+  assert.equal(hwNone.containerEngine, null);
+  assert.equal(hwNone.wallMode, "host");
+
+  const hwDarwin = await detectHostHardware({
+    ...quietDevices,
+    platform: "darwin",
+    env: { THERMITE_ENGINE: "docker" },
+    execProbe: async () => ({ ok: true, stdout: "ok", stderr: "", exitCode: 0 }),
+  });
+  assert.equal(hwDarwin.containerEngine, null);
+  assert.equal(hwDarwin.wallMode, "host");
+
+  const dir = await mkdtemp(join(tmpdir(), "thermite-local-attach-sync-"));
+  try {
+    // 2. deploy/thermite write_local_runner_service_unit + cmd_enroll_local_runner legacy-unit fail-fast & TMPDIR/machineId writeback.
+    const homeDir = join(dir, "thermite-home");
+    const dataDir = join(dir, "thermite-data");
+    const runnerDataDir = join(dir, "thermite-runner");
+    const etcDir = join(dir, "thermite-etc");
+    const systemdDir = join(dir, "systemd");
+    const fakeBin = join(dir, "fake-bin");
+    const cliLog = join(dir, "deploy-cli.log");
+    const tmpEnvLog = join(dir, "deploy-tmpdir.log");
+    await mkdir(homeDir, { recursive: true });
+    await mkdir(join(dataDir, "control", "requests"), { recursive: true });
+    await mkdir(join(dataDir, "control", "receipts"), { recursive: true });
+    await mkdir(join(dataDir, "data"), { recursive: true });
+    await mkdir(runnerDataDir, { recursive: true });
+    await mkdir(etcDir, { recursive: true });
+    await mkdir(systemdDir, { recursive: true });
+    await mkdir(fakeBin, { recursive: true });
+    await writeFile(join(homeDir, "compose.yaml"), "name: thermite\nservices: {}\n", "utf8");
+    await writeFile(join(homeDir, ".env"), "THERMITE_PORT=8892\n", "utf8");
+
+    const fakeCli = join(dir, "fake-cli.ts");
+    await writeFile(
+      fakeCli,
+      `import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(cliLog)}, JSON.stringify(args) + "\\n");
+if (args[0] === "detect-devices") {
+  process.stdout.write(JSON.stringify({
+    hostname: "gpu-host",
+    platform: "linux",
+    arch: "x64",
+    detectedAt: "2026-12-31T00:00:00.000Z",
+    wallMode: "container",
+    containerEngine: "podman",
+    devices: [{ id: "cpu-0", kind: "cpu", name: "CPU (8 cores)" }],
+  }) + "\\n");
+  process.exit(0);
+}
+if (args[0] === "join") {
+  const tmpDir = process.env.TMPDIR ?? "";
+  appendFileSync(${JSON.stringify(tmpEnvLog)}, tmpDir + "\\n");
+  if (tmpDir) {
+    mkdirSync(join(tmpDir, "thermite-wall-test123"), { recursive: true });
+    mkdirSync(join(tmpDir, "thermite-selftest-test456"), { recursive: true });
+  }
+  const cfgIdx = args.indexOf("--config-dir");
+  const wallIdx = args.indexOf("--wall");
+  const w = wallIdx >= 0 ? args[wallIdx + 1] : "host";
+  if (cfgIdx >= 0 && args[cfgIdx + 1]) {
+    mkdirSync(args[cfgIdx + 1], { recursive: true });
+    writeFileSync(
+      join(args[cfgIdx + 1], "runner.json"),
+      JSON.stringify({
+        machineId: "m_container_42",
+        wallPlugin: w === "container" ? "wall-container" : "wall-host",
+      }) + "\\n",
+    );
+  }
+  process.exit(0);
+}
+process.exit(1);
+`,
+      "utf8",
+    );
+    await writeFile(
+      join(fakeBin, "id"),
+      `#!/bin/sh
+if [ "\${1:-}" = "-u" ] && [ "$#" -eq 1 ]; then
+  printf '%s\\n' "\${FAKE_UID:-0}"
+  exit 0
+fi
+if [ "\${1:-}" = "-u" ] && [ "\${2:-}" = "thermite-runner" ]; then
+  exit 1
+fi
+exec /usr/bin/id "$@"
+`,
+      { mode: 0o755 },
+    );
+    await writeFile(join(fakeBin, "systemctl"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await writeFile(
+      join(fakeBin, "podman"),
+      `#!/bin/sh\nif [ "\${1:-}" = "info" ]; then exit 0; fi\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    await writeFile(join(fakeBin, "docker"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+
+    const deployEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+      THERMITE_HOME: homeDir,
+      THERMITE_DATA: dataDir,
+      THERMITE_RUNNER_DATA: runnerDataDir,
+      THERMITE_ETC: etcDir,
+      THERMITE_SYSTEMD_DIR: systemdDir,
+      THERMITE_CLI_ENTRY: fakeCli,
+      FAKE_UID: "0",
+    };
+
+    // 2a. upgrade-local-runner --sync-unit container writes Delegate=yes + TMPDIR + PrivateTmp=yes (no NoNewPrivileges=yes) and creates 0700 runner tmp.
+    const syncContainer = await runCmd(
+      repoFile("deploy/thermite"),
+      ["upgrade-local-runner", "--sync-unit", "container"],
+      { env: deployEnv },
+    );
+    assert.equal(syncContainer.status, 0, syncContainer.stderr);
+    const unitPath = join(systemdDir, "thermite-runner.service");
+    const containerUnit = await readFile(unitPath, "utf8");
+    assert.match(containerUnit, /^User=thermite-runner$/m);
+    assert.match(containerUnit, /^Group=thermite-runner$/m);
+    assert.match(containerUnit, /^Delegate=yes$/m);
+    assert.match(containerUnit, /^PrivateTmp=yes$/m);
+    assert.ok(containerUnit.includes(`Environment="TMPDIR=${join(runnerDataDir, "tmp")}"`));
+    assert.equal(/NoNewPrivileges=yes/.test(containerUnit), false);
+    assert.equal((await stat(join(runnerDataDir, "tmp"))).mode & 0o777, 0o700);
+
+    // 2b. upgrade-local-runner --sync-unit host writes NoNewPrivileges=yes + PrivateTmp=yes (without TMPDIR or Delegate=yes).
+    const syncHost = await runCmd(
+      repoFile("deploy/thermite"),
+      ["upgrade-local-runner", "--sync-unit", "host"],
+      { env: deployEnv },
+    );
+    assert.equal(syncHost.status, 0, syncHost.stderr);
+    const hostUnit = await readFile(unitPath, "utf8");
+    assert.match(hostUnit, /^User=thermite-runner$/m);
+    assert.match(hostUnit, /^NoNewPrivileges=yes$/m);
+    assert.match(hostUnit, /^PrivateTmp=yes$/m);
+    assert.equal(/TMPDIR=/.test(hostUnit), false);
+    assert.equal(/Delegate=yes/.test(hostUnit), false);
+
+    // 2c. Explicit wall=container against NoNewPrivileges=yes unit fails fast BEFORE calling join and points to `sudo thermite upgrade-local-runner`.
+    const reqDir = join(dataDir, "control", "requests");
+    const rcptDir = join(dataDir, "control", "receipts");
+    const secretTokFail1 = "thm_join_legacy_nnp_tok_12345";
+    await writeFile(
+      join(reqDir, "01-nnp.json"),
+      JSON.stringify({
+        action: "enroll-local-runner",
+        token: secretTokFail1,
+        wall: "container",
+      }),
+      "utf8",
+    );
+    const failNnp = await runCmd(repoFile("deploy/thermite"), ["apply"], { env: deployEnv });
+    assert.notEqual(failNnp.status, 0);
+    assert.match(failNnp.stderr, /sudo thermite upgrade-local-runner/);
+    assert.equal(failNnp.stderr.includes(secretTokFail1), false);
+    assert.equal(existsSync(cliLog), false, "fail-fast must abort before invoking join");
+    const rcptNnp = JSON.parse(await readFile(join(rcptDir, "01-nnp.receipt.json"), "utf8")) as {
+      status: string;
+      detail: string;
+    };
+    assert.equal(rcptNnp.status, "failed");
+    assert.match(rcptNnp.detail, /sudo thermite upgrade-local-runner/);
+    assert.equal(rcptNnp.detail.includes(secretTokFail1), false);
+
+    // 2d. Explicit wall=container against legacy User=thermite unit (even without NoNewPrivileges=yes) also fails fast.
+    await writeFile(
+      unitPath,
+      "[Unit]\nDescription=Legacy\n[Service]\nUser=thermite\nExecStart=/usr/local/bin/thermite runner\n",
+      "utf8",
+    );
+    await writeFile(
+      join(reqDir, "02-legacy-user.json"),
+      JSON.stringify({
+        action: "enroll-local-runner",
+        token: "thm_join_legacy_usr_tok_67890",
+        wall: "container",
+      }),
+      "utf8",
+    );
+    const failLegacyUser = await runCmd(repoFile("deploy/thermite"), ["apply"], { env: deployEnv });
+    assert.notEqual(failLegacyUser.status, 0);
+    assert.match(failLegacyUser.stderr, /sudo thermite upgrade-local-runner/);
+    assert.equal(existsSync(cliLog), false, "legacy User=thermite must abort before invoking join");
+
+    // 2e. After upgrading unit to container mode, explicit wall=container succeeds, sets TMPDIR, cleans stale probe dirs, and persists machineId + wallMode + containerEngine.
+    const resync = await runCmd(
+      repoFile("deploy/thermite"),
+      ["upgrade-local-runner", "--sync-unit", "container"],
+      { env: deployEnv },
+    );
+    assert.equal(resync.status, 0, resync.stderr);
+    await writeFile(
+      join(reqDir, "03-container-ok.json"),
+      JSON.stringify({
+        action: "enroll-local-runner",
+        token: "thm_join_container_ok_12345",
+        wall: "container",
+      }),
+      "utf8",
+    );
+    const okContainer = await runCmd(repoFile("deploy/thermite"), ["apply"], { env: deployEnv });
+    assert.equal(okContainer.status, 0, okContainer.stderr);
+    assert.equal((await readFile(tmpEnvLog, "utf8")).trim(), join(runnerDataDir, "tmp"));
+    assert.equal(existsSync(join(runnerDataDir, "tmp", "thermite-wall-test123")), false);
+    assert.equal(existsSync(join(runnerDataDir, "tmp", "thermite-selftest-test456")), false);
+    const enrolledHost = JSON.parse(
+      await readFile(join(dataDir, "data", "local-host.json"), "utf8"),
+    ) as { machineId?: string; wallMode?: string; containerEngine?: string | null };
+    assert.equal(enrolledHost.machineId, "m_container_42");
+    assert.equal(enrolledHost.wallMode, "container");
+    assert.equal(enrolledHost.containerEngine, "podman");
+
+    // 3. setup.sh persists machineId + actual wallMode into local-host.json on BOTH fresh auto-enroll AND reused runner.json.
+    const setupData = join(dir, "setup-data");
+    const setupRunnerData = join(dir, "setup-runner");
+    const setupEtc = join(dir, "setup-etc");
+    const setupSystemd = join(dir, "setup-systemd");
+    const setupBin = join(dir, "setup-bin");
+    const setupTmpLog = join(dir, "setup-tmpdir.log");
+    await mkdir(join(setupData, "data"), { recursive: true });
+    await mkdir(setupRunnerData, { recursive: true });
+    await mkdir(setupEtc, { recursive: true });
+    await mkdir(setupSystemd, { recursive: true });
+    await mkdir(setupBin, { recursive: true });
+
+    const setupFakeThermite = join(setupBin, "thermite");
+    await writeFile(
+      setupFakeThermite,
+      `#!/usr/bin/env bash
+if [[ "\${1:-}" == "detect-devices" ]]; then
+  printf '{"hostname":"setup-container-box","platform":"linux","arch":"x64","detectedAt":"2026-12-31T00:00:00.000Z","wallMode":"container","containerEngine":"podman","devices":[{"id":"cpu-0","kind":"cpu","name":"CPU"}]}\\n'
+  exit 0
+fi
+if [[ "\${1:-}" == "mint-local-token" ]]; then
+  printf 'thm_join_setup_auto_987654\\n'
+  exit 0
+fi
+if [[ "\${1:-}" == "join" ]]; then
+  printf '%s\\n' "\${TMPDIR:-}" >> "${setupTmpLog}"
+  if [[ -n "\${TMPDIR:-}" ]]; then
+    mkdir -p "\${TMPDIR}/thermite-wall-setup-probe"
+  fi
+  mkdir -p "${setupRunnerData}"
+  printf 'SU_SEED\\n' > "${setupRunnerData}/runner.nk"
+  printf '{"machineId":"m_setup_auto_9","wallPlugin":"wall-container"}\\n' > "${setupRunnerData}/runner.json"
+  exit 0
+fi
+exit 0
+`,
+      { mode: 0o755 },
+    );
+    await writeFile(join(setupBin, "systemctl"), "#!/usr/bin/env bash\nexit 0\n", { mode: 0o755 });
+    await writeFile(join(setupBin, "curl"), "#!/usr/bin/env bash\nexit 0\n", { mode: 0o755 });
+    await writeFile(
+      join(setupBin, "podman"),
+      `#!/usr/bin/env bash\n[[ "\${1:-}" == "info" ]] && exit 0 || exit 1\n`,
+      { mode: 0o755 },
+    );
+    await writeFile(join(setupBin, "docker"), "#!/usr/bin/env bash\nexit 1\n", { mode: 0o755 });
+
+    const setupEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${setupBin}:${process.env.PATH ?? ""}`,
+      THERMITE_DATA: setupData,
+      THERMITE_RUNNER_DATA: setupRunnerData,
+      THERMITE_ETC: setupEtc,
+      THERMITE_SYSTEMD_DIR: setupSystemd,
+      THERMITE_BIN_LINK: setupFakeThermite,
+      THERMITE_PORT: "8813",
+      THERMITE_RUNNER_VERIFY_INTERVAL: "0.01",
+    };
+    delete setupEnv.THERMITE_LOCAL_JOIN_TOKEN;
+    delete setupEnv.THERMITE_LOCAL_WALL;
+
+    const setupProbe = await runCmd(
+      "bash",
+      ["-c", 'source "$1"; probe_local_host_devices', "_", repoFile("setup.sh")],
+      { env: setupEnv },
+    );
+    assert.equal(setupProbe.status, 0, setupProbe.stderr);
+    const setupHostPath = join(setupData, "data", "local-host.json");
+    const setupProbed = JSON.parse(await readFile(setupHostPath, "utf8")) as {
+      wallMode?: string;
+      containerEngine?: string | null;
+      machineId?: string;
+    };
+    assert.equal(setupProbed.wallMode, "container");
+    assert.equal(setupProbed.containerEngine, "podman");
+    assert.equal(setupProbed.machineId, undefined);
+
+    // 3a. Fresh auto-enrollment writes machineId + wallMode, passes TMPDIR, and cleans probe dir.
+    const setupAuto = await runCmd(
+      "bash",
+      ["-c", 'source "$1"; NO_RUNNER=0; start_and_verify', "_", repoFile("setup.sh")],
+      { env: setupEnv },
+    );
+    assert.equal(setupAuto.status, 0, setupAuto.stderr);
+    assert.equal((await readFile(setupTmpLog, "utf8")).trim(), join(setupRunnerData, "tmp"));
+    assert.equal(existsSync(join(setupRunnerData, "tmp", "thermite-wall-setup-probe")), false);
+    const setupAfterAuto = JSON.parse(await readFile(setupHostPath, "utf8")) as {
+      machineId?: string;
+      wallMode?: string;
+    };
+    assert.equal(setupAfterAuto.machineId, "m_setup_auto_9");
+    assert.equal(setupAfterAuto.wallMode, "container");
+    assert.equal((await stat(setupHostPath)).mode & 0o777, 0o644);
+
+    // 3b. Reusing an existing runner.json (e.g. re-enrolled under a different machineId/wall) also updates local-host.json.
+    await writeFile(
+      join(setupRunnerData, "runner.json"),
+      `${JSON.stringify({ machineId: "m_reused_host_7", wallPlugin: "wall-host" })}\n`,
+      "utf8",
+    );
+    const setupReuse = await runCmd(
+      "bash",
+      ["-c", 'source "$1"; NO_RUNNER=0; start_and_verify', "_", repoFile("setup.sh")],
+      { env: setupEnv },
+    );
+    assert.equal(setupReuse.status, 0, setupReuse.stderr);
+    const setupAfterReuse = JSON.parse(await readFile(setupHostPath, "utf8")) as {
+      machineId?: string;
+      wallMode?: string;
+    };
+    assert.equal(setupAfterReuse.machineId, "m_reused_host_7");
+    assert.equal(setupAfterReuse.wallMode, "host");
+
+    // 4. join.sh best-effort local-host.json sync (root regular file, non-root skip, missing/symlink non-fatal).
+    const joinDir = join(dir, "join-sync");
+    const joinBin = join(joinDir, "bin");
+    const joinShim = join(joinDir, "shim");
+    const joinCfg = join(joinDir, "cfg");
+    const joinLhDir = join(joinDir, "data");
+    const joinLhFile = join(joinLhDir, "local-host.json");
+    await mkdir(joinBin, { recursive: true });
+    await mkdir(joinShim, { recursive: true });
+    await mkdir(joinLhDir, { recursive: true });
+
+    await writeFile(
+      join(joinBin, "id"),
+      `#!/bin/sh
+if [ "\${1:-}" = "-u" ] && [ "$#" -eq 1 ]; then
+  printf '%s\\n' "\${FAKE_UID:-0}"
+  exit 0
+fi
+if [ "\${1:-}" = "-u" ] && [ "\${2:-}" = "thermite" ]; then
+  exit 1
+fi
+exec /usr/bin/id "$@"
+`,
+      { mode: 0o755 },
+    );
+    const joinFakeCli = join(joinDir, "fake-thermite-join");
+    await writeFile(
+      joinFakeCli,
+      `#!/bin/sh
+mkdir -p -- "\${THERMITE_RUNNER_CONFIG_DIR}"
+printf '{"machineId":"%s","wallPlugin":"%s"}\\n' "\${FAKE_JOIN_MACHINE_ID:-m_join_1}" "\${FAKE_JOIN_WALL_PLUGIN:-wall-container}" > "\${THERMITE_RUNNER_CONFIG_DIR}/runner.json"
+exit 0
+`,
+      { mode: 0o755 },
+    );
+    for (const cmd of [
+      "sh",
+      "uname",
+      "cat",
+      "cp",
+      "chmod",
+      "mkdir",
+      "rm",
+      "mv",
+      "mktemp",
+      "dirname",
+      "basename",
+      "sed",
+      "awk",
+      "grep",
+      "git",
+      "hostname",
+      "ln",
+    ]) {
+      const found = await runCmd("sh", ["-c", `command -v ${cmd}`]);
+      if (found.status === 0 && found.stdout.trim()) {
+        await runCmd("ln", ["-sf", found.stdout.trim(), join(joinShim, cmd)]);
+      }
+    }
+    await runCmd("ln", ["-sf", process.execPath, join(joinShim, "node")]);
+
+    const joinBaseEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${joinBin}:${joinShim}`,
+      THERMITE_BIN: joinFakeCli,
+      THERMITE_LOCAL_HOST_JSON: joinLhFile,
+    };
+
+    const seedLocalHost = async () => {
+      await writeFile(
+        joinLhFile,
+        `${JSON.stringify({
+          hostname: "custom-box",
+          platform: "linux",
+          arch: "x64",
+          wallMode: "host",
+          devices: [{ id: "cpu-0", kind: "cpu", name: "CPU" }],
+        })}\n`,
+        { mode: 0o644 },
+      );
+    };
+
+    // 4a. Root + regular local-host.json + wall-container runner.json updates machineId and wallMode="container".
+    await seedLocalHost();
+    const joinRootContainer = await runCmd(
+      "sh",
+      [
+        repoFile("join.sh"),
+        "--pair",
+        "thm_pair_v1_sync_container",
+        "--wall",
+        "host",
+        "--config-dir",
+        joinCfg,
+        "--yes",
+      ],
+      {
+        env: {
+          ...joinBaseEnv,
+          FAKE_UID: "0",
+          FAKE_JOIN_MACHINE_ID: "m_joined_custom_1",
+          FAKE_JOIN_WALL_PLUGIN: "wall-container",
+        },
+      },
+    );
+    assert.equal(joinRootContainer.status, 0, joinRootContainer.stderr);
+    const lhAfterContainer = JSON.parse(await readFile(joinLhFile, "utf8")) as {
+      hostname: string;
+      machineId?: string;
+      wallMode?: string;
+    };
+    assert.equal(lhAfterContainer.hostname, "custom-box");
+    assert.equal(lhAfterContainer.machineId, "m_joined_custom_1");
+    assert.equal(lhAfterContainer.wallMode, "container");
+    assert.equal((await stat(joinLhFile)).mode & 0o777, 0o644);
+
+    // 4b. Root + wall-host updates wallMode="host" and new machineId.
+    const joinRootHost = await runCmd(
+      "sh",
+      [
+        repoFile("join.sh"),
+        "--pair",
+        "thm_pair_v1_sync_host",
+        "--wall",
+        "host",
+        "--config-dir",
+        joinCfg,
+        "--yes",
+      ],
+      {
+        env: {
+          ...joinBaseEnv,
+          FAKE_UID: "0",
+          FAKE_JOIN_MACHINE_ID: "m_joined_custom_2",
+          FAKE_JOIN_WALL_PLUGIN: "wall-host",
+        },
+      },
+    );
+    assert.equal(joinRootHost.status, 0, joinRootHost.stderr);
+    const lhAfterHost = JSON.parse(await readFile(joinLhFile, "utf8")) as {
+      machineId?: string;
+      wallMode?: string;
+    };
+    assert.equal(lhAfterHost.machineId, "m_joined_custom_2");
+    assert.equal(lhAfterHost.wallMode, "host");
+
+    // 4c. Non-root leaves local-host.json untouched and succeeds.
+    await seedLocalHost();
+    const joinNonRoot = await runCmd(
+      "sh",
+      [
+        repoFile("join.sh"),
+        "--pair",
+        "thm_pair_v1_sync_nonroot",
+        "--wall",
+        "host",
+        "--config-dir",
+        joinCfg,
+        "--yes",
+      ],
+      {
+        env: {
+          ...joinBaseEnv,
+          FAKE_UID: "1000",
+          FAKE_JOIN_MACHINE_ID: "m_should_not_write",
+          FAKE_JOIN_WALL_PLUGIN: "wall-container",
+        },
+      },
+    );
+    assert.equal(joinNonRoot.status, 0, joinNonRoot.stderr);
+    const lhAfterNonRoot = JSON.parse(await readFile(joinLhFile, "utf8")) as {
+      machineId?: string;
+      wallMode?: string;
+    };
+    assert.equal(lhAfterNonRoot.machineId, undefined);
+    assert.equal(lhAfterNonRoot.wallMode, "host");
+
+    // 4d. Symlinked local-host.json is ignored non-fatally and symlink target is never mutated.
+    const symlinkTarget = join(joinDir, "untouched-target.json");
+    await writeFile(symlinkTarget, '{"secret":true}\n', "utf8");
+    await rm(joinLhFile, { force: true });
+    await symlink(symlinkTarget, joinLhFile);
+    const joinSymlink = await runCmd(
+      "sh",
+      [
+        repoFile("join.sh"),
+        "--pair",
+        "thm_pair_v1_sync_symlink",
+        "--wall",
+        "host",
+        "--config-dir",
+        joinCfg,
+        "--yes",
+      ],
+      { env: { ...joinBaseEnv, FAKE_UID: "0" } },
+    );
+    assert.equal(joinSymlink.status, 0, joinSymlink.stderr);
+    assert.equal(await readFile(symlinkTarget, "utf8"), '{"secret":true}\n');
+
+    // 4e. Missing local-host.json is completely non-fatal.
+    await rm(joinLhFile, { force: true });
+    const joinMissing = await runCmd(
+      "sh",
+      [
+        repoFile("join.sh"),
+        "--pair",
+        "thm_pair_v1_sync_missing",
+        "--wall",
+        "host",
+        "--config-dir",
+        joinCfg,
+        "--yes",
+      ],
+      { env: { ...joinBaseEnv, FAKE_UID: "0" } },
+    );
+    assert.equal(joinMissing.status, 0, joinMissing.stderr);
+    assert.equal(existsSync(joinLhFile), false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

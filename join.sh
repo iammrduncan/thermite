@@ -29,6 +29,7 @@ THERMITE_NODE_VERSION="${THERMITE_NODE_VERSION:-22.23.4}"
 THERMITE_NODE_DIST_URL="${THERMITE_NODE_DIST_URL:-https://nodejs.org/dist}"
 THERMITE_WALL_IMAGE="${THERMITE_WALL_IMAGE:-docker.io/library/alpine:3.20}"
 THERMITE_CDI_OUTPUT="${THERMITE_CDI_OUTPUT:-/etc/cdi/nvidia.yaml}"
+THERMITE_LOCAL_HOST_JSON="${THERMITE_LOCAL_HOST_JSON:-/var/lib/thermite/data/local-host.json}"
 
 usage() {
   cat <<'EOF'
@@ -1354,6 +1355,58 @@ fi
 
 info "enrolling runner via ${THERMITE_BIN} join"
 "$THERMITE_BIN" "$@"
+
+sync_local_host_json() {
+  [ "$(id -u)" -eq 0 ] || return 0
+  _lh_file="$THERMITE_LOCAL_HOST_JSON"
+  _lh_dir="$(dirname -- "$_lh_file")"
+  _rj_file="${CONFIG_DIR}/runner.json"
+  [ ! -L "$_lh_dir" ] && [ -d "$_lh_dir" ] && [ -w "$_lh_dir" ] || return 0
+  [ ! -L "$_lh_file" ] && [ -f "$_lh_file" ] || return 0
+  [ ! -L "$CONFIG_DIR" ] && [ -d "$CONFIG_DIR" ] || return 0
+  [ ! -L "$_rj_file" ] && [ -f "$_rj_file" ] || return 0
+  command -v node >/dev/null 2>&1 || return 0
+
+  _lh_tmp="$(umask 022 && mktemp "${_lh_dir}/.local-host.json.XXXXXX" 2>/dev/null)" || return 0
+  if node -e '
+    const fs = require("node:fs");
+    const readReg = (p) => {
+      const fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+      try {
+        const st = fs.fstatSync(fd);
+        if (!st.isFile() || st.size > 262144) process.exit(1);
+        return JSON.parse(fs.readFileSync(fd, "utf8"));
+      } finally {
+        fs.closeSync(fd);
+      }
+    };
+    const r = readReg(process.argv[1]);
+    const h = readReg(process.argv[2]);
+    if (!r || typeof r !== "object" || Array.isArray(r)) process.exit(1);
+    if (!h || typeof h !== "object" || Array.isArray(h)) process.exit(1);
+    const mid = typeof r.machineId === "string" ? r.machineId.trim() : "";
+    const wp = typeof r.wallPlugin === "string" ? r.wallPlugin.trim() : "";
+    if (!mid || mid.length > 128 || !wp) process.exit(1);
+    h.machineId = mid;
+    h.wallMode = wp === "wall-container" ? "container" : "host";
+    process.stdout.write(JSON.stringify(h, null, 2) + "\n");
+  ' "$_rj_file" "$_lh_file" > "$_lh_tmp" 2>/dev/null; then
+    chmod 0644 "$_lh_tmp" 2>/dev/null || { rm -f -- "$_lh_tmp"; return 0; }
+    if id -u thermite >/dev/null 2>&1; then
+      chown thermite:thermite "$_lh_tmp" 2>/dev/null || true
+    fi
+    if [ ! -L "$_lh_file" ]; then
+      mv -f -- "$_lh_tmp" "$_lh_file" 2>/dev/null || rm -f -- "$_lh_tmp"
+    else
+      rm -f -- "$_lh_tmp"
+    fi
+  else
+    rm -f -- "$_lh_tmp"
+  fi
+  return 0
+}
+
+sync_local_host_json || true
 
 # Step 4: Service status & activation summary.
 if [ ! -x "$THERMITE_BIN_LINK" ] && [ -x "${THERMITE_RUNNER_APP_DIR}/bin/thermite" ]; then

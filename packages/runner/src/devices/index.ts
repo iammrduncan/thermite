@@ -1,7 +1,12 @@
 import os from "node:os";
 import type { DeviceInfo, DeviceTelemetry } from "@thermite/core/machine";
 import type { DevicePlugin } from "@thermite/core/plugin";
-import { createCpuDevicePlugin, type DevicePluginWithTelemetry } from "./device-cpu.ts";
+import {
+  createCpuDevicePlugin,
+  type DevicePluginWithTelemetry,
+  defaultExecProbe,
+  type ExecProbe,
+} from "./device-cpu.ts";
 import { createCudaDevicePlugin } from "./device-cuda.ts";
 import { createMetalDevicePlugin } from "./device-metal.ts";
 import { normalizeDeviceAllocateOptions } from "./tracker.ts";
@@ -18,13 +23,30 @@ type FilterableDevicePlugin = DevicePlugin & {
 type C = Parameters<typeof createCpuDevicePlugin>[0];
 type G = Parameters<typeof createCudaDevicePlugin>[0];
 type M = Parameters<typeof createMetalDevicePlugin>[0];
+const DEFAULT_ENGINE_PROBE_TIMEOUT_MS = 3_000;
+export type HostContainerEngine = "docker" | "podman";
+export type HostWallMode = "host" | "container";
 export type BuiltinDevicePluginsOptions = Readonly<{ cpu?: C; cuda?: G; metal?: M }>;
+export type ProbeHostContainerEngineOptions = Readonly<{
+  platform?: NodeJS.Platform;
+  execProbe?: ExecProbe;
+  env?: Readonly<Record<string, string | undefined>>;
+  timeoutMs?: number;
+}>;
+export type DetectHostHardwareOptions = BuiltinDevicePluginsOptions &
+  Readonly<{
+    platform?: NodeJS.Platform;
+    execProbe?: ExecProbe;
+    env?: Readonly<Record<string, string | undefined>>;
+    probeTimeoutMs?: number;
+  }>;
 export type HostHardwareInfo = Readonly<{
   hostname: string;
   platform: NodeJS.Platform;
   arch: string;
   detectedAt: string;
-  wallMode: "host";
+  wallMode: HostWallMode;
+  containerEngine?: HostContainerEngine | null;
   devices: readonly DeviceInfo[];
 }>;
 export const createBuiltinDevicePlugins = (o?: BuiltinDevicePluginsOptions): Devs => [
@@ -130,15 +152,53 @@ export function filterDevicePlugins<T extends FilterableDevicePlugin>(
   });
 }
 
+export async function probeHostContainerEngine(
+  opts?: ProbeHostContainerEngineOptions,
+): Promise<HostContainerEngine | null> {
+  const platform = opts?.platform ?? process.platform;
+  if (platform !== "linux") return null;
+  const exec = opts?.execProbe ?? defaultExecProbe;
+  const env = opts?.env ?? process.env;
+  const timeoutMs =
+    typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? Math.min(opts.timeoutMs, 10_000)
+      : DEFAULT_ENGINE_PROBE_TIMEOUT_MS;
+  const preferred = env.THERMITE_ENGINE?.trim().toLowerCase();
+  const candidates: readonly HostContainerEngine[] =
+    preferred === "docker" ? ["docker", "podman"] : ["podman", "docker"];
+  for (const engine of candidates) {
+    try {
+      const res = await exec([engine, "info"], { timeoutMs });
+      if (res.ok) return engine;
+    } catch {
+      // Ignore unavailable or failing container engine probes and continue to the next candidate.
+    }
+  }
+  return null;
+}
+
 export async function detectHostHardware(
-  opts?: BuiltinDevicePluginsOptions,
+  opts?: DetectHostHardwareOptions,
 ): Promise<HostHardwareInfo> {
+  const platform = opts?.platform ?? process.platform;
+  const [devices, containerEngine] = await Promise.all([
+    probeAllDevices(createBuiltinDevicePlugins(opts)),
+    probeHostContainerEngine({
+      platform,
+      ...(opts?.execProbe ? { execProbe: opts.execProbe } : {}),
+      ...(opts?.env ? { env: opts.env } : {}),
+      ...(opts?.probeTimeoutMs !== undefined ? { timeoutMs: opts.probeTimeoutMs } : {}),
+    }),
+  ]);
+  const wallMode: HostWallMode =
+    platform === "linux" && containerEngine !== null ? "container" : "host";
   return {
     hostname: os.hostname(),
-    platform: process.platform,
+    platform,
     arch: process.arch,
     detectedAt: new Date().toISOString(),
-    wallMode: "host",
-    devices: await probeAllDevices(createBuiltinDevicePlugins(opts)),
+    wallMode,
+    containerEngine,
+    devices,
   };
 }

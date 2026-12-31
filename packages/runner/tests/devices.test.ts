@@ -14,6 +14,7 @@ import {
   filterDevicePlugins,
   parseLastLineMetrics,
   probeAllDevices,
+  probeHostContainerEngine,
 } from "../src/devices/index.ts";
 
 test("device-cpu probes real host CPU, enforces exclusive/shared allocation, checks drain, and measures metrics", async () => {
@@ -328,14 +329,136 @@ test("filterDevicePlugins is unconstrained by default and enforces explicit allo
   await allocEmpty.release();
 });
 
-test("detectHostHardware reports hostname, platform, arch, wallMode, timestamp, and probed devices", async () => {
+test("detectHostHardware reports hostname, platform, arch, wallMode, containerEngine, timestamp, and probed devices", async () => {
   const hw = await detectHostHardware();
   assert.equal(hw.hostname, os.hostname());
   assert.equal(hw.platform, process.platform);
   assert.equal(hw.arch, process.arch);
-  assert.equal(hw.wallMode, "host");
+  assert.ok(
+    hw.containerEngine === null ||
+      hw.containerEngine === "docker" ||
+      hw.containerEngine === "podman",
+  );
+  assert.equal(
+    hw.wallMode,
+    process.platform === "linux" && hw.containerEngine !== null ? "container" : "host",
+  );
   assert.ok(!Number.isNaN(Date.parse(hw.detectedAt)), "detectedAt must be an ISO timestamp");
   const cpuDev = hw.devices.find((d) => d.id === "cpu-0" && d.kind === "cpu");
   assert.ok(cpuDev, "real host detection must include cpu-0");
   assert.equal(cpuDev.cpuCores, Math.max(1, os.cpus().length));
+});
+
+test("detectHostHardware probes container engine reachability via info, respects THERMITE_ENGINE, and defaults wallMode by platform", async () => {
+  const baseDeviceOpts = {
+    cpu: { loadAvg: () => [0.1] },
+    cuda: {
+      execProbe: async () => ({ ok: false, stdout: "", stderr: "missing", exitCode: 1 }),
+    },
+    metal: { platform: "linux" as const },
+  };
+
+  // 1. Linux + podman reachable via `podman info` (never `--version`) -> containerEngine="podman", wallMode="container".
+  const podmanCalls: Array<{ argv: readonly string[]; timeoutMs?: number }> = [];
+  const hwPodman = await detectHostHardware({
+    ...baseDeviceOpts,
+    platform: "linux",
+    env: {},
+    probeTimeoutMs: 2_500,
+    execProbe: async (argv, opts) => {
+      podmanCalls.push({
+        argv: [...argv],
+        ...(opts?.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
+      });
+      if (argv[0] === "podman" && argv[1] === "info") {
+        return { ok: true, stdout: "podman ok\n", stderr: "", exitCode: 0 };
+      }
+      return { ok: false, stdout: "", stderr: "unavailable", exitCode: 1 };
+    },
+  });
+  assert.equal(hwPodman.containerEngine, "podman");
+  assert.equal(hwPodman.wallMode, "container");
+  assert.deepEqual(podmanCalls, [{ argv: ["podman", "info"], timeoutMs: 2_500 }]);
+
+  // 2. Linux + podman unreachable + docker reachable -> containerEngine="docker", wallMode="container".
+  const dockerCalls: string[][] = [];
+  const hwDocker = await detectHostHardware({
+    ...baseDeviceOpts,
+    platform: "linux",
+    env: {},
+    execProbe: async (argv) => {
+      dockerCalls.push([...argv]);
+      if (argv[0] === "docker" && argv[1] === "info") {
+        return { ok: true, stdout: "docker ok\n", stderr: "", exitCode: 0 };
+      }
+      return { ok: false, stdout: "", stderr: "daemon down", exitCode: 1 };
+    },
+  });
+  assert.equal(hwDocker.containerEngine, "docker");
+  assert.equal(hwDocker.wallMode, "container");
+  assert.deepEqual(dockerCalls, [
+    ["podman", "info"],
+    ["docker", "info"],
+  ]);
+
+  // 3. Linux + THERMITE_ENGINE=docker prefers docker first even when podman is also reachable.
+  const prefCalls: string[][] = [];
+  const hwPrefDocker = await detectHostHardware({
+    ...baseDeviceOpts,
+    platform: "linux",
+    env: { THERMITE_ENGINE: "docker" },
+    execProbe: async (argv) => {
+      prefCalls.push([...argv]);
+      return { ok: true, stdout: "ok\n", stderr: "", exitCode: 0 };
+    },
+  });
+  assert.equal(hwPrefDocker.containerEngine, "docker");
+  assert.equal(hwPrefDocker.wallMode, "container");
+  assert.deepEqual(prefCalls, [["docker", "info"]]);
+
+  // 4. Linux + THERMITE_ENGINE=docker falls back to podman when docker info fails (e.g., EACCES as thermite-runner).
+  const fallbackEngine = await probeHostContainerEngine({
+    platform: "linux",
+    env: { THERMITE_ENGINE: "docker" },
+    execProbe: async (argv) =>
+      argv[0] === "podman" && argv[1] === "info"
+        ? { ok: true, stdout: "ok", stderr: "", exitCode: 0 }
+        : { ok: false, stdout: "", stderr: "permission denied", exitCode: 1 },
+  });
+  assert.equal(fallbackEngine, "podman");
+
+  // 5. Linux + no reachable engine (including throwing execProbe & unsafe THERMITE_ENGINE value) -> null / "host".
+  const noneCalls: string[][] = [];
+  const hwNone = await detectHostHardware({
+    ...baseDeviceOpts,
+    platform: "linux",
+    env: { THERMITE_ENGINE: "bogus;id" },
+    execProbe: async (argv) => {
+      noneCalls.push([...argv]);
+      if (argv[0] === "podman") throw new Error("ENOENT");
+      return { ok: false, stdout: "", stderr: "not reachable", exitCode: 1 };
+    },
+  });
+  assert.equal(hwNone.containerEngine, null);
+  assert.equal(hwNone.wallMode, "host");
+  assert.deepEqual(noneCalls, [
+    ["podman", "info"],
+    ["docker", "info"],
+  ]);
+
+  // 6. darwin always returns wallMode="host" and containerEngine=null without invoking container probes.
+  let darwinProbeCalls = 0;
+  const hwDarwin = await detectHostHardware({
+    ...baseDeviceOpts,
+    platform: "darwin",
+    env: { THERMITE_ENGINE: "docker" },
+    execProbe: async () => {
+      darwinProbeCalls += 1;
+      return { ok: true, stdout: "ok", stderr: "", exitCode: 0 };
+    },
+  });
+  assert.equal(hwDarwin.platform, "darwin");
+  assert.equal(hwDarwin.containerEngine, null);
+  assert.equal(hwDarwin.wallMode, "host");
+  assert.equal(darwinProbeCalls, 0);
 });
