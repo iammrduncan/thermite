@@ -1300,12 +1300,21 @@ test("CLI detect-devices prints pure JSON with --json and concise ASCII summary 
     arch: string;
     detectedAt: string;
     wallMode: string;
+    containerEngine: "docker" | "podman" | null;
     devices: Array<{ id: string; kind: string; name: string }>;
   };
   assert.ok(hw && typeof hw.hostname === "string" && hw.hostname.length > 0);
   assert.equal(hw.platform, process.platform);
   assert.equal(hw.arch, process.arch);
-  assert.equal(hw.wallMode, "host");
+  assert.ok(
+    hw.containerEngine === null ||
+      hw.containerEngine === "docker" ||
+      hw.containerEngine === "podman",
+  );
+  assert.equal(
+    hw.wallMode,
+    process.platform === "linux" && hw.containerEngine !== null ? "container" : "host",
+  );
   assert.ok(!Number.isNaN(Date.parse(hw.detectedAt)));
   assert.ok(hw.devices.some((d) => d.id === "cpu-0" && d.kind === "cpu"));
 

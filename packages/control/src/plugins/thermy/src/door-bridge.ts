@@ -767,7 +767,7 @@ const THERMY_SCHEMA_NOISE_KEYS = new Set([
   "propertyNames",
 ]);
 
-const THERMY_PROP_DESC_MAX_CHARS = 48;
+const THERMY_PROP_DESC_MAX_CHARS = 40;
 
 function compactThermyPropDescription(raw: string): string {
   const trimmed = raw.trim();
