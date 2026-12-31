@@ -272,7 +272,7 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
-| **`promotions.approve`**<br>Approve promotion. | `POST /v1/runs/:runId/attempts/:attemptId/promote` | `promotions_approve` | `thermite promotions approve` | `promotions:approve`<br>mutating | `runId` (string, required) — Run ID owning the held candidate attempt.<br>`attemptId` (string, required) — Candidate attempt ID to approve for promotion.<br>`note` (string, optional) — Optional operator note recorded with the promotion approval. |
+| **`promotions.approve`**<br>Approve promotion. | `POST /v1/runs/:runId/attempts/:attemptId/promote` | `promotions_approve` | `thermite promotions approve` | `promotions:approve`<br>mutating | `runId` (string, required) — Run ID owning the judged candidate attempt.<br>`attemptId` (string, required) — Judged candidate attempt ID to approve for promotion (must have status "judged" with no open blocking Need or pending audit).<br>`note` (string, optional) — Optional operator note recorded with the promotion approval. |
 
 ### `events`
 
@@ -326,7 +326,7 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
 | **`needs.list`**<br>List open or resolved needs. | `GET /v1/needs` | `needs_list` | `thermite needs list` | `runs:read`<br>read-only | `runId` (string, optional) — Restrict Needs to a specific run ID.<br>`needId` (string, optional) — Filter to one Need by raw ID or pasted #/plugins/inbox?item=... URL.<br>`status` (`open` \| `resolved`, optional) — Filter by Need status (open or resolved).<br>`limit` (integer, optional) — Maximum number of needs to return (1–200).<br>`offset` (integer, optional) — Zero-based pagination offset. |
-| **`needs.resolve`**<br>Resolve open need. | `POST /v1/needs/:needId/resolve` | `needs_resolve` | `thermite needs resolve` | `needs:resolve`<br>idempotent | `needId` (string, required) — Unique Need identifier to resolve.<br>`runId` (string, optional) — Optional run ID for disambiguation or scoped token enforcement.<br>`resolution` (`approve` \| `decline` \| `override` \| `resume` \| `dismiss`, required) — Resolution action (approve, decline, override, resume, or dismiss).<br>`note` (string, optional) — Optional operator note explaining the resolution decision. |
+| **`needs.resolve`**<br>Resolve open need. | `POST /v1/needs/:needId/resolve` | `needs_resolve` | `thermite needs resolve` | `needs:resolve`<br>idempotent | `needId` (string, required) — Unique Need identifier to resolve.<br>`runId` (string, optional) — Optional run ID for disambiguation or scoped token enforcement.<br>`resolution` (`approve` \| `decline` \| `override` \| `resume` \| `dismiss`, required) — Resolution action: for attempt holds (audit_hold, audit_timeout, approval), "approve" or "override" clears the hold (held -> judged so promotions.approve can promote it) while "decline" or "dismiss" upholds the hold and rejects the attempt (held -> declined); for pause/blocker Needs, "resume" or "override" resumes the paused scope and "dismiss" acknowledges or settles it.<br>`note` (string, optional) — Optional operator note explaining the resolution decision. |
 
 ### `machines`
 

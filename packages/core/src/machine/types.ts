@@ -213,6 +213,8 @@ export type LaneLastPreview = R<{
   baselinePrimary?: number;
   /** Direction-signed percent: > 0 always means improvement in `metricDirection`. */
   relativeDeltaPct?: number;
+  /** Set when worker preview runs on an asymmetric or shared/contended pool relative to Judge. */
+  baselineCaveat?: string;
   guardsOk?: boolean;
   /** Projected from campaign score config in `runs.get` for accurate Hill-Climb sign/unit display. */
   metricUnit?: string;

@@ -517,16 +517,19 @@ function canAdmitExcludingJob(
   state: Pick<ControlState, "jobs">,
   machine: MachineState,
   lease: ResourceLease,
-  excludeJobId?: string,
+  excludeJobId?: string | readonly string[],
   externalLeases?: readonly ExternalMachineLease[],
 ) {
   if (!excludeJobId) return canAdmitJobOnMachine(state, machine, lease, externalLeases);
+  const excluded =
+    typeof excludeJobId === "string" ? new Set([excludeJobId]) : new Set(excludeJobId);
+  if (excluded.size === 0) return canAdmitJobOnMachine(state, machine, lease, externalLeases);
   const filteredJobs = Object.fromEntries(
-    Object.entries(state.jobs).filter(([id]) => id !== excludeJobId),
+    Object.entries(state.jobs).filter(([id]) => !excluded.has(id)),
   );
   const filteredMachine = {
     ...machine,
-    activeJobs: machine.activeJobs.filter((id) => id !== excludeJobId),
+    activeJobs: machine.activeJobs.filter((id) => !excluded.has(id)),
   };
   return canAdmitJobOnMachine({ jobs: filteredJobs }, filteredMachine, lease, externalLeases);
 }
@@ -4761,7 +4764,9 @@ export async function bootControlRuntime(
         signal: AbortSignal;
         detachOnShutdown?: boolean;
         keepTokensOnClose?: () => boolean;
-        beforeDispatch?: () => Promise<boolean>;
+        beforeDispatch?: () => Promise<
+          boolean | { ok: false; outcome: "cancelled" | "crash_infra" | "invalid"; error?: string }
+        >;
         subscribeLog?: (wireJobId: string) => (() => void) | null;
       }>,
     ): Promise<
@@ -4877,9 +4882,20 @@ export async function bootControlRuntime(
           void waiter.catch(() => {});
           let res: JobResultMessage;
           try {
-            if (p.beforeDispatch && !(await p.beforeDispatch())) {
-              dropPendingJob(wireJobId);
-              return { ok: false, outcome: "cancelled" };
+            if (p.beforeDispatch) {
+              const pre = await p.beforeDispatch();
+              if (pre === false) {
+                dropPendingJob(wireJobId);
+                return { ok: false, outcome: "cancelled" };
+              }
+              if (pre !== true) {
+                dropPendingJob(wireJobId);
+                return {
+                  ok: false,
+                  outcome: pre.outcome,
+                  ...(pre.error ? { error: pre.error } : {}),
+                };
+              }
             }
             if (prepTry === 0 && canAutoPrepare) prepareRetryEligibleJobs.add(wireJobId);
             if (prepTry > 0) prepareRetryAliases.set(wireJobId, p.jobId);
@@ -7387,7 +7403,17 @@ export async function bootControlRuntime(
               (job.evalContinuation !== undefined ||
                 rec.getState().jobs[jobId]?.evalContinuation !== undefined),
             beforeDispatch: async () => {
-              if (!skipDeviceDrainWait) await waitForDevicesDrained(targetMid, deviceIds, signal);
+              if (!skipDeviceDrainWait) {
+                const drained = await waitForDevicesDrained(targetMid, deviceIds, signal);
+                if (signal.aborted || closed) return false;
+                if (!drained && effExecRole !== "worker_preview" && effExecRole !== "prepare") {
+                  return {
+                    ok: false as const,
+                    outcome: "crash_infra" as const,
+                    error: `Device(s) [${deviceIds.join(", ")}] on "${targetMid}" not drained before dispatch.`,
+                  };
+                }
+              }
               return !signal.aborted && !closed;
             },
             subscribeLog: ctx.captureOutput
@@ -11541,7 +11567,7 @@ export async function bootControlRuntime(
             stNow,
             targetMachine,
             rejudgeLease,
-            innerJobId,
+            [innerJobId, job.jobId],
             rejudgeExternalLeases,
           );
           if (!admitCheck.ok) {
@@ -11571,6 +11597,16 @@ export async function bootControlRuntime(
                 THERMITE_JOB_ROLE: ctx.role ?? "goal_check",
                 ...(ctx.caseName ? { THERMITE_CASE: ctx.caseName } : {}),
               };
+          const skipRejudgeDrainWait =
+            isNonExclusiveFractionalLease(finalLease) ||
+            (finalLease.gpuMilliShare === 0 &&
+              finalLease.cpusetCpus !== undefined &&
+              !hasUnpinnedCpuWorkloadOnMachine(
+                rec.getState(),
+                targetMid,
+                innerJobId,
+                realPluginHost?.getExternalMachineLeases(targetMid),
+              ));
           const dispatched = await dispatchEnvelopedJob({
             job: innerJob,
             jobId: innerJobId,
@@ -11595,6 +11631,24 @@ export async function bootControlRuntime(
             ...(hasMultiSteps ? { steps: ctx.steps } : {}),
             env,
             signal,
+            beforeDispatch: async () => {
+              if (!skipRejudgeDrainWait) {
+                const drained = await waitForDevicesDrained(
+                  targetMid,
+                  resolvedRejudgeDeviceIds,
+                  signal,
+                );
+                if (signal.aborted || closed) return false;
+                if (!drained) {
+                  return {
+                    ok: false as const,
+                    outcome: "crash_infra" as const,
+                    error: `Device(s) [${resolvedRejudgeDeviceIds.join(", ")}] on "${targetMid}" not drained before rejudge dispatch.`,
+                  };
+                }
+              }
+              return !signal.aborted && !closed;
+            },
           });
           if (!dispatched.ok) {
             return {
@@ -12091,7 +12145,19 @@ export async function bootControlRuntime(
             keepTokensOnClose: () => closed && innerJob.evalContinuation !== undefined,
             beforeDispatch: async () => {
               if (!isNonExclusiveFractionalLease(finalLease) && !canSkipCpuPinDrain()) {
-                await waitForDevicesDrained(targetMid, resolvedDeviceIds, reattachAc.signal);
+                const drained = await waitForDevicesDrained(
+                  targetMid,
+                  resolvedDeviceIds,
+                  reattachAc.signal,
+                );
+                if (reattachAc.signal.aborted || closed) return false;
+                if (!drained) {
+                  return {
+                    ok: false as const,
+                    outcome: "crash_infra" as const,
+                    error: `Device(s) [${resolvedDeviceIds.join(", ")}] on "${targetMid}" not drained before dispatch.`,
+                  };
+                }
               }
               return !reattachAc.signal.aborted && !closed;
             },
