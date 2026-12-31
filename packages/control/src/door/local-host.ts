@@ -28,7 +28,7 @@ const LOCAL_HOST_FILE_SCHEMA = z.object({
   hostname: z.string().min(1).max(255),
   platform: z.string().min(1).max(64),
   arch: z.string().min(1).max(64),
-  wallMode: z.enum(["host", "container"]).default("host"),
+  wallMode: z.enum(["host", "container"]).optional(),
   detectedAt: z.string().max(64).optional(),
   devices: z.array(LOCAL_HOST_DEVICE_SCHEMA),
   allowedDevices: z.array(z.string().regex(DEVICE_ID_RE)).nullable().optional(),
@@ -214,11 +214,13 @@ async function readLocalHostMetadata(dataDir: string | undefined): Promise<{
     const parsed = LOCAL_HOST_FILE_SCHEMA.safeParse(rawHost);
     if (parsed.success) {
       const d = parsed.data;
+      const defaultWallMode: LocalHostWallMode =
+        d.platform.trim().toLowerCase() === "linux" ? "container" : "host";
       const host: LocalHostInfo = {
         hostname: d.hostname,
         platform: d.platform,
         arch: d.arch,
-        wallMode: d.wallMode,
+        wallMode: d.wallMode ?? defaultWallMode,
         ...(d.detectedAt !== undefined ? { detectedAt: d.detectedAt } : {}),
         devices: d.devices,
       };
@@ -404,7 +406,11 @@ export async function configureLocalHost(opts: {
 
   const normalizedDevices = normalizeAllowedDevices(parsed.data.devices, host);
   const chosenName = parsed.data.name ?? host?.hostname;
-  const wall: LocalHostWallMode = parsed.data.wall ?? host?.wallMode ?? "host";
+  const fallbackWall: LocalHostWallMode =
+    (host ? host.platform.trim().toLowerCase() : process.platform) === "linux"
+      ? "container"
+      : "host";
+  const wall: LocalHostWallMode = parsed.data.wall ?? host?.wallMode ?? fallbackWall;
 
   const { token } = await opts.door.execute(
     "machines.token_create",

@@ -221,7 +221,7 @@ describe("A4: shared per-(runId, judgeEpoch) build cache and faster advisory run
     let firstRunId = "";
     let editCounter = 0;
     const rt = await bootControlRuntime({
-      dataDir: tmp,
+      dataDir: path.join(tmp, "data"),
       sql,
       bus,
       host: "127.0.0.1",
@@ -338,24 +338,32 @@ describe("A4: shared per-(runId, judgeEpoch) build cache and faster advisory run
         distinctLanes.size >= 2,
         `expected >= 2 distinct lanes in warm jobs, saw [${[...distinctLanes].join(", ")}]`,
       );
-      const warmVolumesRun1 = new Set(
-        run1WarmJobs.map((j) => j.cacheMounts?.[0]?.volumeName ?? ""),
-      );
-      assert.equal(
-        warmVolumesRun1.size,
-        1,
-        `all lanes & previews in same (runId, judgeEpoch) MUST share 1 volume, got [${[...warmVolumesRun1].join(", ")}]`,
-      );
       const run1Epoch = rt.server.record.getState().runs[run1.runId]?.judgeEpoch ?? 1;
-      const run1Vol = [...warmVolumesRun1][0] ?? "";
-      assert.equal(isSafeBuildCacheVolumeName(run1Vol), true);
-      assert.equal(run1Vol, buildCacheVolumeNameForEpoch(run1.runId, run1Epoch));
+      const expectedWorkerVol = buildCacheVolumeNameForEpoch(run1.runId, run1Epoch, "default", "w");
+      const expectedJudgeVol = buildCacheVolumeNameForEpoch(run1.runId, run1Epoch, "default", "j");
+      assert.notEqual(
+        expectedWorkerVol,
+        expectedJudgeVol,
+        "worker and judge cache domains MUST use distinct volumes (REQ-197 B4)",
+      );
+      assert.equal(isSafeBuildCacheVolumeName(expectedWorkerVol), true);
+      assert.equal(isSafeBuildCacheVolumeName(expectedJudgeVol), true);
       for (const wj of run1WarmJobs) {
+        const isWorker = wj.executionRole === "worker_preview" || wj.kind === "worker_preview";
+        assert.equal(
+          wj.cacheMounts?.[0]?.volumeName,
+          isWorker ? expectedWorkerVol : expectedJudgeVol,
+        );
         assert.equal(wj.cacheMounts?.[0]?.labels?.["thermite.run_id"], run1.runId);
         assert.equal(wj.cacheMounts?.[0]?.labels?.["thermite.epoch"], String(run1Epoch));
         assert.equal(wj.cacheMounts?.[0]?.labels?.["thermite.scope"], "run_epoch");
-        assert.equal(wj.cacheMounts?.[0]?.labels?.["thermite.lane"], "shared");
+        assert.equal(
+          wj.cacheMounts?.[0]?.labels?.["thermite.cache_domain"],
+          isWorker ? "worker" : "judge",
+        );
+        assert.equal(wj.cacheMounts?.[0]?.labels?.["thermite.lane"], undefined);
       }
+      const run1Vol = expectedJudgeVol;
 
       // Sanitization & clean-room contract on buildCacheVolumeNameForEpoch / buildJobCacheMounts
       for (const [rid, ep] of [

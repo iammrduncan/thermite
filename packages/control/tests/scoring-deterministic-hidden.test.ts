@@ -856,7 +856,7 @@ describe("Additive diff scoring, deterministic hill-climb, and hill-climb hidden
           token: tok.token,
           publicKey: kp.getPublicKey(),
           name: "runner-det",
-          wallPlugin: "wall-host",
+          wallPlugin: "wall-container",
           wallVersion: "1.0.0",
           devices: [
             {

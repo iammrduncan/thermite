@@ -7,6 +7,8 @@ import {
   type DomainEvent,
   deriveDeviceLeaseSummary,
   type ExternalMachineLease,
+  filterMachinesByIsolationPreference,
+  isContainerIsolatedMachine,
   type MachineState,
   type ResourceLease,
 } from "@thermite/core/machine";
@@ -913,14 +915,20 @@ export function createNotebookSessionManager(
     const state = deps.getState?.();
     let machineId = input.machineId?.trim() || defaults.machineId?.trim() || "";
     if (!machineId && state) {
-      const online = Object.values(state.machines).find(
+      const candidates = Object.values(state.machines).filter(
         (m) =>
           m.status === "online" &&
           m.wallPassed &&
           !m.degraded &&
           m.runtimeCapabilities?.notebooksSupported === true,
       );
-      machineId = online?.machineId ?? Object.keys(state.machines)[0] ?? "";
+      const preferred = filterMachinesByIsolationPreference(candidates).sort(
+        (a, b) =>
+          Number(isContainerIsolatedMachine(b)) - Number(isContainerIsolatedMachine(a)) ||
+          a.activeJobs.length - b.activeJobs.length ||
+          a.machineId.localeCompare(b.machineId),
+      );
+      machineId = preferred[0]?.machineId ?? Object.keys(state.machines)[0] ?? "";
     }
     if (!machineId) {
       if (!state && !deps.bus?.notebookBus) {

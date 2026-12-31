@@ -648,7 +648,7 @@ export const EXAMPLES: Readonly<Record<S, Obj>> = {
     feedback: "Use make bench instead of python3 bench.py",
   },
   "needs.resolve": { needId: "need_demo", resolution: "approve", note: "Verified in portal" },
-  "machines.local_host_configure": { devices: null, wall: "host" },
+  "machines.local_host_configure": { devices: null, wall: "container" },
   "machines.prune_runtime_cache": { machineId: "m_demo" },
   "machines.token_create": { label: "workstation-runner", ttlSeconds: 900 },
   "machines.enroll": {

@@ -637,7 +637,8 @@ describe("W1 + W2: Door campaigns.dry_run & runs.start base_ref enforcement", ()
       await migrateControlDb(sql);
       const record = await createControlRecord({ sql });
       const origin = await createMultiCommitBareRepo(tmp);
-      const reposDir = path.join(tmp, "repos");
+      const dataDir = path.join(tmp, "data");
+      const reposDir = path.join(dataDir, "repos");
 
       const realPreflightCache = createGitPreflightCache();
       const mockRemoteProbe = async (
@@ -660,7 +661,7 @@ describe("W1 + W2: Door campaigns.dry_run & runs.start base_ref enforcement", ()
         sql,
         natsUrl: "nats://127.0.0.1:4222",
         reposDir,
-        dataDir: tmp,
+        dataDir,
         gitPreflightCache: {
           ...realPreflightCache,
           probe: mockRemoteProbe,

@@ -6,7 +6,7 @@ import { describe, test } from "node:test";
 import { createUser } from "@nats-io/nkeys";
 import type { HarnessEvent, HarnessPlugin } from "@thermite/core/plugin";
 import { createGrantFromProfile } from "@thermite/core/policy";
-import { bootControlRuntime } from "../src/index.ts";
+import { bootControlRuntime, createMatmulSampleBareRepo } from "../src/index.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 import { submitWorkerTools } from "./helpers/worker-submit.ts";
@@ -191,7 +191,11 @@ describe("W5 (REQ-172): Durable Control-Restart Job Re-Attachment", () => {
         }
       })();
 
-      const repoPath = path.join(dataDir, "repos", "matmul-cpu.git");
+      const extRepoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-w5-repo-"));
+      const { bareRepoPath: repoPath } = await createMatmulSampleBareRepo(
+        extRepoRoot,
+        "matmul-cpu",
+      );
       const yaml = [
         "name: w5-restart-goal",
         "mode: goal",
@@ -330,16 +334,23 @@ describe("W5 (REQ-172): Durable Control-Restart Job Re-Attachment", () => {
       assert.ok(cleanRoomPayload, "re-attached clean-room payload must be captured");
       const crp = cleanRoomPayload as {
         limits?: { memoryMb?: number };
-        hiddenMounts?: Array<{ source?: string; target?: string }>;
+        hiddenMounts?: unknown;
+        runtime?: { hiddenArtifactMounts?: Array<{ artifact?: string; target?: string }> };
         resourceLease?: unknown;
         artifactUploadUrl?: string;
       };
       assert.ok((crp.limits?.memoryMb ?? 0) > 0, "re-attached clean-room job must include limits");
       assert.ok(crp.resourceLease, "re-attached clean-room job must include resourceLease");
       assert.ok(crp.artifactUploadUrl, "re-attached clean-room job must include artifactUploadUrl");
-      assert.deepEqual(crp.hiddenMounts, [
-        { kind: "bind", source: "hidden-fixture-set", target: "/data/hidden-fixtures" },
+      assert.equal(
+        crp.hiddenMounts,
+        undefined,
+        "re-attached clean-room job must NEVER emit raw host bind hiddenMounts (REQ-197 B2)",
+      );
+      assert.deepEqual(crp.runtime?.hiddenArtifactMounts, [
+        { artifact: "hidden-fixture-set", target: "/data/hidden-fixtures" },
       ]);
+      await fs.rm(extRepoRoot, { recursive: true, force: true });
     } finally {
       runnerStop1.abort();
       runnerStop2.abort();
@@ -356,6 +367,7 @@ describe("W5 (REQ-172): Durable Control-Restart Job Re-Attachment", () => {
 
   test("Control restarts mid-goal_clean_room AND crashed/absent runner job still cleans up cleanly after boot grace", async () => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-w5-cr-"));
+    const extRepoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-w5-cr-repo-"));
     const sql = await createTestPgSql();
     const bus1 = createTestBus();
     const bus2 = createTestBus();
@@ -411,7 +423,10 @@ describe("W5 (REQ-172): Durable Control-Restart Job Re-Attachment", () => {
         activeJobs: [],
       });
 
-      const repoPath = path.join(dataDir, "repos", "matmul-cpu.git");
+      const { bareRepoPath: repoPath } = await createMatmulSampleBareRepo(
+        extRepoRoot,
+        "matmul-cpu",
+      );
       const yaml = [
         "name: w5-cr-goal",
         "mode: goal",
@@ -575,6 +590,7 @@ describe("W5 (REQ-172): Durable Control-Restart Job Re-Attachment", () => {
       await bus2.close();
       await sql.end();
       await fs.rm(dataDir, { recursive: true, force: true });
+      await fs.rm(extRepoRoot, { recursive: true, force: true });
     }
   });
 });

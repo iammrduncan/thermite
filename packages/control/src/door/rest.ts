@@ -32,7 +32,12 @@ import { z } from "zod";
 import * as A from "../auth/index.ts";
 import type { ControlBus, LiveMessage, SubscriptionHandle } from "../bus/index.ts";
 import type { RunLiveBuffer } from "../engine/live-buffer.ts";
-import { type GitAuthContext, type GitCredentialStore, testGitConnection } from "../git/index.ts";
+import {
+  assertSafeLocalGitPath,
+  type GitAuthContext,
+  type GitCredentialStore,
+  testGitConnection,
+} from "../git/index.ts";
 import type { JobTokenStore } from "../git-http.ts";
 import type { ProviderModelCache } from "../providers/cache.ts";
 import * as Prov from "../providers/index.ts";
@@ -393,6 +398,7 @@ type O2 = {
   providerModelCache?: ProviderModelCache;
   providerAuthCoordinator?: Prov.ProviderAuthCoordinator;
   gitCredentialStore?: GitCredentialStore;
+  dataDir?: S;
   allowLoopbackGit?: boolean;
   resolveGitHost?: ResolveProviderHost;
   record?: ControlRecord;
@@ -2308,6 +2314,11 @@ export function createRestHandler(opts: RestHandlerOptions) {
         const validated = validateSafeRepoUrl(b.repoUrl);
         if (!validated.ok) {
           throw new ThermiteError("VALIDATION_ERROR", validated.error);
+        }
+        if (validated.parsed.transport === "local") {
+          await assertSafeLocalGitPath(b.repoUrl, {
+            dataDir: opts.dataDir?.trim() || process.env.THERMITE_DATA_DIR?.trim() || "",
+          });
         }
         const credId = optStr(b.credentialId);
         const inlineToken = optStr(b.token);

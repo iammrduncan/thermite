@@ -841,6 +841,7 @@ describe("W3 (REQ-170): Dynamic Multi-Pool Judge, Patient Queue Wait, Rejudge Po
 
   test("multi-node unpinned prepare_runtime prepares ALL eligible machines", async () => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-w3-prep-"));
+    const extRepoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-w3-repo-"));
     const sql = await createTestPgSql();
     const bus = createTestBus();
     const rt = await bootControlRuntime({
@@ -923,7 +924,10 @@ describe("W3 (REQ-170): Dynamic Multi-Pool Judge, Patient Queue Wait, Rejudge Po
         );
       }
 
-      const repoPath = path.join(dataDir, "repos", "matmul-cpu.git");
+      const { bareRepoPath: repoPath } = await createMatmulSampleBareRepo(
+        extRepoRoot,
+        "matmul-cpu",
+      );
       const yaml = [
         "name: w3-unpinned-prep",
         "mode: goal",
@@ -961,6 +965,7 @@ describe("W3 (REQ-170): Dynamic Multi-Pool Judge, Patient Queue Wait, Rejudge Po
       await bus.close();
       await sql.end();
       await fs.rm(dataDir, { recursive: true, force: true });
+      await fs.rm(extRepoRoot, { recursive: true, force: true });
     }
   });
 });

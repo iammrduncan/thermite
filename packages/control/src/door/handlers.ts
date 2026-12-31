@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { readdir, readFile, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { fromPublic } from "@nats-io/nkeys";
 import { THERMITE_VERSION } from "@thermite/core";
 import {
@@ -33,6 +33,10 @@ import {
   classifyCampaignDiff,
   diffRuntimeMounts,
   explainTeacherBootstrap,
+  findEditableDockerfileCopyOverlaps,
+  findEditableJudgeScriptOverlaps,
+  formatEditableDockerfileCopyWarnings,
+  formatEditableJudgeScriptOverlapWarnings,
   getCampaignFieldTiers,
   isUnpinnedRuntimeImage,
   isValidGitBaseRef,
@@ -109,6 +113,7 @@ import {
 } from "../campaigns/index.ts";
 import * as Prog from "../campaigns/progress.ts";
 import {
+  assertSafeLocalGitPath,
   createGitPreflightCache,
   type GitCredentialStore,
   type GitPreflightCache,
@@ -1078,6 +1083,62 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   const { record, sql: q, bus, pluginHost, natsUrl } = deps;
   const st = () => record.getState();
   const disp = (ev: M.DomainEvent) => record.dispatch(ev);
+  const effectiveDataDir = deps.dataDir?.trim() || process.env.THERMITE_DATA_DIR?.trim() || "";
+  const assertSafeLocalRepoUrl = async (rawUrl: S | undefined, label?: S): Promise<void> => {
+    const trimmed = rawUrl?.trim();
+    if (!trimmed) return;
+    const v = validateSafeRepoUrl(trimmed);
+    if (!v.ok)
+      throw new ThermiteError("VALIDATION_ERROR", label ? `${label}: ${v.error}` : v.error);
+    if (v.parsed.transport === "local") {
+      await assertSafeLocalGitPath(trimmed, { dataDir: effectiveDataDir });
+    }
+  };
+  const collectSafeLocalRepoError = async (rawUrl: S | undefined, label?: S): Promise<S | null> =>
+    assertSafeLocalRepoUrl(rawUrl, label).then(
+      () => null,
+      (err) => (err instanceof Error ? err.message : String(err)),
+    );
+  const readLocalRepoDockerfileText = async (
+    repoUrl: S | undefined,
+    relPath: S | undefined,
+  ): Promise<S | undefined> => {
+    const trimmedRepo = repoUrl?.trim();
+    const cleanRel = relPath
+      ?.trim()
+      .replaceAll("\\", "/")
+      .replace(/^(?:\.\/)+/, "");
+    if (!trimmedRepo || !cleanRel || cleanRel.startsWith("/") || cleanRel.split("/").includes(".."))
+      return undefined;
+    const v = validateSafeRepoUrl(trimmedRepo);
+    if (!v.ok || v.parsed.transport !== "local") return undefined;
+    try {
+      const realRoot = await realpath(
+        await assertSafeLocalGitPath(trimmedRepo, { dataDir: effectiveDataDir }),
+      );
+      const realFile = await realpath(resolve(realRoot, cleanRel));
+      const rel = relative(realRoot, realFile);
+      if (!rel || rel.startsWith("..") || rel.startsWith("/")) return undefined;
+      const buf = await readFile(realFile);
+      return buf.byteLength > 0 && buf.byteLength < 64 * 1024 ? buf.toString("utf8") : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const collectManifestAdvisories = (manifest: CampaignManifest, dockerfileText?: S) => {
+    const scriptWarnings = formatEditableJudgeScriptOverlapWarnings(
+      findEditableJudgeScriptOverlaps(manifest),
+    );
+    const dfSrc = dockerfileText ?? manifest.runtime?.dockerfileInline;
+    const runtimeWarnings = dfSrc
+      ? formatEditableDockerfileCopyWarnings(
+          findEditableDockerfileCopyOverlaps(dfSrc, manifest.editable_paths, {
+            context: manifest.runtime?.context,
+          }),
+        )
+      : [];
+    return { warnings: [...scriptWarnings, ...runtimeWarnings], runtimeWarnings };
+  };
   const runAt = new Map<S, S>();
   const kb =
     deps.kb ??
@@ -1392,6 +1453,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       status,
       wallPlugin,
       wallVersion,
+      ...(l?.wallBoundary ? { wallBoundary: l.wallBoundary } : {}),
       wallPassed,
       ...(l?.runnerVersion ? { runnerVersion: l.runnerVersion } : {}),
       devices,
@@ -1531,6 +1593,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
                 : {}),
               ...(l.runtimeCapabilities.allowNotebookEgress !== undefined
                 ? { allowNotebookEgress: l.runtimeCapabilities.allowNotebookEgress }
+                : {}),
+              ...(l.runtimeCapabilities.allowHostHiddenInputs !== undefined
+                ? { allowHostHiddenInputs: l.runtimeCapabilities.allowHostHiddenInputs }
                 : {}),
             },
           }
@@ -2301,8 +2366,32 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     if (modeReqs.devicePolicy === "none") return undefined;
     const rt = manifest.runtime;
     const mounts = rt?.mounts ?? [];
-    const requiredArtifacts = mounts.filter((m) => !m.optional).map((m) => m.artifact);
+    const hiddenMounts = manifest.judge?.hidden?.mounts ?? [];
+    const hasHiddenInputs = Boolean(
+      manifest.judge?.hidden?.repo ||
+        hiddenMounts.length > 0 ||
+        (manifest.judge?.hidden as { dynamic?: unknown } | undefined)?.dynamic,
+    );
+    const requiredArtifacts = [
+      ...new Set([...mounts, ...hiddenMounts].filter((m) => !m.optional).map((m) => m.artifact)),
+    ];
     const allMachines = Object.values(st().machines);
+    const pinnedIds = M.getPinnedMachineIds(manifest.resources);
+    const judgeEligibleMachines = (() => {
+      const pools = manifest.resources?.pools ?? [];
+      if (pools.length > 0) {
+        const ordered = M.resolvePoolPrecedence(pools, { role: "judge" });
+        const dedicated = ordered.filter((p) => p.role === "judge");
+        const judgePools = dedicated.length > 0 ? dedicated : ordered;
+        if (judgePools.every((p) => Boolean(p.machineId?.trim()))) {
+          const ids = new Set(judgePools.map((p) => p.machineId?.trim() ?? ""));
+          return matched.filter((m) => ids.has(m.machineId));
+        }
+      }
+      return M.filterMachinesByIsolationPreference(matched, pinnedIds);
+    })();
+    const judgeEligibleIds = new Set(judgeEligibleMachines.map((m) => m.machineId));
+    const publicTargetSet = new Set(mounts.map((x) => x.target.replace(/\/+$/, "")));
     const gpuPool = M.isGpuDevicePool(manifest.device);
     const devNorm = manifest.device.trim().toLowerCase();
     const wantsDockerfileBuild = Boolean(rt?.dockerfile || rt?.dockerfileInline);
@@ -2346,21 +2435,43 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const fetchableArtifacts: S[] = [];
       const cachedArtifacts: S[] = [];
       let estimatedDownloadBytes = 0;
-      for (const mount of mounts) {
-        const cls = classifyMountForMachine(mount, m, allMachines);
-        if (cls.status === "cached") {
-          cachedArtifacts.push(mount.artifact);
-        } else if (cls.status === "fetchable") {
-          fetchableArtifacts.push(mount.artifact);
-          if (cls.estimatedBytes !== undefined) estimatedDownloadBytes += cls.estimatedBytes;
-        } else if (!mount.optional) {
-          missingArtifacts.push(mount.artifact);
+      const checkMount = (mt: (typeof mounts)[number], hidden: boolean) => {
+        if (hidden && publicTargetSet.has(mt.target.replace(/\/+$/, ""))) {
           issues.push(
-            mount.provider
-              ? `Machine ${label} is missing artifact provider "${mount.provider}" or cached artifact '${mount.artifact}'.`
-              : `Machine ${label} is missing required read-only artifact '${mount.artifact}'. Register it in runner.json or select another machine.`,
+            `Hidden judge mount target '${mt.target}' collides with a runtime.mounts target.`,
           );
         }
+        const cls = classifyMountForMachine(mt, m, allMachines);
+        if (cls.status === "cached") {
+          if (!cachedArtifacts.includes(mt.artifact)) cachedArtifacts.push(mt.artifact);
+        } else if (cls.status === "fetchable") {
+          if (!fetchableArtifacts.includes(mt.artifact)) fetchableArtifacts.push(mt.artifact);
+          if (cls.estimatedBytes !== undefined) estimatedDownloadBytes += cls.estimatedBytes;
+        } else if (!mt.optional) {
+          if (!missingArtifacts.includes(mt.artifact)) missingArtifacts.push(mt.artifact);
+          const roleLbl = hidden ? "Judge machine" : "Machine";
+          const artLbl = hidden ? "hidden judge artifact" : "artifact";
+          issues.push(
+            mt.provider
+              ? `${roleLbl} ${label} is missing artifact provider "${mt.provider}" or cached ${artLbl} '${mt.artifact}'.`
+              : `${roleLbl} ${label} is missing required ${hidden ? "hidden judge" : "read-only"} artifact '${mt.artifact}'. Register it in runner.json or select another ${hidden ? "judge " : ""}machine.`,
+          );
+        }
+      };
+      for (const mount of mounts) checkMount(mount, false);
+      if (judgeEligibleIds.has(m.machineId)) {
+        const isHostWall =
+          m.wallBoundary === "app" || (!m.wallBoundary && m.wallPlugin === "wall-host");
+        if (
+          hasHiddenInputs &&
+          isHostWall &&
+          m.runtimeCapabilities?.allowHostHiddenInputs !== true
+        ) {
+          issues.push(
+            `Machine ${label} runs wall-host (boundary=app) and refuses hidden judge inputs unless allowHostHiddenInputs: true is configured on the runner.`,
+          );
+        }
+        for (const hm of hiddenMounts) checkMount(hm, true);
       }
       const storageTarget = m.runtimeCapabilities?.artifactStorage;
       const artifactsReady = missingArtifacts.length === 0;
@@ -2380,9 +2491,18 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       };
     });
     const anyReady = machineChecks.some((x) => x.ready);
-    const aggIssues = anyReady ? [] : [...new Set(machineChecks.flatMap((x) => x.issues ?? []))];
+    const judgeReady =
+      !hasHiddenInputs ||
+      (judgeEligibleIds.size > 0 &&
+        machineChecks.some((x) => judgeEligibleIds.has(x.machineId) && x.ready));
+    const overallReady = matched.length > 0 && anyReady && judgeReady;
+    const issueChecks =
+      hasHiddenInputs && judgeEligibleIds.size > 0
+        ? machineChecks.filter((x) => judgeEligibleIds.has(x.machineId))
+        : machineChecks;
+    const aggIssues = overallReady ? [] : [...new Set(issueChecks.flatMap((x) => x.issues ?? []))];
     return {
-      ready: matched.length > 0 && anyReady,
+      ready: overallReady,
       ...(requiredArtifacts.length ? { requiredArtifacts } : {}),
       machines: machineChecks,
       ...(aggIssues.length ? { issues: aggIssues } : {}),
@@ -3450,6 +3570,14 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     errors: S[],
   ) => {
     const requireRemotePush = manifest?.requireRemotePush === true;
+    const hiddenRepoErr = await collectSafeLocalRepoError(
+      manifest?.judge?.hidden?.repo?.url,
+      "judge.hidden.repo.url",
+    );
+    if (hiddenRepoErr) {
+      if (!errors.includes(hiddenRepoErr)) errors.push(hiddenRepoErr);
+      if (!warnings.includes(hiddenRepoErr)) warnings.push(hiddenRepoErr);
+    }
     if (!effectiveRepoUrl) {
       const probe = await gitPreflightCache.probe(undefined, null, { requireRemotePush });
       const gitWarnings = [...(probe.warnings ?? [])];
@@ -3458,13 +3586,14 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       }
       for (const w of gitWarnings) if (!warnings.includes(w)) warnings.push(w);
       return {
-        ok: !probe.blockedByRequireRemotePush,
+        ok: !probe.blockedByRequireRemotePush && !hiddenRepoErr,
         readable: probe.readable,
         pushable: probe.pushable,
         resolvedGitMode: probe.resolvedGitMode,
         ...(probe.pushCheckMethod ? { pushCheckMethod: probe.pushCheckMethod } : {}),
         clonePath: "/git/runs/<runId>.git",
         summary:
+          hiddenRepoErr ??
           probe.detail ??
           "No repository URL configured; Thermite will initialize an internal managed repository.",
         ...(gitWarnings.length ? { warnings: gitWarnings } : {}),
@@ -3483,6 +3612,19 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     }
     const parsed = validated.parsed;
     if (parsed.transport === "local") {
+      const localErr = await collectSafeLocalRepoError(effectiveRepoUrl);
+      if (localErr) {
+        if (!errors.includes(localErr)) errors.push(localErr);
+        if (!warnings.includes(localErr)) warnings.push(localErr);
+        return {
+          ok: false,
+          repoUrl: effectiveRepoUrl,
+          scheme: "local" as const,
+          readable: false,
+          pushable: false,
+          summary: localErr,
+        };
+      }
       if (gitCredentialId) {
         const msg = "Git credentials cannot be used with a local repository.";
         return {
@@ -3533,7 +3675,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       }
       for (const w of gitWarnings) if (!warnings.includes(w)) warnings.push(w);
       return {
-        ok,
+        ok: ok && !hiddenRepoErr,
         repoUrl: effectiveRepoUrl,
         scheme: "local" as const,
         readable: probe.readable,
@@ -3541,7 +3683,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         resolvedGitMode: probe.resolvedGitMode,
         ...(probe.pushCheckMethod ? { pushCheckMethod: probe.pushCheckMethod } : {}),
         clonePath: "/git/runs/<runId>.git",
-        summary,
+        summary: hiddenRepoErr ?? summary,
         ...(gitWarnings.length ? { warnings: gitWarnings } : {}),
       };
     }
@@ -3644,7 +3786,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     for (const w of probe.warnings ?? []) {
       if (!gitWarnings.includes(w)) gitWarnings.push(w);
     }
-    const ok = probe.readable && !probe.blockedByRequireRemotePush;
+    const ok = probe.readable && !probe.blockedByRequireRemotePush && !hiddenRepoErr;
     if (!ok && probe.error && !errors.includes(probe.error)) {
       errors.push(probe.error);
     }
@@ -3721,27 +3863,37 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const allowedCampaigns = resolveEffectiveCampaignScope(grant) ?? [];
       return RD.listCampaigns(q, allowedCampaigns, listOpts);
     },
-    "campaigns.validate": ({ yaml, repoUrl }) => {
+    "campaigns.validate": async ({ yaml, repoUrl }) => {
       const parsed = parseCampaignYaml(yaml);
       const modeRequirements = modeReqsFor(parsed.mode);
       const errors = [...parsed.errors];
       const cleanRepoUrl = trimOpt(repoUrl);
-      if (cleanRepoUrl) {
-        const rc = validateSafeRepoUrl(cleanRepoUrl);
-        if (!rc.ok && !errors.includes(rc.error)) errors.push(rc.error);
+      for (const [candidate, label] of [
+        [cleanRepoUrl, undefined],
+        [parsed.manifest?.repo, "repo"],
+        [parsed.manifest?.judge?.hidden?.repo?.url, "judge.hidden.repo.url"],
+      ] as const) {
+        const err = await collectSafeLocalRepoError(candidate, label);
+        if (err && !errors.includes(err)) errors.push(err);
       }
       if (parsed.manifest?.runtime !== undefined && !modeRequirements.supportsRuntimeConfig) {
         errors.push(
           `Mode "${parsed.mode}" does not support runtime configuration (supportsRuntimeConfig: false).`,
         );
       }
-      const runtimeWarnings = parsed.manifest
-        ? validateManifestRuntimeWarnings(parsed.manifest)
-        : [];
+      const adv = parsed.manifest
+        ? collectManifestAdvisories(parsed.manifest)
+        : { warnings: [], runtimeWarnings: [] };
+      const runtimeWarnings = [
+        ...(parsed.manifest ? validateManifestRuntimeWarnings(parsed.manifest) : []),
+        ...adv.runtimeWarnings,
+      ];
+      const warnings = [...parsed.warnings];
+      for (const w of adv.warnings) if (!warnings.includes(w)) warnings.push(w);
       return {
         valid: parsed.valid && errors.length === 0,
         errors,
-        warnings: parsed.warnings,
+        warnings,
         modeRequirements,
         ...(runtimeWarnings.length ? { runtimeWarnings } : {}),
       };
@@ -3770,7 +3922,28 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           `Mode "${p.mode}" does not support runtime configuration (supportsRuntimeConfig: false).`,
         );
       }
-      const runtimeWarnings = p.manifest ? validateManifestRuntimeWarnings(p.manifest) : [];
+      const effectiveRepoUrl = trimOpt(repoUrl) ?? trimOpt(p.manifest?.repo);
+      const localDfText =
+        p.manifest?.runtime?.dockerfile && !p.manifest.runtime.dockerfileInline
+          ? await readLocalRepoDockerfileText(effectiveRepoUrl, p.manifest.runtime.dockerfile)
+          : undefined;
+      const adv = p.manifest
+        ? collectManifestAdvisories(p.manifest, localDfText)
+        : { warnings: [], runtimeWarnings: [] };
+      const runtimeWarnings = [
+        ...(p.manifest ? validateManifestRuntimeWarnings(p.manifest) : []),
+        ...adv.runtimeWarnings,
+      ];
+      if (
+        p.valid &&
+        modeRequirements.devicePolicy !== "none" &&
+        matched.length > 0 &&
+        matched.every((m) => !M.isContainerIsolatedMachine(m))
+      ) {
+        runtimeWarnings.push(
+          "All matched machines run wall-host (app-level isolation without container boundaries); hidden judge inputs are refused by default unless allowHostHiddenInputs is enabled on the runner.",
+        );
+      }
       const warnings = [
         ...p.warnings,
         ...p.errors,
@@ -3778,6 +3951,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           ? [`No online machines match device "${dev}".`]
           : []),
       ];
+      for (const w of adv.warnings) if (!warnings.includes(w)) warnings.push(w);
       const hwSummary = formatMachineResourcesSummary(matched);
       const reqRes = p.manifest?.resources;
       const allocs = M.getMachineAllocations(reqRes);
@@ -3930,7 +4104,6 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             machineNames,
           )
         : undefined;
-      const effectiveRepoUrl = trimOpt(repoUrl) ?? trimOpt(p.manifest?.repo);
       const gitCheck = await buildDryRunGitCheck(
         effectiveRepoUrl,
         trimOpt(gitCredentialId),
@@ -3979,6 +4152,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const cleanGitCredId = trimOpt(gitCredentialId);
       let resolvedCredId: S | null = null;
       if (parsed.transport === "local") {
+        await assertSafeLocalGitPath(cleanRepoUrl, { dataDir: effectiveDataDir });
         check(
           !cleanGitCredId,
           "VALIDATION_ERROR",
@@ -4027,10 +4201,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const p = parseCampaignYaml(yaml);
       check(p.valid, "VALIDATION_ERROR", p.errors.join(" "));
       const cleanRepoUrl = trimOpt(repoUrl);
-      if (cleanRepoUrl) {
-        const rc = validateSafeRepoUrl(cleanRepoUrl);
-        check(rc.ok, "VALIDATION_ERROR", rc.ok ? "" : rc.error);
-      }
+      await assertSafeLocalRepoUrl(cleanRepoUrl);
+      await assertSafeLocalRepoUrl(p.manifest?.repo, "repo");
+      await assertSafeLocalRepoUrl(p.manifest?.judge?.hidden?.repo?.url, "judge.hidden.repo.url");
       const cleanGitCredId = trimOpt(gitCredentialId);
       if (cleanGitCredId) {
         const cred = deps.gitCredentialStore
@@ -4776,12 +4949,14 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         requireRemotePush ?? baseCfg.requireRemotePush ?? mf?.requireRemotePush ?? false;
       let gitAuthCtx = null;
       if (repoUrl) {
+        await assertSafeLocalRepoUrl(repoUrl);
         const safeUrl = validateSafeRepoUrl(repoUrl);
         check(safeUrl.ok, "VALIDATION_ERROR", safeUrl.ok ? "" : safeUrl.error);
         if (safeUrl.ok && safeUrl.parsed.transport !== "local" && deps.gitCredentialStore) {
           gitAuthCtx = await deps.gitCredentialStore.resolveAuth(repoUrl, gitCredId);
         }
       }
+      await assertSafeLocalRepoUrl(mf?.judge?.hidden?.repo?.url, "judge.hidden.repo.url");
       const gitProbe = await (async () => {
         try {
           return await gitPreflightCache.probe(repoUrl ?? null, gitAuthCtx, {
@@ -5414,6 +5589,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             "Active run campaign cannot leave runtime.bootstrap: true unresolved.",
           );
         }
+        await assertSafeLocalRepoUrl(nextManifest.repo, "repo");
+        await assertSafeLocalRepoUrl(
+          nextManifest.judge?.hidden?.repo?.url,
+          "judge.hidden.repo.url",
+        );
         if (nextManifest.runtime !== undefined && !modeReqsFor(run.mode).supportsRuntimeConfig) {
           return fail(
             "VALIDATION_ERROR",
@@ -5991,6 +6171,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         return fail("VALIDATION_ERROR", "Confirmed goal campaign must define at least one goal.");
       }
       const confirmedManifest = p.manifest;
+      await assertSafeLocalRepoUrl(confirmedManifest.repo, "repo");
+      await assertSafeLocalRepoUrl(
+        confirmedManifest.judge?.hidden?.repo?.url,
+        "judge.hidden.repo.url",
+      );
       let nextPatch: M.RunConfigPatch | undefined;
       if (patch) {
         for (const k of Object.keys(patch)) {
@@ -7087,7 +7272,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         await A.unconsumeJoinToken(q, machineId).catch(() => {});
         throw err;
       }
-      const { devices, wallPlugin, wallVersion, runnerVersion } = i;
+      const { devices, wallPlugin, wallVersion, wallBoundary, runnerVersion } = i;
       const cleanRunnerVersion = runnerVersion?.trim();
       await disp({
         type: "machine.enrolled",
@@ -7095,6 +7280,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         devices,
         wallPlugin,
         wallVersion,
+        ...(wallBoundary ? { wallBoundary } : {}),
         ...(cleanRunnerVersion ? { runnerVersion: cleanRunnerVersion } : {}),
       });
       const recommendedArtifactPlugins: S[] = [];

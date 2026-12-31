@@ -2108,7 +2108,7 @@ function handleCoreAction(
             hostname: "local-host",
             platform: "linux",
             arch: "x64",
-            wallMode: "host",
+            wallMode: "container",
             detectedAt: nowIso,
             devices: state.machines[0]?.devices ?? [],
           },

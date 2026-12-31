@@ -451,7 +451,7 @@ describe("goal-audit-20261206 P1 (REQ-093..095 Control Engine, Clean-Room, Queue
     };
 
     const rt = await bootControlRuntime({
-      dataDir: tmpRt,
+      dataDir: path.join(tmpRt, "data"),
       sql: sqlRt,
       bus: busRt,
       host: "127.0.0.1",

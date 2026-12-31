@@ -1941,6 +1941,66 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
     }
   };
 
+  const classifyHiddenJudgeActionHold = async (
+    action: ActionDef,
+    rawInput: Readonly<Record<string, unknown>> | undefined,
+    effectiveGrant: PolicyGrant,
+    nowMs: number,
+  ): Promise<{ mandatoryHold: boolean; requiredCapability?: Capability; reason?: string }> => {
+    const hold = (reason: string) => ({
+      mandatoryHold: true,
+      requiredCapability: action.capability,
+      reason,
+    });
+    let yaml = typeof rawInput?.yaml === "string" ? rawInput.yaml : "";
+    if (!yaml.trim() && action.name === "runs.confirm_bootstrap") {
+      const runId = typeof rawInput?.runId === "string" ? rawInput.runId.trim() : "";
+      if (!runId || !opts.door.getAction("runs.get"))
+        return hold("Unable to inspect bootstrap proposal YAML for judge.hidden contract.");
+      try {
+        const r = await opts.door.execute(
+          "runs.get",
+          { runId },
+          { principalId: THERMY_AGENT_PRINCIPAL_ID, grant: effectiveGrant, nowMs },
+        );
+        const p =
+          isPlainObj(r) && isPlainObj(r.bootstrap) && isPlainObj(r.bootstrap.proposal)
+            ? r.bootstrap.proposal
+            : null;
+        yaml = typeof p?.yaml === "string" ? p.yaml : "";
+      } catch {
+        return hold("Failed to read bootstrap proposal YAML for judge.hidden classification.");
+      }
+    }
+    if (!yaml.trim()) {
+      return action.name === "runs.confirm_bootstrap"
+        ? hold("Bootstrap confirmation YAML is unavailable for judge.hidden inspection.")
+        : { mandatoryHold: false };
+    }
+    try {
+      const [rawObj, parsed] = [parseSimpleYaml(yaml), parseCampaignYaml(yaml)];
+      const h = parsed.manifest?.judge?.hidden as
+        | { repo?: unknown; mounts?: readonly unknown[]; dynamic?: unknown }
+        | undefined;
+      const rh =
+        isPlainObj(rawObj.judge) && isPlainObj(rawObj.judge.hidden) ? rawObj.judge.hidden : null;
+      const fields = [
+        ...(h?.repo || rh?.repo ? ["judge.hidden.repo"] : []),
+        ...((h?.mounts?.length ?? 0) > 0 || (Array.isArray(rh?.mounts) && rh.mounts.length > 0)
+          ? ["judge.hidden.mounts"]
+          : []),
+        ...(h?.dynamic || rh?.dynamic ? ["judge.hidden.dynamic"] : []),
+      ];
+      return fields.length
+        ? hold(
+            `Action "${action.name}" declares hidden judge contract (${fields.join(", ")}) and requires explicit per-call human approval.`,
+          )
+        : { mandatoryHold: false };
+    } catch {
+      return hold(`Unable to parse campaign YAML in "${action.name}" for judge.hidden inspection.`);
+    }
+  };
+
   const classifyActionMandatoryHold = async (
     action: ActionDef,
     parsedInput: Readonly<Record<string, unknown>> | undefined,
@@ -1984,6 +2044,9 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
     }
     if (action.name === "runs.update_campaign") {
       return classifyUpdateCampaignMandatoryHold(parsedInput, effectiveGrant, nowMs);
+    }
+    if (action.name === "campaigns.create" || action.name === "runs.confirm_bootstrap") {
+      return classifyHiddenJudgeActionHold(action, parsedInput, effectiveGrant, nowMs);
     }
     return { mandatoryHold: false };
   };
@@ -2047,23 +2110,30 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
           `Action "${action.name}" requires explicit per-call human approval.`,
       };
     }
-    if (action.name === "runs.update_campaign") {
-      if (params.input?.dryRun === true) {
+    if (
+      action.name === "runs.update_campaign" ||
+      action.name === "campaigns.create" ||
+      action.name === "runs.confirm_bootstrap"
+    ) {
+      if (action.name === "runs.update_campaign" && params.input?.dryRun === true) {
         return { mandatoryHold: false };
       }
       if (params.cachedMandatoryHold !== undefined) {
+        const fallbackCap: Capability =
+          action.name === "runs.update_campaign" ? "runs:edit_judge" : action.capability;
         return {
           mandatoryHold: params.cachedMandatoryHold,
           ...(params.cachedRequiredCapability
             ? { requiredCapability: params.cachedRequiredCapability }
             : params.cachedMandatoryHold
-              ? { requiredCapability: "runs:edit_judge" }
+              ? { requiredCapability: fallbackCap }
               : {}),
           ...(params.cachedReason ? { reason: params.cachedReason } : {}),
         };
       }
       const effectiveGrant = params.callerGrant ? getEffectiveGrant(params.callerGrant) : baseGrant;
-      return classifyUpdateCampaignMandatoryHold(
+      return classifyActionMandatoryHold(
+        action,
         params.input,
         effectiveGrant,
         params.nowMs ?? now(),

@@ -285,6 +285,7 @@ describe("W2 Control (REQ-169): recentShelved prompts, polish mode, and discard_
 
   test("runtime parks with 0 LLM calls when awaiting manual promotions.approve, stays active for hidden-goal polish, and rotates sessionGen with wipHandoff=false on discard_wip", async () => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-w2-rt-"));
+    const extRepoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-w2-repo-"));
     const sql = await createTestPgSql();
     const bus = createTestBus();
 
@@ -409,7 +410,10 @@ describe("W2 Control (REQ-169): recentShelved prompts, polish mode, and discard_
         }
       })();
 
-      const repoPath = path.join(dataDir, "repos", "matmul-cpu.git");
+      const { bareRepoPath: repoPath } = await createMatmulSampleBareRepo(
+        extRepoRoot,
+        "matmul-cpu",
+      );
       const hiddenYaml = [
         "name: w2-hidden-polish",
         "mode: goal",
@@ -537,6 +541,7 @@ describe("W2 Control (REQ-169): recentShelved prompts, polish mode, and discard_
       await bus.close();
       await sql.end();
       await fs.rm(dataDir, { recursive: true, force: true });
+      await fs.rm(extRepoRoot, { recursive: true, force: true });
     }
   });
 });

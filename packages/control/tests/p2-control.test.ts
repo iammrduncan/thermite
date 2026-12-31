@@ -246,9 +246,10 @@ function createFakeRunnerBus(opts: {
 //    Fractional Drain Bypass & poolCheck / poolUtilization
 // ---------------------------------------------------------------------------
 test("REQ-097: fractional admission, <=16 runner cap, bootId crash reclaim, MIG devices refresh, drain bypass, poolCheck & poolUtilization", async () => {
-  const dataDir = await mkdtemp(join(tmpdir(), "thermite-p2-req097-"));
+  const workRoot = await mkdtemp(join(tmpdir(), "thermite-p2-req097-"));
+  const dataDir = join(workRoot, "data");
   const sql = await createTestPgSql();
-  const bareRepo = await createLocalBareRepo(dataDir, "frac-repo", {
+  const bareRepo = await createLocalBareRepo(workRoot, "frac-repo", {
     "kernel.c": "int k(void) { return 1; }\n",
   });
 
@@ -563,7 +564,7 @@ test("REQ-097: fractional admission, <=16 runner cap, bootId crash reclaim, MIG 
   } finally {
     await rt.close();
     await sql.end();
-    await rm(dataDir, { recursive: true, force: true });
+    await rm(workRoot, { recursive: true, force: true });
   }
 });
 
@@ -572,9 +573,10 @@ test("REQ-097: fractional admission, <=16 runner cap, bootId crash reclaim, MIG 
 //    4 -> 3 -> 4 Draining Re-arm (zero duplicate laneId) + apply_now Selective Abort
 // ---------------------------------------------------------------------------
 test("REQ-097: non-destructive live reconcileTopology across code & research modes (4->3->4 re-arm + apply_now selective abort)", async () => {
-  const dataDir = await mkdtemp(join(tmpdir(), "thermite-p2-reconcile-"));
+  const workRoot = await mkdtemp(join(tmpdir(), "thermite-p2-reconcile-"));
+  const dataDir = join(workRoot, "data");
   const sql = await createTestPgSql();
-  const bareRepo = await createLocalBareRepo(dataDir, "scale-repo", {
+  const bareRepo = await createLocalBareRepo(workRoot, "scale-repo", {
     "app.c": "int f(void) { return 0; }\n",
   });
 
@@ -818,7 +820,7 @@ test("REQ-097: non-destructive live reconcileTopology across code & research mod
   } finally {
     await rt.close();
     await sql.end();
-    await rm(dataDir, { recursive: true, force: true });
+    await rm(workRoot, { recursive: true, force: true });
   }
 });
 
@@ -827,12 +829,13 @@ test("REQ-097: non-destructive live reconcileTopology across code & research mod
 //    cleanupRunAlternates & /git/runs/:runId.git/* HTTP Auth & Read-Only Guard
 // ---------------------------------------------------------------------------
 test("REQ-098: real 3-mode git preflight, offline validate, /git/runs/:runId.git/* auth, and cleanupRunAlternates on runs.close", async () => {
-  const dataDir = await mkdtemp(join(tmpdir(), "thermite-p2-req098-"));
+  const workRoot = await mkdtemp(join(tmpdir(), "thermite-p2-req098-"));
+  const dataDir = join(workRoot, "data");
   const sql = await createTestPgSql();
-  const writableBare = await createLocalBareRepo(dataDir, "writable-repo", {
+  const writableBare = await createLocalBareRepo(workRoot, "writable-repo", {
     "README.md": "# Writable Repo\n",
   });
-  const readonlyBare = await createLocalBareRepo(dataDir, "readonly-repo", {
+  const readonlyBare = await createLocalBareRepo(workRoot, "readonly-repo", {
     "README.md": "# Readonly Repo\n",
   });
   await chmod(readonlyBare, 0o555);
@@ -943,7 +946,7 @@ test("REQ-098: real 3-mode git preflight, offline validate, /git/runs/:runId.git
     const badRepoYaml = [
       "name: missing-repo",
       "mode: goal",
-      `repo: ${join(dataDir, "does-not-exist.git")}`,
+      `repo: ${join(workRoot, "does-not-exist.git")}`,
       "device: cpu",
       "editable_paths: [README.md]",
       'build: "true"',
@@ -1448,9 +1451,10 @@ test("REQ-099 (Hill-Climb): secondaryMetrics tiebreak, informationalMetrics zero
   );
 
   // Part B: E2E Hill-Climb score.target + CampaignHandoffV1 + opt-in maxFailedAttempts
-  const dataDir = await mkdtemp(join(tmpdir(), "thermite-p2-hc-e2e-"));
+  const workRoot = await mkdtemp(join(tmpdir(), "thermite-p2-hc-e2e-"));
+  const dataDir = join(workRoot, "data");
   const sql = await createTestPgSql();
-  const bareRepo = await createLocalBareRepo(dataDir, "hc-e2e-repo", {
+  const bareRepo = await createLocalBareRepo(workRoot, "hc-e2e-repo", {
     "kernel.c": "int speed(void) { return 10; }\n",
   });
   const baselineSha = await git(["rev-parse", "main"], bareRepo);
@@ -1696,7 +1700,7 @@ test("REQ-099 (Hill-Climb): secondaryMetrics tiebreak, informationalMetrics zero
   } finally {
     await rt.close();
     await sql.end();
-    await rm(dataDir, { recursive: true, force: true });
+    await rm(workRoot, { recursive: true, force: true });
   }
 });
 
@@ -2272,9 +2276,10 @@ test("REQ-100: evalGoal enforces guards, buildGoalStepSpecs forwards timeoutMs/c
 //    a single paused lane after audit_hold resolution
 // ---------------------------------------------------------------------------
 test("REQ-097 regression: ensureLaneSpawned preserves entry.poolId binding on single-lane resume", async () => {
-  const dataDir = await mkdtemp(join(tmpdir(), "thermite-p2-pool-resume-"));
+  const workRoot = await mkdtemp(join(tmpdir(), "thermite-p2-pool-resume-"));
+  const dataDir = join(workRoot, "data");
   const sql = await createTestPgSql();
-  const bareRepo = await createLocalBareRepo(dataDir, "pool-resume-repo", {
+  const bareRepo = await createLocalBareRepo(workRoot, "pool-resume-repo", {
     "app.c": "int f(void) { return 0; }\n",
   });
 
@@ -2504,14 +2509,15 @@ test("REQ-097 regression: ensureLaneSpawned preserves entry.poolId binding on si
   } finally {
     await rt.close();
     await sql.end();
-    await rm(dataDir, { recursive: true, force: true });
+    await rm(workRoot, { recursive: true, force: true });
   }
 });
 
 test("13. REQ-097 regression: pool-only machine pinning, split judge/worker GPU deviceIds & per-slot CPU/RAM limits, and judge slot queueing", async () => {
-  const dataDir = await mkdtemp(join(tmpdir(), "thermite-p2-pool-pin-"));
+  const workRoot = await mkdtemp(join(tmpdir(), "thermite-p2-pool-pin-"));
+  const dataDir = join(workRoot, "data");
   const sql = await createTestPgSql();
-  const bareRepo = await createLocalBareRepo(dataDir, "pool-pin-repo", {
+  const bareRepo = await createLocalBareRepo(workRoot, "pool-pin-repo", {
     "app.c": "int f(void) { return 1; }\n",
   });
 
@@ -2882,6 +2888,6 @@ test("13. REQ-097 regression: pool-only machine pinning, split judge/worker GPU 
   } finally {
     await rt.close();
     await sql.end();
-    await rm(dataDir, { recursive: true, force: true });
+    await rm(workRoot, { recursive: true, force: true });
   }
 });
