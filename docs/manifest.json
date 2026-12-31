@@ -100,7 +100,7 @@
       "slug": "add-a-runner",
       "aliases": ["pkg-runner"],
       "title": "Add a Runner",
-      "description": "Enroll Linux or macOS Apple Silicon compute runners directly, over WebRTC P2P, or over Tailscale/WireGuard; verify wall proofs; and upgrade, drain, or retire machines.",
+      "description": "Enroll Linux or macOS Apple Silicon compute runners directly, over WebRTC P2P, or over Tailscale/WireGuard; verify wall proofs; and upgrade, drain, retire, or delete machines.",
       "section": "How-to",
       "repoPath": "docs/how-to/add-a-runner.md",
       "format": "markdown",

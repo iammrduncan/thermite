@@ -107,7 +107,7 @@ You should now see **Start your first campaign** with your local machine listed 
 ## What you have built
 
 - A running 3-service Compose stack (`control`, authenticated NATS JetStream, and PostgreSQL 18) managed by `systemd`.
-- An enrolled local host runner (`thermite-runner.service`) running under its dedicated `thermite-runner` system user (`/var/lib/thermite-runner`, isolated from Control's secrets and data), using rootless container isolation when available or falling back cleanly to `--wall host`.
+- An enrolled local host runner (`thermite-runner.service`) running under its dedicated `thermite-runner` system user (`/var/lib/thermite-runner`, isolated from Control's secrets and data), defaulting to `wall-container` when a container engine is reachable by `thermite-runner` and falling back honestly to `wall-host` otherwise.
 - An authenticated owner account and a verified model provider connected to Control.
 
 ## Next steps

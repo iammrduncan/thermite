@@ -50,6 +50,15 @@ Use this symptom-to-fix checklist when a runner fails to join or pass its wall s
 - **Cause:** Both `wall-container` and `wall-host` probe `git --version` during `selfTest()` because runners fetch candidate commits via Control's read-only Git Smart HTTP mirror.
 - **Fix:** Install `git` on the runner host (`apt install git`, `dnf install git`, or Xcode Command Line Tools on macOS) and re-run `thermite join` or restart `thermite-runner.service`.
 
+### Symptom: Local attach fails with `Container wall requires upgrading thermite-runner.service`
+
+- **Cause:** Explicit `wall-container` enrollment was requested on a host whose existing `/etc/systemd/system/thermite-runner.service` unit still contains legacy `User=thermite` or `NoNewPrivileges=yes`. Because `thermite-control.service` runs under `ProtectSystem=strict`, Control refuses to rewrite host systemd units automatically and fails fast before consuming a join token.
+- **Fix:** Run the explicit host migration command once on the Control host, then retry attaching or configuring the local runner:
+  ```sh
+  sudo thermite upgrade-local-runner
+  ```
+  This migrates the unit to `User=thermite-runner`, provisions `/var/lib/thermite-runner/tmp` (`TMPDIR`) and rootless Podman prerequisites, and writes the container-capable `thermite-runner.service` unit (`Delegate=yes`, without `NoNewPrivileges=yes`).
+
 ### Symptom: `wall-container` fails `selfTest()` with engine, `subuid`, or permission errors
 
 - **Cause:** Podman or Docker is unreachable under the active runner UID (`podman info` / `docker info` fails), rootless Podman `subuid`/`subgid`, user linger, `XDG_RUNTIME_DIR`, or systemd `Delegate=yes` is missing, `NoNewPrivileges=yes` is blocking `newuidmap`/`newgidmap`, the host runs Docker-only (where `thermite-runner` is intentionally kept out of the host-root-equivalent `docker` group), or the default wall image (`docker.io/library/alpine:3.20`) cannot be pulled.

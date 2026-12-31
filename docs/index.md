@@ -45,7 +45,7 @@ Task-focused guides for running campaigns, working with Thermy, and operating yo
 
 ### Compute and models
 
-- [Add a runner](how-to/add-a-runner.md) — join Linux or macOS Apple Silicon machines directly, over WebRTC P2P (`--pair`), or over Tailscale/WireGuard (`--via`), verify wall proofs, and drain or retire hardware.
+- [Add a runner](how-to/add-a-runner.md) — join Linux or macOS Apple Silicon machines directly, over WebRTC P2P (`--pair`), or over Tailscale/WireGuard (`--via`), verify wall proofs, and drain, retire, or delete hardware.
 - [Allocate compute and GPU pools](how-to/allocate-compute-and-gpu-pools.md) — configure multi-machine slices, exclusive GPU / physical testbench pinning, MIG/MPS fractional shares, role-scoped `judge`/`worker` pools, noise-free benchmarking, and the local host runner.
 - [Configure models and providers](how-to/configure-models-and-providers.md) — connect hosted or local LAN providers, set defaults, split roles and teachers, refresh live `/models`, and track token spend.
 - [Configure runtimes and artifacts](how-to/configure-runtimes-and-artifacts.md) — declare container runtimes, run two-phase online prepare and offline execution, pass through GPUs via CDI, and mount read-only host or ML weight artifacts.

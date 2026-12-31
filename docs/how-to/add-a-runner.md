@@ -1,6 +1,6 @@
 ---
 title: Add a runner
-description: Enroll Linux or macOS Apple Silicon compute runners directly, over WebRTC P2P, or over Tailscale/WireGuard; verify wall proofs; and upgrade, drain, or retire machines.
+description: Enroll Linux or macOS Apple Silicon compute runners directly, over WebRTC P2P, or over Tailscale/WireGuard; verify wall proofs; and upgrade, drain, retire, or delete machines.
 diataxis: how-to
 ---
 
@@ -152,7 +152,7 @@ Open **Compute** (`#/compute`) and click the new machine to open **Machine Detai
 thermite machines reverify --machine-id <machineId>
 ```
 
-## Upgrade, drain, or retire a runner
+## Upgrade, drain, retire, or delete a runner
 
 - **Upgrade in place (no new join token required):** Preserves `runner.json` and `runner.nk` (`/var/lib/thermite/runner/` on standalone `join.sh` runners, or `/var/lib/thermite-runner/` on a `setup.sh` local host runner) and restarts the OS service:
 
@@ -167,13 +167,25 @@ thermite machines reverify --machine-id <machineId>
   thermite machines undrain --machine-id <machineId>
   ```
 
-- **Disconnect and retire permanently:** Run on the runner host to remove local enrollment files and retire the machine record in Control:
+- **Disconnect and retire permanently (`POST /v1/machines/:machineId/retire`):** Stops scheduling, cancels active jobs, revokes NATS runner credentials, and keeps the machine visible in **Compute** as **Retired**. Run on the runner host to remove local enrollment files and retire the machine record in Control:
 
   ```sh
   thermite leave --retire
   ```
 
-  Or retire an offline machine directly from Control via `thermite machines retire --machine-id <machineId>`.
+  Or retire a machine directly from Control via **Compute** / **Machine Detail** or the CLI:
+
+  ```sh
+  thermite machines retire --machine-id <machineId> --reason "Decommissioned"
+  ```
+
+- **Delete a retired machine (`DELETE /v1/machines/:machineId`):** Once a machine is **Retired** and has zero active jobs, permanently remove its row from **Compute** and clean up plugin presence tables (while preserving historical runs, attempts, events, logs, and telemetry). Open **Compute** (`#/compute`) and choose **Delete** from the retired row's `⋯` menu, click **Delete machine** in **Machine Detail** (`#/compute/:machineId`), or run:
+
+  ```sh
+  thermite machines delete --machine-id <machineId> --reason "Decommissioned"
+  ```
+
+  Attempting to delete a non-retired machine or one with active jobs returns `409 CONFLICT`; retire the machine first.
 
 You are done when the machine appears **Online** in **Compute** with passing wall proofs and ready devices.
 

@@ -9,10 +9,10 @@ Thermite v1 defines one typed action surface across `packages/core/src/api/actio
 | Metric | Value |
 | --- | --- |
 | Schema / Core version | `1.0.0-alpha.4` |
-| Core actions (`CORE_ACTIONS`) | **96** |
+| Core actions (`CORE_ACTIONS`) | **97** |
 | Bundled Control plugin actions (6 default-on plugins) | **59** |
-| Total default-on actions | **155** |
-| MCP tool coverage | **155 / 155 (100%)** |
+| Total default-on actions | **156** |
+| MCP tool coverage | **156 / 156 (100%)** |
 | Special non-MCP endpoints | **33** |
 | First-class ergonomic CLI commands | **20** |
 | Host wrapper lifecycle commands | **5** |
@@ -23,15 +23,15 @@ Every Core and bundled plugin action checks a single capability through `@thermi
 
 | Profile / Principal | Kind | Allowed Actions | Coverage | Summary |
 | --- | --- | --- | --- | --- |
-| `viewer` | Read-only token | **58 / 155** | 37% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
-| `operator` | Day-to-day operator | **119 / 155** | 77% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
-| `autonomous_delegate` | Full campaign delegation | **134 / 155** | 86% | End-to-end campaign operations (including promotions, needs, settings, terminal, read-only Thermy, and plugins) excluding `tokens:manage`, `plugins:manage`, and `thermy:{chat,approve,manage}`. |
-| `owner` | Full control (`*`) | **155 / 155** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
-| `run_worker` | Internal agent (blocked) | **0 / 155** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
-| `run_advisor` | Internal agent (blocked) | **0 / 155** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
+| `viewer` | Read-only token | **58 / 156** | 37% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
+| `operator` | Day-to-day operator | **120 / 156** | 77% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
+| `autonomous_delegate` | Full campaign delegation | **135 / 156** | 87% | End-to-end campaign operations (including promotions, needs, settings, terminal, read-only Thermy, and plugins) excluding `tokens:manage`, `plugins:manage`, and `thermy:{chat,approve,manage}`. |
+| `owner` | Full control (`*`) | **156 / 156** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
+| `run_worker` | Internal agent (blocked) | **0 / 156** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
+| `run_advisor` | Internal agent (blocked) | **0 / 156** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
 
 <details>
-<summary>Per-action PolicyGrant matrix (155 actions across 4 profiles + 2 blocked internal principals)</summary>
+<summary>Per-action PolicyGrant matrix (156 actions across 4 profiles + 2 blocked internal principals)</summary>
 
 | Action | Capability | `viewer` | `operator` | `autonomous_delegate` | `owner` | `run_worker` | `run_advisor` |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -95,6 +95,7 @@ Every Core and bundled plugin action checks a single capability through `@thermi
 | `machines.drain` | `compute:manage` | — | Yes | Yes | Yes | — | — |
 | `machines.undrain` | `compute:manage` | — | Yes | Yes | Yes | — | — |
 | `machines.retire` | `compute:manage` | — | Yes | Yes | Yes | — | — |
+| `machines.delete` | `compute:manage` | — | Yes | Yes | Yes | — | — |
 | `kb.collections_list` | `kb:read` | Yes | Yes | Yes | Yes | — | — |
 | `kb.collection_create` | `kb:write` | — | Yes | Yes | Yes | — | — |
 | `kb.collection_update` | `kb:write` | — | Yes | Yes | Yes | — | — |
@@ -193,7 +194,7 @@ Every Core and bundled plugin action checks a single capability through `@thermi
 
 </details>
 
-## Core Actions (96)
+## Core Actions (97)
 
 All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mcp`, filtered per caller `PolicyGrant`), and CLI (`thermite <group> <subcommand>` with `--json` output and `--camelCase` / `--kebab-case` / `--snake_case` flags).
 
@@ -327,7 +328,7 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 
 ### `machines`
 
-*13 actions.*
+*14 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
@@ -343,7 +344,8 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`machines.set_artifact_plugins`**<br>Configure enabled runner-side artifact provider plugins on a machine. | `PATCH /v1/machines/:machineId/artifact-plugins` | `machines_set_artifact_plugins` | `thermite machines set-artifact-plugins` | `compute:manage`<br>idempotent | `machineId` (string, required) — Enrolled compute machine ID to configure.<br>`artifactPlugins` (string[], required) — Artifact provider plugin slugs to enable on the runner (replaces active list). |
 | **`machines.drain`**<br>Drain compute machine. | `POST /v1/machines/:machineId/drain` | `machines_drain` | `thermite machines drain` | `compute:manage`<br>idempotent | `machineId` (string, required) — Unique enrolled machine identifier.<br>`reason` (string, optional) — Optional operator reason recorded in the machine audit trail. |
 | **`machines.undrain`**<br>Restore a draining compute machine to online or offline without clearing degraded state. | `POST /v1/machines/:machineId/undrain` | `machines_undrain` | `thermite machines undrain` | `compute:manage`<br>idempotent | `machineId` (string, required) — Unique enrolled machine identifier.<br>`reason` (string, optional) — Optional operator reason recorded in the machine audit trail. |
-| **`machines.retire`**<br>Retire compute machine. | `DELETE /v1/machines/:machineId` | `machines_retire` | `thermite machines retire` | `compute:manage`<br>idempotent, destructive | `machineId` (string, required) — Unique enrolled machine identifier.<br>`reason` (string, optional) — Optional operator reason recorded in the machine audit trail. |
+| **`machines.retire`**<br>Retire compute machine. | `POST /v1/machines/:machineId/retire` | `machines_retire` | `thermite machines retire` | `compute:manage`<br>idempotent, destructive | `machineId` (string, required) — Unique enrolled machine identifier.<br>`reason` (string, optional) — Optional operator reason recorded in the machine audit trail. |
+| **`machines.delete`**<br>Permanently delete a retired compute machine. | `DELETE /v1/machines/:machineId` | `machines_delete` | `thermite machines delete` | `compute:manage`<br>destructive | `machineId` (string, required) — Unique enrolled machine identifier.<br>`reason` (string, optional) — Optional operator reason recorded in the machine audit trail. |
 
 ### `kb`
 
@@ -587,7 +589,7 @@ The Control server exposes 33 non-MCP HTTP/WebSocket endpoints for unauthenticat
 
 ## First-Class Ergonomic CLI & Host Commands (20 CLI + 5 Host)
 
-In addition to auto-generating commands for all 155 default-on actions (96 Core + 59 Bundled Plugins), the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
+In addition to auto-generating commands for all 156 default-on actions (97 Core + 59 Bundled Plugins), the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
 
 | Command | Usage | Layer | Purpose |
 | --- | --- | --- | --- |

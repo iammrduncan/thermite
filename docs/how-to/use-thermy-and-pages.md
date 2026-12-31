@@ -149,6 +149,7 @@ Interactive Thermy sessions (Workbench, `⌘J` overlay, Home, and Inbox replies)
 - **Runner join token minting** (`machines.token_create`)
 - **Local host runner configuration** (`machines.local_host_configure`)
 - **Runner artifact provider changes** (`machines.set_artifact_plugins`), plus any opted-in plugin action declaring `thermy: { exposed: true, mandatoryHold: true }`
+- **Retired machine deletion** (`machines.delete`)
 
 These calls always display an inline approval card offering only **Allow once** and **Deny** (**Always allow** is never offered and cannot be saved), even when permission mode is **`Auto`** or **`Yolo`**. Autonomous background event reactions are strictly read-only and never invoke mutating tools or open approval cards.
 
