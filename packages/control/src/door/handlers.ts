@@ -1129,11 +1129,7 @@ type LaneResetExecOpts = Readonly<{
   reason?: S;
   getGen?: (lid: S) => number;
   aborted?: ReadonlyMap<S, boolean>;
-  shelveWip?: (
-    lid: S,
-    run?: M.RunState,
-    lane?: M.LaneState,
-  ) => Promise<M.LaneShelvedWip | undefined>;
+  shelveWip?: (lid: S, r?: M.RunState, l?: M.LaneState) => Promise<M.LaneShelvedWip | undefined>;
   postReset?: (lid: S, state: M.ControlState, gen: number) => boolean;
 }>;
 
@@ -1211,7 +1207,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   const { record, sql: q, bus, pluginHost, natsUrl } = deps;
   const st = () => record.getState();
   const disp = (ev: M.DomainEvent) => record.dispatch(ev);
-  const resetIdem = new Map<S, Promise<OutputOf<"runs.reset_lane">>>();
+  const resetIdem = new Map<S, { fp: S; p: Promise<OutputOf<"runs.reset_lane">> }>();
   const effectiveDataDir = deps.dataDir?.trim() || process.env.THERMITE_DATA_DIR?.trim() || "";
   const assertSafeLocalRepoUrl = async (rawUrl: S | undefined, label?: S): Promise<void> => {
     const trimmed = rawUrl?.trim();
@@ -6449,28 +6445,32 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     },
     "runs.reset_lane": (inp, ctx) => {
       const { runId, laneId, mode = "fresh_session", note, reason, idempotencyKey } = inp;
-      const { actor, nowMs } = ctx;
-      const ik = idempotencyKey?.trim();
-      const key = ik ? `${actor.principalId}:${runId}:${laneId}:${mode}:${ik}` : "";
-      const hit = key ? resetIdem.get(key) : undefined;
-      if (hit) return hit;
+      const [{ actor, nowMs }, ik] = [ctx, idempotencyKey?.trim()];
       const [n, rsn] = [note?.trim() || undefined, reason?.trim() || undefined];
+      const key = ik ? [actor.principalId, runId, ik].join("\0") : "";
+      const fp = key ? [laneId, mode, n ?? "", rsn ?? ""].join("\0") : "";
+      const hit = key ? resetIdem.get(key) : undefined;
+      if (hit) {
+        check(hit.fp === fp, "CONFLICT", "Idempotency key reused with different parameters.");
+        return hit.p;
+      }
       const req = { runId, laneId, mode, ...(n ? { note: n } : {}) };
+      const fbOpts = { runId, mode, actor, reason: rsn };
       const run = deps.onLaneReset
         ? deps.onLaneReset({ ...req, ...(rsn && { reason: rsn }), actor, nowMs })
-        : executeLaneResetPlan(record, validateLaneResetRequest(st(), req), {
-            runId,
-            mode,
-            actor,
-            reason: rsn,
-          }).then((lanes) => ({ runId, mode, lanes }));
+        : executeLaneResetPlan(record, validateLaneResetRequest(st(), req), fbOpts).then(
+            (lanes) => ({ runId, mode, lanes }),
+          );
       if (!key) return run;
-      if (resetIdem.size >= 256) resetIdem.clear();
+      if (resetIdem.size >= 256) {
+        const oldest = resetIdem.keys().next().value;
+        if (oldest !== undefined) resetIdem.delete(oldest);
+      }
       const p = run.catch((e) => {
         resetIdem.delete(key);
         throw e;
       });
-      resetIdem.set(key, p);
+      resetIdem.set(key, { fp, p });
       return p;
     },
     "ideas.list": ({

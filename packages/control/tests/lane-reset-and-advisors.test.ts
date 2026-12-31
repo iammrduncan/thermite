@@ -49,9 +49,8 @@ test("W1/W2/W4/W5 lane recovery, prompts, skills & live runs.reset_lane E2E", as
     ...base,
     sessionId: spec.sessionId,
     async *runTurn(prompt, opts) {
-      if (spec.role !== "worker" || !spec.sessionId.startsWith("run_")) {
-        return void (yield { type: "turn_end", stopReason: "end_turn" });
-      }
+      const isW = spec.role === "worker" && spec.sessionId.startsWith("run_");
+      if (!isW) return void (yield { type: "turn_end", stopReason: "end_turn" });
       const sig = opts?.signal ?? new AbortController().signal;
       const fn = (n: string, a: Record<string, unknown>) =>
         spec.tools.find((t) => t.name === n)?.execute(a, { callId: n, signal: sig });
@@ -123,6 +122,8 @@ test("W1/W2/W4/W5 lane recovery, prompts, skills & live runs.reset_lane E2E", as
     const l0 = r1.lanes[0];
     assert.ok(l0?.abortedInFlightTurn && l0?.queuedNote && l0?.sessionGen === 1);
     assert.deepEqual(await rst(r1In), r1);
+    await errC(rst({ ...r1In, note: "Other" }), "CONFLICT");
+    await errC(rst({ ...r1In, mode: "discard_wip" }), "CONFLICT");
     await t2P;
     assert.ok(stH.ok2 && st().runs[runId]?.lanes["lane-1"]?.wipCommitRef);
     const a1 = { runId, attemptId: "a1", laneId: "lane-1", commitRef: "c1", summary: "P" };
@@ -132,8 +133,7 @@ test("W1/W2/W4/W5 lane recovery, prompts, skills & live runs.reset_lane E2E", as
     await rec.dispatch({ ...j1, judgeVersion: "1", verdict: { outcome: "pass", confidence: 1 } });
     await rec.dispatch({ ...n1, summary: "H", scope: { laneId: "lane-1", attemptId: "a1" } });
     sigs.get("go2")?.();
-    const r2 = { runId, laneId: "lane-2", mode: "resume" as const };
-    const before = stH.l2;
+    const [r2, before] = [{ runId, laneId: "lane-2", mode: "resume" as const }, stH.l2];
     await rst(r2);
     assert.equal((await rst(r2)).lanes[0]?.skippedReason, "already_active");
     await new Promise((r) => setTimeout(r, 120));
