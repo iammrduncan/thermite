@@ -38,7 +38,7 @@ Task-focused guides for running campaigns, working with Thermy, and operating yo
 ### Campaigns and runs
 
 - [Create a campaign](how-to/create-a-campaign.md) — draft, dry-run validate, and launch a campaign from the Web UI (Thermy guided, Template + Thermy, or Full Manual) or CLI, including the metric-reporting contract and spend caps.
-- [Steer and edit a run](how-to/steer-and-edit-a-run.md) — monitor `Live trace`, steer lanes live or with persistent rules, apply tiered in-place config edits, switch models mid-run, and recover paused runs.
+- [Steer and edit a run](how-to/steer-and-edit-a-run.md) — monitor `Live trace`, steer lanes live or with persistent rules, reset or pause worker lanes (`runs.reset_lane`), apply tiered in-place config edits, switch models mid-run, and recover paused runs.
 - [Review attempts, Ideas Queue, and holds](how-to/review-attempts-ideas-and-holds.md) — read diffs, durable logs, artifacts, and `Results`; manage `Inspector › Queue`; resolve all 11 Need kinds and Auditor holds; and rejudge or invalidate verdicts.
 - [Use Thermy and Pages](how-to/use-thermy-and-pages.md) — work from Morning Desk Home written summaries, Gmail-style Inbox with autonomous STE briefings, the `⌘J` contextual overlay, Event reactions, bundled `$skill` playbooks, slash commands, and versioned Thermy Pages.
 - [Connect Git and deliver champions](how-to/connect-git-and-deliver-champions.md) — configure SSH deploy keys and HTTPS PATs for GitHub, GitLab Enterprise, and Gitea, deliver PRs/tags, apply `thermite pull` bundles, and follow non-AI Postgres and RAG PR walkthroughs.
@@ -64,7 +64,7 @@ Task-focused guides for running campaigns, working with Thermy, and operating yo
 - [Manage policy tokens and MCP clients](how-to/manage-tokens-and-mcp.md) — mint scoped `PolicyGrant` tokens, export `THERMITE_TOKEN` for CLI workflows, connect Claude Code / Cursor / Codex / Antigravity to `POST /mcp`, and audit or revoke grants.
 - [Operate NATS and run air-gapped](how-to/operate-nats-and-airgapped.md) — tune NATS JetStream streams in **Setup › NATS Bus**, use the WSS `/nats` proxy, enable `offlineMode`, audit outbound hosts, and deploy offline with Compose.
 - [Back up, update, and operate](how-to/backup-update-and-operate.md) — run `thermite up`/`down`/`logs`/`status`, manage owner profile/password, back up and restore both databases, upgrade Control and runners safely, rotate keys, and uninstall.
-- [Troubleshoot](how-to/troubleshoot.md) — diagnose runner joins, wall self-tests, build loops, `model_not_found`, version drift, and offline mode.
+- [Troubleshoot](how-to/troubleshoot.md) — diagnose runner joins, wall self-tests, build loops, compacted or all-paused worker lanes (`allLanesPaused`), `model_not_found`, version drift, and offline mode.
 - [Develop from source](how-to/develop-from-source.md) — run the zero-container `dev:portal` playground or full local stack from a source checkout.
 
 ## Reference

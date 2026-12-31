@@ -1,6 +1,6 @@
 ---
 title: Troubleshoot Thermite Control, runners, and runs
-description: Diagnose and resolve runner join, NAT/Tailscale/CDI, wall.selfTest(), Disallowed editable path(s), build_loop, model_not_found, RUNNER_UPGRADE_REQUIRED, runner artifact provider, and Thermy offlineMode issues.
+description: Diagnose and resolve runner join, NAT/Tailscale/CDI, wall.selfTest(), Disallowed editable path(s), build_loop, compaction/tool-loop and allLanesPaused lane stalls, model_not_found, RUNNER_UPGRADE_REQUIRED, runner artifact provider, and Thermy offlineMode issues.
 diataxis: how-to
 ---
 
@@ -162,7 +162,7 @@ Use this symptom-to-fix checklist when a runner fails to join or pass its wall s
 
 ### Symptom: Run shows `status: "running"` with `allLanesPaused: true` and `progressSummary` `"all lanes paused (...)"`
 
-- **Cause:** Every configured worker lane is either paused (`manual`, breaker, or `audit_hold`/`audit_timeout`) or parked on a current-epoch passing Goal attempt awaiting `audit_hold` review (`all lanes paused (audit review)`, `all lanes paused (manual)`, `all lanes paused (breaker)`, or `all lanes paused`).
+- **Cause:** Every configured worker lane is either paused (`manual`, breaker, or `audit_hold`/`audit_timeout`) or parked on a current-epoch passing Goal attempt awaiting `audit_hold` or `audit_timeout` review (`all lanes paused (audit review)`, `all lanes paused (manual)`, `all lanes paused (breaker)`, or `all lanes paused`).
 - **Fix:**
   1. Inspect per-lane `pauseReason` and `sessionGen` alongside open Needs:
      ```sh

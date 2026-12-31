@@ -22,4 +22,4 @@ description: Diagnose and recover stalled, build-looping, or non-converging goal
 
 ## 3. Tier discipline & ask-gated mutations
 - Never trigger a **Tier 3** comparability break (`confirmComparabilityBreak: true`, bumps `judgeEpoch` + re-baselines) when a **Tier 2** edit or directive works.
-- Preview edits first with `thermite_runs_update_campaign` (`dryRun: true`) before calling ask-gated `thermite_runs_update_campaign`, `thermite_runs_set_frontier`, `thermite_runs_directives_mutate`, `thermite_runs_trigger_teacher`, or `thermite_needs_resolve`.
+- Preview edits first with `thermite_runs_update_campaign` (`dryRun: true`) before calling ask-gated `thermite_runs_update_campaign`, `thermite_runs_set_frontier`, `thermite_runs_directives_mutate`, `thermite_runs_trigger_teacher`, `thermite_runs_reset_lane`, or `thermite_needs_resolve`.

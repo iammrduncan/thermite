@@ -64,7 +64,7 @@
     {
       "slug": "steer-and-edit-a-run",
       "title": "Steer and Edit a Run",
-      "description": "Watch Live trace, steer active lanes or save persistent rules, edit a running campaign in place across all 4 mutability tiers, switch models mid-run, and recover paused runs.",
+      "description": "Watch Live trace, steer active lanes or save persistent rules, reset or pause individual worker lanes, edit a running campaign in place across all 4 mutability tiers, switch models mid-run, and recover paused runs.",
       "section": "How-to",
       "repoPath": "docs/how-to/steer-and-edit-a-run.md",
       "format": "markdown",
@@ -250,7 +250,7 @@
     {
       "slug": "troubleshoot",
       "title": "Troubleshoot Control, Runners, and Runs",
-      "description": "Diagnose and resolve runner join, NAT/Tailscale/CDI, wall.selfTest(), Disallowed editable path(s), build_loop, model_not_found, RUNNER_UPGRADE_REQUIRED, runner artifact provider, and Thermy offlineMode issues.",
+      "description": "Diagnose and resolve runner join, NAT/Tailscale/CDI, wall.selfTest(), Disallowed editable path(s), build_loop, compaction/tool-loop and allLanesPaused lane stalls, model_not_found, RUNNER_UPGRADE_REQUIRED, runner artifact provider, and Thermy offlineMode issues.",
       "section": "How-to",
       "repoPath": "docs/how-to/troubleshoot.md",
       "format": "markdown",
