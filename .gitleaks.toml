@@ -134,6 +134,8 @@ regexes = [
   '''^thm_join_unconstrained_tok_12345$''',
   '''^thm_join_constrained_tok_67890$''',
   '''^thm_join_12345678$''',
+  '''^thm_join_legacy_nnp_tok_12345$''',
+  '''^thm_join_legacy_usr_tok_67890$''',
 ]
 
 [[allowlists]]

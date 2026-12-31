@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 type R<T> = Readonly<T>;
@@ -38,14 +38,18 @@ const XML: Record<string, string> = {
   "'": "&apos;",
 };
 const xml = (v: string) => v.replace(/[&<>"']/g, (c) => XML[c] ?? c);
-const envPairs = (dir: string, env?: Env) =>
-  [...new Map([["THERMITE_RUNNER_CONFIG_DIR", dir], ...Object.entries(env ?? {})])].sort(
-    ([a], [b]) => a.localeCompare(b),
-  );
+const envPairs = (dir: string, env?: Env, wallMode?: "container" | "host") => {
+  const entries: Array<[string, string]> = [["THERMITE_RUNNER_CONFIG_DIR", dir]];
+  if (wallMode === "container" && !Object.hasOwn(env ?? {}, "TMPDIR")) {
+    entries.push(["TMPDIR", join(dir, "tmp")]);
+  }
+  entries.push(...Object.entries(env ?? {}));
+  return [...new Map(entries)].sort(([a], [b]) => a.localeCompare(b));
+};
 
 export function renderSystemdUnit(opts: SystemdUnitOptions): string {
   const [exec, dir] = [oneLine(opts.execStart, "execStart"), oneLine(opts.configDir, "configDir")];
-  const envs = envPairs(dir, opts.env)
+  const envs = envPairs(dir, opts.env, opts.wallMode)
     .map(
       ([k, v]) => `Environment="${oneLine(k, "env")}=${oneLine(v, k).replace(/[\\"]/g, "\\$&")}"`,
     )
@@ -74,6 +78,11 @@ export function renderLaunchdPlist(opts: LaunchdPlistOptions): string {
 export async function writeServiceFile(opts: WriteServiceOptions): Promise<ServiceFileResult> {
   await mkdir(opts.outDir, { recursive: true });
   const darwin = opts.platform === "darwin";
+  if (opts.platform === "linux" && opts.wallMode === "container") {
+    const tmpDir = join(opts.configDir, "tmp");
+    await mkdir(tmpDir, { recursive: true, mode: 0o700 });
+    await chmod(tmpDir, 0o700);
+  }
   const label = opts.label ?? "com.usethermite.runner";
   const plist = label.endsWith(".plist") ? label : `${label}.plist`;
   const file = darwin ? plist : (opts.unitName ?? "thermite-runner.service");

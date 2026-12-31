@@ -85,6 +85,7 @@ type R3 = {
   hiddenFeedbackCategory?: string;
   finishedAt?: number;
   runtimeImageDigest?: string;
+  runtimeImageTag?: string;
   runtimeCacheHit?: boolean;
   stepResults?: readonly M.JobStepResult[];
   cacheReclaimedBytes?: number;

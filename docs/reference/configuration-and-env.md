@@ -56,6 +56,7 @@ Complete reference for environment variables, network ports, and filesystem path
 | `THERMITE_WS_FALLBACK_URL` | *(from `runner.json`)* | Optional `ws://` or `wss://` NATS WebSocket fallback URL override (credentials in URL rejected). |
 | `THERMITE_WALL_IMAGE` | `docker.io/library/alpine:3.20` | Container wall self-test image pre-pulled by `join.sh` when installing `--wall container`. |
 | `THERMITE_LOCAL_HOST_JSON` | `/var/lib/thermite/data/local-host.json` | Optional path override used by `join.sh` when syncing an enrolled local runner's `machineId` and wall metadata back into Control's local-host descriptor. |
+| `THERMITE_LOCAL_RUNNER_DIR` | `/var/lib/thermite-runner` | Local host runner config directory auto-detected by `join.sh --upgrade` when `--config-dir` is omitted and `/var/lib/thermite/runner/runner.json` is absent. |
 
 > Note: Runner-local policy options live in `runner.json` under `runtimePolicy` (never campaign YAML), including `allowHostHiddenInputs` (`false` by default — must be set to `true` on the runner host to permit `judge.hidden.*` inputs on unsandboxed `wall-host`), `allowDockerfileBuild`, `requireDigestPin`, `imagePolicyMode`, `allowedImages`, `allowedHostEnv`, `artifactPlugins`, `lockArtifactPlugins`, and `allowNotebookEgress`. On `setup.sh` Control hosts, set runner-specific environment overrides (`THERMITE_PLUGINS_DIR`, `THERMITE_NATS_PREFER_WS`, `THERMITE_WS_FALLBACK_URL`) in `/etc/thermite/runner.env` (`0600 root:root`), not `/etc/thermite/thermite.env`.
 

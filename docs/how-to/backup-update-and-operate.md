@@ -113,7 +113,9 @@ What `thermite update` (`deploy/thermite`) does:
 
 `thermite update` updates **only the `control` container image** — it does **not** overwrite `/opt/thermite/app`, create OS users, edit `/etc/subuid`/`/etc/subgid`, or rewrite `/etc/systemd/system/thermite-runner.service` (by design, `thermite-control.service` runs under `ProtectSystem=strict` so Control-triggered updates cannot mutate host accounts or systemd units).
 
-To migrate an existing pre-`v1.0.0-alpha.5` local `thermite-runner.service` unit off Control's legacy `thermite` user (or switch an existing `wall-host` unit to `wall-container` once rootless containers are reachable as `thermite-runner`), run the explicit privileged host migration command once on the Control host (or re-run `setup.sh`):
+> **Upgrading from pre-`v1.0.0-alpha.5` hosts:** Re-run `setup.sh` first so `/opt/thermite/thermite`, `/opt/thermite/app`, `thermite-control.service`, and `thermite-runner.service` are refreshed to `v1.0.0-alpha.5` (older `/opt/thermite/thermite` installs do not yet include `upgrade-local-runner` or the rootless-Podman-compatible `thermite-control.service` unit).
+
+Once the host wrapper is on `v1.0.0-alpha.5` or newer, you can migrate an existing local `thermite-runner.service` unit off Control's legacy `thermite` user (or switch an existing `wall-host` unit to `wall-container` once rootless containers are reachable as `thermite-runner`) with:
 
 ```sh
 sudo thermite upgrade-local-runner

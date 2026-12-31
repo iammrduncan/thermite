@@ -39,6 +39,10 @@ info() {
   printf 'thermite: %s\n' "$*"
 }
 
+warn() {
+  printf 'thermite: warning: %s\n' "$*" >&2
+}
+
 env_get() {
   local file="$1"
   local key="$2"
@@ -821,11 +825,29 @@ run_as_thermite_runner() {
     if command -v runuser >/dev/null 2>&1; then
       runuser -u thermite-runner -- env HOME="$THERMITE_RUNNER_DATA" XDG_RUNTIME_DIR="/run/user/${r_uid}" "$@"
     else
-      su -s /bin/sh thermite-runner -c 'exec "$@"' _ env HOME="$THERMITE_RUNNER_DATA" XDG_RUNTIME_DIR="/run/user/${r_uid}" "$@"
+      su -s /bin/sh thermite-runner -c 'exec "$@"' -- _ env HOME="$THERMITE_RUNNER_DATA" XDG_RUNTIME_DIR="/run/user/${r_uid}" "$@"
     fi
   else
     "$@"
   fi
+}
+
+chown_runner_state_dir() {
+  local dir="$1"
+  [[ ! -L "$dir" ]] || die "Refusing symlinked path: ${dir}"
+  if [[ "$(id -u)" -eq 0 ]] && id -u thermite-runner >/dev/null 2>&1; then
+    chown thermite-runner:thermite-runner "$dir" || return 1
+  fi
+  chmod 0700 "$dir" || return 1
+  local entry target
+  for entry in runner.json runner.nk bus-ca.pem dedup.json tmp; do
+    target="${dir}/${entry}"
+    if [[ -e "$target" && ! -L "$target" ]]; then
+      if [[ "$(id -u)" -eq 0 ]] && id -u thermite-runner >/dev/null 2>&1; then
+        chown thermite-runner:thermite-runner "$target" || return 1
+      fi
+    fi
+  done
 }
 
 probe_runner_container_engine() {
@@ -917,7 +939,7 @@ sync_local_host_json_from_runner() {
     if (machineId) obj.machineId = machineId;
     const eng = process.argv[4];
     if (eng === "docker" || eng === "podman") obj.containerEngine = eng;
-    else if (!process.argv[7] && obj.containerEngine !== "docker" && obj.containerEngine !== "podman") obj.containerEngine = null;
+    else if (obj.containerEngine === undefined || (!process.argv[7] && obj.containerEngine !== "docker" && obj.containerEngine !== "podman")) obj.containerEngine = null;
     if (!process.argv[7]) {
       if (process.argv[3]) obj.allowedDevices = process.argv[3].split(",").filter(Boolean);
       else delete obj.allowedDevices;
@@ -962,17 +984,53 @@ migrate_runner_env_file() {
   fi
 }
 
+write_control_service_unit() {
+  local dest="${1:-${THERMITE_SYSTEMD_DIR}/thermite-control.service}"
+  [[ ! -L "$dest" ]] || die "Refusing symlinked path: ${dest}"
+  local tmp
+  tmp="$(mktemp "${THERMITE_SYSTEMD_DIR}/.thermite-control.service.XXXXXX")"
+  cat > "$tmp" <<'EOF'
+[Unit]
+Description=Apply queued Thermite Control host actions
+Documentation=https://usethermite.com
+After=thermite.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/thermite
+EnvironmentFile=-/etc/thermite/thermite.env
+ExecStart=/usr/local/bin/thermite apply
+TimeoutStartSec=600
+UMask=0077
+PrivateTmp=yes
+InaccessiblePaths=/home /root
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/thermite /var/lib/thermite -/var/lib/thermite-runner /etc/thermite -/var/lib/containers -/run/libpod -/run/containers -/run/crun -/run/netns -/run/podman -/var/lib/docker -/run/docker.sock -/run/user
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 0644 "$tmp" && mv -f -- "$tmp" "$dest"
+}
+
 write_local_runner_service_unit() {
   local wall_mode="${1:-host}" dest="${THERMITE_SYSTEMD_DIR}/thermite-runner.service"
   [[ ! -L "$dest" ]] || die "Refusing symlinked path: ${dest}"
-  local r_uid="" extra_env="" wall_line="NoNewPrivileges=yes"
+  local r_uid="" extra_env="" extra_unit="" wall_line="NoNewPrivileges=yes"
   if id -u thermite-runner >/dev/null 2>&1; then r_uid="$(id -u thermite-runner)"; fi
   if [[ "$wall_mode" == "container" ]]; then
     local runner_tmp="${THERMITE_RUNNER_DATA}/tmp"
     ensure_runner_tmp_dir "$THERMITE_RUNNER_DATA" || return 1
     wall_line="Delegate=yes"
     extra_env=$'\n'"Environment=\"TMPDIR=${runner_tmp}\""
-    [[ -z "$r_uid" ]] || extra_env="${extra_env}"$'\n'"Environment=\"XDG_RUNTIME_DIR=/run/user/${r_uid}\""
+    if [[ -n "$r_uid" ]]; then
+      extra_env="${extra_env}"$'\n'"Environment=\"XDG_RUNTIME_DIR=/run/user/${r_uid}\""
+      extra_unit=$'\n'"Wants=user-runtime-dir@${r_uid}.service"$'\n'"After=user-runtime-dir@${r_uid}.service"
+    fi
   fi
   local tmp; tmp="$(mktemp "${THERMITE_SYSTEMD_DIR}/.thermite-runner.service.XXXXXX")"
   cat > "$tmp" <<EOF
@@ -980,7 +1038,7 @@ write_local_runner_service_unit() {
 Description=Thermite Hardware Runner
 Documentation=https://usethermite.com
 After=network-online.target thermite.service
-Wants=network-online.target
+Wants=network-online.target${extra_unit}
 ConditionPathExists=${THERMITE_RUNNER_DATA}/runner.json
 
 [Service]
@@ -1065,7 +1123,7 @@ cmd_upgrade_local_runner() {
   done
 
   mkdir -p -- "$THERMITE_RUNNER_DATA"
-  chown -R thermite-runner:thermite-runner "$THERMITE_RUNNER_DATA" && chmod 0700 "$THERMITE_RUNNER_DATA"
+  chown_runner_state_dir "$THERMITE_RUNNER_DATA"
   migrate_runner_env_file
 
   if [[ "$no_start" -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
@@ -1081,7 +1139,7 @@ cmd_upgrade_local_runner() {
     info "migrated local runner state from ${legacy_dir} to ${THERMITE_RUNNER_DATA}"
   fi
 
-  chown -R thermite-runner:thermite-runner "$THERMITE_RUNNER_DATA" && chmod 0700 "$THERMITE_RUNNER_DATA"
+  chown_runner_state_dir "$THERMITE_RUNNER_DATA"
   local sec
   for sec in runner.json runner.nk bus-ca.pem; do
     [[ -f "${THERMITE_RUNNER_DATA}/${sec}" && ! -L "${THERMITE_RUNNER_DATA}/${sec}" ]] && chmod 0600 "${THERMITE_RUNNER_DATA}/${sec}"
@@ -1090,9 +1148,15 @@ cmd_upgrade_local_runner() {
   if command -v podman >/dev/null 2>&1; then
     ensure_subid_range /etc/subuid thermite-runner
     ensure_subid_range /etc/subgid thermite-runner
-    command -v loginctl >/dev/null 2>&1 && loginctl enable-linger thermite-runner >/dev/null 2>&1 || true
     local r_uid runtime_dir
     r_uid="$(id -u thermite-runner)"
+    if command -v loginctl >/dev/null 2>&1; then
+      if ! loginctl enable-linger thermite-runner >/dev/null 2>&1; then
+        warn "failed to enable systemd linger for thermite-runner (loginctl enable-linger thermite-runner); rootless container runtime dir /run/user/${r_uid} may not persist across reboots"
+      fi
+    else
+      warn "loginctl not found; could not enable linger for thermite-runner (rootless Podman may require /run/user/${r_uid} across reboots)"
+    fi
     runtime_dir="/run/user/${r_uid}"
     if [[ ! -d "$runtime_dir" && ! -L "$runtime_dir" ]]; then
       mkdir -p -- "$runtime_dir" 2>/dev/null || true
@@ -1111,12 +1175,21 @@ cmd_upgrade_local_runner() {
   fi
 
   if [[ -d "$THERMITE_SYSTEMD_DIR" ]]; then
+    local control_unit="${THERMITE_SYSTEMD_DIR}/thermite-control.service"
+    if [[ -f "$control_unit" && ! -L "$control_unit" ]]; then
+      write_control_service_unit "$control_unit"
+    fi
     write_local_runner_service_unit "$wall_mode"
     if [[ "$no_start" -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
       systemctl daemon-reload
       systemctl enable thermite-runner.service >/dev/null 2>&1 || true
       [[ -f "${THERMITE_RUNNER_DATA}/runner.json" ]] && { systemctl restart thermite-runner.service || return 1; }
     fi
+  fi
+  if [[ -f "${THERMITE_RUNNER_DATA}/runner.json" ]]; then
+    local probed_engine=""
+    probed_engine="$(probe_runner_container_engine || true)"
+    sync_local_host_json_from_runner "" "$wall_mode" "" "$probed_engine" "1"
   fi
   [[ "$no_start" -eq 1 ]] || info "upgraded local runner to user 'thermite-runner' (${THERMITE_RUNNER_DATA}, wall=${wall_mode})"
 }
@@ -1191,10 +1264,7 @@ cmd_enroll_local_runner() {
   cleanup_runner_probe_tmp "$runner_tmp"
   [[ "$join_rc" -eq 0 ]] || return "$join_rc"
 
-  if [[ "$(id -u)" -eq 0 ]] && id -u thermite-runner >/dev/null 2>&1; then
-    chown -R thermite-runner:thermite-runner "$runner_dir" || return 1
-    chmod 0700 "$runner_dir" || return 1
-  fi
+  chown_runner_state_dir "$runner_dir" || return 1
 
   local constraints_payload='{"allowedDevices":null}'
   if [[ -n "$devices" ]]; then

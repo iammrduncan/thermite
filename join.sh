@@ -11,6 +11,7 @@ PAIR_TOKEN="" VIA_MODE="" SIGNAL_URL="" TURN_URL="" TS_KEY_FILE=""
 RUNNER_NAME=""
 WALL_MODE=""
 CONFIG_DIR=""
+CONFIG_DIR_EXPLICIT=0
 DEVICE_PLUGINS=""
 ARTIFACT_PLUGINS=""
 NO_ARTIFACT_PLUGINS=0
@@ -30,6 +31,7 @@ THERMITE_NODE_DIST_URL="${THERMITE_NODE_DIST_URL:-https://nodejs.org/dist}"
 THERMITE_WALL_IMAGE="${THERMITE_WALL_IMAGE:-docker.io/library/alpine:3.20}"
 THERMITE_CDI_OUTPUT="${THERMITE_CDI_OUTPUT:-/etc/cdi/nvidia.yaml}"
 THERMITE_LOCAL_HOST_JSON="${THERMITE_LOCAL_HOST_JSON:-/var/lib/thermite/data/local-host.json}"
+THERMITE_LOCAL_RUNNER_DIR="${THERMITE_LOCAL_RUNNER_DIR:-/var/lib/thermite-runner}"
 
 usage() {
   cat <<'EOF'
@@ -140,10 +142,12 @@ while [ $# -gt 0 ]; do
     --config-dir)
       [ $# -ge 2 ] || die "--config-dir requires a directory path."
       CONFIG_DIR="$2"
+      CONFIG_DIR_EXPLICIT=1
       shift 2
       ;;
     --config-dir=*)
       CONFIG_DIR="${1#*=}"
+      CONFIG_DIR_EXPLICIT=1
       shift
       ;;
     --device-plugin)
@@ -265,6 +269,9 @@ case "$WALL_MODE" in
 esac
 
 if [ "$UPGRADE_MODE" -eq 1 ]; then
+  if [ "$CONFIG_DIR_EXPLICIT" -eq 0 ] && [ ! -f "${CONFIG_DIR}/runner.json" ] && [ -f "${THERMITE_LOCAL_RUNNER_DIR}/runner.json" ]; then
+    CONFIG_DIR="$THERMITE_LOCAL_RUNNER_DIR"
+  fi
   _cfg_norm="${CONFIG_DIR%/}"
   _app_norm="${THERMITE_RUNNER_APP_DIR%/}"
   case "$_cfg_norm" in
@@ -1006,6 +1013,8 @@ install_thin_runner_bundle() {
     _moved_node=1
   fi
 
+  chmod -R a+rX "$_stage"
+
   _backup=""
   if [ -e "$THERMITE_RUNNER_APP_DIR" ]; then
     _backup="$(mktemp -d "${_parent}/.thermite-runner-old.XXXXXX")"
@@ -1038,6 +1047,7 @@ install_runner_wrapper() {
   _wrapper_dir="${THERMITE_RUNNER_APP_DIR}/bin"
   _wrapper="${_wrapper_dir}/thermite"
   mkdir -p -- "$_wrapper_dir"
+  chmod 0755 "$_wrapper_dir"
   _escaped_app="$(printf '%s' "$THERMITE_RUNNER_APP_DIR" | sed "s/'/'\\\\''/g")"
   _w_tmp="$(mktemp "${_wrapper_dir}/.thermite-wrap.XXXXXX")"
   cat > "$_w_tmp" <<EOF
@@ -1050,8 +1060,36 @@ EOF
   chmod 0755 "$_w_tmp"
   mv -f -- "$_w_tmp" "$_wrapper"
 
+  _preserve_host_wrapper=0
+  _host_home="${THERMITE_HOME:-/opt/thermite}"
+  _host_home="${_host_home%/}"
+  _host_wrapper="${_host_home}/thermite"
+  if [ -L "$THERMITE_BIN_LINK" ] && command -v readlink >/dev/null 2>&1; then
+    _cur_link_target="$(readlink "$THERMITE_BIN_LINK" 2>/dev/null || true)"
+    if [ "$_cur_link_target" = "/opt/thermite/thermite" ] || [ "$_cur_link_target" = "$_host_wrapper" ]; then
+      _preserve_host_wrapper=1
+    fi
+  fi
+  if [ "$_preserve_host_wrapper" -eq 0 ] && [ "$THERMITE_BIN_LINK" = "/usr/local/bin/thermite" ]; then
+    if [ -f "/opt/thermite/compose.yaml" ] && [ -e "/opt/thermite/thermite" ]; then
+      _preserve_host_wrapper=1
+    fi
+  fi
+  if [ "$_preserve_host_wrapper" -eq 0 ] && [ -n "${THERMITE_HOME:-}" ]; then
+    if [ -f "${_host_home}/compose.yaml" ] && [ -e "$_host_wrapper" ]; then
+      _preserve_host_wrapper=1
+    fi
+  fi
+
   _link_dir="$(dirname -- "$THERMITE_BIN_LINK")"
-  if [ -d "$_link_dir" ] && [ -w "$_link_dir" ]; then
+  if [ "$_preserve_host_wrapper" -eq 1 ]; then
+    if [ -x "$THERMITE_BIN_LINK" ]; then
+      THERMITE_BIN="$THERMITE_BIN_LINK"
+    else
+      THERMITE_BIN="$_wrapper"
+    fi
+    info "installed runner CLI wrapper at ${_wrapper} (preserving existing host stack wrapper at ${THERMITE_BIN_LINK})"
+  elif [ -d "$_link_dir" ] && [ -w "$_link_dir" ]; then
     ln -sf "$_wrapper" "$THERMITE_BIN_LINK"
     THERMITE_BIN="$THERMITE_BIN_LINK"
     info "installed runner CLI wrapper at ${_wrapper} (linked to ${THERMITE_BIN_LINK})"

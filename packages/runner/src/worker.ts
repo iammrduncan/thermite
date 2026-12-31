@@ -40,6 +40,7 @@ import { createNotebookSupervisor, type NotebookSupervisor } from "./notebooks/s
 import {
   assertHiddenArtifactMountsAllowed,
   createRuntimeProvisioner,
+  LOCAL_THERMITE_RT_TAG_RE,
   type PreparedBuildCache,
   type PreparedRuntime,
   type RunnerRuntimePolicy,
@@ -1518,16 +1519,19 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           onLine: (stream, line) => emit(stream, line.endsWith("\n") ? line : `${line}\n`, now()),
         });
       }
-      const allocOpts = buildDeviceAllocateOptions(job);
-      const allowLocalRaceWait = hasWorkingLease || job.resourceLease !== undefined;
-      alloc = await allocDevicesWithWait(
-        job.deviceIds,
-        jobId,
-        allocOpts,
-        ac.signal,
-        deadlineAt,
-        allowLocalRaceWait,
-      );
+      const skipDeviceAlloc = job.executionRole === "prepare" && job.deviceIds.length === 0;
+      if (!skipDeviceAlloc) {
+        const allocOpts = buildDeviceAllocateOptions(job);
+        const allowLocalRaceWait = hasWorkingLease || job.resourceLease !== undefined;
+        alloc = await allocDevicesWithWait(
+          job.deviceIds,
+          jobId,
+          allocOpts,
+          ac.signal,
+          deadlineAt,
+          allowLocalRaceWait,
+        );
+      }
       const timeoutMs = Math.max(1, deadlineAt - now());
       const l = job.limits;
       const cpuCores = positiveFinite(l?.cpuCores ?? job.resourceLease?.cpuCores);
@@ -1544,7 +1548,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       const limits = { ...lim, maxProcs, timeoutMs };
       const laneId = job.laneId ?? "default";
       const readOnlyMounts: P.ReadOnlyMount[] = [
-        ...alloc.readOnlyMounts,
+        ...(alloc?.readOnlyMounts ?? []),
         ...(prepared?.mounts ?? []),
         ...(hiddenRepoDir && hiddenMountAt
           ? [{ kind: "bind" as const, source: hiddenRepoDir, target: hiddenMountAt }]
@@ -1604,7 +1608,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
             blockedCacheTargets.add(posixPath.normalize(tgt).replace(/\/+$/, ""));
           }
         }
-        for (const sm of alloc.deviceSocketMounts) {
+        for (const sm of alloc?.deviceSocketMounts ?? []) {
           blockedCacheTargets.add(posixPath.normalize(sm.containerPath).replace(/\/+$/, ""));
         }
         preparedBuildCache = await provisioner.prepareBuildCache({
@@ -1629,8 +1633,8 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         workspaceDir,
         scratchDir,
         ...(prepared?.image ? { image: prepared.image } : {}),
-        ...(alloc.containerDevices.length ? { devices: alloc.containerDevices } : {}),
-        ...(alloc.containerGroups.length ? { groups: alloc.containerGroups } : {}),
+        ...(alloc?.containerDevices.length ? { devices: alloc.containerDevices } : {}),
+        ...(alloc?.containerGroups.length ? { groups: alloc.containerGroups } : {}),
         ...(job.runtime?.tmpfsMb !== undefined
           ? { tmpfsMb: prepared?.tmpfsMb ?? job.runtime.tmpfsMb }
           : {}),
@@ -1639,7 +1643,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           : {}),
         ...(readOnlyMounts.length ? { readOnlyMounts } : {}),
         ...(effectiveCacheMounts.length ? { cacheMounts: effectiveCacheMounts } : {}),
-        ...(alloc.deviceSocketMounts.length
+        ...(alloc?.deviceSocketMounts.length
           ? { deviceSocketMounts: alloc.deviceSocketMounts }
           : {}),
         ...(envAllowlist?.length ? { envAllowlist } : {}),
@@ -1683,8 +1687,8 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           ? job.runtime.buildCache.env
           : {};
       const effectiveAllocEnv = remapContainerCudaEnv(
-        alloc.env,
-        alloc.containerDevices,
+        alloc?.env ?? {},
+        alloc?.containerDevices ?? [],
         wall.capabilities.boundary,
       );
       const env: Record<string, string> = {
@@ -1699,6 +1703,11 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       };
       const runtimeMeta = {
         ...(prepared?.imageDigest ? { runtimeImageDigest: prepared.imageDigest } : {}),
+        ...(job.executionRole === "prepare" &&
+        prepared?.image &&
+        LOCAL_THERMITE_RT_TAG_RE.test(prepared.image)
+          ? { runtimeImageTag: prepared.image }
+          : {}),
         ...(prepared ? { runtimeCacheHit: prepared.cacheHit } : {}),
       };
 

@@ -356,8 +356,17 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   const controlSvc = await readFile(repoFile("deploy/systemd/thermite-control.service"), "utf8");
   assert.ok(controlSvc.includes("Type=oneshot"));
   assert.ok(controlSvc.includes("ExecStart=/usr/local/bin/thermite apply"));
-  assert.ok(controlSvc.includes("NoNewPrivileges=yes"));
+  assert.ok(controlSvc.includes("UMask=0077"));
+  assert.ok(controlSvc.includes("PrivateTmp=yes"));
+  assert.ok(controlSvc.includes("InaccessiblePaths=/home /root"));
+  assert.ok(controlSvc.includes("ProtectKernelTunables=yes"));
+  assert.ok(controlSvc.includes("ProtectKernelModules=yes"));
+  assert.ok(controlSvc.includes("RestrictRealtime=yes"));
+  assert.ok(controlSvc.includes("LockPersonality=yes"));
   assert.ok(controlSvc.includes("ProtectSystem=strict"));
+  assert.equal(/NoNewPrivileges=yes/.test(controlSvc), false);
+  assert.equal(/ProtectHome=yes/.test(controlSvc), false);
+  assert.equal(/ProtectControlGroups=yes/.test(controlSvc), false);
   for (const rwPath of [
     "-/run/libpod",
     "-/run/containers",
@@ -367,6 +376,7 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
     "-/var/lib/docker",
     "-/run/docker.sock",
     "-/var/lib/thermite-runner",
+    "-/run/user",
   ]) {
     assert.ok(controlSvc.includes(rwPath), `Missing Podman/Docker ReadWritePath ${rwPath}`);
   }
@@ -3936,9 +3946,39 @@ exec "$@"
 `,
       { mode: 0o755 },
     );
-    for (const stub of ["useradd", "usermod", "chown", "loginctl", "systemctl"]) {
+    const upgChownLog = join(dir, "upg-chown.log");
+    await writeFile(
+      join(upgBin, "chown"),
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> "${upgChownLog}"\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    await writeFile(join(upgBin, "loginctl"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    for (const stub of ["useradd", "usermod", "systemctl"]) {
       await writeFile(join(upgBin, stub), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     }
+    const controlUnitPath = join(systemdDir, "thermite-control.service");
+    await writeFile(
+      controlUnitPath,
+      "[Unit]\nDescription=Legacy\n[Service]\nNoNewPrivileges=yes\nProtectHome=yes\nProtectControlGroups=yes\n",
+      "utf8",
+    );
+    const podmanSubuidFile = join(
+      runnerDataDir,
+      ".local",
+      "share",
+      "containers",
+      "storage",
+      "overlay",
+      "subuid-entry",
+    );
+    await mkdir(dirname(podmanSubuidFile), { recursive: true });
+    await writeFile(podmanSubuidFile, "subuid-data\n", "utf8");
+    const staleLocalHostPath = join(dataDir, "data", "local-host.json");
+    await writeFile(
+      staleLocalHostPath,
+      `${JSON.stringify({ hostname: "alpha4-host", platform: "linux", arch: "x64", wallMode: "host", devices: [] })}\n`,
+      "utf8",
+    );
     await writeFile(
       join(runnerDataDir, "runner.json"),
       `${JSON.stringify({ machineId: "m_host_old", wallPlugin: "wall-host" })}\n`,
@@ -3950,10 +3990,44 @@ exec "$@"
       { env: { ...deployEnv, PATH: `${upgBin}:${fakeBin}:${process.env.PATH ?? ""}` } },
     );
     assert.equal(fullUpgradeContainer.status, 0, fullUpgradeContainer.stderr);
+    assert.match(
+      fullUpgradeContainer.stderr,
+      /warning: failed to enable systemd linger for thermite-runner/i,
+    );
     const upgradedUnit = await readFile(unitPath, "utf8");
     assert.match(upgradedUnit, /^Delegate=yes$/m);
     assert.equal(/NoNewPrivileges=yes/.test(upgradedUnit), false);
     assert.ok(upgradedUnit.includes(`Environment="TMPDIR=${join(runnerDataDir, "tmp")}"`));
+    assert.match(upgradedUnit, /^Wants=network-online\.target$/m);
+    assert.match(upgradedUnit, /^After=network-online\.target thermite\.service$/m);
+    assert.match(upgradedUnit, /^Wants=user-runtime-dir@65534\.service$/m);
+    assert.match(upgradedUnit, /^After=user-runtime-dir@65534\.service$/m);
+    const syncedControlUnit = await readFile(controlUnitPath, "utf8");
+    const canonicalControlUnit = await readFile(
+      repoFile("deploy/systemd/thermite-control.service"),
+      "utf8",
+    );
+    assert.equal(syncedControlUnit.trim(), canonicalControlUnit.trim());
+    const chownCalls = await readFile(upgChownLog, "utf8");
+    assert.equal(
+      chownCalls.includes("-R"),
+      false,
+      `upgrade-local-runner must never invoke recursive chown -R:\n${chownCalls}`,
+    );
+    assert.equal(
+      chownCalls.includes(".local"),
+      false,
+      `upgrade-local-runner must never chown rootless Podman storage:\n${chownCalls}`,
+    );
+    assert.match(chownCalls, /thermite-runner:thermite-runner .*runner\.json/);
+    const syncedLocalHost = JSON.parse(await readFile(staleLocalHostPath, "utf8")) as {
+      machineId?: string;
+      wallMode?: string;
+      containerEngine?: string | null;
+    };
+    assert.equal(syncedLocalHost.machineId, "m_host_old");
+    assert.equal(syncedLocalHost.wallMode, "host");
+    assert.equal(syncedLocalHost.containerEngine, "podman");
     const upgRunuserTrace = await readFile(upgRunuserLog, "utf8");
     assert.match(upgRunuserTrace, /-u thermite-runner [\s\S]*chmod 0700/);
     const badWallUpg = await runCmd(
@@ -4340,6 +4414,139 @@ exit 0
     );
     assert.equal(joinMissing.status, 0, joinMissing.stderr);
     assert.equal(existsSync(joinLhFile), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("join.sh --upgrade sets a+rX bundle perms, preserves Control host wrapper link, and auto-detects /var/lib/thermite-runner", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-join-upgrade-fixes-"));
+  try {
+    const srcDir = join(dir, "src");
+    const appDir = join(dir, "opt-app");
+    const hostHome = join(dir, "opt-thermite");
+    const binDir = join(dir, "usr-local-bin");
+    const binLink = join(binDir, "thermite");
+    const defaultCfgDir = join(dir, "default-runner-cfg");
+    const localRunnerDir = join(dir, "thermite-runner");
+    const shimDir = join(dir, "shim");
+
+    await mkdir(join(srcDir, "packages", "core"), { recursive: true });
+    await mkdir(join(srcDir, "packages", "runner"), { recursive: true });
+    await mkdir(join(srcDir, "packages", "cli", "src"), { recursive: true });
+    await mkdir(join(srcDir, "node_modules"), { recursive: true });
+    await writeFile(
+      join(srcDir, "package.json"),
+      '{"name":"thermite","version":"1.0.0-alpha.5"}\n',
+    );
+    await writeFile(join(srcDir, "package-lock.json"), '{"lockfileVersion":3}\n');
+    await writeFile(
+      join(srcDir, "packages", "runner", "package.json"),
+      '{"name":"@thermite/runner","version":"1.0.0-alpha.5"}\n',
+    );
+    await writeFile(join(srcDir, "packages", "cli", "src", "bin.ts"), "export {};\n", {
+      mode: 0o600,
+    });
+
+    await mkdir(hostHome, { recursive: true });
+    await writeFile(join(hostHome, "compose.yaml"), "name: thermite\nservices: {}\n");
+    const hostWrapper = join(hostHome, "thermite");
+    await writeFile(hostWrapper, "#!/bin/sh\necho host-wrapper\n", { mode: 0o755 });
+    await mkdir(binDir, { recursive: true });
+    await symlink("/opt/thermite/thermite", binLink);
+
+    await mkdir(defaultCfgDir, { recursive: true });
+    await mkdir(localRunnerDir, { recursive: true });
+    await writeFile(
+      join(localRunnerDir, "runner.json"),
+      '{"machineId":"m_local_1","wallPlugin":"wall-container"}\n',
+    );
+    await writeFile(join(localRunnerDir, "runner.nk"), "SU_LOCAL_SEED\n");
+
+    await mkdir(shimDir, { recursive: true });
+    for (const cmd of [
+      "sh",
+      "uname",
+      "cat",
+      "cp",
+      "chmod",
+      "mkdir",
+      "rm",
+      "mv",
+      "mktemp",
+      "dirname",
+      "basename",
+      "sed",
+      "awk",
+      "grep",
+      "head",
+      "ln",
+      "readlink",
+      "id",
+      "tr",
+    ]) {
+      const found = await runCmd("sh", ["-c", `command -v ${cmd}`]);
+      if (found.status === 0 && found.stdout.trim()) {
+        await runCmd("ln", ["-sf", found.stdout.trim(), join(shimDir, cmd)]);
+      }
+    }
+    await runCmd("ln", ["-sf", process.execPath, join(shimDir, "node")]);
+    await writeFile(join(shimDir, "systemctl"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+    const baseEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: shimDir,
+      THERMITE_SOURCE_DIR: srcDir,
+      THERMITE_RUNNER_APP_DIR: appDir,
+      THERMITE_BIN_LINK: binLink,
+      THERMITE_HOME: hostHome,
+      THERMITE_RUNNER_CONFIG_DIR: defaultCfgDir,
+      THERMITE_LOCAL_RUNNER_DIR: localRunnerDir,
+    };
+
+    // 1. Auto-detects THERMITE_LOCAL_RUNNER_DIR when --config-dir is omitted and default lacks runner.json;
+    //    sets a+rX on staged bundle even under umask 077; preserves /opt/thermite/thermite symlink.
+    const upgRes = await runCmd(
+      "sh",
+      ["-c", 'umask 077; exec sh "$1" --upgrade --yes', "_", repoFile("join.sh")],
+      { env: baseEnv },
+    );
+    assert.equal(upgRes.status, 0, upgRes.stderr);
+    assert.ok(upgRes.stdout.includes(`preserved ${localRunnerDir}/runner.json`));
+    assert.ok(upgRes.stdout.includes("preserving existing host stack wrapper"));
+    assert.equal(await readlink(binLink), "/opt/thermite/thermite");
+
+    const appDirMode = (await stat(appDir)).mode & 0o777;
+    const binTsMode = (await stat(join(appDir, "packages", "cli", "src", "bin.ts"))).mode & 0o777;
+    assert.equal(
+      appDirMode & 0o005,
+      0o005,
+      `app dir must be world-readable/traversable (got 0${appDirMode.toString(8)})`,
+    );
+    assert.equal(
+      binTsMode & 0o004,
+      0o004,
+      `bundled bin.ts must be world-readable (got 0${binTsMode.toString(8)})`,
+    );
+
+    // 2. Also preserves host wrapper when THERMITE_BIN_LINK is a regular file alongside THERMITE_HOME compose.yaml + thermite.
+    await rm(binLink, { force: true });
+    await writeFile(binLink, "#!/bin/sh\necho custom-host-wrapper\n", { mode: 0o755 });
+    const upgHostHomeRes = await runCmd("sh", [repoFile("join.sh"), "--upgrade", "--yes"], {
+      env: baseEnv,
+    });
+    assert.equal(upgHostHomeRes.status, 0, upgHostHomeRes.stderr);
+    assert.equal((await lstat(binLink)).isSymbolicLink(), false);
+    assert.equal(await readFile(binLink, "utf8"), "#!/bin/sh\necho custom-host-wrapper\n");
+
+    // 3. Explicit --config-dir pointing to an empty directory must NOT silently fall back to localRunnerDir.
+    const explicitMissing = await runCmd(
+      "sh",
+      [repoFile("join.sh"), "--upgrade", "--config-dir", defaultCfgDir, "--yes"],
+      { env: baseEnv },
+    );
+    assert.notEqual(explicitMissing.status, 0);
+    assert.match(explicitMissing.stderr, /No existing enrolled runner config found/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

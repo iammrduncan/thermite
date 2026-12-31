@@ -18,11 +18,14 @@ import {
   createWallContainerPlugin,
   fetchCommitFromControl,
   joinMachine,
+  LOCAL_THERMITE_RT_TAG_RE,
   parseRunnerConfig,
   type RunnerBus,
+  type RunnerDevicePlugin,
   type RunnerJobDispatch,
   type RunnerWorker,
   renderSystemdUnit,
+  writeServiceFile,
 } from "../src/index.ts";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -260,6 +263,7 @@ test("B1 (REQ-196): renderSystemdUnit and deploy scripts enforce thermite-runner
     for (const pat of [
       /User=thermite-runner/,
       /Delegate=yes/,
+      /Environment="TMPDIR=\/var\/lib\/thermite-runner\/tmp"/,
       /EnvironmentFile=-\/etc\/thermite\/runner\.env/,
       /PrivateTmp=yes/,
       /ProtectKernelTunables=yes/,
@@ -269,6 +273,16 @@ test("B1 (REQ-196): renderSystemdUnit and deploy scripts enforce thermite-runner
     }
     assert.doesNotMatch(cUnit, /NoNewPrivileges=yes/);
 
+    const cUnitCustomTmp = renderSystemdUnit({
+      execStart: "/usr/local/bin/thermite runner",
+      configDir: "/var/lib/thermite-runner",
+      user: "thermite-runner",
+      wallMode: "container",
+      env: { TMPDIR: "/custom/runner-tmp" },
+    });
+    assert.match(cUnitCustomTmp, /Environment="TMPDIR=\/custom\/runner-tmp"/);
+    assert.doesNotMatch(cUnitCustomTmp, /\/var\/lib\/thermite-runner\/tmp/);
+
     const hUnit = renderSystemdUnit({
       execStart: "/usr/local/bin/thermite runner",
       configDir: "/var/lib/thermite-runner",
@@ -277,6 +291,34 @@ test("B1 (REQ-196): renderSystemdUnit and deploy scripts enforce thermite-runner
     });
     assert.match(hUnit, /NoNewPrivileges=yes/);
     assert.doesNotMatch(hUnit, /Delegate=yes/);
+    assert.doesNotMatch(hUnit, /TMPDIR=/);
+
+    const svcCfgContainer = path.join(tmpRoot, "svc-cfg-container");
+    const svcOutContainer = path.join(tmpRoot, "svc-out-container");
+    const writtenContainer = await writeServiceFile({
+      platform: "linux",
+      outDir: svcOutContainer,
+      configDir: svcCfgContainer,
+      wallMode: "container",
+    });
+    assert.match(
+      writtenContainer.content,
+      new RegExp(
+        `Environment="TMPDIR=${path.join(svcCfgContainer, "tmp").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`,
+      ),
+    );
+    const tmpStat = await fs.stat(path.join(svcCfgContainer, "tmp"));
+    assert.equal(tmpStat.isDirectory(), true);
+    assert.equal(tmpStat.mode & 0o777, 0o700);
+
+    const svcCfgHost = path.join(tmpRoot, "svc-cfg-host");
+    await writeServiceFile({
+      platform: "linux",
+      outDir: path.join(tmpRoot, "svc-out-host"),
+      configDir: svcCfgHost,
+      wallMode: "host",
+    });
+    assert.equal(existsSync(path.join(svcCfgHost, "tmp")), false);
 
     const [runnerSvc, controlSvc, setupSh, deployThermite] = await Promise.all([
       fs.readFile(path.join(REPO_ROOT, "deploy/systemd/thermite-runner.service"), "utf8"),
@@ -294,12 +336,42 @@ test("B1 (REQ-196): renderSystemdUnit and deploy scripts enforce thermite-runner
       assert.match(runnerSvc, pat);
     }
     assert.doesNotMatch(runnerSvc, /thermite\.env/);
-    assert.match(controlSvc, /-\/var\/lib\/thermite-runner/);
+    for (const pat of [
+      /^ProtectSystem=strict$/m,
+      /^PrivateTmp=yes$/m,
+      /^InaccessiblePaths=\/home \/root$/m,
+      /^ProtectKernelTunables=yes$/m,
+      /^ProtectKernelModules=yes$/m,
+      /^RestrictRealtime=yes$/m,
+      /^LockPersonality=yes$/m,
+      /^UMask=0077$/m,
+      /-\/var\/lib\/thermite-runner/,
+      /-\/run\/user/,
+    ]) {
+      assert.match(controlSvc, pat);
+    }
+    for (const pat of [
+      /^NoNewPrivileges=yes$/m,
+      /^ProtectHome=yes$/m,
+      /^ProtectControlGroups=yes$/m,
+    ]) {
+      assert.doesNotMatch(controlSvc, pat);
+    }
 
     assert.doesNotMatch(setupSh, /chown -R thermite:thermite[^\n]*runner/);
     assert.doesNotMatch(deployThermite, /chown -R thermite:thermite "\$runner_dir"/);
-    assert.match(setupSh, /chown -R thermite-runner:thermite-runner "\$THERMITE_RUNNER_DATA"/);
-    assert.match(deployThermite, /chown -R thermite-runner:thermite-runner "\$runner_dir"/);
+    assert.doesNotMatch(setupSh, /chown -R thermite-runner:thermite-runner/);
+    assert.doesNotMatch(deployThermite, /chown -R thermite-runner:thermite-runner/);
+    assert.match(setupSh, /chown_runner_state_dir "\$THERMITE_RUNNER_DATA"/);
+    assert.match(deployThermite, /chown_runner_state_dir "\$THERMITE_RUNNER_DATA"/);
+    assert.match(deployThermite, /chown_runner_state_dir "\$runner_dir"/);
+    assert.match(setupSh, /for entry in runner\.json runner\.nk bus-ca\.pem dedup\.json tmp; do/);
+    assert.match(
+      deployThermite,
+      /for entry in runner\.json runner\.nk bus-ca\.pem dedup\.json tmp; do/,
+    );
+    assert.match(setupSh, /su -s \/bin\/sh thermite-runner -c 'exec "\$@"' -- _ env /);
+    assert.match(deployThermite, /su -s \/bin\/sh thermite-runner -c 'exec "\$@"' -- _ env /);
 
     const updateBody = /cmd_update\(\)\s*\{[\s\S]*?\n\}/m.exec(deployThermite);
     assert.ok(updateBody);
@@ -711,4 +783,87 @@ test("B14 (REQ-198): fetchCommitFromControl neutralizes host ~/.gitconfig LFS sm
       else process.env.HOME = prevHome;
       await new Promise<void>((r) => srv.close(() => r()));
     }
+  }));
+
+test("prepare role with deviceIds: [] skips exclusive device allocation and returns runtimeImageTag for local Dockerfile builds", () =>
+  withTmpDir("thermite-prepare-rt-tag-", async (dir) => {
+    const extTag = "alpine:3.20";
+    const mock = createStrictOciMock({
+      initialImages: { [extTag]: `sha256:${"c".repeat(64)}` },
+    });
+    let deviceCalls = 0;
+    const strictDevice: RunnerDevicePlugin = {
+      id: "device-strict-unused",
+      version: "1.0.0",
+      probe: async () => {
+        deviceCalls += 1;
+        throw new Error("prepare with deviceIds: [] must not probe or allocate exclusive devices");
+      },
+      allocate: async () => {
+        deviceCalls += 1;
+        throw new Error("prepare with deviceIds: [] must not allocate devices");
+      },
+      checkDrained: async () => ({ drained: true }),
+      measure: async () => ({ ok: true }),
+    };
+    const worker = createRunnerWorker({
+      machineId: "m-prep",
+      bus: memBus(),
+      wall: createWallContainerPlugin({ engine: "podman", execRunner: mock.execRunner }),
+      devicePlugins: [strictDevice],
+      runtimeProvisioner: createRuntimeProvisioner({
+        workRoot: path.join(dir, "work"),
+        machineId: "m-prep",
+        engine: "podman",
+        execRunner: mock.execRunner,
+      }),
+      workRoot: path.join(dir, "work"),
+    });
+
+    const prepRes = await runJob(worker, {
+      jobId: "prep-df-single",
+      executionRole: "prepare",
+      deviceIds: [],
+      command: ["true"],
+      runtime: { dockerfileBytes: "FROM alpine:3.20\nRUN echo ok\n" },
+    });
+    assert.equal(prepRes.outcome, "ok", JSON.stringify(prepRes));
+    assert.equal(deviceCalls, 0);
+    assert.ok(prepRes.runtimeImageTag, "expected runtimeImageTag on prepare Dockerfile result");
+    assert.match(prepRes.runtimeImageTag, LOCAL_THERMITE_RT_TAG_RE);
+    assert.equal(prepRes.runtimeImageDigest, `sha256:${"a".repeat(64)}`);
+
+    const prepStepsRes = await runJob(worker, {
+      jobId: "prep-df-steps",
+      executionRole: "prepare",
+      deviceIds: [],
+      command: undefined,
+      steps: [{ id: "noop", kind: "check", command: ["true"] }],
+      runtime: { dockerfileBytes: "FROM alpine:3.20\nRUN echo step\n" },
+    });
+    assert.equal(prepStepsRes.outcome, "ok", JSON.stringify(prepStepsRes));
+    assert.equal(deviceCalls, 0);
+    assert.ok(prepStepsRes.runtimeImageTag);
+    assert.match(prepStepsRes.runtimeImageTag, LOCAL_THERMITE_RT_TAG_RE);
+
+    const prepExtRes = await runJob(worker, {
+      jobId: "prep-ext-image",
+      executionRole: "prepare",
+      deviceIds: [],
+      command: ["true"],
+      runtime: { image: extTag },
+    });
+    assert.equal(prepExtRes.outcome, "ok", JSON.stringify(prepExtRes));
+    assert.equal(deviceCalls, 0);
+    assert.equal(prepExtRes.runtimeImageTag, undefined);
+
+    const judgeRes = await runJob(worker, {
+      jobId: "judge-local-tag",
+      executionRole: "judge",
+      deviceIds: [],
+      command: ["true"],
+      runtime: { image: prepRes.runtimeImageTag },
+    });
+    assert.equal(judgeRes.outcome, "ok", JSON.stringify(judgeRes));
+    assert.equal(judgeRes.runtimeImageTag, undefined);
   }));

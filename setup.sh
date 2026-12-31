@@ -1154,11 +1154,29 @@ run_as_thermite_runner() {
     if command -v runuser >/dev/null 2>&1; then
       runuser -u thermite-runner -- env HOME="$THERMITE_RUNNER_DATA" XDG_RUNTIME_DIR="/run/user/${r_uid}" "$@"
     else
-      su -s /bin/sh thermite-runner -c 'exec "$@"' _ env HOME="$THERMITE_RUNNER_DATA" XDG_RUNTIME_DIR="/run/user/${r_uid}" "$@"
+      su -s /bin/sh thermite-runner -c 'exec "$@"' -- _ env HOME="$THERMITE_RUNNER_DATA" XDG_RUNTIME_DIR="/run/user/${r_uid}" "$@"
     fi
   else
     "$@"
   fi
+}
+
+chown_runner_state_dir() {
+  local dir="$1"
+  [[ ! -L "$dir" ]] || die "Refusing symlinked path: ${dir}"
+  if [[ "$(id -u)" -eq 0 ]] && id -u thermite-runner >/dev/null 2>&1; then
+    chown thermite-runner:thermite-runner "$dir" || return 1
+  fi
+  chmod 0700 "$dir" || return 1
+  local entry target
+  for entry in runner.json runner.nk bus-ca.pem dedup.json tmp; do
+    target="${dir}/${entry}"
+    if [[ -e "$target" && ! -L "$target" ]]; then
+      if [[ "$(id -u)" -eq 0 ]] && id -u thermite-runner >/dev/null 2>&1; then
+        chown thermite-runner:thermite-runner "$target" || return 1
+      fi
+    fi
+  done
 }
 
 probe_runner_container_engine() {
@@ -1422,9 +1440,7 @@ start_and_verify() {
         fi
         run_as_thermite_runner bash -c 'd="$1"; [[ -d "$d" && ! -L "$d" ]] || exit 0; shopt -s nullglob; for e in "$d"/thermite-wall-* "$d"/thermite-selftest-*; do [[ ! -L "$e" ]] && rm -rf -- "$e" 2>/dev/null || true; done; chmod 0700 "$d" 2>/dev/null || true' _ "$runner_tmp"
         if [[ "$enrolled_ok" -eq 1 ]]; then
-          if [[ "$(id -u)" -eq 0 ]] && id -u thermite-runner >/dev/null 2>&1; then
-            chown -R thermite-runner:thermite-runner "$THERMITE_RUNNER_DATA" && chmod 0700 "$THERMITE_RUNNER_DATA"
-          fi
+          chown_runner_state_dir "$THERMITE_RUNNER_DATA"
           THERMITE_DATA="$THERMITE_DATA" THERMITE_RUNNER_DATA="$THERMITE_RUNNER_DATA" THERMITE_ETC="$THERMITE_ETC" THERMITE_SYSTEMD_DIR="$THERMITE_SYSTEMD_DIR" THERMITE_BIN_LINK="$THERMITE_BIN_LINK" \
             "$THERMITE_BIN_LINK" upgrade-local-runner --sync-unit "$local_wall"
           if systemctl enable --now thermite-runner.service && wait_runner_service_active; then

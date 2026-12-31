@@ -5,7 +5,7 @@
 // demo data so every endpoint in GET /docs works immediately.
 import { lookup } from "node:dns/promises";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -522,12 +522,16 @@ const tempDir = await mkdtemp(join(tmpdir(), "thermite-dev-portal-"));
 const sql = await createInProcessPgSql();
 const bus = createInProcessBus();
 await bus.provisionStreams();
-const reposDir = join(tempDir, "repos");
-const sampleRepo = await createMatmulSampleBareRepo(reposDir, "matmul-cpu-demo");
-const remoteRepo = await createMatmulSampleBareRepo(join(tempDir, "remotes"), "matmul-cpu-demo");
+const dataDir = join(tempDir, "data");
+const reposDir = join(dataDir, "repos");
+const sampleReposDir = join(tempDir, "sample-repos");
+const remotesDir = join(tempDir, "remotes");
+await mkdir(reposDir, { recursive: true });
+const sampleRepo = await createMatmulSampleBareRepo(sampleReposDir, "matmul-cpu-demo");
+const remoteRepo = await createMatmulSampleBareRepo(remotesDir, "matmul-cpu-demo");
 const commitRef = sampleRepo.initialCommit;
 const seedWorktrees = createWorktreeManager({
-  mirrorsDir: reposDir,
+  mirrorsDir: sampleReposDir,
   worktreesDir: join(tempDir, "seed-worktrees"),
 });
 let optCommitRef = commitRef;
@@ -568,6 +572,7 @@ let heldCommitRef = commitRef;
     await wt2.destroy();
   }
 }
+await cp(sampleRepo.bareRepoPath, join(reposDir, "matmul-cpu-demo.git"), { recursive: true });
 
 const seedEndMs = Date.now();
 let seeding = true;
@@ -765,7 +770,7 @@ const loadDevThermyPlugin = async () => {
     },
     secrets: secretsRef,
     ...(thermyDatabaseUrl ? { thermyDatabaseUrl } : {}),
-    dataDir: join(tempDir, "thermy"),
+    dataDir: join(dataDir, "thermy"),
     now: clockNow,
   });
   const pluginSql = await createPluginSql(sql, thermyPlugin.manifest.name);
@@ -817,13 +822,13 @@ const ctl = await createControlServer({
   port,
   now: clockNow,
   reposDir,
-  dataDir: tempDir,
+  dataDir,
   pluginsDir,
   pluginMutex,
-  secretKeyPath: join(tempDir, "secret.key"),
+  secretKeyPath: join(dataDir, "secret.key"),
   natsUrl: "nats://127.0.0.1:4222",
   natsUsersConfig: {
-    configPath: join(tempDir, "nats-users.conf"),
+    configPath: join(dataDir, "nats-users.conf"),
     controlPubKey: ctrlPubKey,
     systemPubKey: sysPubKey,
   },
@@ -861,7 +866,7 @@ const ctl = await createControlServer({
     }
     const effective = await resolveEffectivePluginDir(slug, {
       pluginsDir,
-      dataDir: tempDir,
+      dataDir,
       bundledSlugs: bundledPluginSlugs,
     });
     if (!effective) return null;
@@ -891,7 +896,7 @@ const ctl = await createControlServer({
       );
     }
     if (pluginHost.getPlugin(pluginName)) await pluginHost.unload(pluginName);
-    await removePluginOverlay(tempDir, pluginName);
+    await removePluginOverlay(dataDir, pluginName);
   },
   onPluginSetEnabled: async (pluginName, enabled) => {
     if (
@@ -943,7 +948,7 @@ const ctl = await createControlServer({
     if (!slug) return;
     const effective = await resolveEffectivePluginDir(slug, {
       pluginsDir,
-      dataDir: tempDir,
+      dataDir,
       bundledSlugs: bundledPluginSlugs,
     });
     if (!effective) return;
@@ -2815,12 +2820,12 @@ await ctl.door.execute(
 
 // 5. Seed Goal 4 demo providers, run active wall-tools self-test, and boot Goal 5 git-sync + statistical judge
 if (!ctl.secrets) throw new Error("Dev portal requires sealed SecretsStore.");
-const bundlesDir = join(tempDir, "bundles");
+const bundlesDir = join(dataDir, "bundles");
 await mkdir(bundlesDir, { recursive: true });
 const gitSync = createGitSyncPlugin({
   getRun: (id) => ctl.record.getState().runs[id],
   getAttempt: (id) => ctl.record.getState().attempts[id],
-  getBareRepoPath: () => sampleRepo.bareRepoPath,
+  getBareRepoPath: () => join(reposDir, "matmul-cpu-demo.git"),
   getRemoteUrl: () => remoteRepo.bareRepoPath,
   dispatchEvent: (ev) => ctl.record.dispatch(ev),
   bundlesDir,
