@@ -65,7 +65,7 @@ test("W1/W2/W4/W5 lane recovery, prompts, skills & live runs.reset_lane E2E", as
         return void (yield { type: "turn_end", stopReason: "end_turn" });
       }
       if (!is2 || stH.cap2) {
-        stH.cap2 = false;
+        if (is2) stH.cap2 = false;
         await fn("write_file", { path: "src/matmul.mjs", content: is2 ? "// l2\n" : "// t1\n" });
         sigs.get(is2 ? "l2" : "t1")?.();
       }
