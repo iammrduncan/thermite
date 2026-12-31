@@ -54,6 +54,7 @@ import {
   buildThermyProviderBaseUrl,
   createThermyLlmFetch,
   extractThermyProviderIdFromBaseUrl,
+  formatThermySessionMarker,
   formatThermyTurnNonceMarker,
   THERMY_MANAGED_SENTINEL_KEY,
   type ThermyLlmBridgeOptions,
@@ -2057,7 +2058,9 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
             const activeNonce = ctx.session
               ? activeAutonomousNoncesBySession.get(ctx.session)
               : undefined;
-            const marker = activeNonce ? formatThermyTurnNonceMarker(activeNonce) : "";
+            const sessionMarker = ctx.session ? formatThermySessionMarker(ctx.session) : "";
+            const nonceMarker = activeNonce ? formatThermyTurnNonceMarker(activeNonce) : "";
+            const marker = [sessionMarker, nonceMarker].filter(Boolean).join("\n");
             const markerReserve = marker ? Buffer.byteLength(`\n\n${marker}`, "utf8") : 0;
             const base = composeThermyRuntimeInstructions({
               ...(ctx.existingInstructions
@@ -5091,6 +5094,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       turnOverridesByNonce.set(nonce, {
         ...(input.effort ? { effort: input.effort } : {}),
         purpose: "thermy_home_briefing",
+        sessionId: `thermy-home-${nonce}`,
       });
       const taggedInstructions = `${input.instructions.trim()}\n\n${formatThermyTurnNonceMarker(nonce)}`;
       try {

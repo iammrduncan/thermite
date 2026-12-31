@@ -46,6 +46,18 @@
       "oauth": { "flow": "openrouter_pkce", "preset": "openrouter" }
     },
     {
+      "id": "opencode-go",
+      "name": "OpenCode Go",
+      "about": "OpenCode Go subscription OpenAI-compatible inference API",
+      "group": "key",
+      "authKind": "api_key",
+      "apiShape": "openai_chat",
+      "baseUrl": "https://opencode.ai/inference/go/openai/v1",
+      "keyPage": "https://opencode.ai/docs/console/go/",
+      "modelsDev": "opencode-go",
+      "defaultModels": ["deepseek-v4.1-flash", "glm-5.3", "kimi-k3.2-flash"]
+    },
+    {
       "id": "huggingface",
       "name": "Hugging Face",
       "about": "Inference Providers router with token or PKCE sign-in",

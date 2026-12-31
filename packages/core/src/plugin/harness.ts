@@ -37,7 +37,7 @@ type Model = {
   temperature?: number;
   topP?: number;
 };
-type Prov1 = { id: string; authKind: AuthKind; apiShape: ApiShape };
+type Prov1 = { id: string; kind?: string; authKind: AuthKind; apiShape: ApiShape };
 type Prov = Prov1 & { baseUrl?: string; headers?: StrRec };
 type Cred1 = { apiKey?: string; accessToken?: string; refreshToken?: string };
 type Creds = Cred1 & { accountId?: string; expiresAt?: number };

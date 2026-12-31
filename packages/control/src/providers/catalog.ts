@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
+import { OPENCODE_GO_USER_AGENT } from "@thermite/core";
 import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import type { AuthKind } from "@thermite/core/plugin";
+import { isOpenCodeGoProvider, resolveOpenCodeGoModelsUrl } from "@thermite/core/providers";
 import { z } from "zod";
 import {
   assertNoRedirectResponse,
@@ -134,9 +136,14 @@ function parseEfforts(v: unknown): S[] {
   }
   return out;
 }
-function parseReasoning(m: Rec, efforts: readonly S[]): boolean | undefined {
+function parseReasoning(
+  m: Rec,
+  efforts: readonly S[],
+  capReasoning: Rec | null,
+): boolean | undefined {
   for (const k of ["supportsReasoning", "supports_reasoning", "reasoning"] as const)
     if (typeof m[k] === "boolean") return m[k];
+  if (typeof capReasoning?.supported === "boolean") return capReasoning.supported;
   if (efforts.length) return true;
   const params = Array.isArray(m.supported_parameters) ? m.supported_parameters : [];
   if (params.some((p) => p === "reasoning" || p === "include_reasoning")) return true;
@@ -168,16 +175,22 @@ export function parseModels(body: unknown): ProviderModelInfo[] {
     if (!id || seen.has(id)) continue;
     seen.add(id);
     const label = str(m.display_name) || str(m.name);
-    const ctx = m.context_window ?? m.context_length ?? m.max_model_len;
+    const limit = m.limit && typeof m.limit === "object" ? (m.limit as Rec) : null;
+    const ctx = m.context_window ?? m.context_length ?? m.max_model_len ?? limit?.context;
     const cw = typeof ctx === "number" && Number.isFinite(ctx) && ctx > 0 ? Math.trunc(ctx) : 0;
+    const caps =
+      m.capabilities && typeof m.capabilities === "object" ? (m.capabilities as Rec) : null;
+    const capReasoning =
+      caps?.reasoning && typeof caps.reasoning === "object" ? (caps.reasoning as Rec) : null;
     const efforts = parseEfforts(
       m.supported_reasoning_levels ??
         m.supportedEfforts ??
         m.supported_efforts ??
         m.reasoning_efforts ??
-        m.reasoningEfforts,
+        m.reasoningEfforts ??
+        capReasoning?.effort,
     );
-    const reasoning = parseReasoning(m, efforts);
+    const reasoning = parseReasoning(m, efforts, capReasoning);
     const info: ProviderModelInfo = {
       id,
       ...(label && label !== id ? { name: label } : {}),
@@ -200,7 +213,9 @@ function buildProbeRequest(spec: ProviderProbeSpec) {
   const allowHttpLan = spec.authKind === "local_http";
   const base = assertSafeProviderUrl(spec.baseUrl ?? fb ?? "", allowHttpLan);
   const tok = spec.accessToken ?? spec.apiKey;
-  let url = `${base}/models`;
+  const openCodeModelsUrl = resolveOpenCodeGoModelsUrl(base);
+  const isOpenCodeGo = isOpenCodeGoProvider({ kind: spec.kind, baseUrl: base });
+  let url = openCodeModelsUrl ?? `${base}/models`;
   if (spec.apiShape === "anthropic_messages") {
     headers["anthropic-version"] ??= "2023-06-01";
     if (spec.apiKey) headers["x-api-key"] = spec.apiKey;
@@ -217,6 +232,9 @@ function buildProbeRequest(spec: ProviderProbeSpec) {
     const uid = spec.accountId?.trim() || extractGrokUserId(tok);
     if (uid) headers["x-userid"] = uid;
   } else if (tok) headers.authorization = `Bearer ${tok}`;
+  if (isOpenCodeGo && !Object.keys(headers).some((k) => k.toLowerCase() === "user-agent")) {
+    headers["user-agent"] = OPENCODE_GO_USER_AGENT;
+  }
   return { url, headers, allowHttpLan };
 }
 async function readBoundedText(res: Response, maxBytes: number): Promise<S> {

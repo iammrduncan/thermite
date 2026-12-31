@@ -1953,7 +1953,7 @@ export async function resolveAttemptModel(
     Object.keys(provider.headers).length ? { headers: { ...provider.headers } } : {},
   ];
   const { id, kind, name, authKind, apiShape, baseUrl } = provider;
-  const provSpec = { id, authKind, apiShape, ...(baseUrl && { baseUrl }), ...hdrs };
+  const provSpec = { id, kind, authKind, apiShape, ...(baseUrl && { baseUrl }), ...hdrs };
   const onCredentials: HarnessModelConfig["onCredentials"] = async (next) => {
     await providerStore.updateCredentials(id, next, { clearAuthError: true });
     modelCache.invalidate(id);

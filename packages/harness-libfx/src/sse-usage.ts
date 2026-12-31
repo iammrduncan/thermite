@@ -185,3 +185,65 @@ export function createSseUsageFetch(inner: FxFetch, onUsage: OnUsage): FxFetch {
     return new Response(res.body.pipeThrough(tee), { status: res.status, headers: res.headers });
   };
 }
+
+/**
+ * Stabilizes the `id` field across SSE `data: {...}` JSON chunks of a single OpenCode Go response.
+ * OpenCode Go can emit an initial proxy chunk ID followed by an upstream model-host chunk ID,
+ * which causes `libfx` to terminate the turn with `ConflictingIdentity`. Locking every subsequent
+ * JSON chunk's `id` to the first chunk's `id` keeps streaming turns intact without altering other
+ * fields or non-SSE responses.
+ */
+export function stabilizeOpenCodeGoSseStream(res: Response): Response {
+  const ct = res.headers.get("content-type") ?? "";
+  if (!res.ok || !res.body || !/text\/event-stream/i.test(ct)) return res;
+  const dec = new TextDecoder();
+  const enc = new TextEncoder();
+  let buf = "";
+  let firstId: string | undefined;
+
+  const rewriteLine = (line: string): string => {
+    const hasCr = line.endsWith("\r");
+    const clean = hasCr ? line.slice(0, -1) : line;
+    if (!clean.startsWith("data:")) return line;
+    const payload = clean.slice(5).trimStart();
+    if (!payload.startsWith("{")) return line;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      return line;
+    }
+    const rec = obj(parsed);
+    if (!rec || typeof rec.id !== "string" || rec.id.length === 0) return line;
+    if (firstId === undefined) {
+      firstId = rec.id;
+      return line;
+    }
+    if (rec.id === firstId) return line;
+    return `data: ${JSON.stringify({ ...rec, id: firstId })}${hasCr ? "\r" : ""}`;
+  };
+
+  const xform = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, ctrl) {
+      const lines = (buf + dec.decode(chunk, { stream: true })).split("\n");
+      buf = lines.pop() ?? "";
+      if (lines.length > 0) {
+        ctrl.enqueue(enc.encode(`${lines.map(rewriteLine).join("\n")}\n`));
+      }
+    },
+    flush(ctrl) {
+      const tail = buf + dec.decode();
+      buf = "";
+      if (tail) ctrl.enqueue(enc.encode(rewriteLine(tail)));
+    },
+  });
+
+  const headers = new Headers(res.headers);
+  headers.delete("content-length");
+  headers.delete("content-encoding");
+  return new Response(res.body.pipeThrough(xform), {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  });
+}
