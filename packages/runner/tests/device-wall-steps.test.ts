@@ -443,11 +443,11 @@ test("createRunnerWorker executes multi-step steps[] in one shared workspace + $
       machineId: "m-steps",
       engine: "podman",
       execRunner: async (argv) => {
-        if (argv[1] === "--version") {
+        if (argv[1] === "info") {
           return {
             exitCode: 0,
             signal: null,
-            stdout: "podman 5.2\n",
+            stdout: "podman info ok\n",
             stderr: "",
             timedOut: false,
             cancelled: false,

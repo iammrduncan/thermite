@@ -13,6 +13,7 @@ import { isSafeBuildCacheVolumeName, PLUGIN_NAME_RE } from "@thermite/core/plugi
 import type { RunnerJobRuntimeSpec } from "./nats.ts";
 import { spawnInProcessGroup } from "./pgid.ts";
 import {
+  type BuildCacheDomain,
   buildCacheVolumeLabels,
   type ContainerEngine,
   type ContainerExecRunner,
@@ -20,6 +21,7 @@ import {
   DEFAULT_TMPFS_MB,
   DEFAULT_WALL_IMAGE,
   ensureBuildCacheVolume,
+  resolveBuildCacheDomainForRole,
   validateCacheMount,
 } from "./wall/container.ts";
 
@@ -47,6 +49,7 @@ export type RunnerRuntimePolicy = R<{
   minFreeDiskGb?: number;
   artifactPlugins?: readonly string[];
   pluginSettings?: R<Record<string, Record<string, unknown>>>;
+  allowHostHiddenInputs?: boolean;
   allowNotebookEgress?: boolean;
   allowedNotebookEgressDomains?: readonly string[];
   defaultNotebookImage?: string;
@@ -76,6 +79,8 @@ export type RuntimeProvisionerOptions = R<{
 export type PrepareRuntimeInput = R<{
   jobId: string;
   runtime?: RunnerJobRuntimeSpec;
+  executionRole?: M.ExecutionRole;
+  allowDockerfileBuild?: boolean;
   workspaceDir?: string;
   skipImage?: boolean;
   timeoutMs?: number;
@@ -114,6 +119,8 @@ export type PrepareBuildCacheInput = R<{
   runId: string;
   laneId?: string;
   epoch?: number | string;
+  executionRole?: M.ExecutionRole;
+  cacheDomain?: BuildCacheDomain;
   cacheMounts: readonly P.WallCacheMount[];
   blockedTargets?: ReadonlySet<string>;
   skipContainerVolumes?: boolean;
@@ -198,6 +205,56 @@ const DEFAULT_PREPARE_TIMEOUT_MS = 600_000;
 const MAX_DOCKERFILE_BYTES = 65_536;
 const MAX_CONTEXT_HASH_FILES = 2_048;
 const MAX_CONTEXT_HASH_BYTES = 8 * 1024 * 1024;
+export const LOCAL_THERMITE_RT_TAG_RE = /^localhost\/thermite-rt:[a-f0-9]{16}$/;
+
+export function assertHiddenArtifactMountsAllowed(
+  executionRole: M.ExecutionRole | undefined,
+  baseMounts: readonly M.JobDispatchRuntimeMount[],
+  hiddenArtifactMounts: readonly M.JobDispatchRuntimeMount[],
+  extraBlockedTargets: readonly string[] = [],
+): void {
+  if (hiddenArtifactMounts.length === 0) return;
+  if (executionRole !== "judge" && executionRole !== "clean_room") {
+    throw new RuntimeProvisionerError(
+      "FORBIDDEN",
+      `FORBIDDEN: hiddenArtifactMounts are restricted to judge/clean_room jobs (got executionRole=${executionRole ?? "unset"})`,
+    );
+  }
+  const norm = (raw: string) => path.posix.normalize(raw.trim()).replace(/\/+$/, "") || "/";
+  const baseTargets = [
+    ...baseMounts.map((m) => norm(m.target)),
+    ...extraBlockedTargets.map((t) => norm(t)),
+  ];
+  const seen = new Set<string>();
+  for (const hm of hiddenArtifactMounts) {
+    const nt = norm(hm.target);
+    if (seen.has(nt)) {
+      throw new RuntimeProvisionerError(
+        "FORBIDDEN",
+        `FORBIDDEN: duplicate hiddenArtifactMounts target '${hm.target}'`,
+      );
+    }
+    for (const bt of baseTargets) {
+      if (nt === bt || nt.startsWith(`${bt}/`) || bt.startsWith(`${nt}/`)) {
+        throw new RuntimeProvisionerError(
+          "FORBIDDEN",
+          `FORBIDDEN: hiddenArtifactMounts target '${hm.target}' collides with runtime mount '${bt}'`,
+        );
+      }
+    }
+    seen.add(nt);
+  }
+}
+
+export class RuntimeProvisionerError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "RuntimeProvisionerError";
+    this.code = code;
+  }
+}
+
 const DIGEST_PIN_RE = /@sha256:[a-f0-9]{64}$/;
 const SHA256_RE = /(?:^|@)(sha256:[a-f0-9]{64})\b/;
 const HEX64_RE = /^[a-f0-9]{64}$/;
@@ -876,7 +933,9 @@ export async function hashDockerfileContext(
   candidateIgnores.push(path.join(root, ".dockerignore"));
   for (const igPath of candidateIgnores) {
     try {
-      dockerignoreContent = await fs.readFile(igPath, "utf8");
+      const realIg = await fs.realpath(igPath);
+      if (!inside(root, realIg)) continue;
+      dockerignoreContent = await fs.readFile(realIg, "utf8");
       break;
     } catch (err) {
       if (!isErrno(err, "ENOENT")) throw err;
@@ -942,6 +1001,8 @@ export async function hashDockerfileContext(
           continue;
         }
         if (st.isSymbolicLink()) continue;
+        const realFull = await fs.realpath(full).catch(() => null);
+        if (!realFull || !inside(root, realFull)) continue;
         const rel = path.relative(root, full).replaceAll(path.sep, "/");
         if (st.isFile()) {
           if (!isIgnored(rel, false)) matchedRelFiles.add(rel);
@@ -954,6 +1015,8 @@ export async function hashDockerfileContext(
         const staticPrefix = firstGlobIdx > 0 ? segs.slice(0, firstGlobIdx).join("/") : "";
         const startDir = staticPrefix ? path.resolve(root, staticPrefix) : root;
         if (!inside(root, startDir)) continue;
+        const realStartDir = await fs.realpath(startDir).catch(() => null);
+        if (!realStartDir || !inside(root, realStartDir)) continue;
         const hasDoubleStar = segs.includes("**");
         const maxDepth = hasDoubleStar
           ? undefined
@@ -1125,7 +1188,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
     const candidates: readonly ContainerEngine[] = req === "auto" ? ["podman", "docker"] : [req];
     for (const c of candidates) {
       try {
-        const r = await exec([c, "--version"], { timeoutMs: 5_000 });
+        const r = await exec([c, "info"], { timeoutMs: 5_000 });
         if (r.exitCode === 0 && !r.timedOut && !r.cancelled) {
           detectedEngine = c;
           return c;
@@ -1405,9 +1468,22 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
   }
 
   async function prepareBuildCache(input: PrepareBuildCacheInput): Promise<PreparedBuildCache> {
+    if (
+      (input.executionRole === "prepare" || input.executionRole === "clean_room") &&
+      input.cacheMounts.length > 0
+    ) {
+      throw new RuntimeProvisionerError(
+        "FORBIDDEN",
+        `FORBIDDEN: build-cache mounts are not permitted for executionRole '${input.executionRole}'`,
+      );
+    }
     if (!input.cacheMounts.length) {
       return { mounts: [], release: async () => {} };
     }
+    const expectedDomain =
+      input.cacheDomain ??
+      (input.executionRole ? resolveBuildCacheDomainForRole(input.executionRole) : undefined) ??
+      undefined;
     const seenTargets = new Set<string>();
     const validated = input.cacheMounts.map((cm) => {
       const labeledRunId = cm.labels?.["thermite.run_id"]?.trim();
@@ -1416,7 +1492,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
           `Cross-run build-cache mount rejected: expected run_id '${input.runId}', got '${labeledRunId}'`,
         );
       }
-      const v = validateCacheMount(cm, input.blockedTargets);
+      const v = validateCacheMount(cm, input.blockedTargets, expectedDomain);
       if (seenTargets.has(v.mountPath)) {
         throw new Error(`Duplicate build-cache mount path: ${v.mountPath}`);
       }
@@ -1432,6 +1508,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
         runId: input.runId,
         ...(input.laneId ? { laneId: input.laneId } : {}),
         ...(input.epoch !== undefined ? { epoch: input.epoch } : {}),
+        ...(expectedDomain ? { cacheDomain: expectedDomain } : {}),
         extra: v.labels,
       }),
     }));
@@ -1886,6 +1963,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
       artifactPluginsLocked: currentPolicy.lockArtifactPlugins === true,
       notebooksSupported: true,
       allowNotebookEgress: Boolean(currentPolicy.allowNotebookEgress),
+      allowHostHiddenInputs: currentPolicy.allowHostHiddenInputs === true,
     };
   }
 
@@ -2398,14 +2476,18 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
     let stagedAnyProviderArtifact = false;
 
     try {
-      const requestedMounts = rt?.mounts ?? [];
+      const baseMounts = rt?.mounts ?? [];
+      const hiddenArtifactMounts = rt?.hiddenArtifactMounts ?? [];
+      assertHiddenArtifactMountsAllowed(input.executionRole, baseMounts, hiddenArtifactMounts);
+      const requestedMounts = [...baseMounts, ...hiddenArtifactMounts];
       if (requestedMounts.length > 0) {
         const storageTarget = await resolveArtifactStorage(
           input.skipImage ? "app" : opts.wallBoundary,
         );
         const engine = input.skipImage ? null : await detectEngine();
         const controlUrl = opts.controlUrl?.trim() || rt?.controlUrl?.trim() || undefined;
-        const prepToken = rt?.artifactPrepToken;
+        const resolvePrepToken = (providerId: string): string | undefined =>
+          rt?.artifactPrepTokens?.[providerId] ?? rt?.artifactPrepToken;
         const stageTimeoutMs = clampTimeout(rt?.prepareTimeoutMs ?? DEFAULT_PREPARE_TIMEOUT_MS);
 
         for (const m of requestedMounts) {
@@ -2440,6 +2522,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
                 emit,
                 stageTimeoutMs,
               );
+              const prepToken = resolvePrepToken(matchedProvider.id);
               try {
                 preparedArt = await matchedProvider.prepareArtifact(
                   {
@@ -2494,6 +2577,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
                     emit,
                     stageTimeoutMs,
                   );
+                  const prepToken = resolvePrepToken(p.id);
                   const candidate = await p.prepareArtifact(
                     {
                       mount: m,
@@ -2644,9 +2728,51 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
         };
       };
 
-      // Case A: Explicit OCI image reference
+      const finishLocalTagHit = async (
+        localTag: string,
+        digest: string,
+        sizeBytes: number,
+      ): Promise<PreparedRuntime> => {
+        const release = composeRelease(retainRef([digest, localTag]));
+        await touchCache(localTag, digest, sizeBytes);
+        emit(
+          "stdout",
+          `[prepare_runtime] stage=cached image=${localTag} tag=${localTag} digest=${digest}`,
+        );
+        emit(
+          "stdout",
+          `[prepare_runtime] stage=ready image=${localTag} tag=${localTag} digest=${digest} cacheHit=true`,
+        );
+        return {
+          ...baseOut,
+          image: localTag,
+          imageDigest: digest,
+          cacheHit: allArtifactsCacheHit,
+          release,
+        };
+      };
+
+      // Case A: Explicit OCI image reference (exempt local runner-built localhost/thermite-rt:* tags)
       if (rt.image) {
         const image = rt.image.trim();
+        if (LOCAL_THERMITE_RT_TAG_RE.test(image)) {
+          const cached = await inspectImage(engine, image, input.signal);
+          if (!cached.exists) {
+            emit(
+              "stderr",
+              `[prepare_runtime] stage=failed image=${image} reason=runtime_prepare_required`,
+            );
+            throw new RuntimeProvisionerError(
+              "RUNTIME_PREPARE_REQUIRED",
+              `Local runner-built runtime image '${image}' is not present on ${machineLabel}; re-run prepare on immutable epoch base commit.`,
+            );
+          }
+          return finishLocalTagHit(
+            image,
+            cached.digest ?? `sha256:${sha256(image)}`,
+            cached.sizeBytes,
+          );
+        }
         const mode = currentPolicy.imagePolicyMode ?? "any";
         if (mode === "allowlist") {
           const patterns = currentPolicy.allowedImages ?? [];
@@ -2718,23 +2844,58 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
       }
 
       // Case B: Repo Dockerfile or inline Dockerfile build
+      const canBuildDockerfile =
+        input.allowDockerfileBuild !== undefined
+          ? input.allowDockerfileBuild
+          : input.executionRole === undefined || input.executionRole === "prepare";
       if (currentPolicy.allowDockerfileBuild === false) {
         emit("stderr", "[prepare_runtime] stage=failed reason=dockerfile_build_disabled");
         throw new Error(
           `Dockerfile runtime builds are disabled by ${machineLabel} runner policy (allowDockerfileBuild: false).`,
         );
       }
+      const resolveRealInWorkspace = async (
+        wsDir: string,
+        rawRel: string,
+        field: "dockerfile" | "context",
+        kind: "file" | "dir",
+      ): Promise<string> => {
+        const title = field === "dockerfile" ? "Dockerfile" : "Build context";
+        const root = await fs.realpath(wsDir);
+        const rel = rawRel === "." ? "." : validateRelativeRepoPath(rawRel, field);
+        const cand = path.resolve(root, rel);
+        if (!inside(root, cand)) throw new Error(`${title} path escapes workspace: ${rawRel}`);
+        const real = await fs.realpath(cand);
+        if (!inside(root, real)) throw new Error(`${title} symlink escapes workspace: ${rawRel}`);
+        const st = await fs.stat(real);
+        if (kind === "file" ? !st.isFile() : !st.isDirectory()) {
+          throw new Error(
+            `${title} path is not a ${kind === "file" ? "regular file" : "directory"}: ${rawRel}`,
+          );
+        }
+        return real;
+      };
       const label = rt.dockerfile ?? "dockerfile_inline";
       let dockerfileBytes = rt.dockerfileBytes;
-      if (dockerfileBytes === undefined && rt.dockerfile && input.workspaceDir) {
-        const relDf = validateRelativeRepoPath(rt.dockerfile, "dockerfile");
-        const root = await fs.realpath(input.workspaceDir);
-        const dfPath = path.resolve(root, relDf);
-        if (!inside(root, dfPath))
-          throw new Error(`Dockerfile path escapes workspace: ${rt.dockerfile}`);
-        dockerfileBytes = await fs.readFile(dfPath, "utf8");
+      if (
+        dockerfileBytes === undefined &&
+        rt.dockerfile &&
+        input.workspaceDir &&
+        canBuildDockerfile
+      ) {
+        dockerfileBytes = await fs.readFile(
+          await resolveRealInWorkspace(input.workspaceDir, rt.dockerfile, "dockerfile", "file"),
+          "utf8",
+        );
       }
       if (!dockerfileBytes?.trim()) {
+        if (!canBuildDockerfile) {
+          emit("stderr", "[prepare_runtime] stage=failed reason=runtime_prepare_required");
+          throw new RuntimeProvisionerError(
+            "RUNTIME_PREPARE_REQUIRED",
+            `Dockerfile runtime build is restricted to executionRole="prepare" on immutable epoch base commit (got ${input.executionRole ?? "non-prepare"}).`,
+          );
+        }
         throw new Error(`Runtime prepare missing Dockerfile contents for ${label}.`);
       }
       if (Buffer.byteLength(dockerfileBytes, "utf8") > MAX_DOCKERFILE_BYTES) {
@@ -2743,15 +2904,52 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
         );
       }
 
+      const sortedArgs = Object.entries(rt.buildArgs ?? {}).sort(([a], [b]) => a.localeCompare(b));
       let contextDir: string | null = null;
       let contextTreeHash = sha256("");
-      if (input.workspaceDir) {
-        const root = await fs.realpath(input.workspaceDir);
-        const relCtx = rt.context ? validateRelativeRepoPath(rt.context, "context") : ".";
-        const resolvedCtx = path.resolve(root, relCtx);
-        if (!inside(root, resolvedCtx)) {
-          throw new Error(`Build context escapes workspace: ${rt.context}`);
+      if (!canBuildDockerfile) {
+        // Non-prepare jobs MUST NEVER read candidate workspaceDir or invoke online container builds.
+        const parsedSources = parseDockerfileContextSources(dockerfileBytes, rt.buildArgs);
+        if (parsedSources.hasWildcardRoot || parsedSources.sources.length > 0) {
+          emit("stderr", "[prepare_runtime] stage=failed reason=runtime_prepare_required");
+          throw new RuntimeProvisionerError(
+            "RUNTIME_PREPARE_REQUIRED",
+            `Dockerfile with COPY/ADD context must be built in executionRole="prepare" on immutable epoch base commit (got ${input.executionRole ?? "non-prepare"}).`,
+          );
         }
+        for (const ctxHash of [sha256("NO_CONTEXT_INPUTS\0"), sha256("")]) {
+          const candKey = sha256(
+            JSON.stringify({
+              dockerfileBytes,
+              contextTreeHash: ctxHash,
+              buildArgs: sortedArgs,
+              arch,
+            }),
+          );
+          const candTag = `localhost/thermite-rt:${candKey.slice(0, 16)}`;
+          const cachedCand = await inspectImage(engine, candTag, input.signal);
+          if (cachedCand.exists) {
+            return finishLocalTagHit(
+              candTag,
+              cachedCand.digest ?? `sha256:${candKey}`,
+              cachedCand.sizeBytes,
+            );
+          }
+        }
+        emit("stderr", "[prepare_runtime] stage=failed reason=runtime_prepare_required");
+        throw new RuntimeProvisionerError(
+          "RUNTIME_PREPARE_REQUIRED",
+          `Pinned Dockerfile runtime image is not present on ${machineLabel}; re-run executionRole="prepare" on immutable epoch base commit.`,
+        );
+      }
+
+      if (input.workspaceDir) {
+        const resolvedCtx = await resolveRealInWorkspace(
+          input.workspaceDir,
+          rt.context ?? ".",
+          "context",
+          "dir",
+        );
         contextDir = resolvedCtx;
         contextTreeHash = await hashDockerfileContext(resolvedCtx, dockerfileBytes, {
           buildArgs: rt.buildArgs,
@@ -2759,25 +2957,13 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
         });
       }
 
-      const sortedArgs = Object.entries(rt.buildArgs ?? {}).sort(([a], [b]) => a.localeCompare(b));
       const cacheKey = sha256(
         JSON.stringify({ dockerfileBytes, contextTreeHash, buildArgs: sortedArgs, arch }),
       );
       const tag = `localhost/thermite-rt:${cacheKey.slice(0, 16)}`;
       const cached = await inspectImage(engine, tag, input.signal);
       if (cached.exists) {
-        const digest = cached.digest ?? `sha256:${cacheKey}`;
-        const release = composeRelease(retainRef([digest, tag]));
-        await touchCache(tag, digest, cached.sizeBytes);
-        emit("stdout", `[prepare_runtime] stage=cached tag=${tag} digest=${digest}`);
-        emit("stdout", `[prepare_runtime] stage=ready tag=${tag} digest=${digest} cacheHit=true`);
-        return {
-          ...baseOut,
-          image: tag,
-          imageDigest: digest,
-          cacheHit: allArtifactsCacheHit,
-          release,
-        };
+        return finishLocalTagHit(tag, cached.digest ?? `sha256:${cacheKey}`, cached.sizeBytes);
       }
 
       emit("stdout", `[prepare_runtime] stage=preparing dockerfile=${label} tag=${tag}`);
@@ -2819,7 +3005,10 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
       const release = composeRelease(retainRef([digest, tag]));
       await touchCache(tag, digest, after.sizeBytes);
       await pruneImageCache().catch(() => {});
-      emit("stdout", `[prepare_runtime] stage=ready tag=${tag} digest=${digest} cacheHit=false`);
+      emit(
+        "stdout",
+        `[prepare_runtime] stage=ready image=${tag} tag=${tag} digest=${digest} cacheHit=false`,
+      );
       return { ...baseOut, image: tag, imageDigest: digest, cacheHit: false, release };
     } catch (err) {
       await releaseMounts();

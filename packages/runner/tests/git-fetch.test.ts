@@ -135,7 +135,9 @@ test("buildGitFetchEnv sets GIT_CONFIG_COUNT auth env, disables prompts, and str
 
   const withAuth = buildGitFetchEnv(tok, ambient);
   assert.equal(withAuth.GIT_TERMINAL_PROMPT, "0");
+  assert.equal(withAuth.GIT_CONFIG_GLOBAL, "/dev/null");
   assert.equal(withAuth.GIT_CONFIG_NOSYSTEM, "1");
+  assert.equal(withAuth.GIT_ATTR_NOSYSTEM, "1");
   assert.equal(withAuth.GCM_INTERACTIVE, "never");
   assert.equal(withAuth.GIT_CONFIG_COUNT, "1");
   assert.equal(withAuth.GIT_CONFIG_KEY_0, "http.extraHeader");
@@ -145,7 +147,9 @@ test("buildGitFetchEnv sets GIT_CONFIG_COUNT auth env, disables prompts, and str
 
   const withoutAuth = buildGitFetchEnv(undefined, ambient);
   assert.equal(withoutAuth.GIT_TERMINAL_PROMPT, "0");
+  assert.equal(withoutAuth.GIT_CONFIG_GLOBAL, "/dev/null");
   assert.equal(withoutAuth.GIT_CONFIG_NOSYSTEM, "1");
+  assert.equal(withoutAuth.GIT_ATTR_NOSYSTEM, "1");
   assert.equal(withoutAuth.GIT_CONFIG_COUNT, undefined);
   assert.equal(withoutAuth.GIT_CONFIG_KEY_0, undefined);
   assert.equal(withoutAuth.GIT_CONFIG_VALUE_0, undefined);
@@ -159,6 +163,12 @@ test("buildGitFetchEnv sets GIT_CONFIG_COUNT auth env, disables prompts, and str
     "core.sshCommand=false",
     "-c",
     "protocol.ext.allow=never",
+    "-c",
+    "filter.lfs.smudge=",
+    "-c",
+    "filter.lfs.process=",
+    "-c",
+    "core.autocrlf=false",
   ]);
 });
 
@@ -186,7 +196,9 @@ test("fetchCommitFromControl passes jobToken strictly via GIT_CONFIG_COUNT env (
         "  argv: process.argv.slice(2),",
         "  env: {",
         "    GIT_TERMINAL_PROMPT: process.env.GIT_TERMINAL_PROMPT ?? null,",
+        "    GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL ?? null,",
         "    GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM ?? null,",
+        "    GIT_ATTR_NOSYSTEM: process.env.GIT_ATTR_NOSYSTEM ?? null,",
         "    GIT_CONFIG_COUNT: process.env.GIT_CONFIG_COUNT ?? null,",
         "    GIT_CONFIG_KEY_0: process.env.GIT_CONFIG_KEY_0 ?? null,",
         "    GIT_CONFIG_VALUE_0: process.env.GIT_CONFIG_VALUE_0 ?? null,",
@@ -236,7 +248,9 @@ test("fetchCommitFromControl passes jobToken strictly via GIT_CONFIG_COUNT env (
         // Safe git flags must be present on EVERY invocation.
         assert.deepEqual(rec.argv.slice(0, GIT_SAFE_ARGS.length), [...GIT_SAFE_ARGS]);
         assert.equal(rec.env.GIT_TERMINAL_PROMPT, "0");
+        assert.equal(rec.env.GIT_CONFIG_GLOBAL, "/dev/null");
         assert.equal(rec.env.GIT_CONFIG_NOSYSTEM, "1");
+        assert.equal(rec.env.GIT_ATTR_NOSYSTEM, "1");
       }
 
       const fetchRec = records.find((r) => r.argv.includes("fetch"));

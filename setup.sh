@@ -13,6 +13,7 @@ ASSUME_YES="${THERMITE_YES:-0}"
 
 THERMITE_HOME="${THERMITE_HOME:-/opt/thermite}"
 THERMITE_DATA="${THERMITE_DATA:-/var/lib/thermite}"
+THERMITE_RUNNER_DATA="${THERMITE_RUNNER_DATA:-/var/lib/thermite-runner}"
 THERMITE_ETC="${THERMITE_ETC:-/etc/thermite}"
 THERMITE_SYSTEMD_DIR="${THERMITE_SYSTEMD_DIR:-/etc/systemd/system}"
 THERMITE_BIN_LINK="${THERMITE_BIN_LINK:-/usr/local/bin/thermite}"
@@ -434,9 +435,14 @@ print_install_summary() {
   if ! id -u thermite >/dev/null 2>&1; then
     user_note="create user 'thermite', "
   fi
+  if [[ "$NO_RUNNER" -eq 0 ]] && ! id -u thermite-runner >/dev/null 2>&1; then
+    user_note="${user_note}create user 'thermite-runner', "
+  fi
   local units="thermite.service, thermite-control.{path,service}"
+  local dirs_note="${THERMITE_ETC}, ${THERMITE_HOME}, ${THERMITE_DATA}"
   if [[ "$NO_RUNNER" -eq 0 ]]; then
     units="${units}, thermite-runner.service"
+    dirs_note="${dirs_note}, ${THERMITE_RUNNER_DATA}"
   fi
 
   cat <<EOF
@@ -447,7 +453,7 @@ Install plan (changes to be made on this host):
   Host CLI/runner bundle: ${app_line}
   Control image: ${control_image_line}
   Compose images: nats:2.15.1-alpine, pgvector/pgvector:0.8.7-pg18-trixie
-  Host files & services: ${user_note}directories (${THERMITE_ETC}, ${THERMITE_HOME}, ${THERMITE_DATA}), ${THERMITE_BIN_LINK}, systemd units (${units})
+  Host files & services: ${user_note}directories (${dirs_note}), ${THERMITE_BIN_LINK}, systemd units (${units})
 EOF
 }
 
@@ -508,8 +514,9 @@ Dry-run plan (no files or services modified):
   NATS bind:       127.0.0.1:${NATS_PORT} (bootstrapped with NKey SYS/THERMITE auth before NATS start)
   Install dir:     ${THERMITE_HOME}/{compose.yaml,nats.conf,.env,thermite,app}
   CLI symlink:     ${THERMITE_BIN_LINK} -> ${THERMITE_HOME}/thermite
-  Secrets & env:   ${THERMITE_ETC}/{secret.key (0400),thermite.env,packages}
+  Secrets & env:   ${THERMITE_ETC}/{secret.key (0400),thermite.env,runner.env,packages}
   Data dir:        ${THERMITE_DATA}/{data,nats (0755),backups (0700),control/{requests (0770),processed (root:root 0700),receipts (root:root 0700)}}
+  Runner dir:      ${THERMITE_RUNNER_DATA} (0700, user thermite-runner)
   Systemd units:   thermite.service, thermite-control.path, thermite-control.service
   Local runner:    ${runner_plan}
   Thermy copilot:  ${thermy_plan}
@@ -849,9 +856,14 @@ probe_local_host_devices() {
     return 0
   fi
 
+  local detected_wall="host"
+  probe_runner_container_reachability && detected_wall="container"
+
   local tmp
   tmp="$(umask 022 && mktemp "${data_dir}/.local-host.json.XXXXXX")"
-  printf '%s\n' "$hw_json" > "$tmp"
+  if ! (command -v node >/dev/null 2>&1 && node -e 'const o=JSON.parse(process.argv[1]);if(!o||typeof o!=="object"||Array.isArray(o))process.exit(1);o.wallMode=process.argv[2];process.stdout.write(JSON.stringify(o,null,2)+"\n")' "$hw_json" "$detected_wall" > "$tmp" 2>/dev/null); then
+    printf '%s\n' "$hw_json" > "$tmp"
+  fi
   chmod 0644 "$tmp"
   if [[ "$(id -u)" -eq 0 ]] && id -u thermite >/dev/null 2>&1; then
     chown thermite:thermite "$tmp"
@@ -1135,6 +1147,29 @@ write_stack_env_file() {
   mv -f -- "$env_tmp" "$env_file"
 }
 
+run_as_thermite_runner() {
+  if [[ "$(id -u)" -eq 0 ]] && id -u thermite-runner >/dev/null 2>&1; then
+    local r_uid; r_uid="$(id -u thermite-runner)"
+    if command -v runuser >/dev/null 2>&1; then
+      runuser -u thermite-runner -- env HOME="$THERMITE_RUNNER_DATA" XDG_RUNTIME_DIR="/run/user/${r_uid}" "$@"
+    else
+      su -s /bin/sh thermite-runner -c 'exec "$@"' _ env HOME="$THERMITE_RUNNER_DATA" XDG_RUNTIME_DIR="/run/user/${r_uid}" "$@"
+    fi
+  else
+    "$@"
+  fi
+}
+
+probe_runner_container_reachability() {
+  local cand t=()
+  command -v timeout >/dev/null 2>&1 && t=(timeout 5)
+  for cand in podman docker; do
+    command -v "$cand" >/dev/null 2>&1 || continue
+    run_as_thermite_runner "${t[@]}" "$cand" info >/dev/null 2>&1 && return 0
+  done
+  return 1
+}
+
 setup_layout_and_secrets() {
   if ! id -u thermite >/dev/null 2>&1; then
     useradd --system --user-group --home-dir "$THERMITE_DATA" --shell /usr/sbin/nologin thermite
@@ -1147,8 +1182,12 @@ setup_layout_and_secrets() {
   local p
   for p in \
     "$THERMITE_ETC" \
+    "${THERMITE_ETC}/runner.env" \
     "$THERMITE_HOME" \
     "$THERMITE_DATA" \
+    "$THERMITE_RUNNER_DATA" \
+    "${THERMITE_RUNNER_DATA}/runner.json" \
+    "${THERMITE_RUNNER_DATA}/runner.nk" \
     "${THERMITE_DATA}/nats" \
     "${THERMITE_DATA}/nats/users.conf" \
     "${THERMITE_DATA}/control" \
@@ -1166,26 +1205,22 @@ setup_layout_and_secrets() {
     "${THERMITE_DATA}/backups" \
     "${THERMITE_DATA}/control/requests" \
     "${THERMITE_DATA}/control/processed" \
-    "${THERMITE_DATA}/control/receipts" \
-    "${THERMITE_DATA}/runner"
+    "${THERMITE_DATA}/control/receipts"
 
   chown root:thermite "$THERMITE_ETC"
   chmod 0750 "$THERMITE_ETC"
 
-  # Strict privilege separation under /var/lib/thermite:
-  # - data/nats/backups/runner belong to thermite (nats is 0755 so NATS container reads users.conf).
-  # - control/ is root:thermite 0750 so thermite cannot rename/replace child directories.
-  # - control/requests is thermite:thermite 0770 so Control can queue requests.
-  # - control/processed and control/receipts are strictly root:root 0700.
+  # Strict privilege separation:
+  # - /var/lib/thermite belongs to root:thermite 0750 (unreadable by thermite-runner).
+  # - /var/lib/thermite-runner belongs exclusively to thermite-runner:thermite-runner 0700.
   chown root:thermite "$THERMITE_DATA"
   chmod 0750 "$THERMITE_DATA"
   chown -R thermite:thermite \
     "${THERMITE_DATA}/data" \
     "${THERMITE_DATA}/nats" \
-    "${THERMITE_DATA}/backups" \
-    "${THERMITE_DATA}/runner"
+    "${THERMITE_DATA}/backups"
   chmod 0755 "${THERMITE_DATA}/nats"
-  chmod 0700 "${THERMITE_DATA}/backups" "${THERMITE_DATA}/runner"
+  chmod 0700 "${THERMITE_DATA}/backups"
 
   chown root:thermite "${THERMITE_DATA}/control"
   chmod 0750 "${THERMITE_DATA}/control"
@@ -1220,19 +1255,20 @@ EOF
   install_asset "deploy/thermite" "${THERMITE_HOME}/thermite" 0755
   ln -sfn "${THERMITE_HOME}/thermite" "$THERMITE_BIN_LINK"
   install_app_bundle
-  if [[ "$NO_RUNNER" -eq 0 ]]; then
-    probe_local_host_devices
-  fi
 
   # Generate /opt/thermite/.env with strong PG password and preserved operator overrides.
   write_stack_env_file "$t_uid" "$t_gid"
 
-  # Install systemd units.
+  # Install systemd units and privilege-separate the local runner via deploy/thermite.
   install_asset "deploy/systemd/thermite.service" "${THERMITE_SYSTEMD_DIR}/thermite.service" 0644
   install_asset "deploy/systemd/thermite-control.path" "${THERMITE_SYSTEMD_DIR}/thermite-control.path" 0644
   install_asset "deploy/systemd/thermite-control.service" "${THERMITE_SYSTEMD_DIR}/thermite-control.service" 0644
   if [[ "$NO_RUNNER" -eq 0 ]]; then
-    install_asset "deploy/systemd/thermite-runner.service" "${THERMITE_SYSTEMD_DIR}/thermite-runner.service" 0644
+    THERMITE_DATA="$THERMITE_DATA" THERMITE_RUNNER_DATA="$THERMITE_RUNNER_DATA" \
+      THERMITE_ETC="$THERMITE_ETC" THERMITE_SYSTEMD_DIR="$THERMITE_SYSTEMD_DIR" \
+      THERMITE_BIN_LINK="$THERMITE_BIN_LINK" \
+      "$THERMITE_BIN_LINK" upgrade-local-runner --no-start
+    probe_local_host_devices
   fi
 }
 
@@ -1329,7 +1365,7 @@ start_and_verify() {
     # Always enable thermite-runner.service (safe before runner.json exists because of ConditionPathExists,
     # and allows thermite-control.service to restart it under ProtectSystem=strict without calling enable).
     systemctl enable thermite-runner.service >/dev/null 2>&1 || true
-    if [[ -f "${THERMITE_DATA}/runner/runner.json" ]]; then
+    if [[ -f "${THERMITE_RUNNER_DATA}/runner.json" ]]; then
       if systemctl restart thermite-runner.service && wait_runner_service_active; then
         log_ok "local host runner started (thermite-runner.service)"
       else
@@ -1337,8 +1373,8 @@ start_and_verify() {
         warn_runner_journal
       fi
     else
-      if [[ -e "${THERMITE_DATA}/runner/runner.nk" && ! -L "${THERMITE_DATA}/runner/runner.nk" ]]; then
-        rm -f -- "${THERMITE_DATA}/runner/runner.nk"
+      if [[ -e "${THERMITE_RUNNER_DATA}/runner.nk" && ! -L "${THERMITE_RUNNER_DATA}/runner.nk" ]]; then
+        rm -f -- "${THERMITE_RUNNER_DATA}/runner.nk"
       fi
       local local_token="${THERMITE_LOCAL_JOIN_TOKEN:-}"
       local mint_err=""
@@ -1349,26 +1385,36 @@ start_and_verify() {
         mint_err="$(cat "$mint_err_file" 2>/dev/null || true)"
         rm -f -- "$mint_err_file"
       fi
-      local local_wall="${THERMITE_LOCAL_WALL:-host}"
+      local local_wall="${THERMITE_LOCAL_WALL:-}" wall_auto=0
+      if [[ -z "$local_wall" ]]; then
+        wall_auto=1
+        probe_runner_container_reachability && local_wall="container" || local_wall="host"
+      fi
       if [[ "$local_token" =~ ^thm_join_[A-Za-z0-9_-]{8,128}$ ]]; then
-        local join_out=""
-        if join_out="$("$THERMITE_BIN_LINK" join "http://127.0.0.1:${PORT}" \
-          --token "$local_token" \
-          --config-dir "${THERMITE_DATA}/runner" \
-          --wall "$local_wall" \
-          --skip-service 2>&1)"; then
-          if [[ "$(id -u)" -eq 0 ]] && id -u thermite >/dev/null 2>&1; then
-            chown -R thermite:thermite "${THERMITE_DATA}/runner"
+        local join_out="" enrolled_ok=0
+        if join_out="$(run_as_thermite_runner "$THERMITE_BIN_LINK" join "http://127.0.0.1:${PORT}" --token "$local_token" --config-dir "$THERMITE_RUNNER_DATA" --wall "$local_wall" --skip-service 2>&1)"; then
+          enrolled_ok=1
+        elif [[ "$wall_auto" -eq 1 && "$local_wall" == "container" ]]; then
+          log_warn "container wall preflight failed as thermite-runner; falling back to --wall host"
+          local_wall="host"
+          [[ ! -f "${THERMITE_RUNNER_DATA}/runner.json" && -e "${THERMITE_RUNNER_DATA}/runner.nk" && ! -L "${THERMITE_RUNNER_DATA}/runner.nk" ]] && rm -f -- "${THERMITE_RUNNER_DATA}/runner.nk"
+          join_out="$(run_as_thermite_runner "$THERMITE_BIN_LINK" join "http://127.0.0.1:${PORT}" --token "$local_token" --config-dir "$THERMITE_RUNNER_DATA" --wall host --skip-service 2>&1)" && enrolled_ok=1
+        fi
+        if [[ "$enrolled_ok" -eq 1 ]]; then
+          if [[ "$(id -u)" -eq 0 ]] && id -u thermite-runner >/dev/null 2>&1; then
+            chown -R thermite-runner:thermite-runner "$THERMITE_RUNNER_DATA" && chmod 0700 "$THERMITE_RUNNER_DATA"
           fi
+          THERMITE_DATA="$THERMITE_DATA" THERMITE_RUNNER_DATA="$THERMITE_RUNNER_DATA" THERMITE_ETC="$THERMITE_ETC" THERMITE_SYSTEMD_DIR="$THERMITE_SYSTEMD_DIR" THERMITE_BIN_LINK="$THERMITE_BIN_LINK" \
+            "$THERMITE_BIN_LINK" upgrade-local-runner --sync-unit "$local_wall"
           if systemctl enable --now thermite-runner.service && wait_runner_service_active; then
-            log_ok "local host runner enrolled and started (thermite-runner.service; all detected devices available)"
+            log_ok "local host runner enrolled and started (thermite-runner.service; wall=${local_wall}, user=thermite-runner)"
           else
             log_warn "local host runner enrolled, but thermite-runner.service failed to stay active (you can retry from Setup or Compute)"
             warn_runner_journal
           fi
         else
-          if [[ ! -f "${THERMITE_DATA}/runner/runner.json" && -e "${THERMITE_DATA}/runner/runner.nk" && ! -L "${THERMITE_DATA}/runner/runner.nk" ]]; then
-            rm -f -- "${THERMITE_DATA}/runner/runner.nk"
+          if [[ ! -f "${THERMITE_RUNNER_DATA}/runner.json" && -e "${THERMITE_RUNNER_DATA}/runner.nk" && ! -L "${THERMITE_RUNNER_DATA}/runner.nk" ]]; then
+            rm -f -- "${THERMITE_RUNNER_DATA}/runner.nk"
           fi
           log_warn "local host runner auto-enrollment failed; you can attach this machine from Setup or Compute"
           if [[ -n "$join_out" ]]; then

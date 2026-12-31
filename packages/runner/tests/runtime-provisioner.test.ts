@@ -44,11 +44,11 @@ function createMockContainerEngine(initial?: Record<string, MockImage>) {
         cancelled: false,
       };
     }
-    if (sub === "--version") {
+    if (sub === "info") {
       return {
         exitCode: 0,
         signal: null,
-        stdout: "podman version 5.2.0\n",
+        stdout: "podman info ok\n",
         stderr: "",
         timedOut: false,
         cancelled: false,
@@ -506,11 +506,11 @@ test("MED-08 & HIGH-07: RuntimeProvisioner deduplicates consecutive identical [p
           cancelled: false,
         };
       }
-      if (sub === "--version") {
+      if (sub === "info") {
         return {
           exitCode: 0,
           signal: null,
-          stdout: "podman 5.2\n",
+          stdout: "podman info ok\n",
           stderr: "",
           timedOut: false,
           cancelled: false,

@@ -246,11 +246,11 @@ test("wall-container active selfTest passes when probes are blocked and fails cl
   const makeMockRunner =
     (leakMatch?: string, crashProbe?: boolean): ContainerExecRunner =>
     async (argv) => {
-      if (argv[1] === "--version") {
+      if (argv[1] === "info") {
         return {
           exitCode: 0,
           signal: null,
-          stdout: "podman version 5.0.0\n",
+          stdout: "podman info ok\n",
           stderr: "",
           timedOut: false,
           cancelled: false,
@@ -344,11 +344,11 @@ test("wall-container active selfTest passes when probes are blocked and fails cl
     const timeoutWall = createWallContainerPlugin({
       engine: "podman",
       execRunner: async (argv) => {
-        if (argv[1] === "--version") {
+        if (argv[1] === "info") {
           return {
             exitCode: 0,
             signal: null,
-            stdout: "podman 5\n",
+            stdout: "podman info ok\n",
             stderr: "",
             timedOut: false,
             cancelled: false,

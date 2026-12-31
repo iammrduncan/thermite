@@ -17,6 +17,7 @@ import {
   DYNAMIC_HIDDEN_MOUNT_AT,
   inferAttemptArtifactMime,
   isValidAttemptArtifactName,
+  isValidSafeVolumeName,
   MAX_ATTEMPT_ARTIFACT_FILE_BYTES,
   MAX_ATTEMPT_ARTIFACT_FILES,
   MAX_ATTEMPT_ARTIFACT_TOTAL_BYTES,
@@ -37,11 +38,13 @@ import { fetchCommitFromControl } from "./git-fetch.ts";
 import type * as N from "./nats.ts";
 import { createNotebookSupervisor, type NotebookSupervisor } from "./notebooks/supervisor.ts";
 import {
+  assertHiddenArtifactMountsAllowed,
   createRuntimeProvisioner,
   type PreparedBuildCache,
   type PreparedRuntime,
   type RunnerRuntimePolicy,
   type RuntimeProvisioner,
+  RuntimeProvisionerError,
 } from "./runtime-provisioner.ts";
 import { normalizeRunnerVersion, RUNNER_VERSION } from "./version.ts";
 import {
@@ -53,9 +56,11 @@ import {
   countCpusetCpus,
   createWallContainerPlugin,
   DEFAULT_MAX_PROCS,
+  extractBuildCacheVolumeDomain,
   formatGitProbeResult,
   type GitProbeFn,
   probeGitBinary,
+  resolveBuildCacheDomainForRole,
   validateCpusetCpus,
 } from "./wall/index.ts";
 
@@ -1069,6 +1074,9 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       ...(hasCtrlLane ? { ctrlLane: true } : {}),
       notebooksSupported: true,
       allowNotebookEgress: Boolean(opts.runtimePolicy?.allowNotebookEgress),
+      allowHostHiddenInputs:
+        opts.runtimePolicy?.allowHostHiddenInputs === true ||
+        rawCaps.allowHostHiddenInputs === true,
     };
     return { runtimeCapabilities, artifacts };
   }
@@ -1258,6 +1266,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           outcome,
           ...err,
           artifactsDigest,
+          wallBoundary: proof.report.boundary,
           runnerVersion,
           ...(nonce ? { selfTestNonce: nonce } : {}),
           ...(proof.devices !== undefined ? { devices: proof.devices } : {}),
@@ -1376,24 +1385,37 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           finishedAt: now(),
         };
       }
+      const hasHiddenArtifactMounts = Boolean(job.runtime?.hiddenArtifactMounts?.length);
       const hasHiddenInputs =
         job.hiddenRepo !== undefined ||
         (job.hiddenMounts !== undefined && job.hiddenMounts.length > 0) ||
-        (job.hiddenFiles !== undefined && job.hiddenFiles.length > 0);
+        (job.hiddenFiles !== undefined && job.hiddenFiles.length > 0) ||
+        hasHiddenArtifactMounts;
       const isHiddenAllowedRole =
         job.executionRole === "judge" || job.executionRole === "clean_room";
+      const forbiddenResult = (detail: string): N.RunnerJobResult => ({
+        jobId,
+        runId,
+        machineId,
+        outcome: "invalid",
+        errorCode: "FORBIDDEN",
+        errorHash: sha256(detail),
+        error: detail,
+        finishedAt: now(),
+      });
       if (hasHiddenInputs && (job.kind === "worker_preview" || !isHiddenAllowedRole)) {
-        const detail = `FORBIDDEN: hiddenRepo and hiddenMounts (and hiddenFiles) are restricted to judge/clean_room jobs (got kind=${job.kind}, executionRole=${job.executionRole ?? "unset"})`;
-        return {
-          jobId,
-          runId,
-          machineId,
-          outcome: "invalid",
-          errorCode: "FORBIDDEN",
-          errorHash: sha256(detail),
-          error: detail,
-          finishedAt: now(),
-        };
+        return forbiddenResult(
+          `FORBIDDEN: hiddenRepo and hiddenMounts (and hiddenFiles/hiddenArtifactMounts) are restricted to judge/clean_room jobs (got kind=${job.kind}, executionRole=${job.executionRole ?? "unset"})`,
+        );
+      }
+      if (
+        hasHiddenInputs &&
+        wall.capabilities.boundary === "app" &&
+        opts.runtimePolicy?.allowHostHiddenInputs !== true
+      ) {
+        return forbiddenResult(
+          `FORBIDDEN: hiddenRepo, hiddenMounts, hiddenArtifactMounts, and hiddenFiles are refused on unisolated host wall (${wall.id}, boundary="app") unless runtimePolicy.allowHostHiddenInputs is enabled in runner.json`,
+        );
       }
       const hiddenMountAt = job.hiddenRepo
         ? validateHiddenMountTarget(
@@ -1403,12 +1425,24 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         : undefined;
       const validatedHiddenMounts: P.ReadOnlyMount[] = [];
       for (const hm of job.hiddenMounts ?? []) {
-        if (typeof hm === "string") {
-          validateHiddenMountTarget(hm, "hidden mount");
-        } else {
-          validateHiddenMountTarget(hm.target, "hidden mount");
+        if (typeof hm === "string" || hm.kind !== "volume") {
+          return forbiddenResult(
+            "FORBIDDEN: raw host bind hiddenMounts are disallowed; stage judge.hidden.mounts via runtime.hiddenArtifactMounts logical artifacts",
+          );
         }
+        if (!isValidSafeVolumeName(hm.source) || hm.source.includes("..")) {
+          return forbiddenResult(`FORBIDDEN: invalid hidden volume name '${hm.source}'`);
+        }
+        validateHiddenMountTarget(hm.target, "hidden mount");
         validatedHiddenMounts.push(hm);
+      }
+      if (hasHiddenArtifactMounts) {
+        assertHiddenArtifactMountsAllowed(
+          job.executionRole,
+          job.runtime?.mounts ?? [],
+          job.runtime?.hiddenArtifactMounts ?? [],
+          validatedHiddenMounts.map((m) => (typeof m === "string" ? m : m.target)),
+        );
       }
 
       const attemptArtifactsDir = join(workspaceDir, ".thermite-artifacts");
@@ -1471,10 +1505,13 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
                 prepareTimeoutMs: Math.min(job.runtime.prepareTimeoutMs, prepRemainingMs),
               }
             : job.runtime;
+        const isPrepareRole = job.executionRole === "prepare";
         prepared = await provisioner.prepare({
           jobId,
           runtime: clampedRuntime,
-          workspaceDir,
+          ...(job.executionRole ? { executionRole: job.executionRole } : {}),
+          allowDockerfileBuild: isPrepareRole,
+          ...(isPrepareRole ? { workspaceDir } : {}),
           skipImage: wall.capabilities.boundary !== "container",
           timeoutMs: prepRemainingMs,
           signal: ac.signal,
@@ -1517,14 +1554,40 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           : []),
         ...validatedHiddenMounts,
       ];
-      // Clean-room confirmation jobs MUST NEVER attach any :rw build-cache mounts.
+      // Clean-room and hidden-input jobs MUST NEVER attach :rw build-cache mounts or buildCache env.
       const isCleanRoom = job.cleanRoom === true || job.executionRole === "clean_room";
-      const requestedCacheMounts = isCleanRoom ? [] : (job.cacheMounts ?? []);
+      const stripCache = isCleanRoom || hasHiddenInputs;
+      if (job.executionRole === "prepare" && (job.cacheMounts?.length ?? 0) > 0) {
+        return forbiddenResult(
+          "FORBIDDEN: build-cache mounts are not permitted on executionRole='prepare' jobs",
+        );
+      }
+      const requestedCacheMounts = stripCache ? [] : (job.cacheMounts ?? []);
+      const cacheDomain =
+        requestedCacheMounts.length > 0
+          ? resolveBuildCacheDomainForRole(job.executionRole, job.kind)
+          : null;
+      if (requestedCacheMounts.length > 0 && !cacheDomain) {
+        return forbiddenResult(
+          `FORBIDDEN: build-cache mounts require worker_preview, judge, or baseline executionRole (got ${job.executionRole ?? "unset"})`,
+        );
+      }
       for (const cm of requestedCacheMounts) {
         const labeledRunId = cm.labels?.["thermite.run_id"]?.trim();
         if (labeledRunId && labeledRunId !== runId) {
           throw new Error(
             `Cross-run build-cache mount rejected: expected run_id '${runId}', got '${labeledRunId}'`,
+          );
+        }
+        const labeledDomain = cm.labels?.["thermite.cache_domain"]?.trim();
+        if (
+          cacheDomain &&
+          (extractBuildCacheVolumeDomain(cm.volumeName) !== cacheDomain ||
+            (labeledDomain && labeledDomain !== cacheDomain))
+        ) {
+          throw new RuntimeProvisionerError(
+            "FORBIDDEN",
+            `FORBIDDEN: build-cache volume '${cm.volumeName}' domain mismatch for executionRole='${job.executionRole ?? job.kind}' (expected '${cacheDomain}')`,
           );
         }
       }
@@ -1547,6 +1610,8 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         preparedBuildCache = await provisioner.prepareBuildCache({
           runId,
           laneId,
+          ...(job.executionRole ? { executionRole: job.executionRole } : {}),
+          ...(cacheDomain ? { cacheDomain } : {}),
           cacheMounts: requestedCacheMounts,
           blockedTargets: blockedCacheTargets,
           skipContainerVolumes: wall.capabilities.boundary !== "container",
@@ -1603,7 +1668,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           : {}),
       };
       const hasContainerBuildCache =
-        !isCleanRoom &&
+        !stripCache &&
         wall.capabilities.boundary === "container" &&
         effectiveCacheMounts.length > 0 &&
         job.runtime?.buildCache?.enabled !== false;
@@ -1611,7 +1676,10 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         ? M.buildDefaultBuildCacheEnv(effectiveCacheMounts[0]?.mountPath)
         : {};
       const explicitBuildCacheEnv =
-        !isCleanRoom && wall.capabilities.boundary === "container" && job.runtime?.buildCache?.env
+        !stripCache &&
+        wall.capabilities.boundary === "container" &&
+        effectiveCacheMounts.length > 0 &&
+        job.runtime?.buildCache?.env
           ? job.runtime.buildCache.env
           : {};
       const effectiveAllocEnv = remapContainerCudaEnv(
@@ -1997,13 +2065,25 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
     } catch (err) {
       await live;
       const error = err instanceof Error ? err.message : String(err);
+      const errorCode = err instanceof RuntimeProvisionerError ? err.code : undefined;
       const outcome: M.JobOutcome = ac.signal.aborted
         ? "cancelled"
         : err instanceof DeviceAcquireTimeoutError
           ? "timeout"
-          : "crash_infra";
+          : errorCode === "FORBIDDEN"
+            ? "invalid"
+            : "crash_infra";
       const [errorHash, finishedAt] = [sha256(error), now()];
-      return { jobId, runId, machineId, outcome, errorHash, error, finishedAt };
+      return {
+        jobId,
+        runId,
+        machineId,
+        outcome,
+        ...(errorCode ? { errorCode } : {}),
+        errorHash,
+        error,
+        finishedAt,
+      };
     } finally {
       if (zone) await zone.destroy().catch(onErr("zone_destroy"));
       if (alloc) await alloc.release().catch(onErr("device_release"));

@@ -5,7 +5,12 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { isValidSafeVolumeName } from "@thermite/core/api";
-import { MAX_CPU_ID, tryParseCpuSet } from "@thermite/core/machine";
+import {
+  type ExecutionRole,
+  type JobKind,
+  MAX_CPU_ID,
+  tryParseCpuSet,
+} from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
 import {
   isSafeBuildCacheVolumeName,
@@ -829,6 +834,27 @@ export async function sweepOrphanNotebookContainers(
   }
   return { swept };
 }
+export type BuildCacheDomain = "worker" | "judge";
+const BUILD_CACHE_DOMAIN_SUFFIX_RE = /-([wj])-[0-9a-f]{12}$/;
+
+export function resolveBuildCacheDomainForRole(
+  role?: ExecutionRole,
+  kind?: JobKind,
+): BuildCacheDomain | null {
+  if (role === "worker_preview") return "worker";
+  if (role === "judge" || role === "baseline") return "judge";
+  if (role === "prepare" || role === "clean_room") return null;
+  return kind === "worker_preview" ? "worker" : null;
+}
+
+export function extractBuildCacheVolumeDomain(volumeName: string): BuildCacheDomain | null {
+  if (!isSafeBuildCacheVolumeName(volumeName)) return null;
+  const m = BUILD_CACHE_DOMAIN_SUFFIX_RE.exec(volumeName);
+  if (m?.[1] === "w") return "worker";
+  if (m?.[1] === "j") return "judge";
+  return null;
+}
+
 export type ValidatedCacheMount = R<{
   volumeName: string;
   mountPath: string;
@@ -837,6 +863,7 @@ export type ValidatedCacheMount = R<{
 export function validateCacheMount(
   mount: P.WallCacheMount,
   blockedTargets?: ReadonlySet<string>,
+  expectedDomain?: BuildCacheDomain,
 ): ValidatedCacheMount {
   if (!isSafeBuildCacheVolumeName(mount.volumeName)) {
     throw new Error(
@@ -851,6 +878,20 @@ export function validateCacheMount(
   for (const [k, v] of Object.entries(mount.labels ?? {})) {
     if (!k || k.includes("\0") || v.includes("\0")) continue;
     labels[k] = v;
+  }
+  if (expectedDomain) {
+    const volDomain = extractBuildCacheVolumeDomain(mount.volumeName);
+    if (volDomain !== expectedDomain) {
+      throw new Error(
+        `Build-cache volume '${mount.volumeName}' trust-domain mismatch: expected '${expectedDomain}' (${expectedDomain === "worker" ? "-w-" : "-j-"})`,
+      );
+    }
+    const labelDomain = labels["thermite.cache_domain"]?.trim();
+    if (labelDomain && labelDomain !== expectedDomain) {
+      throw new Error(
+        `Build-cache volume '${mount.volumeName}' label thermite.cache_domain mismatch: expected '${expectedDomain}', got '${labelDomain}'`,
+      );
+    }
   }
   return { volumeName: mount.volumeName, mountPath, labels };
 }
@@ -868,16 +909,18 @@ export function buildCacheVolumeName(
   runId: string,
   judgeEpoch: number | string,
   slot = "default",
+  domain: BuildCacheDomain = "judge",
 ): string {
+  const domainTag = domain === "worker" ? "w" : "j";
   const digest = createHash("sha256")
-    .update(`${runId}\0${String(judgeEpoch)}\0${slot}`)
+    .update(`${runId}\0${String(judgeEpoch)}\0${domain}\0${slot}`)
     .digest("hex")
     .slice(0, 12);
   const rSeg = safeVolSeg(runId, 24, "run");
   const eSeg = safeVolSeg(String(judgeEpoch), 12, "0");
-  const name = `thermite-bcache-${rSeg}-e${eSeg}-${digest}`;
+  const name = `thermite-bcache-${rSeg}-e${eSeg}-${domainTag}-${digest}`;
   if (!isSafeBuildCacheVolumeName(name)) {
-    return `thermite-bcache-${digest}`;
+    return `thermite-bcache-${domainTag}-${digest}`;
   }
   return name;
 }
@@ -886,6 +929,7 @@ export function buildCacheVolumeLabels(
     runId: string;
     laneId?: string;
     epoch?: number | string;
+    cacheDomain?: BuildCacheDomain;
     extra?: R<Record<string, string>>;
   }>,
 ): Record<string, string> {
@@ -898,8 +942,15 @@ export function buildCacheVolumeLabels(
   out["thermite.kind"] = "build_cache";
   out["thermite.run_id"] = meta.runId;
   out["thermite.epoch"] = String(meta.epoch ?? out["thermite.epoch"] ?? "0");
-  const isShared = out["thermite.scope"] === "run_epoch";
-  out["thermite.lane"] = out["thermite.lane"] ?? (isShared ? "shared" : (meta.laneId ?? "default"));
+  if (meta.cacheDomain) {
+    out["thermite.cache_domain"] = meta.cacheDomain;
+  }
+  if (out["thermite.lane"] === "shared") {
+    delete out["thermite.lane"];
+  }
+  if (!out["thermite.lane"] && meta.laneId && out["thermite.scope"] !== "run_epoch") {
+    out["thermite.lane"] = meta.laneId;
+  }
   return out;
 }
 const volumeCreateQueues = new WeakMap<ContainerExecRunner, Map<string, Promise<void>>>();
@@ -976,6 +1027,44 @@ export async function ensureBuildCacheVolume(
           : (res.stderr || res.stdout).trim().split(/\r?\n/).pop()?.slice(0, 240) ||
             `exit ${String(res.exitCode)}`;
       throw new Error(`Failed to create build-cache volume ${volumeName}: ${detail}`);
+    }
+    const expectedDomain = labels["thermite.cache_domain"]?.trim();
+    const expectedRunId = labels["thermite.run_id"]?.trim();
+    if (expectedDomain || expectedRunId) {
+      const insp = await exec([engine, "volume", "inspect", volumeName], {
+        timeoutMs: 10_000,
+        signal,
+      });
+      if (insp.exitCode !== 0 || insp.timedOut || insp.cancelled) {
+        throw new Error(`Failed to verify on-disk labels for build-cache volume '${volumeName}'`);
+      }
+      let onDisk: Record<string, unknown> | undefined;
+      try {
+        const parsed = JSON.parse(insp.stdout) as unknown;
+        const row = (Array.isArray(parsed) ? parsed[0] : parsed) as
+          | Record<string, unknown>
+          | undefined;
+        const raw = row?.Labels ?? row?.labels;
+        if (raw && typeof raw === "object" && !Array.isArray(raw))
+          onDisk = raw as Record<string, unknown>;
+      } catch {
+        onDisk = undefined;
+      }
+      if (onDisk?.["thermite.kind"] !== "build_cache") {
+        throw new Error(
+          `Build-cache volume '${volumeName}' failed on-disk label verification (missing thermite.kind=build_cache)`,
+        );
+      }
+      if (expectedRunId && onDisk["thermite.run_id"] !== expectedRunId) {
+        throw new Error(
+          `Cross-run build-cache volume '${volumeName}' on-disk run_id mismatch: expected '${expectedRunId}', got '${String(onDisk["thermite.run_id"] ?? "")}'`,
+        );
+      }
+      if (expectedDomain && onDisk["thermite.cache_domain"] !== expectedDomain) {
+        throw new Error(
+          `Build-cache volume '${volumeName}' on-disk thermite.cache_domain mismatch: expected '${expectedDomain}', got '${String(onDisk["thermite.cache_domain"] ?? "")}'`,
+        );
+      }
     }
   } finally {
     if (waitedForPrev || !prev) {
@@ -1317,11 +1406,13 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
   const detect = async (): Promise<ContainerEngine | null> => {
     for (const c of req === "auto" ? (["podman", "docker"] as const) : [req])
       try {
-        const r = await exec([c, "--version"], { timeoutMs: 5_000 });
+        const r = await exec([c, "info"], { timeoutMs: 5_000 });
         if (r.exitCode === 0 && !r.timedOut && !r.cancelled) {
           det = c;
           return c;
         }
+        const detail = (r.stderr || r.stdout).trim().split(/\r?\n/).pop()?.slice(0, 160);
+        lastErr = detail || `${c} info failed (exit=${String(r.exitCode)})`;
       } catch (e) {
         lastErr = e instanceof Error ? e.message : String(e);
       }
@@ -1368,9 +1459,15 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
       validateCacheMount(cm, blockedCacheTargets),
     );
     for (const cm of validatedCacheMounts) {
+      const rawDomain = cm.labels["thermite.cache_domain"];
+      const cacheDomain: BuildCacheDomain | undefined =
+        rawDomain === "worker" || rawDomain === "judge"
+          ? rawDomain
+          : (extractBuildCacheVolumeDomain(cm.volumeName) ?? undefined);
       const labels = buildCacheVolumeLabels({
         runId: spec.runId,
         laneId: spec.laneId,
+        ...(cacheDomain ? { cacheDomain } : {}),
         extra: cm.labels,
       });
       await ensureBuildCacheVolume(engine, exec, cm.volumeName, labels);

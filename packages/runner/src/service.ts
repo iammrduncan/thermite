@@ -4,7 +4,14 @@ import { join } from "node:path";
 type R<T> = Readonly<T>;
 type Env = R<Record<string, string>>;
 type Base = R<{ configDir: string; env?: Env }>;
-export type SystemdUnitOptions = Base & R<{ execStart: string; user?: string; unitName?: string }>;
+export type SystemdUnitOptions = Base &
+  R<{
+    execStart: string;
+    user?: string;
+    unitName?: string;
+    wallMode?: "container" | "host";
+    environmentFile?: string;
+  }>;
 type L1 = { label?: string; programArguments: readonly string[]; logDir: string };
 export type LaunchdPlistOptions = Base & R<L1>;
 type W1 = { platform: NodeJS.Platform; outDir: string; execStart?: string; logDir?: string };
@@ -13,6 +20,8 @@ type W2 = {
   user?: string;
   unitName?: string;
   label?: string;
+  wallMode?: "container" | "host";
+  environmentFile?: string;
 };
 export type WriteServiceOptions = Base & R<W1 & W2>;
 export type ServiceFileResult = R<{ path: string; format: "systemd" | "launchd"; content: string }>;
@@ -42,7 +51,14 @@ export function renderSystemdUnit(opts: SystemdUnitOptions): string {
     )
     .join("\n");
   const usr = opts.user ? `\nUser=${oneLine(opts.user, "user")}` : "";
-  return `[Unit]\nDescription=Thermite Hardware Runner\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple${usr}\nWorkingDirectory=${dir}\n${envs}\nExecStart=${exec}\nKillMode=control-group\nRestart=always\nRestartSec=3\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=multi-user.target\n`;
+  const envFile = opts.environmentFile
+    ? `\nEnvironmentFile=${oneLine(opts.environmentFile, "environmentFile")}`
+    : "";
+  const isContainerWall = opts.wallMode === "container";
+  // Rootless Podman needs setuid/file-cap newuidmap/newgidmap and cgroup v2 Delegate=yes.
+  // Omit NoNewPrivileges=yes only when container wall is active; retain it under host wall.
+  const wallHardening = isContainerWall ? "Delegate=yes" : "NoNewPrivileges=yes";
+  return `[Unit]\nDescription=Thermite Hardware Runner\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple${usr}\nWorkingDirectory=${dir}\n${envs}${envFile}\nExecStart=${exec}\nKillMode=control-group\nRestart=always\nRestartSec=3\n${wallHardening}\nPrivateTmp=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\n\n[Install]\nWantedBy=multi-user.target\n`;
 }
 
 export function renderLaunchdPlist(opts: LaunchdPlistOptions): string {

@@ -321,6 +321,11 @@ export function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
       "runtimePolicy.pluginSettings",
       path,
     );
+    const rpAllowHostHiddenInputs = parseOptionalBoolean(
+      rp.allowHostHiddenInputs,
+      "runtimePolicy.allowHostHiddenInputs",
+      path,
+    );
     const rpAllowNotebookEgress = parseOptionalBoolean(
       rp.allowNotebookEgress,
       "runtimePolicy.allowNotebookEgress",
@@ -365,6 +370,9 @@ export function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
       ...(minFreeDiskGb !== undefined ? { minFreeDiskGb } : {}),
       ...(rpArtifactPlugins !== undefined ? { artifactPlugins: rpArtifactPlugins } : {}),
       ...(rpPluginSettings ? { pluginSettings: rpPluginSettings } : {}),
+      ...(rpAllowHostHiddenInputs !== undefined
+        ? { allowHostHiddenInputs: rpAllowHostHiddenInputs }
+        : {}),
       ...(rpAllowNotebookEgress !== undefined
         ? { allowNotebookEgress: rpAllowNotebookEgress }
         : {}),
@@ -375,6 +383,11 @@ export function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
       ...(rpNotebookPythonBin ? { notebookPythonBin: rpNotebookPythonBin } : {}),
     };
   }
+  const topAllowHostHiddenInputs = parseOptionalBoolean(
+    obj.allowHostHiddenInputs,
+    "allowHostHiddenInputs",
+    path,
+  );
   const topAllowNotebookEgress = parseOptionalBoolean(
     obj.allowNotebookEgress,
     "allowNotebookEgress",
@@ -395,6 +408,8 @@ export function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
     "notebookPythonBin",
     path,
   );
+  const effectiveAllowHostHiddenInputs =
+    runtimePolicy?.allowHostHiddenInputs ?? topAllowHostHiddenInputs ?? false;
   const effectiveAllowNotebookEgress =
     runtimePolicy?.allowNotebookEgress ?? topAllowNotebookEgress ?? false;
   const effectiveAllowedNotebookEgressDomains =
@@ -407,10 +422,15 @@ export function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
     Boolean(effectiveAllowedNotebookEgressDomains?.length) ||
     Boolean(effectiveDefaultNotebookImage) ||
     Boolean(effectiveNotebookPythonBin);
+  const hasExplicitHostHiddenInputs =
+    runtimePolicy?.allowHostHiddenInputs !== undefined || topAllowHostHiddenInputs !== undefined;
   const normalizedPolicy: RunnerRuntimePolicy | undefined =
-    runtimePolicy || hasNotebookPolicyFields
+    runtimePolicy || hasNotebookPolicyFields || hasExplicitHostHiddenInputs
       ? {
           ...(runtimePolicy ?? {}),
+          ...(hasExplicitHostHiddenInputs
+            ? { allowHostHiddenInputs: effectiveAllowHostHiddenInputs }
+            : {}),
           allowNotebookEgress: effectiveAllowNotebookEgress,
           ...(effectiveAllowedNotebookEgressDomains
             ? { allowedNotebookEgressDomains: effectiveAllowedNotebookEgressDomains }
@@ -432,6 +452,7 @@ export function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
     ...(artifactPlugins ? { artifactPlugins } : {}),
     ...(pluginSettings ? { pluginSettings } : {}),
     ...(normalizedPolicy ? { runtimePolicy: normalizedPolicy } : {}),
+    allowHostHiddenInputs: effectiveAllowHostHiddenInputs,
     allowNotebookEgress: effectiveAllowNotebookEgress,
     ...(effectiveAllowedNotebookEgressDomains
       ? { allowedNotebookEgressDomains: effectiveAllowedNotebookEgressDomains }
@@ -777,7 +798,7 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
       return null;
     }
     for (const candidate of ["podman", "docker"] as const) {
-      const res = await spawnInProcessGroup([candidate, "--version"], { timeoutMs: 5_000 }).catch(
+      const res = await spawnInProcessGroup([candidate, "info"], { timeoutMs: 5_000 }).catch(
         () => null,
       );
       if (res && res.exitCode === 0 && !res.timedOut && !res.cancelled) {

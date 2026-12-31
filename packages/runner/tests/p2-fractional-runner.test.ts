@@ -1236,11 +1236,11 @@ test("REQ-100: multi-step jobs honor per-step timeoutMs and continueOnFail (incl
       gitProbe: async () => ({ ok: true }),
       execRunner: async (argv) => {
         const sub = argv[1];
-        if (sub === "--version") {
+        if (sub === "info") {
           return {
             exitCode: 0,
             signal: null,
-            stdout: "podman 5.2\n",
+            stdout: "podman info ok\n",
             stderr: "",
             timedOut: false,
             cancelled: false,

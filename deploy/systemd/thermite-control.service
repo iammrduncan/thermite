@@ -19,7 +19,7 @@ ProtectControlGroups=yes
 RestrictRealtime=yes
 LockPersonality=yes
 ProtectSystem=strict
-ReadWritePaths=/opt/thermite /var/lib/thermite /etc/thermite -/var/lib/containers -/run/libpod -/run/containers -/run/crun -/run/netns -/run/podman -/var/lib/docker -/run/docker.sock
+ReadWritePaths=/opt/thermite /var/lib/thermite -/var/lib/thermite-runner /etc/thermite -/var/lib/containers -/run/libpod -/run/containers -/run/crun -/run/netns -/run/podman -/var/lib/docker -/run/docker.sock
 
 [Install]
 WantedBy=multi-user.target

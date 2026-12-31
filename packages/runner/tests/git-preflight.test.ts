@@ -93,11 +93,11 @@ test("wall selfTest() probes git --version honestly: ok when present, fails clos
           cancelled: false,
         };
       }
-      if (argv[1] === "--version") {
+      if (argv[1] === "info") {
         return {
           exitCode: 0,
           signal: null,
-          stdout: "podman version 5.0.0\n",
+          stdout: "podman info ok\n",
           stderr: "",
           timedOut: false,
           cancelled: false,

@@ -40,6 +40,7 @@ type C2 = {
   artifactPlugins?: readonly string[];
   pluginSettings?: R<Record<string, Record<string, unknown>>>;
   runtimePolicy?: RunnerRuntimePolicy;
+  allowHostHiddenInputs?: boolean;
   allowNotebookEgress?: boolean;
   allowedNotebookEgressDomains?: readonly string[];
   defaultNotebookImage?: string;
@@ -343,6 +344,7 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
     name,
     wallPlugin,
     wallVersion,
+    wallBoundary: wallProof.report.boundary,
     runnerVersion,
     devices: enrolledDevices.map(({ capabilities, cpuTopology, ...d }) => ({
       ...d,
@@ -412,9 +414,11 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
   if (caPath && caPem) await writeSecret(caPath, caPem);
   const outDir = opts.serviceDir ?? join(opts.configDir, "service");
   const platform = opts.platform ?? process.platform;
+  const wallModeForUnit: "container" | "host" =
+    wall.capabilities.boundary === "container" ? "container" : "host";
   const service = opts.skipService
     ? undefined
-    : await writeServiceFile({ ...opts, platform, outDir });
+    : await writeServiceFile({ ...opts, wallMode: wallModeForUnit, platform, outDir });
   const opt = { ...(caPath ? { caPath } : {}), ...(service ? { service } : {}) };
   return {
     machineId,

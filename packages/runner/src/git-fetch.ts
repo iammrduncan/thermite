@@ -14,6 +14,12 @@ export const GIT_SAFE_ARGS = [
   "core.sshCommand=false",
   "-c",
   "protocol.ext.allow=never",
+  "-c",
+  "filter.lfs.smudge=",
+  "-c",
+  "filter.lfs.process=",
+  "-c",
+  "core.autocrlf=false",
 ] as const;
 
 const SHA_RE = /^[0-9a-f]{40}$/i;
@@ -30,6 +36,8 @@ export function buildGitFetchEnv(
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(baseEnv)) {
     if (
+      k === "GIT_CONFIG" ||
+      k === "GIT_CONFIG_PARAMETERS" ||
       k === "GIT_CONFIG_COUNT" ||
       k.startsWith("GIT_CONFIG_KEY_") ||
       k.startsWith("GIT_CONFIG_VALUE_")
@@ -39,7 +47,9 @@ export function buildGitFetchEnv(
     if (v !== undefined) env[k] = v;
   }
   env.GIT_TERMINAL_PROMPT = "0";
+  env.GIT_CONFIG_GLOBAL = "/dev/null";
   env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_ATTR_NOSYSTEM = "1";
   env.GCM_INTERACTIVE = "never";
   if (jobToken) {
     env.GIT_CONFIG_COUNT = "1";

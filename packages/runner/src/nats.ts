@@ -39,40 +39,9 @@ type Limits = R<{
 export type RunnerTransport = "tls" | "wss" | "memory";
 type Unsub = (() => void | Promise<void>) | { unsubscribe(): void | Promise<void> };
 export type RunnerUnsubscribe = Unsub;
-export type RunnerJobRuntimeMount = R<{
-  artifact: string;
-  target: string;
-  env?: string;
-  optional?: boolean;
-  provider?: string;
-  source?: string;
-  revision?: string;
-  files?: readonly string[];
-  digest?: string;
-}>;
-export type RunnerJobRuntimeBuildCache = R<{
-  enabled?: boolean;
-  paths?: readonly string[];
-  env?: R<Record<string, string>>;
-  maxGb?: number;
-}>;
-export type RunnerJobRuntimeSpec = R<{
-  image?: string;
-  dockerfile?: string;
-  dockerfileBytes?: string;
-  context?: string;
-  buildArgs?: R<Record<string, string>>;
-  tmpfsMb?: number;
-  tmpfsExec?: boolean;
-  maxProcs?: number;
-  prepareTimeoutMs?: number;
-  mounts?: readonly RunnerJobRuntimeMount[];
-  buildCache?: RunnerJobRuntimeBuildCache;
-  env?: R<Record<string, string>>;
-  hostEnvAllowlist?: readonly string[];
-  artifactPrepToken?: string;
-  controlUrl?: string;
-}>;
+export type RunnerJobRuntimeMount = M.JobDispatchRuntimeMount;
+export type RunnerJobRuntimeBuildCache = M.JobDispatchRuntimeBuildCache;
+export type RunnerJobRuntimeSpec = M.JobDispatchRuntime;
 type J1 = {
   machineId?: string;
   repoUrl?: string;
@@ -125,6 +94,7 @@ type R3 = {
   artifacts?: readonly M.MachineArtifactInfo[];
   artifactOpData?: R<Record<string, unknown>>;
   selfTestNonce?: string;
+  wallBoundary?: P.WallBoundary;
   runnerVersion?: string;
 };
 export type RunnerJobResult = R<R1 & R2 & R3>;

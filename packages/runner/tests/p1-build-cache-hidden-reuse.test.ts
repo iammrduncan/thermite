@@ -84,11 +84,11 @@ function createMockOciEngine(opts?: {
         cancelled: false,
       };
     }
-    if (sub === "--version") {
+    if (sub === "info") {
       return {
         exitCode: 0,
         signal: null,
-        stdout: "podman version 5.2.0\n",
+        stdout: "podman info ok\n",
         stderr: "",
         timedOut: false,
         cancelled: false,
@@ -501,12 +501,16 @@ test("REQ-093: single-container step reuse (1x create + Nx exec + unconditional 
       workRoot,
     });
 
-    const bcacheVol = buildCacheVolumeName("run-reuse", 1);
+    const bcacheVol = buildCacheVolumeName("run-reuse", 1, "default", "judge");
     const cacheMounts: WallCacheMount[] = [
       {
         volumeName: bcacheVol,
         mountPath: "/cache/ccache",
-        labels: { "thermite.epoch": "1", "thermite.kind": "spoofed_attempt" },
+        labels: {
+          "thermite.epoch": "1",
+          "thermite.cache_domain": "judge",
+          "thermite.kind": "spoofed_attempt",
+        },
       },
     ];
 
@@ -565,6 +569,7 @@ test("REQ-093: single-container step reuse (1x create + Nx exec + unconditional 
     assert.equal(volInfo.labels["thermite.kind"], "build_cache");
     assert.equal(volInfo.labels["thermite.run_id"], "run-reuse");
     assert.equal(volInfo.labels["thermite.epoch"], "1");
+    assert.equal(volInfo.labels["thermite.cache_domain"], "judge");
     assert.equal(volInfo.labels["thermite.lane"], "lane-0");
 
     // Verify executionRole stamped on RunnerLiveChunk
@@ -1006,11 +1011,47 @@ test("REQ-095: worker_preview refuses hiddenRepo/hiddenMounts, while judge/clean
         return baseWall.createZone(spec);
       },
     };
+    const hiddenArtifactDir = path.join(dir, "hidden-bundle-asset");
+    await fs.mkdir(hiddenArtifactDir, { recursive: true });
+    await fs.writeFile(path.join(hiddenArtifactDir, "eval.bin"), "BUNDLE_OK\n", "utf8");
+
+    // 1b. Default host wall (boundary="app", allowHostHiddenInputs unset/false) MUST REFUSE hidden inputs!
+    const defaultHostWorker = createRunnerWorker({
+      machineId: "m-hidden-default-host",
+      bus,
+      wall: spyWall,
+      devicePlugins: [],
+      workRoot: path.join(dir, "work-default-host"),
+    });
+    const defaultHostRefused = await defaultHostWorker.processOne({
+      job: {
+        jobId: "job-host-default-refuse",
+        runId: "run-hid",
+        kind: "experiment",
+        executionRole: "judge",
+        deviceIds: [],
+        deadlineAt: Date.now() + 10_000,
+        hiddenRepo: { repoUrl: hiddenRepoUrl, commitRef: hiddenSha, jobToken: expectedToken },
+        command: ["true"],
+      },
+      ack: async () => {},
+    });
+    assert.equal(defaultHostRefused.outcome, "invalid");
+    assert.equal(defaultHostRefused.errorCode, "FORBIDDEN");
+    assert.match(defaultHostRefused.error ?? "", /allowHostHiddenInputs/);
+    assert.equal(seenSpecs.length, 0);
+    assert.equal(seenAuthHeaders.length, 0);
+
+    // Explicit runner-local allowHostHiddenInputs: true permits hiddenRepo + logical hiddenArtifactMounts
     const worker = createRunnerWorker({
       machineId: "m-hidden-1",
       bus,
       wall: spyWall,
       devicePlugins: [],
+      runtimePolicy: {
+        allowHostHiddenInputs: true,
+        artifacts: { "hidden/bundle": hiddenArtifactDir },
+      },
       workRoot: path.join(dir, "work"),
     });
 
@@ -1087,7 +1128,24 @@ test("REQ-095: worker_preview refuses hiddenRepo/hiddenMounts, while judge/clean
     assert.ok(prevChunks.length >= 1);
     assert.ok(prevChunks.every((c) => c.executionRole === "worker_preview"));
 
-    // 4. Judge job fetches hiddenRepo, mounts it :ro at /judge-hidden alongside hiddenMounts, and cleans up in finally!
+    // 4. Judge job refuses raw kind="bind" hiddenMounts, while logical hiddenArtifactMounts + hiddenRepo succeed and clean up!
+    const rawBindRefused = await worker.processOne({
+      job: {
+        jobId: "job-judge-raw-bind-refused",
+        runId: "run-hid",
+        kind: "experiment",
+        executionRole: "judge",
+        deviceIds: [],
+        deadlineAt: Date.now() + 10_000,
+        hiddenMounts: [{ kind: "bind", source: "/etc/shadow", target: "/judge-hidden/leak" }],
+        command: ["true"],
+      },
+      ack: async () => {},
+    });
+    assert.equal(rawBindRefused.outcome, "invalid");
+    assert.equal(rawBindRefused.errorCode, "FORBIDDEN");
+    assert.match(rawBindRefused.error ?? "", /raw host bind hiddenMounts/i);
+
     const judgeRes = await worker.processOne({
       job: {
         jobId: "job-judge-hidden-ok",
@@ -1097,9 +1155,9 @@ test("REQ-095: worker_preview refuses hiddenRepo/hiddenMounts, while judge/clean
         deviceIds: [],
         deadlineAt: Date.now() + 20_000,
         hiddenRepo: { repoUrl: hiddenRepoUrl, commitRef: hiddenSha, jobToken: expectedToken },
-        hiddenMounts: [
-          { kind: "volume", source: "thermite-art-hidden-2", target: "/judge-hidden/bundle" },
-        ],
+        runtime: {
+          hiddenArtifactMounts: [{ artifact: "hidden/bundle", target: "/data/hidden-bundle" }],
+        },
         command: [
           process.execPath,
           "-e",
@@ -1129,13 +1187,13 @@ test("REQ-095: worker_preview refuses hiddenRepo/hiddenMounts, while judge/clean
       false,
       "hidden repo directory MUST be deleted unconditionally in finally",
     );
+    const realHiddenArtifactDir = await fs.realpath(hiddenArtifactDir);
     assert.ok(
       judgeSpec.readOnlyMounts?.some(
         (m) =>
           typeof m !== "string" &&
-          m.kind === "volume" &&
-          m.source === "thermite-art-hidden-2" &&
-          m.target === "/judge-hidden/bundle",
+          m.source === realHiddenArtifactDir &&
+          m.target === "/data/hidden-bundle",
       ),
     );
     const judgeChunks = live.filter((c) => c.jobId === "job-judge-hidden-ok");
@@ -1151,13 +1209,15 @@ test("REQ-095: worker_preview refuses hiddenRepo/hiddenMounts, while judge/clean
 test("A4a: shared per-(runId, judgeEpoch) build cache sanitizes names, serializes concurrent multi-lane access, protects active refs from pruning, rejects cross-run labels, and strips cleanRoom mounts", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-a4a-shared-bcache-"));
   try {
-    // 1. Naming: shared per-(runId, judgeEpoch, slot), isolated across runs/epochs/slots, safe on adversarial inputs
-    const sharedVol = buildCacheVolumeName("run-shared", 2);
-    const sameVolAgain = buildCacheVolumeName("run-shared", 2, "default");
-    const otherRunVol = buildCacheVolumeName("run-other", 2);
-    const otherEpochVol = buildCacheVolumeName("run-shared", 3);
-    const otherSlotVol = buildCacheVolumeName("run-shared", 2, "p1");
+    // 1. Naming: partitioned by (runId, judgeEpoch, domain, slot), isolated across runs/epochs/domains/slots
+    const sharedVol = buildCacheVolumeName("run-shared", 2, "default", "judge");
+    const workerVol = buildCacheVolumeName("run-shared", 2, "default", "worker");
+    const sameVolAgain = buildCacheVolumeName("run-shared", 2, "default", "judge");
+    const otherRunVol = buildCacheVolumeName("run-other", 2, "default", "judge");
+    const otherEpochVol = buildCacheVolumeName("run-shared", 3, "default", "judge");
+    const otherSlotVol = buildCacheVolumeName("run-shared", 2, "p1", "judge");
     assert.equal(sharedVol, sameVolAgain);
+    assert.notEqual(sharedVol, workerVol);
     assert.notEqual(sharedVol, otherRunVol);
     assert.notEqual(sharedVol, otherEpochVol);
     assert.notEqual(sharedVol, otherSlotVol);
@@ -1241,7 +1301,20 @@ test("A4a: shared per-(runId, judgeEpoch) build cache sanitizes names, serialize
         "thermite.run_id": "run-shared",
         "thermite.epoch": "2",
         "thermite.scope": "run_epoch",
-        "thermite.lane": "shared",
+        "thermite.cache_domain": "judge",
+      },
+    };
+    const workerMount: WallCacheMount = {
+      volumeName: workerVol,
+      mountPath: "/var/cache/thermite",
+      readOnly: false,
+      labels: {
+        "thermite.managed": "true",
+        "thermite.kind": "build_cache",
+        "thermite.run_id": "run-shared",
+        "thermite.epoch": "2",
+        "thermite.scope": "run_epoch",
+        "thermite.cache_domain": "worker",
       },
     };
     const otherRunMount: WallCacheMount = {
@@ -1254,17 +1327,35 @@ test("A4a: shared per-(runId, judgeEpoch) build cache sanitizes names, serialize
         "thermite.run_id": "run-other",
         "thermite.epoch": "2",
         "thermite.scope": "run_epoch",
-        "thermite.lane": "shared",
+        "thermite.cache_domain": "judge",
       },
     };
+
+    const workerPreviewRes = await worker.processOne({
+      job: {
+        jobId: "job-worker-domain",
+        runId: "run-shared",
+        laneId: "lane-w",
+        kind: "worker_preview",
+        executionRole: "worker_preview",
+        deviceIds: [],
+        deadlineAt: Date.now() + 20_000,
+        cacheMounts: [workerMount],
+        runtime: { buildCache: { enabled: true } },
+        steps: [{ id: "build", kind: "build", command: ["echo", "worker"] }],
+      },
+      ack: async () => {},
+    });
+    assert.equal(workerPreviewRes.outcome, "ok", JSON.stringify(workerPreviewRes));
+    assert.equal(baseMock.state.volumes.get(workerVol)?.labels["thermite.cache_domain"], "worker");
 
     const lane1Promise = worker.processOne({
       job: {
         jobId: "job-shared-l1",
         runId: "run-shared",
         laneId: "lane-1",
-        kind: "worker_preview",
-        executionRole: "worker_preview",
+        kind: "experiment",
+        executionRole: "judge",
         deviceIds: [],
         deadlineAt: Date.now() + 20_000,
         cacheMounts: [sharedMount],
@@ -1338,14 +1429,14 @@ test("A4a: shared per-(runId, judgeEpoch) build cache sanitizes names, serialize
     assert.equal(volMeta.labels["thermite.run_id"], "run-shared");
     assert.equal(volMeta.labels["thermite.epoch"], "2");
     assert.equal(volMeta.labels["thermite.scope"], "run_epoch");
-    assert.equal(volMeta.labels["thermite.lane"], "shared");
+    assert.equal(volMeta.labels["thermite.cache_domain"], "judge");
+    assert.equal(volMeta.labels["thermite.lane"], undefined);
 
     // build-cache.json preserved BOTH concurrent runs without lost updates
     const cacheJson = JSON.parse(
       await fs.readFile(path.join(workRoot, "build-cache.json"), "utf8"),
     ) as { entries: Record<string, { runId?: string; laneId?: string }> };
     assert.equal(cacheJson.entries[sharedVol]?.runId, "run-shared");
-    assert.equal(cacheJson.entries[sharedVol]?.laneId, "shared");
     assert.equal(cacheJson.entries[otherRunVol]?.runId, "run-other");
 
     // 3. Cross-run build-cache label mismatch MUST fail closed
@@ -1493,6 +1584,7 @@ test("hill_climb measure judge leg mounts hiddenRepo at /judge-hidden, exports T
       bus,
       wall: spyWall,
       devicePlugins: [],
+      runtimePolicy: { allowHostHiddenInputs: true },
       workRoot: path.join(dir, "work"),
     });
 

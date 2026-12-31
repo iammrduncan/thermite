@@ -1733,7 +1733,7 @@ describe("Runner Notebooks M2 — Chunker, Bridge, Egress Proxy, Wall, Bus & Sup
         return {
           exitCode: 0,
           signal: null,
-          stdout: argv[1] === "--version" ? "podman version 5.0.0\n" : "",
+          stdout: argv[1] === "info" ? "podman info ok\n" : "",
           stderr: "",
           timedOut: false,
           cancelled: false,

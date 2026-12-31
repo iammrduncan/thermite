@@ -357,11 +357,11 @@ test("(d) wall-container enforces --cpuset-cpus, rejects injection/bounds violat
     // selfTest() reports probes.cpuset = "enforced" when container runtime enforces --cpuset-cpus
     const seenCpusetProbeCmds: string[][] = [];
     const okExec: ContainerExecRunner = async (argv) => {
-      if (argv[1] === "--version") {
+      if (argv[1] === "info") {
         return {
           exitCode: 0,
           signal: null,
-          stdout: "podman 5.2\n",
+          stdout: "podman info ok\n",
           stderr: "",
           timedOut: false,
           cancelled: false,
@@ -407,11 +407,11 @@ test("(d) wall-container enforces --cpuset-cpus, rejects injection/bounds violat
     // selfTest() reports probes.cpuset = "unavailable: ... Delegate=yes ..." when rootless Podman lacks cgroup v2 cpuset delegation,
     // keeps selfTest().ok true for unpinned runs, and createZone FAILS CLOSED when limits.cpusetCpus is requested (4A).
     const noDelegateExec: ContainerExecRunner = async (argv) => {
-      if (argv[1] === "--version") {
+      if (argv[1] === "info") {
         return {
           exitCode: 0,
           signal: null,
-          stdout: "podman 5.2\n",
+          stdout: "podman info ok\n",
           stderr: "",
           timedOut: false,
           cancelled: false,
@@ -474,8 +474,8 @@ test("(d) wall-container enforces --cpuset-cpus, rejects injection/bounds violat
         exitCode: 0,
         signal: null,
         stdout:
-          argv[1] === "--version"
-            ? "podman 4.9\n"
+          argv[1] === "info"
+            ? "podman info ok\n"
             : argv.includes("--cpuset-cpus")
               ? "0\n"
               : "BLOCKED\n",
@@ -765,8 +765,8 @@ test("(f) worker propagates resourceLease.cpusetCpus, derives pinned env/thread 
         exitCode: 0,
         signal: null,
         stdout:
-          argv[1] === "--version"
-            ? "podman 5\n"
+          argv[1] === "info"
+            ? "podman info ok\n"
             : argv.includes("--cpuset-cpus")
               ? "0\n"
               : "BLOCKED\n",
@@ -1042,7 +1042,7 @@ test("(h) probeContainerCpuset rejects non-Linux hosts without spawning and veri
         return {
           exitCode: 0,
           signal: null,
-          stdout: argv[1] === "--version" ? "Docker version 27.0\n" : "BLOCKED\n",
+          stdout: argv[1] === "info" ? "Docker info ok\n" : "BLOCKED\n",
           stderr: "",
           timedOut: false,
           cancelled: false,

@@ -161,11 +161,19 @@ test("Enabler 3 (Runner): uploads flat regular files on judge/clean_room only, s
 test("Enabler 5 (Runner): hiddenFiles rejects worker_preview fail-closed, enforces 256 KiB cap & flat names, stages 0444 in 0555 dir on judge, and parses feedback category", async () => {
   const dir = await mkdtemp(join(tmpdir(), "thermite-runner-dyn-"));
   try {
+    const defaultHostWorker = createRunnerWorker({
+      machineId: "m-dyn-runner-default",
+      bus: createNoopBus(),
+      wall: createHostTestWallPlugin(),
+      devicePlugins: [createCpuStubDevice()],
+      workRoot: join(dir, "work-default"),
+    });
     const worker = createRunnerWorker({
       machineId: "m-dyn-runner",
       bus: createNoopBus(),
       wall: createHostTestWallPlugin(),
       devicePlugins: [createCpuStubDevice()],
+      runtimePolicy: { allowHostHiddenInputs: true },
       workRoot: join(dir, "work"),
     });
 
@@ -173,6 +181,24 @@ test("Enabler 5 (Runner): hiddenFiles rejects worker_preview fail-closed, enforc
       name: "case_01.json",
       contentBase64: Buffer.from('{"input":123}', "utf8").toString("base64"),
     };
+
+    // 0. Default host wall (boundary="app") without allowHostHiddenInputs refuses hiddenFiles fail-closed
+    const hostDenied = await defaultHostWorker.processOne({
+      job: {
+        jobId: "job-dyn-host-denied",
+        runId: "run-dyn",
+        kind: "measure",
+        executionRole: "judge",
+        deviceIds: ["cpu-0"],
+        deadlineAt: Date.now() + 15_000,
+        hiddenFiles: [sampleFile],
+        command: ["true"],
+      },
+      ack: async () => {},
+    });
+    assert.equal(hostDenied.outcome, "invalid");
+    assert.equal(hostDenied.errorCode, "FORBIDDEN");
+    assert.match(hostDenied.error ?? "", /allowHostHiddenInputs/);
 
     // 1. worker_preview with hiddenFiles -> FORBIDDEN (command must NOT run)
     const markerFile = join(dir, "must-not-exist");
