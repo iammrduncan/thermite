@@ -1,3 +1,4 @@
+import { lstatSync, statSync } from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
@@ -9,7 +10,12 @@ import { assertPublicUrl, matchesAllowedHost, type ResolveHost } from "./ssrf.ts
 type R<T> = Readonly<T>;
 type IM = http.IncomingMessage;
 type P1 = { allowedHosts: readonly string[]; resolveHost?: ResolveHost; port?: number };
-type B1 = { env?: R<Record<string, string>>; seccompFd?: number; landlockArgs?: readonly string[] };
+type B1 = {
+  env?: R<Record<string, string>>;
+  seccompFd?: number;
+  landlockArgs?: readonly string[];
+  gitMask?: "file" | "dir" | "none";
+};
 type W1 = { platform?: NodeJS.Platform; execRunner?: J.WallExecRunner; bwrapPath?: string };
 type W2 = { fallbackWall?: P.WallPlugin; allowedEgressHosts?: readonly string[] };
 type W3 = { resolveHost?: ResolveHost; seccompFd?: number; sandboxExecPath?: string };
@@ -79,11 +85,31 @@ export async function createEgressAllowlistProxy(opts: EgressProxyOptions) {
   };
   return { url: `http://127.0.0.1:${port}`, port, close };
 }
+function detectBwrapGitMask(workspaceDir: string): "file" | "dir" | "none" {
+  const gp = path.join(workspaceDir, ".git");
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(gp);
+  } catch {
+    return "none";
+  }
+  if (st.isFile()) return "file";
+  if (st.isDirectory()) return "dir";
+  try {
+    return statSync(gp).isDirectory() ? "dir" : "file";
+  } catch {
+    return "file";
+  }
+}
+
 export function buildBwrapArgs(spec: P.ZoneSpec, argv: readonly string[], o?: BuildBwrapOptions) {
   const a = ["--tmpfs", "/"];
   for (const d of [...BWRAP_RO, ...BWRAP_TLS]) a.push("--ro-bind-try", d, d);
   a.push("--dev", "/dev", "--proc", "/proc", "--chdir", "/workspace");
   a.push("--bind", spec.workspaceDir, "/workspace", "--bind", spec.scratchDir, "/tmp");
+  const gitMask = o?.gitMask ?? detectBwrapGitMask(spec.workspaceDir);
+  if (gitMask === "file") a.push("--ro-bind", "/dev/null", "/workspace/.git");
+  else if (gitMask === "dir") a.push("--tmpfs", "/workspace/.git");
   for (const ro of spec.readOnlyMounts ?? []) {
     const [src, tgt] = typeof ro === "string" ? [ro, ro] : [ro.source, ro.target];
     a.push("--ro-bind", src, tgt);
@@ -106,6 +132,9 @@ export function buildSeatbeltProfile(spec: P.ZoneSpec, o?: BuildSeatbeltOptions)
     const src = typeof ro === "string" ? ro : ro.source;
     ls.push(`(allow file-read* (subpath "${escSbpl(src)}"))`);
   }
+  ls.push(
+    `(deny file-read* file-write* (subpath "${escSbpl(path.join(spec.workspaceDir, ".git"))}"))`,
+  );
   ls.push("(deny network*)");
   const port = o?.proxyPort ?? proxyPortOf(spec.proxySocketOrUrl);
   if (port !== undefined) ls.push(`(allow network-outbound (remote ip "localhost:${port}"))`);
@@ -166,7 +195,11 @@ export function createWallOsPlugin(opts?: WallOsOptions): P.WallPlugin {
         const env = J.scrubEnv({ ...o?.env, ...(p ? { HTTP_PROXY: p, HTTPS_PROXY: p } : {}) });
         const timeoutMs = o?.timeoutMs ?? eff.limits.timeoutMs;
         const eo = { cwd: root, env, timeoutMs, signal: o?.signal };
-        const bo = { env: o?.env, seccompFd: opts?.seccompFd };
+        const bo = {
+          env: o?.env,
+          seccompFd: opts?.seccompFd,
+          gitMask: plat === "linux" ? detectBwrapGitMask(eff.workspaceDir) : undefined,
+        };
         if (plat === "linux") return run([bwrap, ...buildBwrapArgs(eff, argv, bo)], eo);
         const prof = path.join(eff.scratchDir, "seatbelt.sb");
         await fs.writeFile(prof, buildSeatbeltProfile(eff, { proxyPort: proxy?.port }), "utf8");

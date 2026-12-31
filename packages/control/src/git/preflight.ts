@@ -17,6 +17,7 @@ import {
   scrubGitOutput,
   shellQuote,
 } from "./exec.ts";
+import { assertSafeLocalGitPath } from "./local-path.ts";
 
 type R<T> = Readonly<T>;
 type S = string;
@@ -89,6 +90,8 @@ export type ProbeRemoteAccessOptions = R<{
   env?: R<Record<S, S>>;
   sshBin?: S;
   now?: () => number;
+  dataDir?: S;
+  allowLocal?: boolean;
 }>;
 
 export type RemoteAccessProbeResult = GitPreflightResult &
@@ -714,7 +717,13 @@ export async function probeRemoteAccess(
   if (!validated.ok) throw valE(validated.error);
   const parsed = validated.parsed;
 
-  if (parsed.transport !== "local") {
+  let canonicalLocalPath: S | undefined;
+  if (parsed.transport === "local") {
+    canonicalLocalPath = await assertSafeLocalGitPath(trimmed, {
+      dataDir: opts.dataDir ?? process.env.THERMITE_DATA_DIR ?? "",
+      ...(opts.allowLocal !== undefined ? { allowLocal: opts.allowLocal } : {}),
+    });
+  } else {
     await assertSafeGitRemoteHost(trimmed, {
       allowLoopback: opts.allowLoopback,
       resolveHost: opts.resolveHost,
@@ -740,11 +749,13 @@ export async function probeRemoteAccess(
         allowLoopback: opts.allowLoopback,
         resolveHost: opts.resolveHost,
         env: opts.env,
+        dataDir: opts.dataDir,
+        allowLocal: opts.allowLocal,
       },
     );
     lsOut = res.stdout;
   } catch (err) {
-    if (isThermiteError(err) && err.code === "VALIDATION_ERROR") {
+    if (isThermiteError(err) && (err.code === "VALIDATION_ERROR" || err.code === "FORBIDDEN")) {
       throw err;
     }
     const raw = err instanceof Error ? err.message : String(err);
@@ -766,7 +777,7 @@ export async function probeRemoteAccess(
 
   // 2. Non-mutating pushability probe per transport (0 remote refs created/modified/deleted).
   if (parsed.transport === "local") {
-    const localRes = await probeLocalPushability(parsed.repoPath);
+    const localRes = await probeLocalPushability(canonicalLocalPath ?? parsed.repoPath);
     const base: RemoteAccessProbeResult = {
       readable: true,
       pushable: localRes.pushable,

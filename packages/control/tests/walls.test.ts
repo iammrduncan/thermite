@@ -1322,7 +1322,7 @@ test("wall-tools, virtual bash, and buildZoneTools persist executable (100755) f
         await fs.rm(path.join(wt.worktreeDir, "escape.sh"), { force: true });
       }
 
-      // 7. Out-of-scope editable_paths: write_file rejects upfront; bash chmod on disallowed tracked file is caught at checkpoint
+      // 7. Out-of-scope editable_paths: write_file AND bash chmod/redirects reject upfront; direct disk mutation is still caught at checkpoint
       await assert.rejects(
         () =>
           toolByName("write_file").execute(
@@ -1331,7 +1331,14 @@ test("wall-tools, virtual bash, and buildZoneTools persist executable (100755) f
           ),
         (err: unknown) => err instanceof ThermiteError && err.code === "VALIDATION_ERROR",
       );
-      await toolByName("bash").execute({ command: "chmod +x locked.sh" }, ctx);
+      const deniedChmod = (await toolByName("bash").execute(
+        { command: "chmod +x locked.sh" },
+        ctx,
+      )) as { exitCode: number | null; stderr: string };
+      assert.notEqual(deniedChmod.exitCode, 0);
+      assert.match(deniedChmod.stderr, /editable_paths/i);
+      assert.equal((await fs.stat(path.join(wt.worktreeDir, "locked.sh"))).mode & 0o111, 0);
+      await fs.chmod(path.join(wt.worktreeDir, "locked.sh"), 0o755);
       await assert.rejects(
         () =>
           checkpointWorktreeToRef(wt.worktreeDir, "refs/thermite/runs/r-exec/draft/lane-1", {

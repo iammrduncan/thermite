@@ -932,7 +932,7 @@ test("real local git ls-remote, worktree ensureBareMirror, and git-sync push/PR 
         },
       }),
       secrets: { get: async () => null, set: async () => undefined },
-      settings: {},
+      settings: { allowLocalPush: "true" },
     });
     await record.dispatch({
       type: "run.created",

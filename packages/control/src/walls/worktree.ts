@@ -16,12 +16,13 @@ import {
   runGitWithAuth,
   scrubGitOutput,
 } from "../git/exec.ts";
+import { assertSafeLocalGitPath } from "../git/local-path.ts";
 import {
   isBlockedProviderIp,
   type ResolveProviderHost,
   verifySafeProviderHost,
 } from "../providers/ssrf.ts";
-import { isInsideRoot } from "./jail.ts";
+import { isInsideRoot, readRegularFileSafe } from "./jail.ts";
 
 const execFileP = promisify(execFile);
 const ID_RE = /^[a-zA-Z0-9._-]+$/;
@@ -30,6 +31,7 @@ type C1 = { editablePaths: readonly string[]; message: string };
 export type WorktreeManagerOptions = R<{
   mirrorsDir: string;
   worktreesDir: string;
+  dataDir?: string;
   resolveAuth?: GitAuthProvider;
   allowLoopback?: boolean;
   resolveHost?: ResolveProviderHost;
@@ -39,6 +41,7 @@ export type EnsureBareMirrorOptions = R<{
   allowLoopback?: boolean;
   resolveHost?: ResolveProviderHost;
   timeoutMs?: number;
+  dataDir?: string;
 }>;
 export const INSPECT_REPO_MAX_TOTAL_SNIPPET_BYTES = 32_768;
 export const INSPECT_REPO_TIMEOUT_MS = 30_000;
@@ -66,6 +69,7 @@ export type InspectRepositoryStandaloneOptions = R<
   InspectRepositoryRequest & {
     mirrorsDir: string;
     worktreesDir?: string;
+    dataDir?: string;
     resolveAuth?: GitAuthProvider;
   }
 >;
@@ -259,23 +263,33 @@ const buildCommitEnv = (author?: R<{ name: string; email: string }>) => {
     GIT_COMMITTER_EMAIL: m,
   };
 };
-const GC = ["core.fsmonitor=false", "core.hooksPath=/dev/null", "core.sshCommand=false"];
-const GSAFE = [...GC, "protocol.ext.allow=never"].flatMap((c) => ["-c", c]);
-const GINSPECT = [
-  ...GSAFE,
-  "-c",
+const GC = [
+  "core.fsmonitor=false",
+  "core.hooksPath=/dev/null",
+  "core.sshCommand=false",
   "filter.lfs.smudge=",
-  "-c",
   "filter.lfs.process=",
-  "-c",
   "core.autocrlf=false",
+  "diff.external=false",
+  "core.pager=cat",
+  "core.editor=false",
 ];
-const INSPECT_ENV = {
+const GSAFE = [...GC, "protocol.ext.allow=never"].flatMap((c) => ["-c", c]);
+const GINSPECT = GSAFE;
+const GIT_BASE_ENV = {
   GIT_TERMINAL_PROMPT: "0",
+  GIT_CONFIG_GLOBAL: "/dev/null",
   GIT_CONFIG_NOSYSTEM: "1",
+  GIT_ATTR_NOSYSTEM: "1",
   GCM_INTERACTIVE: "never",
+} as const;
+const INSPECT_ENV = {
+  ...GIT_BASE_ENV,
   GIT_OPTIONAL_LOCKS: "0",
 } as const;
+const ATTR_DRIVER_RE = /(?:^|\s)(?:filter|diff|merge)=/i;
+const MAX_ATTR_FILE_BYTES = 256 * 1024;
+const EXPECTED_WORKTREE_GITDIRS = new Map<string, string>();
 const META_HOSTS = new Set([
   "0.0.0.0",
   "::",
@@ -616,7 +630,7 @@ async function resolveInspectBlob(
   return { ok: false, error: "Symlink exceeded hop limit.", symlinkEscape: true };
 }
 const git = async (args: readonly string[], cwd?: string, env?: R<Record<string, string>>) => {
-  const e = { ...process.env, GIT_TERMINAL_PROMPT: "0", ...env };
+  const e = { ...process.env, ...GIT_BASE_ENV, ...env };
   const o = { cwd, timeout: 60_000, maxBuffer: 32 * 1024 * 1024, env: e };
   const onE = (err: unknown) => {
     const se = err instanceof Error && "stderr" in err ? String(err.stderr) : "";
@@ -630,7 +644,7 @@ const gitRaw = async (
   cwd?: string,
   env?: R<Record<string, string>>,
 ): Promise<{ code: number; stdout: string; stderr: string }> => {
-  const e = { ...process.env, GIT_TERMINAL_PROMPT: "0", ...env };
+  const e = { ...process.env, ...GIT_BASE_ENV, ...env };
   const o = { cwd, timeout: 60_000, maxBuffer: 32 * 1024 * 1024, env: e };
   try {
     const res = await execFileP("git", [...GSAFE, ...args], o);
@@ -724,15 +738,69 @@ export function matchesEditablePaths(relPath: string, editablePaths: readonly st
     return new RegExp(/[*?]/.test(eff) ? `^${rx}$` : `^${rx}(?:/.*)?$`).test(n);
   });
 }
-async function assertValidWorktreeRoot(wtDir: string): Promise<string> {
-  const root = await fs.realpath(wtDir);
-  const gp = path.join(root, ".git");
+async function scanAttributesFile(filePath: string, label: string): Promise<void> {
+  const text = await readRegularFileSafe(filePath, label, MAX_ATTR_FILE_BYTES, true);
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed && !trimmed.startsWith("#") && ATTR_DRIVER_RE.test(trimmed.replace(/^\S+/, ""))) {
+      throw valE(
+        `Disallowed Git attribute driver in ${label}: filter=, diff=, and merge= drivers are forbidden.`,
+      );
+    }
+  }
+}
+
+async function assertNoMaliciousGitAttributes(root: string, gitDir: string): Promise<void> {
+  const walk = async (dir: string, relBase: string): Promise<void> => {
+    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+      const lower = entry.name.toLowerCase();
+      if (lower === ".git") continue;
+      const [full, rel] = [
+        path.join(dir, entry.name),
+        relBase ? `${relBase}/${entry.name}` : entry.name,
+      ];
+      if (lower === ".gitattributes") {
+        if (entry.isSymbolicLink() || !entry.isFile())
+          throw valE(`Disallowed non-regular .gitattributes at ${rel}`);
+        await scanAttributesFile(full, rel);
+      } else if (entry.isDirectory()) await walk(full, rel);
+    }
+  };
+  await walk(root, "");
+  const commonRel = (
+    await fs.readFile(path.join(gitDir, "commondir"), "utf8").catch(() => "")
+  ).trim();
+  const attrFiles = new Set([
+    path.resolve(gitDir, "info", "attributes"),
+    ...(commonRel ? [path.resolve(gitDir, commonRel, "info", "attributes")] : []),
+  ]);
+  for (const candidate of attrFiles) {
+    if (await fs.lstat(candidate).catch(() => null)) {
+      await scanAttributesFile(candidate, "git info/attributes");
+    }
+  }
+}
+
+async function readWorktreeGitDir(realWt: string): Promise<string> {
+  const gp = path.join(realWt, ".git");
   const gst = await fs.lstat(gp).catch(() => null);
   if (!gst?.isFile()) throw valE("Tampered or missing worktree .git pointer");
   const gm = /^gitdir: ([^\r\n\0]+)$/.exec((await fs.readFile(gp, "utf8")).trim());
   const gd = gm?.[1] && path.isAbsolute(gm[1]) ? await fs.realpath(gm[1]).catch(() => "") : "";
   const cd = gd ? await fs.stat(path.join(gd, "commondir")).catch(() => null) : null;
-  if (!gd || isInsideRoot(root, gd) || !cd?.isFile()) throw valE("Tampered worktree .git pointer");
+  if (!gd || isInsideRoot(realWt, gd) || !cd?.isFile())
+    throw valE("Tampered worktree .git pointer");
+  return gd;
+}
+
+async function assertValidWorktreeRoot(wtDir: string): Promise<string> {
+  const root = await fs.realpath(wtDir);
+  const gd = await readWorktreeGitDir(root);
+  const expectedGitDir = EXPECTED_WORKTREE_GITDIRS.get(root);
+  if (expectedGitDir !== undefined && gd !== expectedGitDir) {
+    throw valE("Tampered worktree .git pointer (gitdir mismatch)");
+  }
+  await assertNoMaliciousGitAttributes(root, gd);
   return root;
 }
 function parsePorcelainStatusZ(raw: string): string[] {
@@ -1724,12 +1792,90 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
     }
   };
 
+  const assertSafeLocalPathAcrossRoots = async (rawPath: string, extraDataDir?: string) => {
+    let canonical = "";
+    for (const dataDir of new Set([
+      opts.dataDir ?? "",
+      extraDataDir ?? "",
+      process.env.THERMITE_DATA_DIR ?? "",
+      mDir,
+      wDir,
+    ])) {
+      canonical = await assertSafeLocalGitPath(rawPath, { dataDir });
+    }
+    return canonical;
+  };
+
+  const assertSafeLocalSource = async (src: string, extraDataDir?: string): Promise<string> => {
+    const check = (p: string) => assertSafeLocalPathAcrossRoots(p, extraDataDir);
+    const canonical = await check(src);
+    const gitDirs: string[] = [];
+    if (await fs.lstat(path.join(canonical, "objects")).catch(() => null)) gitDirs.push(canonical);
+    const dotGit = path.join(canonical, ".git");
+    const dotGitStat = await fs.lstat(dotGit).catch(() => null);
+    if (dotGitStat?.isSymbolicLink() || dotGitStat?.isDirectory()) {
+      gitDirs.push(await check(dotGit));
+    } else if (dotGitStat?.isFile()) {
+      const gm = /^gitdir:\s*([^\r\n\0]+)$/.exec(
+        (await readRegularFileSafe(dotGit, ".git", 16 * 1024, true)).trim(),
+      );
+      if (gm?.[1]) {
+        const gd = await check(path.resolve(canonical, gm[1]));
+        gitDirs.push(gd);
+        const commonRel = (
+          await fs.readFile(path.join(gd, "commondir"), "utf8").catch(() => "")
+        ).trim();
+        if (commonRel) gitDirs.push(await check(path.resolve(gd, commonRel)));
+      }
+    }
+    const objQueue: string[] = [];
+    for (const gd of gitDirs) {
+      for (const rel of ["objects", "refs", "HEAD", "packed-refs"]) {
+        const p = path.join(gd, rel);
+        if (await fs.lstat(p).catch(() => null)) {
+          const safeP = await check(p);
+          if (rel === "objects") objQueue.push(safeP);
+        }
+      }
+    }
+    const visited = new Set<string>();
+    while (objQueue.length > 0 && visited.size < 32) {
+      const curObj = objQueue.shift();
+      if (!curObj) continue;
+      const canonObj = await check(curObj);
+      if (visited.has(canonObj)) continue;
+      visited.add(canonObj);
+      const altFile = path.join(canonObj, "info", "alternates");
+      if (!(await fs.lstat(altFile).catch(() => null))) continue;
+      await check(altFile);
+      const rawAlt = await readRegularFileSafe(
+        altFile,
+        "objects/info/alternates",
+        MAX_ATTR_FILE_BYTES,
+        true,
+      );
+      for (const rawLine of rawAlt.split(/\r?\n/)) {
+        let entry = rawLine.trim();
+        if (!entry || entry.startsWith("#")) continue;
+        if (entry.startsWith('"') && entry.endsWith('"') && entry.length >= 2) {
+          entry = entry.slice(1, -1).replace(/\\(["\\])/g, "$1");
+        }
+        objQueue.push(await check(path.isAbsolute(entry) ? entry : path.resolve(canonObj, entry)));
+      }
+    }
+    return canonical;
+  };
+
   const syncUpstreamCache = async (
     src: string,
     mirrorOpts?: EnsureBareMirrorOptions,
   ): Promise<{ cacheDir: string; mirrorKey: string }> => {
     const validated = validateSafeRepoUrl(src);
     if (!validated.ok) throw valE(validated.error);
+    const dataDir = mirrorOpts?.dataDir ?? opts.dataDir;
+    if (validated.parsed.transport === "local") {
+      await assertSafeLocalSource(src, dataDir);
+    }
     const mirrorKey = computeMirrorCacheKey(src, mirrorOpts?.gitCredentialId);
     return withSyncLock(mirrorKey, async () => {
       await fs.mkdir(cacheRoot, { recursive: true });
@@ -1741,34 +1887,27 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       const allowLoopback = mirrorOpts?.allowLoopback ?? opts.allowLoopback;
       const resolveHost = mirrorOpts?.resolveHost ?? opts.resolveHost;
       const timeoutMs = mirrorOpts?.timeoutMs;
+      const gitAuthOpts = {
+        remoteUrl: src,
+        auth,
+        allowLoopback,
+        resolveHost,
+        ...(dataDir !== undefined ? { dataDir } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      };
 
       if ((await fs.stat(path.join(cacheDir, "HEAD")).catch(() => null))?.isFile()) {
         await gDir(cacheDir, "remote", "set-url", "origin", "--", src);
-        await runGitWithAuth(["--git-dir", cacheDir, "fetch", "origin", ...nonPruningRefs], {
-          remoteUrl: src,
-          auth,
-          allowLoopback,
-          resolveHost,
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        });
+        await runGitWithAuth(
+          ["--git-dir", cacheDir, "fetch", "origin", ...nonPruningRefs],
+          gitAuthOpts,
+        );
       } else {
         await fs.rm(cacheDir, { recursive: true, force: true }).catch(() => undefined);
-        await runGitWithAuth(["clone", "--bare", "--", src, cacheDir], {
-          remoteUrl: src,
-          auth,
-          allowLoopback,
-          resolveHost,
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        });
+        await runGitWithAuth(["clone", "--bare", "--no-local", "--", src, cacheDir], gitAuthOpts);
         await runGitWithAuth(
           ["--git-dir", cacheDir, "fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"],
-          {
-            remoteUrl: src,
-            auth,
-            allowLoopback,
-            resolveHost,
-            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-          },
+          gitAuthOpts,
         ).catch(() => undefined);
       }
 
@@ -2169,6 +2308,10 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       checkId(repoId, "repoId");
       const validated = validateSafeRepoUrl(src);
       if (!validated.ok) throw valE(validated.error);
+      const dataDir = mirrorOpts?.dataDir ?? opts.dataDir;
+      if (validated.parsed.transport === "local") {
+        await assertSafeLocalSource(src, dataDir);
+      }
       await fs.mkdir(mDir, { recursive: true });
       const mirrorDir = path.resolve(mDir, `${repoId}.git`);
       if (!isInsideRoot(mDir, mirrorDir)) throw valE("Mirror escapes mirrorsDir");
@@ -2176,26 +2319,23 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
         ? await opts.resolveAuth(src, mirrorOpts?.gitCredentialId)
         : null;
       const allowLoopback = mirrorOpts?.allowLoopback ?? opts.allowLoopback;
+      const gitAuthOpts = {
+        remoteUrl: src,
+        auth,
+        allowLoopback,
+        ...(dataDir !== undefined ? { dataDir } : {}),
+      };
       if ((await fs.stat(path.join(mirrorDir, "HEAD")).catch(() => null))?.isFile()) {
         await gDir(mirrorDir, "remote", "set-url", "origin", "--", src);
-        await runGitWithAuth(["--git-dir", mirrorDir, "fetch", "origin", ...nonPruningRefs], {
-          remoteUrl: src,
-          auth,
-          allowLoopback,
-        });
+        await runGitWithAuth(
+          ["--git-dir", mirrorDir, "fetch", "origin", ...nonPruningRefs],
+          gitAuthOpts,
+        );
       } else {
-        await runGitWithAuth(["clone", "--bare", "--", src, mirrorDir], {
-          remoteUrl: src,
-          auth,
-          allowLoopback,
-        });
+        await runGitWithAuth(["clone", "--bare", "--no-local", "--", src, mirrorDir], gitAuthOpts);
         await runGitWithAuth(
           ["--git-dir", mirrorDir, "fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"],
-          {
-            remoteUrl: src,
-            auth,
-            allowLoopback,
-          },
+          gitAuthOpts,
         ).catch(() => undefined);
       }
       return { repoId, mirrorDir };
@@ -2208,8 +2348,24 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       const [m, wt] = [await resolveExistingMirrorDir(req.repoId), path.resolve(wDir, req.trialId)];
       if (!isInsideRoot(wDir, wt)) throw valE("Worktree escapes worktreesDir");
       await gDir(m, "worktree", "add", "--detach", wt, ref);
-      const baseCommit = (await git(["rev-parse", "HEAD"], wt)).trim();
+      const realWt = await fs.realpath(wt);
+      const realBareWorktreesDir = await fs.realpath(path.join(m, "worktrees"));
+      const gd = await readWorktreeGitDir(realWt).catch(() => "");
+      if (!gd || gd === realBareWorktreesDir || !isInsideRoot(realBareWorktreesDir, gd)) {
+        await gDir(m, "worktree", "remove", "--force", wt).catch(() => undefined);
+        await fs.rm(wt, { recursive: true, force: true }).catch(() => undefined);
+        throw valE("Tampered or invalid worktree .git pointer");
+      }
+      EXPECTED_WORKTREE_GITDIRS.set(realWt, gd);
+      let baseCommit: string;
+      try {
+        baseCommit = (await git(["rev-parse", "HEAD"], wt)).trim();
+      } catch (err) {
+        EXPECTED_WORKTREE_GITDIRS.delete(realWt);
+        throw err;
+      }
       const destroy = async () => {
+        EXPECTED_WORKTREE_GITDIRS.delete(realWt);
         await gDir(m, "worktree", "remove", "--force", wt).catch(() => undefined);
         await gDir(m, "worktree", "prune").catch(() => undefined);
         await fs.rm(wt, { recursive: true, force: true });
@@ -2420,6 +2576,7 @@ export function inspectRepositoryTreeAndFiles(
   const manager = createWorktreeManager({
     mirrorsDir: opts.mirrorsDir,
     worktreesDir: opts.worktreesDir ?? path.join(opts.mirrorsDir, "_unused_worktrees"),
+    ...(opts.dataDir !== undefined ? { dataDir: opts.dataDir } : {}),
     resolveAuth: opts.resolveAuth,
     allowLoopback: opts.allowLoopback,
     resolveHost: opts.resolveHost,

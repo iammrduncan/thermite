@@ -57,6 +57,11 @@
         {
           "name": "bundlesDir",
           "description": "Root directory confining generated pull bundles"
+        },
+        {
+          "name": "allowLocalPush",
+          "description": "Allow pushing champions to local filesystem Git paths outside Control data directories (\"true\" or \"false\").",
+          "default": "false"
         }
       ]
     }

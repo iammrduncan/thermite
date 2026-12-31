@@ -1651,8 +1651,10 @@ export function buildZoneTools(
   ];
   if (z.exec) {
     const ex = z.exec;
+    const assertWritePath = (relPath: string) =>
+      assertEditableToolPath(z.workspaceDir, relPath, editablePaths, manifest);
     const sh: P.HarnessTool["execute"] = (i, c) =>
-      ex(["sh", "-c", str(of(i).command)], { signal: c.signal });
+      ex(["sh", "-c", str(of(i).command)], { signal: c.signal, assertWritePath });
     writeDefs.push([
       "bash",
       `Run jailed command (only modify files matching editable_paths: ${allowedDesc}; supports chmod, ls -l, test -x, and text utilities).`,
@@ -4063,7 +4065,15 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
 
       const scratchDir = path.join(deps.scratchRoot, `${runId}-${attemptId}`);
       const limits = { memoryMb: 512, diskMb: 256, timeoutMs: 30_000 };
-      const zSpec = { runId, laneId, workspaceDir: wt.worktreeDir, scratchDir, limits };
+      const zSpec: P.ZoneSpec = {
+        runId,
+        laneId,
+        workspaceDir: wt.worktreeDir,
+        scratchDir,
+        limits,
+        assertWritePath: (relPath) =>
+          assertEditableToolPath(wt.worktreeDir, relPath, allowedPaths, runtimeManifest),
+      };
       const zone = await deps.wall.createZone(zSpec);
       try {
         const kbCtx: EngineKbContext = { run, role: "worker", laneId, attemptId };

@@ -139,7 +139,7 @@ async function createHarness(opts: {
   await pluginHost.load({
     manifest: plugin.manifest,
     setup: plugin.setup,
-    settings: opts.settings,
+    settings: { allowLocalPush: "true", ...opts.settings },
     secrets: {
       get: async (k) => secretMap.get(k) ?? null,
       set: async (k, v) => {

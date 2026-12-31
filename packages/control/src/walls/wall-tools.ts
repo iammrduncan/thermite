@@ -7,7 +7,6 @@ import { runVirtualBash, type VirtualBashAdapter } from "./virtual-bash.ts";
 
 type R<T> = Readonly<T>;
 type FetchFn = (input: string | URL, init?: RequestInit) => Promise<Response>;
-type ExecO = { timeoutMs?: number; env?: Record<string, string>; signal?: AbortSignal };
 type O1 = { baseFetch?: typeof fetch; fetchImpl?: FetchFn; resolveHost?: ResolveHost };
 type O2 = { allowHosts?: readonly string[]; maxRedirects?: number; maxReadBytes?: number };
 type O3 = { maxSteps?: number; maxOutputBytes?: number; bashAdapter?: VirtualBashAdapter };
@@ -27,12 +26,18 @@ export function createWallToolsPlugin(opts?: WallToolsOptions) {
   const safeFetch = opts?.fetchImpl ?? createSsrfSafeFetch(opts);
   const createZone = async (spec: P.ZoneSpec) => {
     const { jfs, base } = await initZoneFs(spec, "tools", opts?.maxReadBytes);
-    const exec = async (argv: string[], o?: ExecO): Promise<P.ZoneExecResult> => {
+    const exec = async (argv: string[], o?: P.ZoneExecOptions): Promise<P.ZoneExecResult> => {
       if (o?.signal?.aborted) {
         const z = { exitCode: null, signal: "SIGTERM", stdout: "", stderr: "" };
         return { ...z, killedFor: "cancelled" };
       }
-      const vb = { env: o?.env, maxSteps: opts?.maxSteps, maxOutputBytes: opts?.maxOutputBytes };
+      const assertWritePath = o?.assertWritePath ?? spec.assertWritePath;
+      const vb = {
+        env: o?.env,
+        maxSteps: opts?.maxSteps,
+        maxOutputBytes: opts?.maxOutputBytes,
+        ...(assertWritePath ? { assertWritePath } : {}),
+      };
       return runVirtualBash(toSh(argv), jfs, { ...vb, adapter: opts?.bashAdapter });
     };
     const destroy = () => fs.rm(spec.scratchDir, { recursive: true, force: true });

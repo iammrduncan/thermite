@@ -17,6 +17,7 @@ import {
   type ResolveProviderHost,
   verifySafeProviderHost,
 } from "../providers/ssrf.ts";
+import { assertSafeLocalGitPath } from "./local-path.ts";
 
 const execFileP = promisify(execFile);
 
@@ -72,6 +73,8 @@ export type RunGitWithAuthOptions = R<{
   redact?: readonly S[];
   allowLoopback?: boolean;
   resolveHost?: ResolveProviderHost;
+  dataDir?: S;
+  allowLocal?: boolean;
 }>;
 
 export type RunGitResult = R<{
@@ -83,6 +86,8 @@ export type TestGitConnectionOptions = R<{
   timeoutMs?: number;
   allowLoopback?: boolean;
   resolveHost?: ResolveProviderHost;
+  dataDir?: S;
+  allowLocal?: boolean;
 }>;
 
 export type TestGitConnectionResult = R<{
@@ -95,19 +100,25 @@ export type TestGitConnectionResult = R<{
 }>;
 
 const BASE_SAFE_GIT_ARGS: readonly S[] = [
-  "-c",
   "core.fsmonitor=false",
-  "-c",
   "core.hooksPath=/dev/null",
-  "-c",
   "protocol.ext.allow=never",
-];
+  "filter.lfs.smudge=",
+  "filter.lfs.process=",
+  "core.autocrlf=false",
+  "diff.external=false",
+  "core.pager=cat",
+  "core.editor=false",
+].flatMap((c) => ["-c", c]);
 
 const NO_SSH_GIT_ARGS: readonly S[] = [...BASE_SAFE_GIT_ARGS, "-c", "core.sshCommand=false"];
+const REMOTE_FILE_DENY_ARGS: readonly S[] = ["-c", "protocol.file.allow=never"];
 
 const BASE_GIT_ENV: R<Record<S, S>> = {
   GIT_TERMINAL_PROMPT: "0",
+  GIT_CONFIG_GLOBAL: "/dev/null",
   GIT_CONFIG_NOSYSTEM: "1",
+  GIT_ATTR_NOSYSTEM: "1",
   GCM_INTERACTIVE: "never",
 };
 
@@ -300,6 +311,9 @@ export async function prepareGitAuthExecution(
   }>,
 ): Promise<PreparedGitAuth> {
   const auth = opts?.auth ?? null;
+  const parsedRemote = opts?.remoteUrl ? parseGitRemoteUrl(opts.remoteUrl) : null;
+  const isRemoteTransport = parsedRemote !== null && parsedRemote.transport !== "local";
+  const remoteFileArgs = isRemoteTransport ? REMOTE_FILE_DENY_ARGS : [];
   const baseEnv: NodeJS.ProcessEnv = {
     ...process.env,
     ...opts?.env,
@@ -308,7 +322,7 @@ export async function prepareGitAuthExecution(
 
   if (!auth) {
     return {
-      gitArgs: NO_SSH_GIT_ARGS,
+      gitArgs: [...NO_SSH_GIT_ARGS, ...remoteFileArgs],
       env: baseEnv,
       tmpDir: null,
       cleanup: async () => {},
@@ -326,7 +340,7 @@ export async function prepareGitAuthExecution(
     const scope = buildHttpsExtraHeaderScope(opts.remoteUrl, auth.pathPrefix);
     const b64 = Buffer.from(`${auth.username}:${auth.token}`, "utf8").toString("base64");
     return {
-      gitArgs: NO_SSH_GIT_ARGS,
+      gitArgs: [...NO_SSH_GIT_ARGS, ...remoteFileArgs],
       env: {
         ...baseEnv,
         GIT_CONFIG_COUNT: "2",
@@ -405,7 +419,7 @@ export async function prepareGitAuthExecution(
     }
 
     return {
-      gitArgs: BASE_SAFE_GIT_ARGS,
+      gitArgs: [...BASE_SAFE_GIT_ARGS, ...remoteFileArgs],
       env: {
         ...baseEnv,
         ...extraEnv,
@@ -420,17 +434,36 @@ export async function prepareGitAuthExecution(
   }
 }
 
+async function assertSafeGitRepoUrl(
+  repoUrl: S,
+  opts?: R<{
+    allowLoopback?: boolean;
+    resolveHost?: ResolveProviderHost;
+    dataDir?: S;
+    allowLocal?: boolean;
+  }>,
+): Promise<void> {
+  const validated = validateSafeRepoUrl(repoUrl);
+  if (!validated.ok) throw valE(validated.error);
+  if (validated.parsed.transport === "local") {
+    await assertSafeLocalGitPath(repoUrl, {
+      dataDir: opts?.dataDir ?? process.env.THERMITE_DATA_DIR ?? "",
+      ...(opts?.allowLocal !== undefined ? { allowLocal: opts.allowLocal } : {}),
+    });
+  } else {
+    await assertSafeGitRemoteHost(repoUrl, {
+      allowLoopback: opts?.allowLoopback,
+      resolveHost: opts?.resolveHost,
+    });
+  }
+}
+
 export async function runGitWithAuth(
   args: readonly S[],
   opts?: RunGitWithAuthOptions,
 ): Promise<RunGitResult> {
   if (opts?.remoteUrl !== undefined) {
-    const validated = validateSafeRepoUrl(opts.remoteUrl);
-    if (!validated.ok) throw valE(validated.error);
-    await assertSafeGitRemoteHost(opts.remoteUrl, {
-      allowLoopback: opts.allowLoopback,
-      resolveHost: opts.resolveHost,
-    });
+    await assertSafeGitRepoUrl(opts.remoteUrl, opts);
   }
 
   const activeSecrets = [...extractAuthSecrets(opts?.auth), ...(opts?.redact ?? [])];
@@ -532,13 +565,7 @@ export async function testGitConnection(
   auth?: GitAuthContext | null,
   opts?: TestGitConnectionOptions,
 ): Promise<TestGitConnectionResult> {
-  const validated = validateSafeRepoUrl(repoUrl);
-  if (!validated.ok) throw valE(validated.error);
-
-  await assertSafeGitRemoteHost(repoUrl, {
-    allowLoopback: opts?.allowLoopback,
-    resolveHost: opts?.resolveHost,
-  });
+  await assertSafeGitRepoUrl(repoUrl, opts);
 
   if (auth) {
     assertAuthMatchesRemote(repoUrl, auth, opts?.allowLoopback);
@@ -554,6 +581,8 @@ export async function testGitConnection(
         timeoutMs: opts?.timeoutMs ?? 15_000,
         allowLoopback: opts?.allowLoopback,
         resolveHost: opts?.resolveHost,
+        dataDir: opts?.dataDir,
+        allowLocal: opts?.allowLocal,
       },
     );
     const parsed = parseLsRemoteOutput(res.stdout);
@@ -563,7 +592,7 @@ export async function testGitConnection(
       ...parsed,
     };
   } catch (err) {
-    if (isThermiteError(err) && err.code === "VALIDATION_ERROR") {
+    if (isThermiteError(err) && (err.code === "VALIDATION_ERROR" || err.code === "FORBIDDEN")) {
       throw err;
     }
     const raw = err instanceof Error ? err.message : String(err);

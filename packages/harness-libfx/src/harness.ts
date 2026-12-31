@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import os from "node:os";
+import path from "node:path";
 import { runLiveSubject } from "@thermite/core/bus";
 import type * as P from "@thermite/core/plugin";
 import { resolveEffectiveModelCostUsd } from "@thermite/core/providers";
@@ -27,6 +29,10 @@ type O1 = {
   retryRandom?: () => number;
   onRetry?: (info: T.TransportRetryInfo) => void;
 };
+export type FxEngineRuntimeOptions = Fx.FxEngineOptions & {
+  home?: string;
+  workspaceRoot?: string;
+};
 type O2 = {
   onLiveEvent?: LiveFn;
   onLlmExchange?: LlmExchangeCallback;
@@ -40,8 +46,19 @@ type O2 = {
   defaultStallMs?: number;
   maxInstructionsBytes?: number;
   getModelSubscriptionCostWithApiPricing?: () => boolean;
+  createEngine?: (opts: FxEngineRuntimeOptions) => Promise<Fx.FxEngine>;
 };
 export type LibfxHarnessOptions = Readonly<O1 & O2 & { checkpointAfterBytes?: number }>;
+
+export function resolveLibfxRuntimePaths(
+  spec: Pick<P.HarnessSessionSpec, "workspaceDir">,
+  opts: Pick<LibfxHarnessOptions, "scratchDir">,
+): { home: string; workspaceRoot?: string } {
+  const scratch = opts.scratchDir?.trim();
+  const home = scratch ? path.resolve(scratch) : path.join(os.tmpdir(), "thermite-libfx-home");
+  const rawWs = spec.workspaceDir?.trim();
+  return rawWs ? { home, workspaceRoot: path.resolve(rawWs) } : { home };
+}
 
 export function safeSid(...parts: readonly (string | number)[]): string {
   const joined = parts
@@ -553,14 +570,15 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
   const keyCreds = key ? { credentials: apiCreds } : {};
   const resolvedGwUrl = resolveGatewayChatUrl(spec.provider.baseUrl);
   const gwUrl = resolvedGwUrl ? { gatewayChatUrl: resolvedGwUrl } : {};
+  const runtimePaths = resolveLibfxRuntimePaths(spec, opts);
   const customProv = { name: pName, baseUrl, models: { [id]: meta } };
-  const engineOpts: Fx.FxEngineOptions = isGw
-    ? { ...shared, provider: "gateway", apiKey: key ?? "", ...gwUrl }
+  const engineOpts: FxEngineRuntimeOptions = isGw
+    ? { ...shared, ...runtimePaths, provider: "gateway", apiKey: key ?? "", ...gwUrl }
     : spec.provider.authKind === "chatgpt_plan"
-      ? { ...shared, provider: "codex", ...sub }
+      ? { ...shared, ...runtimePaths, provider: "codex", ...sub }
       : spec.provider.authKind === "grok_plan"
-        ? { ...shared, provider: "grok", ...sub }
-        : { ...shared, provider: customProv, ...keyCreds };
+        ? { ...shared, ...runtimePaths, provider: "grok", ...sub }
+        : { ...shared, ...runtimePaths, provider: customProv, ...keyCreds };
   const streamMaxRetries = Math.max(
     0,
     opts.streamMaxRetries ?? opts.maxRetries ?? T.DEFAULT_STREAM_MAX_RETRIES,
@@ -574,7 +592,8 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     jitterRatio: opts.retryJitterRatio ?? T.DEFAULT_RETRY_JITTER_RATIO,
     random: opts.retryRandom,
   };
-  const engine = await Fx.createFxEngine(engineOpts);
+  const createEngine = opts.createEngine ?? ((o: FxEngineRuntimeOptions) => Fx.createFxEngine(o));
+  const engine = await createEngine(engineOpts);
   sessionId = engine.sessionId;
   const liveAttr: P.HarnessLiveAttribution = {
     sessionId: engine.sessionId,

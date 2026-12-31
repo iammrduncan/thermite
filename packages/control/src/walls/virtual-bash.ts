@@ -1,10 +1,23 @@
 import type { ZoneExecResult } from "@thermite/core/plugin";
-import type { JailedFs } from "./jail.ts";
+import { compileSafeRegex, type JailedFs } from "./jail.ts";
 
 type R<T> = Readonly<T>;
 type Env = R<Record<string, string>>;
-type Ctx = R<{ fs: JailedFs; env: Env; maxSteps: number; maxOutputBytes: number }>;
-type Opt = { env?: Env; maxSteps?: number; maxOutputBytes?: number; adapter?: VirtualBashAdapter };
+type WritePathGuard = (relPath: string) => Promise<void>;
+type Ctx = R<{
+  fs: JailedFs;
+  env: Env;
+  maxSteps: number;
+  maxOutputBytes: number;
+  assertWritePath?: WritePathGuard;
+}>;
+type Opt = {
+  env?: Env;
+  maxSteps?: number;
+  maxOutputBytes?: number;
+  adapter?: VirtualBashAdapter;
+  assertWritePath?: WritePathGuard;
+};
 export type VirtualBashAdapter = (script: string, ctx: Ctx) => Promise<ZoneExecResult>;
 export type VirtualBashOptions = R<Opt>;
 type Part = [string, boolean];
@@ -12,7 +25,28 @@ type Cmd = { a: Part[][]; r?: [">" | ">>", Part[]] };
 type Pipe = { c: Cmd[]; op?: "&&" | "||" | ";" };
 type Res = { code: number; out: string; err: string };
 type PA = { a: string[]; fl: Set<string>; vl: Record<string, string>; pos: string[] };
-type Fn = (p: PA, sin: string, fs: JailedFs, cmd: string) => Promise<string | Res> | string | Res;
+type Fn = (
+  p: PA,
+  sin: string,
+  fs: JailedFs,
+  cmd: string,
+  assertWritePath?: WritePathGuard,
+) => Promise<string | Res> | string | Res;
+const MAX_SCAN_FILES = 2_000;
+const MAX_SCAN_TOTAL_BYTES = 16 * 1024 * 1024;
+const MAX_FIND_ENTRIES = 10_000;
+function matchGlob(text: string, rawPattern: string): boolean {
+  const pat = rawPattern.replace(/\*+/g, "*");
+  let [ti, pi, starPi, starTi] = [0, 0, -1, 0];
+  while (ti < text.length) {
+    if (pi < pat.length && (pat[pi] === "?" || pat[pi] === text[ti])) [ti, pi] = [ti + 1, pi + 1];
+    else if (pi < pat.length && pat[pi] === "*") [starPi, starTi] = [pi++, ti];
+    else if (starPi >= 0) [pi, ti] = [starPi + 1, ++starTi];
+    else return false;
+  }
+  while (pi < pat.length && pat[pi] === "*") pi += 1;
+  return pi === pat.length;
+}
 const errS = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const toL = (s: string) => (s ? (s.endsWith("\n") ? s.slice(0, -1) : s).split("\n") : []);
 const fmL = (ls: readonly string[]) => (ls.length ? `${ls.join("\n")}\n` : "");
@@ -155,7 +189,7 @@ const BUILTINS: Record<string, Fn> = {
       return t === "d" ? `${Number.parseInt(v, 10) || 0}` : t === "f" ? `${+v || 0}` : v;
     });
   },
-  chmod: async ({ a }, _, fs) => {
+  chmod: async ({ a }, _, fs, _cmd, assertWritePath) => {
     let i = 0;
     while (i < a.length) {
       const arg = a[i] ?? "";
@@ -172,6 +206,9 @@ const BUILTINS: Record<string, Fn> = {
     const spec = a[i];
     const files = a.slice(i + 1);
     if (!spec || !files.length) return fail("chmod: missing operand", 1);
+    if (assertWritePath) {
+      for (const file of files) await assertWritePath(file);
+    }
     for (const file of files) {
       const st = await fs.stat(file);
       if (!st) return fail(`chmod: cannot access '${file}': No such file or directory`, 1);
@@ -208,12 +245,14 @@ const BUILTINS: Record<string, Fn> = {
   find: async ({ a }, _, fs) => {
     const opt = (k: string) => (a.includes(k) ? (a[a.indexOf(k) + 1] ?? "") : "");
     const [pat, tf, maxD] = [opt("-name"), opt("-type"), Number(opt("-maxdepth") || 64)];
-    const esc = pat.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
-    const [re, out] = [pat ? new RegExp(`^${esc.replace(/\?/g, ".")}$`) : null, [] as string[]];
+    if (pat.length > 512) return fail("find: -name pattern exceeds 512 characters", 2);
+    const out: string[] = [];
+    let visited = 0;
     const walk = async (rel: string, d: number): Promise<void> => {
       for (const e of d < maxD ? await fs.listDir(rel) : []) {
+        if (++visited > MAX_FIND_ENTRIES) return;
         const ch = rel === "." ? e.name : `${rel.replace(/\/+$/, "")}/${e.name}`;
-        if ((!tf || e.kind[0] === tf) && (!re || re.test(e.name))) out.push(ch);
+        if ((!tf || e.kind[0] === tf) && (!pat || matchGlob(e.name, pat))) out.push(ch);
         if (e.kind === "dir" && d + 1 < maxD) await walk(ch, d + 1);
       }
     };
@@ -232,13 +271,23 @@ const BUILTINS: Record<string, Fn> = {
   },
   grep: async ({ fl, pos: [pat, ...tgts] }, sin, fs, cmd) => {
     if (pat === undefined) return fail(`${cmd}: missing pattern`, 2);
-    const [re, rec] = [new RegExp(pat, fl.has("i") ? "i" : ""), cmd === "rg" || fl.has("r")];
+    const [re, rec] = [compileSafeRegex(pat, fl.has("i") ? "i" : ""), cmd === "rg" || fl.has("r")];
     const files: string[] = !tgts.length && rec ? await fs.listFiles(".") : [];
     for (const t of tgts)
       files.push(...(rec && (await fs.stat(t))?.kind === "dir" ? await fs.listFiles(t) : [t]));
     const lbl = rec || files.length > 1 || fl.has("l");
-    const ld = async (f: string) => [lbl ? f : "", await fs.readFile(f)] as const;
-    const srcs = files.length ? await Promise.all(files.map(ld)) : ([["", sin]] as const);
+    const srcs: Array<readonly [string, string]> = [];
+    if (files.length) {
+      let totalBytes = 0;
+      for (const f of files.slice(0, MAX_SCAN_FILES)) {
+        const txt = await fs.readFile(f);
+        totalBytes += Buffer.byteLength(txt, "utf8");
+        srcs.push([lbl ? f : "", txt]);
+        if (totalBytes >= MAX_SCAN_TOTAL_BYTES) break;
+      }
+    } else {
+      srcs.push(["", sin]);
+    }
     const [out, inv, num] = [[] as string[], fl.has("v"), fl.has("n")];
     let hit = false;
     for (const [l, t] of srcs) {
@@ -260,13 +309,13 @@ const BUILTINS: Record<string, Fn> = {
     if (rng) return fmL(ls.slice(+(rng[1] ?? 1) - 1, +(rng[2] ?? rng[1] ?? 1)));
     if (!expr.startsWith("s") || expr.length < 4) return fail(`sed: bad expr: ${expr}`, 2);
     const [pat = "", rep = "", m = ""] = expr.slice(2).split(expr[1] ?? "/");
-    const re = new RegExp(pat, (m.includes("g") ? "g" : "") + (m.includes("i") ? "i" : ""));
+    const re = compileSafeRegex(pat, (m.includes("g") ? "g" : "") + (m.includes("i") ? "i" : ""));
     return fmL(ls.flatMap((l) => [l.replace(re, rep)].filter((n) => !fl.has("n") || n !== l)));
   },
   awk: async ({ vl, pos: [prog, ...files] }, sin, fs) => {
     const m = /^\s*(?:\/([^/]*)\/)?\s*\{\s*print(?:\s+([^}]*))?\s*\}\s*$/.exec(prog ?? "");
     if (!m) return fail(`awk: unsupported program: ${prog ?? ""}`, 2);
-    const re = m[1] !== undefined ? new RegExp(m[1]) : null;
+    const re = m[1] !== undefined ? compileSafeRegex(m[1]) : null;
     const exs = m[2]?.trim() ? m[2].trim().split(/\s*,\s*/) : ["$0"];
     const rows = (await rdL(fs, files, sin)).flatMap((ln, i) => {
       if (re && !re.test(ln)) return [];
@@ -343,7 +392,13 @@ export async function runVirtualBash(script: string, fs: JailedFs, opts?: Virtua
   const [maxSteps, maxBytes] = [opts?.maxSteps ?? 256, opts?.maxOutputBytes ?? 256 * 1024];
   const env: Record<string, string> = Object.assign(Object.create(null), opts?.env ?? {});
   if (opts?.adapter) {
-    const r = await opts.adapter(script, { fs, env, maxSteps, maxOutputBytes: maxBytes });
+    const r = await opts.adapter(script, {
+      fs,
+      env,
+      maxSteps,
+      maxOutputBytes: maxBytes,
+      ...(opts.assertWritePath ? { assertWritePath: opts.assertWritePath } : {}),
+    });
     if (Buffer.byteLength(r.stdout, "utf8") <= maxBytes) return r;
     return { ...r, stdout: trimB(r.stdout, maxBytes), killedFor: "memory" as const };
   }
@@ -368,17 +423,18 @@ export async function runVirtualBash(script: string, fs: JailedFs, opts?: Virtua
       const [cmd = "", ...cArgs] = argv.slice(idx);
       const fn = BUILTINS[ALIAS[cmd] ?? cmd];
       const raw = fn
-        ? await Promise.resolve(fn(pFlags(cArgs, VF[cmd] ?? ""), pipeIn, fs, cmd)).catch((e) =>
-            fail(`${cmd}: ${errS(e)}`),
-          )
+        ? await Promise.resolve(
+            fn(pFlags(cArgs, VF[cmd] ?? ""), pipeIn, fs, cmd, opts?.assertWritePath),
+          ).catch((e) => fail(`${cmd}: ${errS(e)}`))
         : fail(`${cmd}: command not found in virtual bash`, 127);
       const r = typeof raw === "string" ? { code: 0, out: raw, err: "" } : raw;
       [code, stderr] = [r.code, stderr + r.err];
       if (node.r) {
         try {
           const tgt = evW(node.r[1], env, code);
-          const pre = node.r[0] === ">>" && (await fs.stat(tgt)) ? await fs.readFile(tgt) : "";
-          await fs.writeFile(tgt, `${pre}${r.out}`);
+          if (opts?.assertWritePath) await opts.assertWritePath(tgt);
+          if (node.r[0] === ">>") await fs.appendFile(tgt, r.out);
+          else await fs.writeFile(tgt, r.out);
         } catch (e) {
           [code, stderr] = [1, `${stderr}redirect: ${errS(e)}\n`];
         }

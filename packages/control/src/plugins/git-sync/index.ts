@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import { type DoorContext, definePluginAction } from "@thermite/core/api";
 import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import { hostsMatchWithAliases, parseGitRemoteUrl, validateSafeRepoUrl } from "@thermite/core/git";
@@ -14,6 +15,7 @@ import {
   runGitWithAuth,
   scrubGitOutput,
 } from "../../git/exec.ts";
+import { assertSafeLocalGitPath } from "../../git/local-path.ts";
 import type { ResolveProviderHost } from "../../providers/ssrf.ts";
 import { GIT_SYNC_PLUGIN_ACTIONS } from "../bundled-action-specs.ts";
 import * as GT from "./gitea.ts";
@@ -49,6 +51,7 @@ type D2 = {
   getGitSettings?: () => Promise<LiveGitSettings | null> | LiveGitSettings | null;
   allowLoopback?: boolean;
   resolveHost?: ResolveProviderHost;
+  dataDir?: string;
 };
 type D3 = {
   dispatchEvent(ev: DomainEvent): Promise<unknown>;
@@ -508,6 +511,30 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
       }
       return P.assertSafePath(p, "bareRepoPath");
     };
+    const isLocalPushAllowed = () => t.settings.allowLocalPush?.trim() === "true";
+    const assertAllowedLocalPushTarget = async (target: string, bare?: string): Promise<string> => {
+      const allowLocal = isLocalPushAllowed();
+      const blockedRoots = new Set<string>([deps.dataDir ?? process.env.THERMITE_DATA_DIR ?? ""]);
+      if (deps.bundlesDir?.trim()) blockedRoots.add(deps.bundlesDir.trim());
+      if (t.settings.bundlesDir?.trim()) blockedRoots.add(t.settings.bundlesDir.trim());
+      if (bare) {
+        blockedRoots.add(bare);
+        const parent = path.dirname(bare);
+        if (path.basename(parent) === "repos") {
+          blockedRoots.add(parent);
+        } else if (
+          path.basename(parent) === "runs" &&
+          path.basename(path.dirname(parent)) === "repos"
+        ) {
+          blockedRoots.add(path.dirname(parent));
+        }
+      }
+      let canonical = "";
+      for (const dataDir of blockedRoots) {
+        canonical = await assertSafeLocalGitPath(target, { dataDir, allowLocal });
+      }
+      return canonical;
+    };
 
     async function syncChampion(input: SyncChampionInput): Promise<SyncChampionResult> {
       const run = deps.getRun(input.runId);
@@ -570,6 +597,11 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
         const effectiveSettings = mergeCredentialSettings(t.settings, prePrRemoteUrl, apiAuth);
         const rem = await resolveRemotes(bare, setting, depUrl, mode === "pr", effectiveSettings);
         assertSafeRemote(rem.pushTarget);
+
+        const parsedEffectivePush = parseGitRemoteUrl(rem.effectivePushUrl);
+        if (isLocal(rem.effectivePushUrl) || parsedEffectivePush?.transport === "local") {
+          await assertAllowedLocalPushTarget(rem.effectivePushUrl, bare);
+        }
 
         let pushAuth: GitAuthContext | null = null;
         if (deps.resolveAuth && !isLocal(rem.effectivePushUrl)) {
@@ -757,6 +789,7 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
             "Local filesystem push targets are not permitted when git-sync allowedHosts is configured.",
           );
         }
+        await assertAllowedLocalPushTarget(targetUrl);
       } else {
         await assertSafeGitRemoteHost(targetUrl, {
           allowLoopback: deps.allowLoopback,
@@ -800,6 +833,9 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
       const run = deps.getRun(input.runId);
       if (!run) throw nfE(`Run "${input.runId}" not found`);
       const bare = bareOf(run);
+      if (parsed.transport === "local") {
+        await assertAllowedLocalPushTarget(targetUrl, bare);
+      }
       const defaultBranch = runBranch(run);
       const branch = input.branch ? P.normalizeBranchRef(input.branch, "branch") : defaultBranch;
       const headRef = `refs/heads/${branch}`;
@@ -842,6 +878,8 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
           allowLoopback: deps.allowLoopback,
           resolveHost: deps.resolveHost,
           redact,
+          dataDir: deps.dataDir,
+          allowLocal: isLocalPushAllowed(),
         });
       } catch (err) {
         if (isThermiteError(err)) throw err;

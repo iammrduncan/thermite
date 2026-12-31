@@ -777,18 +777,21 @@ function buildAdvisorSubmitTool(
   }) => void,
   defaultLaneId?: string,
 ): P.HarnessTool {
-  const needsFinding = role === "auditor" || role === "reviewer";
+  const isAuditor = role === "auditor";
+  const needsFinding = isAuditor || role === "reviewer";
   const isResearchReviewer = role === "reviewer" && mode === "research";
   const isTeacher = role === "teacher";
   return {
     name: "submit_advisor_output",
-    description: isResearchReviewer
-      ? "Submit structured research review finding, independent AnswerGrade (unanswered | minimal | solid | thorough | verified), and optional concise directives (replaces prior reviewer directives for this question)."
-      : needsFinding
-        ? `Submit structured ${role} audit finding and optional directives (replaces prior ${role} directives for the affected scope).`
-        : isTeacher
-          ? "Submit structured teacher summary, current concise scoped directives (replaces prior teacher directives; owner directives remain sticky), and optional advisoryBlocker ONLY for verified external/spec/tool impossibilities."
-          : `Submit structured ${role} summary and scoped directives.`,
+    description: isAuditor
+      ? "Submit structured auditor audit finding (clean | note | defect | gaming) with severity and evidence. Auditors do not emit worker directives."
+      : isResearchReviewer
+        ? "Submit structured research review finding, independent AnswerGrade (unanswered | minimal | solid | thorough | verified), and optional concise directives (replaces prior reviewer directives for this question)."
+        : needsFinding
+          ? `Submit structured ${role} audit finding and optional directives (replaces prior ${role} directives for the affected scope).`
+          : isTeacher
+            ? "Submit structured teacher summary, current concise scoped directives (replaces prior teacher directives; owner directives remain sticky), and optional advisoryBlocker ONLY for verified external/spec/tool impossibilities."
+            : `Submit structured ${role} summary and scoped directives.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -844,7 +847,7 @@ function buildAdvisorSubmitTool(
               },
             }
           : {}),
-        directives: { type: "array", items: DIRECTIVE_ITEM_SCHEMA },
+        ...(!isAuditor ? { directives: { type: "array", items: DIRECTIVE_ITEM_SCHEMA } } : {}),
       },
       required: needsFinding ? ["finding"] : ["directives"],
     },
@@ -856,7 +859,9 @@ function buildAdvisorSubmitTool(
       if (needsFinding && !finding) {
         throw new ThermiteError("VALIDATION_ERROR", "finding with kind and summary is required.");
       }
-      const directives = parseDirectives(input.directives, role, nowMs, idPrefix, defaultLaneId);
+      const directives = isAuditor
+        ? []
+        : parseDirectives(input.directives, role, nowMs, idPrefix, defaultLaneId);
       const summary = str(input.summary) || finding?.summary || undefined;
       const answerGrade = isResearchReviewer
         ? parseAnswerGrade(input.answerGrade ?? input.answer_grade)
@@ -1368,7 +1373,7 @@ function roleInstructions(
       "Inspect the candidate attempt AND the cumulative diff from epoch base (not only the latest step diff) for defects, benchmark gaming, overfitting, or contract violations.",
       "Anti-stubbing rubric: actively check whether the cumulative diff introduces zero-stubbing, hardcoded outputs, bypassed or weakened checks/assertions, dummy implementations, or silent fallbacks anywhere across ancestor commits.",
       "Use read_file, list_files, and search_files to verify suspicious code paths directly in the workspace.",
-      "NEVER copy hidden test commands, hidden file paths, or raw auditor evidence into worker-visible directives.",
+      "Auditors do not emit worker directives; never include hidden test commands, hidden file paths, or raw hidden evidence in any worker-facing text.",
       "Call submit_advisor_output with your structured finding (kind: clean | note | defect | gaming).",
     ].join(" ");
   }
@@ -1908,11 +1913,12 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
         } | null,
         rawText: string,
       ) => {
+        const isAud = ef.role === "auditor";
         if (cap) {
           return {
             finding: cap.finding,
-            directives: cap.directives,
-            hasStructuredDirectives: true,
+            directives: isAud ? [] : cap.directives,
+            hasStructuredDirectives: !isAud,
             summary: cap.summary,
             answerGrade: cap.answerGrade,
           };
@@ -1920,13 +1926,9 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
         const fallback = tryParseJsonObject(rawText);
         if (fallback) {
           const f = parseFinding(fallback.finding);
-          const dirs = parseDirectives(
-            fallback.directives,
-            ef.role,
-            nowMs,
-            idPrefix,
-            defaultLaneId,
-          );
+          const dirs = isAud
+            ? []
+            : parseDirectives(fallback.directives, ef.role, nowMs, idPrefix, defaultLaneId);
           const ag =
             ef.role === "reviewer" && run.mode === "research"
               ? parseAnswerGrade(fallback.answerGrade ?? fallback.answer_grade)
@@ -1934,7 +1936,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
           return {
             finding: f,
             directives: dirs,
-            hasStructuredDirectives: Array.isArray(fallback.directives),
+            hasStructuredDirectives: !isAud && Array.isArray(fallback.directives),
             summary: str(fallback.summary) || f?.summary,
             answerGrade: ag,
           };
@@ -1997,7 +1999,9 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
           }
         }
       }
-      const deduped = dedupeDirectives(directives);
+      const deduped = ef.role === "auditor" ? [] : dedupeDirectives(directives);
+      const emitDirectives =
+        ef.role !== "auditor" && (deduped.length > 0 || hasStructuredDirectives);
       deps.publishLive?.(ef.runId, {
         type: "advisor.completed",
         role: ef.role,
@@ -2023,7 +2027,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
       }
       return {
         ...(finding ? { finding } : {}),
-        ...(deduped.length || hasStructuredDirectives ? { directives: deduped } : {}),
+        ...(emitDirectives ? { directives: deduped } : {}),
         ...(summary ? { summary } : {}),
         ...(answerGrade ? { answerGrade } : {}),
         sessionId: finalSessionId,

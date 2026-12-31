@@ -22,7 +22,10 @@ export function buildMicrosandboxArgs(s: P.ZoneSpec, argv: readonly string[], o?
   a.push("--image", img, ...(o?.kernel ? ["--kernel", o.kernel] : []));
   a.push("--memory", `${s.limits.memoryMb}`, "--cpus", `${vcpus}`, "--workdir", "/workspace");
   a.push("--mount", `${s.workspaceDir}:/workspace:rw`, "--mount", `${s.scratchDir}:/tmp:rw`);
-  for (const ro of s.readOnlyMounts ?? []) a.push("--mount", `${ro}:${ro}:ro`);
+  for (const ro of s.readOnlyMounts ?? []) {
+    const [src, tgt] = typeof ro === "string" ? [ro, ro] : [ro.source, ro.target];
+    a.push("--mount", `${src}:${tgt}:ro`);
+  }
   a.push(...(br ? ["--network=proxy", "--proxy", br] : ["--network=none"]));
   const pEnv = br ? { HTTP_PROXY: br, HTTPS_PROXY: br } : undefined;
   for (const [k, v] of Object.entries(J.scrubEnv({ ...o?.env, ...pEnv })))
