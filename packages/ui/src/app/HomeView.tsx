@@ -54,6 +54,91 @@ export interface SidebarSnapshot {
   runs: readonly Api.RunSummary[];
 }
 
+export function HomeNeedCard({
+  need,
+  campaignName,
+  note,
+  showNote,
+  busy,
+  onNoteChange,
+  onToggleNote,
+  onResolve,
+}: {
+  need: Api.NeedSummary;
+  campaignName?: string;
+  note: string;
+  showNote: boolean;
+  busy: boolean;
+  onNoteChange: (value: string) => void;
+  onToggleNote: () => void;
+  onResolve: (resolution: Api.NeedResolution) => void;
+}) {
+  const hasNote = Boolean(note.trim());
+  return (
+    <M.NeedCard
+      who={
+        <>
+          <span className="font-semibold">
+            {need.kind === "research_oscillation"
+              ? "Research oscillating"
+              : need.kind === "research_question_proposal"
+                ? "Proposed research question"
+                : need.kind === "worker_blocked"
+                  ? "Worker blocked"
+                  : need.kind}
+          </span>
+          <span className="text-quiet">
+            {" · "}
+            {campaignName ? `${campaignName} / ${need.runId}` : need.runId}
+          </span>
+        </>
+      }
+      question={need.summary}
+      footer={
+        showNote ? (
+          <M.TextInput
+            aria-label={`Optional note for ${need.needId}`}
+            placeholder="Optional decision note..."
+            value={note}
+            onChange={(e) => onNoteChange(e.target.value)}
+            className="h-9 max-w-none bg-background text-base sm:h-8 sm:text-xs"
+          />
+        ) : undefined
+      }
+    >
+      <button
+        type="button"
+        aria-expanded={showNote}
+        aria-label={`Toggle note for ${need.needId}`}
+        onClick={onToggleNote}
+        className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-md border border-edge bg-background px-2 text-xs font-medium text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <MessageSquareIcon className="size-3.5" aria-hidden="true" />
+        <span>{hasNote ? "Note*" : "Note"}</span>
+      </button>
+      <M.Act href={`#/runs/${encodeURIComponent(need.runId)}`} className="h-8 px-2.5 text-xs">
+        Inspect
+      </M.Act>
+      {Api.getNeedResolutionActions(need.kind, {
+        goalId: need.blocker?.goalId ?? need.scope?.goalId,
+        advisory: need.advisory === true,
+      }).map((actSpec) => (
+        <M.Act
+          key={actSpec.resolution}
+          look={actSpec.look === "red" ? "red" : "plain"}
+          disabled={busy}
+          title={actSpec.description}
+          data-testid={`need-action-${need.needId}-${actSpec.resolution}`}
+          onClick={() => onResolve(actSpec.resolution)}
+          className="h-8 px-2.5 text-xs"
+        >
+          {actSpec.label}
+        </M.Act>
+      ))}
+    </M.NeedCard>
+  );
+}
+
 export function HomeView({
   client,
   grant,
@@ -323,82 +408,21 @@ export function HomeView({
                   </div>
                 ) : (
                   <div className="flex flex-col gap-2.5">
-                    {d.needs.map((need) => {
-                      const busy = busyId === need.needId;
-                      const campName = runNames.get(need.runId);
-                      const showNote = Boolean(openNotes[need.needId]);
-                      const hasNote = Boolean(notes[need.needId]?.trim());
-                      return (
-                        <M.NeedCard
-                          key={need.needId}
-                          who={
-                            <>
-                              <span className="font-semibold">
-                                {need.kind === "research_oscillation"
-                                  ? "Research oscillating"
-                                  : need.kind === "research_question_proposal"
-                                    ? "Proposed research question"
-                                    : need.kind === "worker_blocked"
-                                      ? "Worker blocked"
-                                      : need.kind}
-                              </span>
-                              <span className="text-quiet">
-                                {" · "}
-                                {campName ? `${campName} / ${need.runId}` : need.runId}
-                              </span>
-                            </>
-                          }
-                          question={need.summary}
-                          footer={
-                            showNote ? (
-                              <M.TextInput
-                                aria-label={`Optional note for ${need.needId}`}
-                                placeholder="Optional decision note..."
-                                value={notes[need.needId] ?? ""}
-                                onChange={(e) =>
-                                  setNotes((p) => ({ ...p, [need.needId]: e.target.value }))
-                                }
-                                className="h-9 max-w-none bg-background text-base sm:h-8 sm:text-xs"
-                              />
-                            ) : undefined
-                          }
-                        >
-                          <button
-                            type="button"
-                            aria-expanded={showNote}
-                            aria-label={`Toggle note for ${need.needId}`}
-                            onClick={() =>
-                              setOpenNotes((p) => ({ ...p, [need.needId]: !p[need.needId] }))
-                            }
-                            className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-md border border-edge bg-background px-2 text-xs font-medium text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                          >
-                            <MessageSquareIcon className="size-3.5" aria-hidden="true" />
-                            <span>{hasNote ? "Note*" : "Note"}</span>
-                          </button>
-                          <M.Act
-                            href={`#/runs/${encodeURIComponent(need.runId)}`}
-                            className="h-8 px-2.5 text-xs"
-                          >
-                            Inspect
-                          </M.Act>
-                          {Api.getNeedResolutionActions(need.kind, {
-                            goalId: need.blocker?.goalId ?? need.scope?.goalId,
-                          }).map((actSpec) => (
-                            <M.Act
-                              key={actSpec.resolution}
-                              look={actSpec.look === "red" ? "red" : "plain"}
-                              disabled={busy}
-                              title={actSpec.description}
-                              data-testid={`need-action-${need.needId}-${actSpec.resolution}`}
-                              onClick={resolve(need, actSpec.resolution)}
-                              className="h-8 px-2.5 text-xs"
-                            >
-                              {actSpec.label}
-                            </M.Act>
-                          ))}
-                        </M.NeedCard>
-                      );
-                    })}
+                    {d.needs.map((need) => (
+                      <HomeNeedCard
+                        key={need.needId}
+                        need={need}
+                        campaignName={runNames.get(need.runId)}
+                        note={notes[need.needId] ?? ""}
+                        showNote={Boolean(openNotes[need.needId])}
+                        busy={busyId === need.needId}
+                        onNoteChange={(value) => setNotes((p) => ({ ...p, [need.needId]: value }))}
+                        onToggleNote={() =>
+                          setOpenNotes((p) => ({ ...p, [need.needId]: !p[need.needId] }))
+                        }
+                        onResolve={(resolution) => resolve(need, resolution)()}
+                      />
+                    ))}
                   </div>
                 )}
               </section>

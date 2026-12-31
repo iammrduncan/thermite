@@ -33,10 +33,17 @@ import {
   sliceBadgeToneClass,
   WallStatusPopover,
 } from "./ComputeView.tsx";
+import { wallModeFromPlugin } from "./LocalRunnerCard.tsx";
 import { goPluginHash, PluginErrorBoundary, usePluginSlots } from "./plugin-bridge.ts";
 import { useAsync } from "./ui.tsx";
 
 const DEFAULT_OCI_LIMIT_BYTES = 40 * 1024 ** 3;
+
+export function isHostWallMachine(
+  machine: Pick<Api.MachineSummary, "wallPlugin" | "wallBoundary">,
+): boolean {
+  return machine.wallBoundary === "app" || wallModeFromPlugin(machine.wallPlugin) === "host";
+}
 
 function formatStorageLabel(target: Api.ArtifactStorageTarget): string {
   return target === "runner_host" ? "Runner host cache" : "Container-managed volumes";
@@ -435,35 +442,6 @@ export function MachineDetailView({
   client: ThermiteClient;
   onNavigate?: (hash: string) => void;
 }) {
-  const detailSlots = usePluginSlots("compute.machine.detail");
-  const [actErr, setActErr] = useState("");
-  const [notice, setNotice] = useState("");
-  const [storageErr, setStorageErr] = useState<{
-    kind: "conflict" | "forbidden" | "error";
-    message: string;
-  } | null>(null);
-  const [storageBusy, setStorageBusy] = useState(false);
-  const [providerBusySlug, setProviderBusySlug] = useState<string | null>(null);
-  const [providerErr, setProviderErr] = useState<ArtifactProviderErrorState | null>(null);
-  const [pruneBusy, setPruneBusy] = useState(false);
-  const [reverifyBusy, setReverifyBusy] = useState(false);
-  const [actionBusy, setActionBusy] = useState(false);
-  const [copiedFix, setCopiedFix] = useState(false);
-  const [pendingAction, setPendingAction] = useState<MachineConfirmAction | null>(null);
-  const copyTimerRef = useRef<number | null>(null);
-
-  useEffect(
-    () => () => {
-      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    },
-    [],
-  );
-
-  useEffect(() => {
-    void machineId;
-    setProviderErr(null);
-  }, [machineId]);
-
   const view = useAsync(async (signal) => {
     const [listRes, detailRes, runsRes] = await Promise.all([
       Api.listMachines(client, {}, { signal }).catch(() => ({
@@ -499,157 +477,7 @@ export function MachineDetailView({
       upgradeCommand: updatesRes.upgradeCommand,
     };
   }, [updatesView.data, machineId]);
-  const runnerVersion = runnerUpdate?.runnerVersion ?? machine?.runnerVersion ?? null;
-  const runnerStatus = runnerUpdate?.status ?? null;
   const openRuns = useMemo(() => (view.data?.runs ?? []).filter(Api.isOpenRun), [view.data?.runs]);
-  const machineAllocations = useMemo(
-    () => (machine ? getMachineRunAllocations(machine.machineId, openRuns) : []),
-    [machine, openRuns],
-  );
-
-  const navigate = (hash: string) => {
-    if (onNavigate) onNavigate(hash);
-    else goPluginHash(hash);
-  };
-
-  const handleSetArtifactStorage = async (next: Api.ArtifactStorageTarget) => {
-    if (!machine || storageBusy) return;
-    const current: Api.ArtifactStorageTarget =
-      machine.runtimeCapabilities?.artifactStorage ??
-      (machine.wallPlugin === "host" ? "runner_host" : "container_volume");
-    if (current === next) return;
-    setStorageBusy(true);
-    setStorageErr(null);
-    setNotice("");
-    try {
-      await client.call("machines.set_artifact_storage", {
-        machineId: machine.machineId,
-        artifactStorage: next,
-      });
-      Api.invalidateClientQueries(client, ["machines"]);
-      Api.invalidateActiveQueryTags(["machines"]);
-      setNotice(`Artifact storage switched to ${formatStorageLabel(next)}.`);
-      await view.refresh();
-    } catch (e) {
-      if (isThermiteError(e) && e.code === "CONFLICT") {
-        setStorageErr({ kind: "conflict", message: e.message });
-      } else if (isThermiteError(e) && e.code === "FORBIDDEN") {
-        setStorageErr({ kind: "forbidden", message: e.message });
-      } else {
-        setStorageErr({ kind: "error", message: Api.errMsg(e) });
-      }
-    } finally {
-      setStorageBusy(false);
-    }
-  };
-
-  const handleToggleArtifactProvider = async (slug: string, enable: boolean) => {
-    if (!machine || providerBusySlug) return;
-    const current = machine.runtimeCapabilities?.artifactProviders ?? [];
-    const next = computeNextArtifactProviders(current, slug, enable);
-    setProviderBusySlug(slug);
-    setProviderErr(null);
-    setNotice("");
-    try {
-      await Api.setMachineArtifactPlugins(machine.machineId, next, client);
-      setNotice(
-        enable
-          ? `Artifact provider "${slug}" enabled on ${machine.name}.`
-          : `Artifact provider "${slug}" disabled on ${machine.name}.`,
-      );
-      await view.refresh();
-    } catch (e) {
-      setProviderErr(classifyArtifactProviderError(e));
-    } finally {
-      setProviderBusySlug(null);
-    }
-  };
-
-  const handlePruneOci = async () => {
-    if (!machine || pruneBusy) return;
-    setPruneBusy(true);
-    setActErr("");
-    setNotice("");
-    try {
-      await client.call("machines.prune_runtime_cache", {
-        machineId: machine.machineId,
-        scope: "images",
-      });
-      Api.invalidateClientQueries(client, ["machines"]);
-      Api.invalidateActiveQueryTags(["machines"]);
-      setNotice("OCI image cache prune queued — active images are preserved.");
-      await view.refresh();
-    } catch (e) {
-      setActErr(Api.errMsg(e));
-    } finally {
-      setPruneBusy(false);
-    }
-  };
-
-  const handleReverify = async () => {
-    if (!machine || reverifyBusy) return;
-    setReverifyBusy(true);
-    setActErr("");
-    setNotice("");
-    try {
-      await client.call("machines.reverify", { machineId: machine.machineId });
-      Api.invalidateClientQueries(client, ["machines"]);
-      Api.invalidateActiveQueryTags(["machines"]);
-      setNotice("Wall & device probe reverification queued.");
-      await view.refresh();
-    } catch (e) {
-      setActErr(Api.errMsg(e));
-    } finally {
-      setReverifyBusy(false);
-    }
-  };
-
-  const executeLifecycle = async (
-    action: "machines.drain" | "machines.undrain" | "machines.retire" | "machines.delete",
-  ) => {
-    if (!machine || actionBusy) return;
-    setActionBusy(true);
-    setActErr("");
-    setNotice("");
-    try {
-      if (action === "machines.delete") {
-        await Api.deleteMachine(client, machine.machineId);
-        navigate("#/compute");
-        return;
-      }
-      await client.call(action, { machineId: machine.machineId });
-      Api.invalidateClientQueries(client, ["machines"]);
-      Api.invalidateActiveQueryTags(["machines"]);
-      setNotice(
-        action === "machines.drain"
-          ? "Machine draining."
-          : action === "machines.undrain"
-            ? machine.degraded
-              ? "Machine undrained — run Reverify to clear degraded status."
-              : "Machine undrained."
-            : "Machine retired.",
-      );
-      await view.refresh();
-    } catch (e) {
-      setActErr(Api.errMsg(e));
-    } finally {
-      setActionBusy(false);
-    }
-  };
-
-  const handleCopyFix = (cmd: string) => {
-    void M.copyText(cmd).then((ok) => {
-      if (!ok) return;
-      setCopiedFix(true);
-      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = window.setTimeout(() => setCopiedFix(false), 2000);
-    });
-  };
-
-  const confirmCopy = useMemo(
-    () => (pendingAction && machine ? machineLifecycleConfirmCopy(machine, pendingAction) : null),
-    [pendingAction, machine],
-  );
 
   if (view.loading && !view.data) {
     return (
@@ -692,6 +520,228 @@ export function MachineDetailView({
     );
   }
 
+  return (
+    <MachineDetailContent
+      machine={machine}
+      machines={machines}
+      openRuns={openRuns}
+      runnerUpdate={runnerUpdate}
+      upgradeCommand={runnerUpdate?.upgradeCommand ?? updatesView.data?.upgradeCommand}
+      client={client}
+      onNavigate={onNavigate}
+      onRefresh={() => view.refresh()}
+      onReload={() => view.reload()}
+    />
+  );
+}
+
+export function MachineDetailContent({
+  machine,
+  machines,
+  openRuns,
+  runnerUpdate,
+  upgradeCommand,
+  client,
+  onNavigate,
+  onRefresh,
+  onReload,
+}: {
+  machine: Api.MachineSummary;
+  machines: readonly Api.MachineSummary[];
+  openRuns: readonly Api.RunSummary[];
+  runnerUpdate: {
+    runnerVersion: string | null;
+    status: Api.RunnerVersionStatus;
+    controlVersion: string;
+    upgradeCommand: string;
+  } | null;
+  upgradeCommand?: string | null;
+  client: ThermiteClient;
+  onNavigate?: (hash: string) => void;
+  onRefresh: () => Promise<unknown>;
+  onReload: () => Promise<unknown>;
+}) {
+  const detailSlots = usePluginSlots("compute.machine.detail");
+  const [actErr, setActErr] = useState("");
+  const [notice, setNotice] = useState("");
+  const [storageErr, setStorageErr] = useState<{
+    kind: "conflict" | "forbidden" | "error";
+    message: string;
+  } | null>(null);
+  const [storageBusy, setStorageBusy] = useState(false);
+  const [providerBusySlug, setProviderBusySlug] = useState<string | null>(null);
+  const [providerErr, setProviderErr] = useState<ArtifactProviderErrorState | null>(null);
+  const [pruneBusy, setPruneBusy] = useState(false);
+  const [reverifyBusy, setReverifyBusy] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [copiedFix, setCopiedFix] = useState(false);
+  const [pendingAction, setPendingAction] = useState<MachineConfirmAction | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    void machine.machineId;
+    setProviderErr(null);
+  }, [machine.machineId]);
+
+  const runnerVersion = runnerUpdate?.runnerVersion ?? machine.runnerVersion ?? null;
+  const runnerStatus = runnerUpdate?.status ?? null;
+  const machineAllocations = useMemo(
+    () => getMachineRunAllocations(machine.machineId, openRuns),
+    [machine.machineId, openRuns],
+  );
+  const isHostWall = isHostWallMachine(machine);
+
+  const navigate = (hash: string) => {
+    if (onNavigate) onNavigate(hash);
+    else goPluginHash(hash);
+  };
+
+  const handleSetArtifactStorage = async (next: Api.ArtifactStorageTarget) => {
+    if (storageBusy) return;
+    const current: Api.ArtifactStorageTarget =
+      machine.runtimeCapabilities?.artifactStorage ??
+      (isHostWall ? "runner_host" : "container_volume");
+    if (current === next) return;
+    setStorageBusy(true);
+    setStorageErr(null);
+    setNotice("");
+    try {
+      await client.call("machines.set_artifact_storage", {
+        machineId: machine.machineId,
+        artifactStorage: next,
+      });
+      Api.invalidateClientQueries(client, ["machines"]);
+      Api.invalidateActiveQueryTags(["machines"]);
+      setNotice(`Artifact storage switched to ${formatStorageLabel(next)}.`);
+      await onRefresh();
+    } catch (e) {
+      if (isThermiteError(e) && e.code === "CONFLICT") {
+        setStorageErr({ kind: "conflict", message: e.message });
+      } else if (isThermiteError(e) && e.code === "FORBIDDEN") {
+        setStorageErr({ kind: "forbidden", message: e.message });
+      } else {
+        setStorageErr({ kind: "error", message: Api.errMsg(e) });
+      }
+    } finally {
+      setStorageBusy(false);
+    }
+  };
+
+  const handleToggleArtifactProvider = async (slug: string, enable: boolean) => {
+    if (providerBusySlug) return;
+    const current = machine.runtimeCapabilities?.artifactProviders ?? [];
+    const next = computeNextArtifactProviders(current, slug, enable);
+    setProviderBusySlug(slug);
+    setProviderErr(null);
+    setNotice("");
+    try {
+      await Api.setMachineArtifactPlugins(machine.machineId, next, client);
+      setNotice(
+        enable
+          ? `Artifact provider "${slug}" enabled on ${machine.name}.`
+          : `Artifact provider "${slug}" disabled on ${machine.name}.`,
+      );
+      await onRefresh();
+    } catch (e) {
+      setProviderErr(classifyArtifactProviderError(e));
+    } finally {
+      setProviderBusySlug(null);
+    }
+  };
+
+  const handlePruneOci = async () => {
+    if (pruneBusy) return;
+    setPruneBusy(true);
+    setActErr("");
+    setNotice("");
+    try {
+      await client.call("machines.prune_runtime_cache", {
+        machineId: machine.machineId,
+        scope: "images",
+      });
+      Api.invalidateClientQueries(client, ["machines"]);
+      Api.invalidateActiveQueryTags(["machines"]);
+      setNotice("OCI image cache prune queued — active images are preserved.");
+      await onRefresh();
+    } catch (e) {
+      setActErr(Api.errMsg(e));
+    } finally {
+      setPruneBusy(false);
+    }
+  };
+
+  const handleReverify = async () => {
+    if (reverifyBusy) return;
+    setReverifyBusy(true);
+    setActErr("");
+    setNotice("");
+    try {
+      await client.call("machines.reverify", { machineId: machine.machineId });
+      Api.invalidateClientQueries(client, ["machines"]);
+      Api.invalidateActiveQueryTags(["machines"]);
+      setNotice("Wall & device probe reverification queued.");
+      await onRefresh();
+    } catch (e) {
+      setActErr(Api.errMsg(e));
+    } finally {
+      setReverifyBusy(false);
+    }
+  };
+
+  const executeLifecycle = async (
+    action: "machines.drain" | "machines.undrain" | "machines.retire" | "machines.delete",
+  ) => {
+    if (actionBusy) return;
+    setActionBusy(true);
+    setActErr("");
+    setNotice("");
+    try {
+      if (action === "machines.delete") {
+        await Api.deleteMachine(client, machine.machineId);
+        navigate("#/compute");
+        return;
+      }
+      await client.call(action, { machineId: machine.machineId });
+      Api.invalidateClientQueries(client, ["machines"]);
+      Api.invalidateActiveQueryTags(["machines"]);
+      setNotice(
+        action === "machines.drain"
+          ? "Machine draining."
+          : action === "machines.undrain"
+            ? machine.degraded
+              ? "Machine undrained — run Reverify to clear degraded status."
+              : "Machine undrained."
+            : "Machine retired.",
+      );
+      await onRefresh();
+    } catch (e) {
+      setActErr(Api.errMsg(e));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleCopyFix = (cmd: string) => {
+    void M.copyText(cmd).then((ok) => {
+      if (!ok) return;
+      setCopiedFix(true);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedFix(false), 2000);
+    });
+  };
+
+  const confirmCopy = useMemo(
+    () => (pendingAction ? machineLifecycleConfirmCopy(machine, pendingAction) : null),
+    [pendingAction, machine],
+  );
+
   const caps = machine.runtimeCapabilities;
   const heartbeatAge = Api.formatRelativeAge(machine.lastHeartbeatAt);
   const machineSummary = Api.summarizeMachineResources(machine.devices);
@@ -703,7 +753,7 @@ export function MachineDetailView({
   const hasDegradedIssue = isMachineDegraded(machine);
 
   const storageTarget: Api.ArtifactStorageTarget =
-    caps?.artifactStorage ?? (machine.wallPlugin === "host" ? "runner_host" : "container_volume");
+    caps?.artifactStorage ?? (isHostWall ? "runner_host" : "container_volume");
   const storageLocked = Boolean(caps?.artifactStorageLocked);
   const containerEngine = Boolean(caps?.containerEngine && caps.containerEngine !== "none");
   const storageDisabled =
@@ -815,8 +865,8 @@ export function MachineDetailView({
       value: (
         <span className="font-mono text-xs break-words text-foreground">
           {machine.wallPlugin} {machine.wallVersion} · boundary:{" "}
-          {machine.wallPlugin === "host" ? "app" : "os"} · network_egress:{" "}
-          {machine.wallPlugin === "host" ? "unisolated" : "blocked"}
+          {machine.wallBoundary ?? (isHostWall ? "app" : "container")} · network_egress:{" "}
+          {isHostWall ? "unisolated" : "blocked"}
         </span>
       ),
     },
@@ -997,11 +1047,15 @@ export function MachineDetailView({
             }
             delta={
               <span className="inline-flex align-middle">
-                <WallStatusPopover machine={machine} onRefresh={view.reload} />
+                <WallStatusPopover machine={machine} onRefresh={onReload} />
               </span>
             }
             sub={`${machine.wallPlugin} · ${
-              containerEngine ? caps?.containerEngine : machine.wallPlugin === "host" ? "app" : "os"
+              isHostWall
+                ? "app"
+                : containerEngine
+                  ? caps?.containerEngine
+                  : (machine.wallBoundary ?? "container")
             }`}
           />
           <M.KpiCell
@@ -1193,8 +1247,7 @@ export function MachineDetailView({
               ).map((opt) => {
                 const selected = storageTarget === opt.value;
                 const optionDisabled =
-                  storageDisabled ||
-                  (opt.value === "container_volume" && machine.wallPlugin === "host");
+                  storageDisabled || (opt.value === "container_volume" && isHostWall);
                 return (
                   // biome-ignore lint/a11y/useSemanticElements: interactive two-option hairline radio selector
                   <button
@@ -1310,7 +1363,7 @@ export function MachineDetailView({
 
             <MachineArtifactProvidersErrorCallout
               error={providerErr}
-              upgradeCommand={runnerUpdate?.upgradeCommand ?? updatesView.data?.upgradeCommand}
+              upgradeCommand={upgradeCommand}
             />
           </section>
 
@@ -1329,7 +1382,7 @@ export function MachineDetailView({
                       pluginId: slot.id,
                       machine,
                       navigate,
-                      onRefresh: () => void view.refresh(),
+                      onRefresh: () => void onRefresh(),
                     })}
                   </PluginErrorBoundary>
                 </section>

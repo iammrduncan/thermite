@@ -711,12 +711,14 @@ export function shouldShowLocalAttachStrip(opts: {
   readonly localHostAvailable: boolean;
   readonly attachedLocal: boolean;
   readonly localLimitsOpen: boolean;
+  readonly addLocalModalOpen?: boolean;
   readonly localPending: boolean;
   readonly machineCount: number;
 }): boolean {
   return Boolean(
     opts.localHostAvailable &&
       !opts.localLimitsOpen &&
+      !opts.addLocalModalOpen &&
       (opts.localPending || (!opts.attachedLocal && opts.machineCount === 0)),
   );
 }
@@ -1236,6 +1238,7 @@ export function ComputeView({
     localHostAvailable: Boolean(localHost?.available),
     attachedLocal: Boolean(attachedLocal),
     localLimitsOpen,
+    addLocalModalOpen: Boolean(open && modalMode === "local"),
     localPending,
     machineCount: machines.length,
   });

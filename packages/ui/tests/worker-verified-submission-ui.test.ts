@@ -8,6 +8,7 @@ import { createServer, type ViteDevServer } from "vite";
 import type * as AppMod from "../src/App.tsx";
 import type * as AgentThreadMod from "../src/app/AgentThreadView.tsx";
 import type * as ApiMod from "../src/app/api.ts";
+import type * as HomeViewMod from "../src/app/HomeView.tsx";
 import type * as RunSummaryMod from "../src/app/RunSummaryViews.tsx";
 import type * as RunViewMod from "../src/app/RunView.tsx";
 import type * as RunBreakersMod from "../src/app/run-breakers.ts";
@@ -18,6 +19,7 @@ describe("Worker-Verified Submission Loop UI contracts (M4 / REQ-115)", () => {
   let vite: ViteDevServer;
   let apiMod: typeof ApiMod;
   let appMod: typeof AppMod;
+  let homeViewMod: typeof HomeViewMod;
   let runBreakersMod: typeof RunBreakersMod;
   let runSummaryMod: typeof RunSummaryMod;
   let runViewMod: typeof RunViewMod;
@@ -33,6 +35,7 @@ describe("Worker-Verified Submission Loop UI contracts (M4 / REQ-115)", () => {
     });
     apiMod = (await vite.ssrLoadModule("/src/app/api.ts")) as typeof ApiMod;
     appMod = (await vite.ssrLoadModule("/src/App.tsx")) as typeof AppMod;
+    homeViewMod = (await vite.ssrLoadModule("/src/app/HomeView.tsx")) as typeof HomeViewMod;
     runBreakersMod = (await vite.ssrLoadModule(
       "/src/app/run-breakers.ts",
     )) as typeof RunBreakersMod;
@@ -413,6 +416,85 @@ describe("Worker-Verified Submission Loop UI contracts (M4 / REQ-115)", () => {
     assert.match(advNeedHtml, /Acknowledge/);
     assert.doesNotMatch(advNeedHtml, /Resolve &amp; resume lane/);
     assert.match(advNeedHtml, /Redirect lane to other goal/);
+
+    // Fallback HomeView (HomeNeedCard) forwards advisory: need.advisory === true (Should-fix #10)
+    assert.deepEqual(
+      apiMod
+        .getNeedResolutionActions("worker_blocked", {
+          goalId: "scaffold-and-pin",
+          advisory: true,
+        })
+        .map((a) => [a.resolution, a.label]),
+      [
+        ["override", "Redirect lane to other goal"],
+        ["dismiss", "Acknowledge"],
+      ],
+    );
+    assert.deepEqual(
+      apiMod
+        .getNeedResolutionActions("worker_blocked", { advisory: true })
+        .map((a) => [a.resolution, a.label]),
+      [["dismiss", "Acknowledge"]],
+    );
+
+    const homeAdvGoalHtml = renderToStaticMarkup(
+      createElement(homeViewMod.HomeNeedCard, {
+        need: advBlockedNeed,
+        campaignName: "gpu-kernel-goals",
+        note: "",
+        showNote: false,
+        busy: false,
+        onNoteChange: () => {},
+        onToggleNote: () => {},
+        onResolve: () => {},
+      }),
+    );
+    assert.match(
+      homeAdvGoalHtml,
+      /data-testid="need-action-need_wb_adv-dismiss"[^>]*>Acknowledge</,
+    );
+    assert.match(homeAdvGoalHtml, /Redirect lane to other goal/);
+    assert.doesNotMatch(homeAdvGoalHtml, /Resolve &amp; resume lane/);
+    assert.doesNotMatch(homeAdvGoalHtml, /data-testid="need-action-need_wb_adv-resume"/);
+
+    const homeAdvNoGoalHtml = renderToStaticMarkup(
+      createElement(homeViewMod.HomeNeedCard, {
+        need: {
+          ...advBlockedNeed,
+          needId: "need_wb_adv_hc",
+          scope: { laneId: "lane-1" },
+          blocker: undefined,
+        },
+        note: "",
+        showNote: false,
+        busy: false,
+        onNoteChange: () => {},
+        onToggleNote: () => {},
+        onResolve: () => {},
+      }),
+    );
+    assert.match(
+      homeAdvNoGoalHtml,
+      /data-testid="need-action-need_wb_adv_hc-dismiss"[^>]*>Acknowledge</,
+    );
+    assert.doesNotMatch(homeAdvNoGoalHtml, /Resolve &amp; resume lane/);
+    assert.doesNotMatch(homeAdvNoGoalHtml, /Redirect lane to other goal/);
+
+    const homeBlockingHtml = renderToStaticMarkup(
+      createElement(homeViewMod.HomeNeedCard, {
+        need: goalBlockedNeed,
+        note: "",
+        showNote: false,
+        busy: false,
+        onNoteChange: () => {},
+        onToggleNote: () => {},
+        onResolve: () => {},
+      }),
+    );
+    assert.match(
+      homeBlockingHtml,
+      /data-testid="need-action-need_wb_goal-resume"[^>]*>Resolve &amp; resume lane</,
+    );
 
     // Breaker summary surfaces open advisory worker_blocked Need without marking run tripped or blocked
     const advSummary = runBreakersMod.evaluateNoiseBreakers({

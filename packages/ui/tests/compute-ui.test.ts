@@ -8,6 +8,7 @@ import { createServer, type ViteDevServer } from "vite";
 import type * as Api from "../src/app/api.ts";
 import type * as ComputeMod from "../src/app/ComputeView.tsx";
 import type * as LocalRunnerMod from "../src/app/LocalRunnerCard.tsx";
+import type * as MachineDetailMod from "../src/app/MachineDetailView.tsx";
 
 const UI_ROOT = resolve(import.meta.dirname, "..");
 
@@ -62,6 +63,7 @@ describe("Compute & Machine Detail editorial hairline UI (REQ-080 Item #4)", () 
   let apiMod: typeof Api;
   let computeMod: typeof ComputeMod;
   let localRunnerMod: typeof LocalRunnerMod;
+  let detailMod: typeof MachineDetailMod;
 
   before(async () => {
     vite = await createServer({
@@ -76,6 +78,9 @@ describe("Compute & Machine Detail editorial hairline UI (REQ-080 Item #4)", () 
     localRunnerMod = (await vite.ssrLoadModule(
       "/src/app/LocalRunnerCard.tsx",
     )) as typeof LocalRunnerMod;
+    detailMod = (await vite.ssrLoadModule(
+      "/src/app/MachineDetailView.tsx",
+    )) as typeof MachineDetailMod;
   });
 
   after(async () => {
@@ -556,6 +561,40 @@ describe("Compute & Machine Detail editorial hairline UI (REQ-080 Item #4)", () 
       }),
       false,
     );
+    // Regression (#17): suppress top attach strip while Add machine -> This machine modal is open
+    assert.equal(
+      computeMod.shouldShowLocalAttachStrip({
+        localHostAvailable: true,
+        attachedLocal: false,
+        localLimitsOpen: false,
+        addLocalModalOpen: true,
+        localPending: false,
+        machineCount: 0,
+      }),
+      false,
+    );
+    assert.equal(
+      computeMod.shouldShowLocalAttachStrip({
+        localHostAvailable: true,
+        attachedLocal: false,
+        localLimitsOpen: false,
+        addLocalModalOpen: true,
+        localPending: true,
+        machineCount: 2,
+      }),
+      false,
+    );
+    assert.equal(
+      computeMod.shouldShowLocalAttachStrip({
+        localHostAvailable: true,
+        attachedLocal: false,
+        localLimitsOpen: false,
+        addLocalModalOpen: false,
+        localPending: false,
+        machineCount: 0,
+      }),
+      true,
+    );
 
     // Add machine modal enrollment modes include "This machine" when unattached local host is available
     assert.deepEqual(
@@ -606,6 +645,7 @@ describe("Compute & Machine Detail editorial hairline UI (REQ-080 Item #4)", () 
     assert.match(computeSrc, /label:\s*"Delete"[\s\S]*?icon:\s*Trash2Icon[\s\S]*?red:\s*true/);
     assert.match(computeSrc, /Api\.deleteMachine\(client,\s*machineId\)/);
     assert.match(computeSrc, /onClose=\{\(\) => setOpen\(false\)\}/);
+    assert.match(computeSrc, /addLocalModalOpen:\s*Boolean\(open && modalMode === "local"\)/);
 
     assert.match(detailSrc, /data-testid="machine-detail-delete-btn"/);
     assert.match(detailSrc, /setPendingAction\("machines\.delete"\)/);
@@ -671,5 +711,136 @@ describe("Compute & Machine Detail editorial hairline UI (REQ-080 Item #4)", () 
         input: { machineId: "mach_ret_01", reason: "decommissioned" },
       },
     ]);
+  });
+
+  it("MachineDetailView honestly reports wall-host vs wall-container boundary, network egress, KPI sub, and artifact storage defaults (Blocker #7)", () => {
+    const fakeClient = {
+      call: async () => {
+        throw new Error("unused");
+      },
+      callAction: async () => {
+        throw new Error("unused");
+      },
+      callPlugin: async () => {
+        throw new Error("unused");
+      },
+    } as unknown as Parameters<typeof Api.deleteMachine>[0];
+
+    const renderDetail = (machine: Api.MachineSummary) =>
+      renderToStaticMarkup(
+        createElement(detailMod.MachineDetailContent, {
+          machine,
+          machines: [machine],
+          openRuns: [],
+          runnerUpdate: null,
+          client: fakeClient,
+          onRefresh: async () => {},
+          onReload: async () => {},
+        }),
+      );
+
+    // 1. wall-host with explicit wallBoundary: "app" (even when host also has docker installed)
+    const hostWithBoundary = makeMachine({
+      name: "mac-studio-01",
+      wallPlugin: "wall-host",
+      wallBoundary: "app",
+      runtimeCapabilities: {
+        containerEngine: "docker",
+      },
+    });
+    assert.equal(detailMod.isHostWallMachine(hostWithBoundary), true);
+    const hostBoundaryHtml = renderDetail(hostWithBoundary);
+    assert.match(
+      hostBoundaryHtml,
+      /wall-host 1\.0\.0 · boundary: app · network_egress: unisolated/,
+    );
+    assert.doesNotMatch(hostBoundaryHtml, /boundary: os/);
+    assert.doesNotMatch(hostBoundaryHtml, /network_egress: blocked/);
+    assert.match(hostBoundaryHtml, /wall-host · app/);
+    assert.doesNotMatch(hostBoundaryHtml, /wall-host · docker/);
+    assert.doesNotMatch(hostBoundaryHtml, /wall-host · os/);
+    assert.match(
+      hostBoundaryHtml,
+      /<button[^>]*role="radio"[^>]*aria-checked="false"[^>]*disabled=""[^>]*data-testid="artifact-storage-opt-container_volume"/,
+    );
+    assert.match(
+      hostBoundaryHtml,
+      /<button[^>]*role="radio"[^>]*aria-checked="true"[^>]*data-testid="artifact-storage-opt-runner_host"/,
+    );
+    assert.doesNotMatch(
+      hostBoundaryHtml,
+      /<button[^>]*disabled=""[^>]*data-testid="artifact-storage-opt-runner_host"/,
+    );
+
+    // 2. wall-host with wallBoundary: undefined (older runner heartbeat)
+    const hostLegacyHeartbeat = makeMachine({
+      name: "host-legacy-01",
+      wallPlugin: "wall-host",
+      wallBoundary: undefined,
+      runtimeCapabilities: undefined,
+    });
+    assert.equal(detailMod.isHostWallMachine(hostLegacyHeartbeat), true);
+    const hostLegacyHtml = renderDetail(hostLegacyHeartbeat);
+    assert.match(hostLegacyHtml, /wall-host 1\.0\.0 · boundary: app · network_egress: unisolated/);
+    assert.doesNotMatch(hostLegacyHtml, /boundary: os/);
+    assert.doesNotMatch(hostLegacyHtml, /network_egress: blocked/);
+    assert.match(hostLegacyHtml, /wall-host · app/);
+    assert.match(
+      hostLegacyHtml,
+      /<button[^>]*role="radio"[^>]*aria-checked="false"[^>]*disabled=""[^>]*data-testid="artifact-storage-opt-container_volume"/,
+    );
+    assert.match(
+      hostLegacyHtml,
+      /<button[^>]*role="radio"[^>]*aria-checked="true"[^>]*data-testid="artifact-storage-opt-runner_host"/,
+    );
+
+    // 3. wall-container with wallBoundary: "container" and podman engine
+    const containerMachine = makeMachine({
+      name: "gpu-container-01",
+      wallPlugin: "wall-container",
+      wallBoundary: "container",
+      runtimeCapabilities: {
+        containerEngine: "podman",
+      },
+    });
+    assert.equal(detailMod.isHostWallMachine(containerMachine), false);
+    const containerHtml = renderDetail(containerMachine);
+    assert.match(
+      containerHtml,
+      /wall-container 1\.0\.0 · boundary: container · network_egress: blocked/,
+    );
+    assert.match(containerHtml, /wall-container · podman/);
+    assert.match(
+      containerHtml,
+      /<button[^>]*role="radio"[^>]*aria-checked="true"[^>]*data-testid="artifact-storage-opt-container_volume"/,
+    );
+    assert.doesNotMatch(
+      containerHtml,
+      /<button[^>]*disabled=""[^>]*data-testid="artifact-storage-opt-container_volume"/,
+    );
+
+    // 4. wall-container without wallBoundary or containerEngine falls back to container (never os)
+    const containerFallback = makeMachine({
+      name: "gpu-container-02",
+      wallPlugin: "wall-container",
+      wallBoundary: undefined,
+      runtimeCapabilities: undefined,
+    });
+    assert.equal(detailMod.isHostWallMachine(containerFallback), false);
+    const containerFallbackHtml = renderDetail(containerFallback);
+    assert.match(
+      containerFallbackHtml,
+      /wall-container 1\.0\.0 · boundary: container · network_egress: blocked/,
+    );
+    assert.match(containerFallbackHtml, /wall-container · container/);
+    assert.doesNotMatch(containerFallbackHtml, /wall-container · os/);
+    assert.doesNotMatch(
+      containerFallbackHtml,
+      /<button[^>]*disabled=""[^>]*data-testid="artifact-storage-opt-container_volume"/,
+    );
+
+    // Guardrail: MachineDetailView.tsx must not compare raw wallPlugin === "host" directly
+    const detailSrc = readFileSync(resolve(UI_ROOT, "src/app/MachineDetailView.tsx"), "utf8");
+    assert.doesNotMatch(detailSrc, /wallPlugin\s*===\s*"host"/);
   });
 });

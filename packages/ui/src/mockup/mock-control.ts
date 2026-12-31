@@ -2220,6 +2220,17 @@ function handleCoreAction(
     case "machines.local_host_configure": {
       const lh = getMockLocalHostState(state);
       const matched = findMockLocalMachine(state, lh);
+      if (matched && (matched.activeJobs?.length ?? 0) > 0) {
+        return {
+          status: 409,
+          body: {
+            error: {
+              code: "CONFLICT",
+              message: "Cannot reconfigure local host while jobs are running on it.",
+            },
+          },
+        };
+      }
       const existingWall: "host" | "container" | null =
         matched?.wallPlugin === "wall-container" || matched?.wallPlugin === "container"
           ? "container"
@@ -2239,20 +2250,52 @@ function handleCoreAction(
             : lh.allowedDevices;
       lh.allowedDevices = devices;
       const wallPlugin = nextWall === "container" ? "wall-container" : "wall-host";
+      const wallBoundary: "container" | "app" = nextWall === "container" ? "container" : "app";
+      const wallDetail =
+        nextWall === "container"
+          ? "runner active wall selfTest verified"
+          : "host wall active (unisolated process-group sandbox)";
+      const newId = nextId("m_local");
+      lh.machineId = newId;
       if (matched) {
         const idx = state.machines.findIndex((m) => m.machineId === matched.machineId);
         const current = idx >= 0 ? state.machines[idx] : undefined;
         if (current) {
           state.machines[idx] = {
             ...current,
-            wallPlugin,
-            wallPassed: true,
-            status: "online",
+            status: "retired",
+            activeJobs: [],
           };
+          const { degradedReason: _degradedReason, ...preserved } = current;
+          state.machines.unshift({
+            ...preserved,
+            machineId: newId,
+            name: str(input.name) || current.name,
+            status: "online",
+            wallPlugin,
+            wallBoundary,
+            wallPassed: true,
+            degraded: false,
+            infraCrashStreak: 0,
+            wallDetail,
+            lastHeartbeatAt: nowIso,
+            activeJobs: [],
+            ...(current.runtimeCapabilities
+              ? {
+                  runtimeCapabilities: {
+                    ...current.runtimeCapabilities,
+                    artifactStorage:
+                      nextWall === "host"
+                        ? "runner_host"
+                        : current.runtimeCapabilities.artifactStorage === "runner_host"
+                          ? "container_volume"
+                          : (current.runtimeCapabilities.artifactStorage ?? "container_volume"),
+                  },
+                }
+              : {}),
+          });
         }
       } else {
-        const newId = nextId("m_local");
-        lh.machineId = newId;
         const hostDevices = state.machines[0]?.devices ?? [
           {
             id: "cpu-0",
@@ -2269,13 +2312,11 @@ function handleCoreAction(
           status: "online",
           wallPlugin,
           wallVersion: "1.0.0",
+          wallBoundary,
           wallPassed: true,
           degraded: false,
           infraCrashStreak: 0,
-          wallDetail:
-            nextWall === "container"
-              ? "runner active wall selfTest verified"
-              : "host wall active (unisolated process-group sandbox)",
+          wallDetail,
           lastHeartbeatAt: nowIso,
           activeJobs: [],
           devices: hostDevices,
