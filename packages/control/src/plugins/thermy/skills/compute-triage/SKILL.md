@@ -11,7 +11,7 @@ description: Troubleshoot compute runners, wall self-test proofs, GPU pools, P2P
 - Drill into affected runners with `thermite_machines_get` and check `thermite_docs_search` / `thermite_docs_read` (`add-a-runner`, `plugin-p2p-webrtc`, `plugin-net-wireguard`, `plugin-device-rocm`, `plugin-device-vulkan`) for exact flags.
 
 ## 2. Failure modes to check
-1. **Honest wall boundary:** `--wall host` reports `boundary: "app"` only (no OS/network isolation; standard on native macOS Metal). Linux runners should use `--wall container` (`--network=none --read-only --cap-drop=ALL`).
+1. **Honest wall boundary:** `--wall host` reports `boundary: "app"` only (no OS/network isolation; standard on native macOS Metal). Linux runners should use `--wall container` (`--network=none --cap-drop=ALL`, `--read-only` on non-CDI).
 2. **Failed `wall.selfTest()`:** check failing probes (`secret_read`, `state_write`, `sibling_read`, `network_egress`, `orphan_kill`); fix the root cause and reverify.
 3. **GPU passthrough:** NVIDIA CDI (`/etc/cdi/nvidia.yaml` via `nvidia-ctk cdi generate`), AMD ROCm (`/dev/kfd`, `/dev/dri`, `video`/`render` groups), Vulkan DRM/MoltenVK, or macOS `device-metal`.
 4. **3-strike quarantine (`infra_paused`):** fix container/disk/OOM/device failures before undraining or resuming.

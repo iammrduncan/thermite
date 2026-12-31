@@ -126,6 +126,13 @@ export const HOST_WRAPPER_COMMANDS = [
     summary:
       "Stop Thermite services and remove service units safely with canonical path guards (pass `--purge` to also remove data and config directories).",
   },
+  {
+    command: "upgrade-local-runner",
+    usage: "thermite upgrade-local-runner [--no-start]",
+    layer: "Host (`deploy/thermite`)",
+    summary:
+      "Privileged host migration creating the dedicated `thermite-runner` OS user, copying legacy state into `/var/lib/thermite-runner`, migrating runner env vars to `/etc/thermite/runner.env`, provisioning rootless Podman prerequisites, and updating `thermite-runner.service`.",
+  },
 ];
 
 /**
@@ -145,7 +152,7 @@ export const JOIN_FLAG_DESCRIPTIONS = {
   wall: {
     env: "THERMITE_RUNNER_WALL",
     description:
-      "Execution isolation wall (`container` for OS-level Podman/Docker isolation on Linux, `host` for native Apple Silicon/MLX or explicit host execution).",
+      "Execution isolation wall (`container` for container-level Podman/Docker isolation on Linux, `host` for native Apple Silicon/MLX or explicit host execution).",
   },
   devices: {
     description:

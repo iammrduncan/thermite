@@ -20,7 +20,7 @@ Guided Campaign Studio: **you are the setup builder**. Never emit `runtime.boots
 - Inside `surface=campaign_setup`: push via `thermite_campaign_draft_update`; missing `goals:`/`run:` yields `readyToLaunch: false`—finish commands first.
 
 ## 3. Runtime & artifact packaging
-- **Toolchains/SDKs:** on container runners with `allowDockerfileBuild: true`, prefer `runtime.dockerfile_inline` (or repo `runtime.dockerfile`) to download, SHA-256-verify, and install in Phase 1 online `prepare_runtime` -> Phase 2 offline `--network=none --read-only` (zero SSH or `runner.json` edits).
+- **Toolchains/SDKs:** on container runners with `allowDockerfileBuild: true`, prefer `runtime.dockerfile_inline` (or repo `runtime.dockerfile`) to download, SHA-256-verify, and install in Phase 1 online `prepare` -> Phase 2 offline `--network=none` (`--read-only` on non-CDI containers; zero SSH or `runner.json` edits).
 - **Multi-GB assets:** reserve `runtime.mounts[]` (`provider:` + `source:` + `digest:`) for weights/datasets. Never invent host-only `runtime.mounts[]` (no `provider:`/`source:`) unless `thermite_machines_get` lists that artifact on the target machine.
 - **Missing provider:** check `availableArtifactProviders` and offer `thermite_machines_set_artifact_plugins` (or `join.sh --upgrade` for older runners).
 

@@ -189,8 +189,9 @@ describe("Thermy Campaign Setup: RouteContext, Soul, Skills & Manifest", () => {
     assert.match(setupSkill.body, /runtime\.dockerfile_inline/);
     assert.match(setupSkill.body, /runtime\.dockerfile/);
     assert.match(setupSkill.body, /SHA-256/);
-    assert.match(setupSkill.body, /prepare_runtime/);
-    assert.match(setupSkill.body, /--network=none --read-only/);
+    assert.match(setupSkill.body, /Phase 1 online `prepare`/);
+    assert.match(setupSkill.body, /--network=none/);
+    assert.match(setupSkill.body, /--read-only.*non-CDI/i);
     assert.match(setupSkill.body, /runtime\.mounts\[\]/);
     assert.match(setupSkill.body, /availableArtifactProviders/);
     assert.match(setupSkill.body, /thermite_machines_set_artifact_plugins/);

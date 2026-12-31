@@ -15,7 +15,7 @@ Thermite v1 defines one typed action surface across `packages/core/src/api/actio
 | MCP tool coverage | **155 / 155 (100%)** |
 | Special non-MCP endpoints | **33** |
 | First-class ergonomic CLI commands | **20** |
-| Host wrapper lifecycle commands | **4** |
+| Host wrapper lifecycle commands | **5** |
 
 ## Policy Profile Coverage Matrix
 
@@ -585,7 +585,7 @@ The Control server exposes 33 non-MCP HTTP/WebSocket endpoints for unauthenticat
 | `GET/POST /git/runs/:runId.git/*`<br>(`runs.git`) | `runs` | `runs:read` | Read-only PolicyGrant-authenticated Git Smart HTTP fetch for a run repository. | Binary Git Smart HTTP wire transport gated by PolicyGrant runs:read Bearer/Basic tokens (cookies, runner job tokens, internal principals, and git-receive-pack return 403). |
 | `WS /nats`<br>(`system.nats`) | `system` | `nats_nkey` | WebSocket fallback tunnel proxying runner NATS/JetStream frames. | Full-duplex binary WebSocket framing for runner bus connectivity, not a Control RPC action. |
 
-## First-Class Ergonomic CLI & Host Commands (20 CLI + 4 Host)
+## First-Class Ergonomic CLI & Host Commands (20 CLI + 5 Host)
 
 In addition to auto-generating commands for all 155 default-on actions (96 Core + 59 Bundled Plugins), the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
 
@@ -615,6 +615,7 @@ In addition to auto-generating commands for all 155 default-on actions (96 Core 
 | **`thermite mint-local-token`** | `thermite mint-local-token` | Host (`deploy/thermite`) | Mint a short-lived single-use local runner join token via Control (`--mint-local-join-token`) for host runner enrollment. |
 | **`thermite rotate-key`** | `thermite rotate-key [--force]` | Host (`deploy/thermite`) | Safely rotate `/etc/thermite/secret.key` (pass `--force` when encrypted secrets already exist). |
 | **`thermite uninstall`** | `thermite uninstall [--purge]` | Host (`deploy/thermite`) | Stop Thermite services and remove service units safely with canonical path guards (pass `--purge` to also remove data and config directories). |
+| **`thermite upgrade-local-runner`** | `thermite upgrade-local-runner [--no-start]` | Host (`deploy/thermite`) | Privileged host migration creating the dedicated `thermite-runner` OS user, copying legacy state into `/var/lib/thermite-runner`, migrating runner env vars to `/etc/thermite/runner.env`, provisioning rootless Podman prerequisites, and updating `thermite-runner.service`. |
 
 Host installs provisioned by `setup.sh` bootstrap authenticated NATS credentials via `thermite-control --init-nats-config` before first NATS startup so `nats` never starts unauthenticated, and back up/restore both the Control PostgreSQL database and companion Thermy `thermy_fxbot` database when enabled.
 
