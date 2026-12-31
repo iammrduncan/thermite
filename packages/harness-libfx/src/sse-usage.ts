@@ -200,6 +200,7 @@ export function stabilizeOpenCodeGoSseStream(res: Response): Response {
   const enc = new TextEncoder();
   let buf = "";
   let firstId: string | undefined;
+  let cancelled = false;
 
   const rewriteLine = (line: string): string => {
     const hasCr = line.endsWith("\r");
@@ -223,18 +224,37 @@ export function stabilizeOpenCodeGoSseStream(res: Response): Response {
     return `data: ${JSON.stringify({ ...rec, id: firstId })}${hasCr ? "\r" : ""}`;
   };
 
+  const enqueueSafe = (ctrl: TransformStreamDefaultController<Uint8Array>, text: string): void => {
+    if (cancelled || !text) return;
+    try {
+      ctrl.enqueue(enc.encode(text));
+    } catch (err) {
+      if (!isControllerClosedError(err)) throw err;
+      cancelled = true;
+    }
+  };
+
   const xform = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, ctrl) {
+      if (cancelled) return;
       const lines = (buf + dec.decode(chunk, { stream: true })).split("\n");
       buf = lines.pop() ?? "";
       if (lines.length > 0) {
-        ctrl.enqueue(enc.encode(`${lines.map(rewriteLine).join("\n")}\n`));
+        enqueueSafe(ctrl, `${lines.map(rewriteLine).join("\n")}\n`);
       }
     },
     flush(ctrl) {
+      if (cancelled) {
+        buf = "";
+        return;
+      }
       const tail = buf + dec.decode();
       buf = "";
-      if (tail) ctrl.enqueue(enc.encode(rewriteLine(tail)));
+      if (tail) enqueueSafe(ctrl, rewriteLine(tail));
+    },
+    cancel() {
+      cancelled = true;
+      buf = "";
     },
   });
 

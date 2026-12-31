@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { OPENCODE_GO_USER_AGENT, THERMITE_VERSION } from "../src/index.ts";
+import { THERMITE_VERSION } from "../src/index.ts";
 import {
   formatOpenCodeGoUserAgent,
   formatOpenCodeSessionId,
@@ -20,6 +20,7 @@ describe("OpenCode Go pure provider helpers", () => {
       OPENCODE_GO_MODELS_URL,
       "https://opencode.ai/inference/go",
       "https://opencode.ai/inference/go/",
+      "https://opencode.ai/inference/go/anthropic",
       "https://opencode.ai/inference/go/openai/v1/chat/completions",
       "https://OPENCODE.AI/INFERENCE/GO/openai/v1",
       "https://opencode.ai:443/inference/go/openai/v1",
@@ -51,25 +52,22 @@ describe("OpenCode Go pure provider helpers", () => {
     }
   });
 
-  it("identifies OpenCode Go providers by catalog kind or strict parsed URL", () => {
+  it("identifies OpenCode Go providers strictly by catalog kind (never URL-sniffing local-openai)", () => {
     assert.equal(isOpenCodeGoProvider({ kind: OPENCODE_GO_PROVIDER_KIND }), true);
     assert.equal(isOpenCodeGoProvider({ kind: "OPENCODE-GO" }), true);
-    assert.equal(
-      isOpenCodeGoProvider({ kind: "local-openai", baseUrl: OPENCODE_GO_DEFAULT_BASE_URL }),
-      true,
-    );
+    assert.equal(isOpenCodeGoProvider({ kind: "  opencode-go  " }), true);
+    assert.equal(isOpenCodeGoProvider({ kind: "local-openai" }), false);
     assert.equal(
       isOpenCodeGoProvider({
         kind: "local-openai",
-        baseUrl: "https://opencode.ai.evil.example/inference/go/openai/v1",
-      }),
+        baseUrl: OPENCODE_GO_DEFAULT_BASE_URL,
+      } as { kind?: string | null }),
       false,
     );
-    assert.equal(
-      isOpenCodeGoProvider({ kind: "openai", baseUrl: "https://api.openai.com/v1" }),
-      false,
-    );
+    assert.equal(isOpenCodeGoProvider({ kind: "openai" }), false);
     assert.equal(isOpenCodeGoProvider({}), false);
+    // Custom proxy/mirror endpoints on opencode-go do not redirect /models back to opencode.ai.
+    assert.equal(resolveOpenCodeGoModelsUrl("https://proxy.example.com/v1"), undefined);
   });
 
   it("formats deterministic, ASCII-safe, bounded ses_ session headers", () => {
@@ -102,7 +100,7 @@ describe("OpenCode Go pure provider helpers", () => {
   });
 
   it("uses an honest thermite/<version> User-Agent", () => {
-    assert.equal(OPENCODE_GO_USER_AGENT, `thermite/${THERMITE_VERSION}`);
+    assert.equal(formatOpenCodeGoUserAgent(THERMITE_VERSION), `thermite/${THERMITE_VERSION}`);
     assert.equal(formatOpenCodeGoUserAgent("1.2.3"), "thermite/1.2.3");
     assert.equal(formatOpenCodeGoUserAgent(" 1.2.3\r\n "), "thermite/1.2.3");
     assert.equal(formatOpenCodeGoUserAgent("   "), "thermite");

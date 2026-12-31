@@ -1,8 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { OPENCODE_GO_USER_AGENT } from "@thermite/core";
+import { THERMITE_VERSION } from "@thermite/core";
 import { ThermiteError } from "@thermite/core/errors";
 import {
+  formatOpenCodeGoUserAgent,
   formatOpenCodeSessionId,
   isOpenCodeGoProvider,
   OPENCODE_GO_DEFAULT_BASE_URL,
@@ -320,14 +321,14 @@ export function buildThermyModelListEntry(
     positiveContextWindow(cachedModel?.contextWindow) ??
     positiveContextWindow(family?.contextWindow);
 
-  const efforts = family?.supportedEfforts
-    ? [
-        ...new Set(
-          family.supportedEfforts
-            .filter((e) => e !== "default")
-            .map((e) => (e === "off" ? "none" : e)),
-        ),
-      ]
+  const rawEfforts =
+    cachedModel?.supportsReasoning === false
+      ? undefined
+      : cachedModel?.supportedEfforts && cachedModel.supportedEfforts.length > 0
+        ? cachedModel.supportedEfforts
+        : family?.supportedEfforts;
+  const efforts = rawEfforts
+    ? [...new Set(rawEfforts.filter((e) => e !== "default").map((e) => (e === "off" ? "none" : e)))]
     : [];
 
   return {
@@ -1319,20 +1320,35 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
       const creds = await resolveCredentials(forceRefresh);
       const realBase = resolveProviderBaseUrl(provider, creds);
       const token = creds.accessToken ?? creds.apiKey;
-      const isOpenCodeGo =
-        provider.apiShape !== "anthropic_messages" &&
-        !isResponsesProvider(provider) &&
-        isOpenCodeGoProvider({ kind: provider.kind, baseUrl: realBase });
+      const isGwOrPlan =
+        provider.apiShape === "gateway" ||
+        provider.authKind === "gateway" ||
+        provider.authKind === "chatgpt_plan" ||
+        provider.authKind === "grok_plan";
+      const isOpenCodeGo = !isGwOrPlan && isOpenCodeGoProvider({ kind: provider.kind });
+      const stabilizeOpenCodeGoSse = isOpenCodeGo && provider.apiShape === "openai_chat";
+      const openCodeUserAgent = isOpenCodeGo
+        ? formatOpenCodeGoUserAgent(THERMITE_VERSION)
+        : undefined;
       const incomingHeaders = new Headers(init?.headers);
       const openCodeSessionRaw = isOpenCodeGo
-        ? (sessionMarkerInfo.sessionId ??
-          turnOverride?.sessionId ??
-          (await opts.getSessionId?.())?.trim() ??
-          incomingHeaders.get("x-session-id")?.trim() ??
-          incomingHeaders.get("session-id")?.trim() ??
-          (nonceInfo.nonce ? `thermy-${nonceInfo.nonce}` : undefined) ??
-          `thermy-${provider.id}`)
+        ? turnOverride?.sessionId?.trim() ||
+          sessionMarkerInfo.sessionId?.trim() ||
+          (await opts.getSessionId?.())?.trim() ||
+          incomingHeaders.get("x-session-id")?.trim() ||
+          incomingHeaders.get("session-id")?.trim() ||
+          (nonceInfo.nonce ? `thermy-${nonceInfo.nonce}` : "") ||
+          requestId
         : undefined;
+      const applyOpenCodeGoHeaders = (headers: Headers): void => {
+        if (!isOpenCodeGo) return;
+        if (openCodeSessionRaw && !headers.has(OPENCODE_GO_SESSION_HEADER)) {
+          headers.set(OPENCODE_GO_SESSION_HEADER, formatOpenCodeSessionId(openCodeSessionRaw));
+        }
+        if (openCodeUserAgent && !headers.has("user-agent")) {
+          headers.set("user-agent", openCodeUserAgent);
+        }
+      };
 
       const buildBaseHeaders = (includeAuth: boolean): Headers => {
         const headers = new Headers(init?.headers);
@@ -1367,14 +1383,7 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
         } else if (token) {
           headers.set("authorization", `Bearer ${token}`);
         }
-        if (isOpenCodeGo) {
-          if (openCodeSessionRaw && !headers.has(OPENCODE_GO_SESSION_HEADER)) {
-            headers.set(OPENCODE_GO_SESSION_HEADER, formatOpenCodeSessionId(openCodeSessionRaw));
-          }
-          if (!headers.has("user-agent")) {
-            headers.set("user-agent", OPENCODE_GO_USER_AGENT);
-          }
-        }
+        applyOpenCodeGoHeaders(headers);
         return headers;
       };
 
@@ -1400,6 +1409,7 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
           if (!finalHeaders.has("anthropic-version")) {
             finalHeaders.set("anthropic-version", "2023-06-01");
           }
+          applyOpenCodeGoHeaders(finalHeaders);
           return safeProviderFetch(u, { ...i, headers: finalHeaders }, allowHttpLan);
         };
         return anthTransportStore.run({ transport }, () =>
@@ -1447,7 +1457,7 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
       if (reqBodyModified) headers.delete("content-length");
       const targetUrl = `${realBase}${bridge.suffix}`;
       const res = await safeProviderFetch(targetUrl, { ...effectiveInit, headers }, allowHttpLan);
-      return isOpenCodeGo ? stabilizeOpenCodeGoSseStream(res) : res;
+      return stabilizeOpenCodeGoSse ? stabilizeOpenCodeGoSseStream(res) : res;
     };
 
     const emitTelemetry = (params: {

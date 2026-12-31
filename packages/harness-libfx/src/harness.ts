@@ -1,14 +1,14 @@
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { OPENCODE_GO_USER_AGENT } from "@thermite/core";
+import { THERMITE_VERSION } from "@thermite/core";
 import { runLiveSubject } from "@thermite/core/bus";
 import type * as P from "@thermite/core/plugin";
 import {
+  formatOpenCodeGoUserAgent,
   formatOpenCodeSessionId,
   isOpenCodeGoProvider,
   OPENCODE_GO_DEFAULT_BASE_URL,
-  OPENCODE_GO_PROVIDER_KIND,
   OPENCODE_GO_SESSION_HEADER,
   resolveEffectiveModelCostUsd,
 } from "@thermite/core/providers";
@@ -171,17 +171,20 @@ function buildRouteFetch(spec: Spec, opts: LibfxHarnessOptions, pName: string, s
   const isAnth = apiShape === "anthropic_messages";
   const isGw = apiShape === "gateway" || authKind === "gateway";
   const isPlan = authKind === "chatgpt_plan" || authKind === "grok_plan";
+  const isOpenCodeGo = !isGw && !isPlan && isOpenCodeGoProvider({ kind });
+  const stabilizeOpenCodeGoSse = isOpenCodeGo && apiShape === "openai_chat";
   const defUrl = isAnth
     ? "https://api.anthropic.com/v1"
-    : kind === OPENCODE_GO_PROVIDER_KIND
+    : isOpenCodeGo
       ? OPENCODE_GO_DEFAULT_BASE_URL
       : "https://api.openai.com/v1";
   const target = rawUrl ?? defUrl;
-  const isOpenCodeGo =
-    !isAnth && !isGw && !isPlan && isOpenCodeGoProvider({ kind, baseUrl: target });
   if (hdrs || isOpenCodeGo) {
     const prev = route;
     const openCodeSession = isOpenCodeGo ? formatOpenCodeSessionId(spec.sessionId) : undefined;
+    const openCodeUserAgent = isOpenCodeGo
+      ? formatOpenCodeGoUserAgent(THERMITE_VERSION)
+      : undefined;
     route = async (i, init) => {
       const h = new Headers(init.headers);
       if (hdrs) {
@@ -190,11 +193,11 @@ function buildRouteFetch(spec: Spec, opts: LibfxHarnessOptions, pName: string, s
       if (openCodeSession && !h.has(OPENCODE_GO_SESSION_HEADER)) {
         h.set(OPENCODE_GO_SESSION_HEADER, openCodeSession);
       }
-      if (isOpenCodeGo && !h.has("user-agent")) {
-        h.set("user-agent", OPENCODE_GO_USER_AGENT);
+      if (openCodeUserAgent && !h.has("user-agent")) {
+        h.set("user-agent", openCodeUserAgent);
       }
       const res = await prev(i, { ...init, headers: h });
-      return isOpenCodeGo ? stabilizeOpenCodeGoSseStream(res) : res;
+      return stabilizeOpenCodeGoSse ? stabilizeOpenCodeGoSseStream(res) : res;
     };
   }
   const onError = (m: string) => st.guard?.trigger("error", m);

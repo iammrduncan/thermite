@@ -1849,14 +1849,26 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         const inputText = [priorHandoff ? `Prior summary:\n${priorHandoff}` : "", transcript]
           .filter(Boolean)
           .join("\n\n");
-        const summary = await bridgeHandle.models.ask(profileId, {
-          instructions,
-          text: inputText,
-          ...(target.provider ? { provider: target.provider } : {}),
-          ...(target.model ? { model: target.model } : {}),
+        const nonce = randomUUID();
+        turnOverridesByNonce.set(nonce, {
           effort: "low",
-          timeoutMs: 120_000,
+          purpose: "thermy_compact",
+          sessionId: `thermy-compact-${nonce}`,
         });
+        const taggedInstructions = `${instructions}\n\n${formatThermyTurnNonceMarker(nonce)}`;
+        let summary: string;
+        try {
+          summary = await bridgeHandle.models.ask(profileId, {
+            instructions: taggedInstructions,
+            text: inputText,
+            ...(target.provider ? { provider: target.provider } : {}),
+            ...(target.model ? { model: target.model } : {}),
+            effort: "low",
+            timeoutMs: 120_000,
+          });
+        } finally {
+          turnOverridesByNonce.delete(nonce);
+        }
         const parts = [
           `Earlier campaign conversation (${params.reason}):`,
           summary.trim(),

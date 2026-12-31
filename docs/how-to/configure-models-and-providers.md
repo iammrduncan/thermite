@@ -31,10 +31,10 @@ Choose any entry from the provider catalog:
 
 ### OpenCode Go
 
-Select the **OpenCode Go** preset (`provider_kind: opencode-go`, default base URL `https://opencode.ai/inference/go/openai/v1`) or connect a **Custom OpenAI-compatible** (`local-openai`) entry pointed at `https://opencode.ai/inference/go/openai/v1`:
+Select the **OpenCode Go** preset (`provider_kind: opencode-go`, default base URL `https://opencode.ai/inference/go/openai/v1`):
 
-- **Model catalog discovery:** Probing and `/models` refresh automatically query `https://opencode.ai/inference/go/v1/models` and read `limit.context` and reasoning effort metadata from the Go catalog.
-- **Session routing & client headers:** Worker, advisor, bootstrap, judge, and Thermy turns automatically attach a stable per-conversation `x-opencode-session` header (`ses_<session>`) and an honest `User-Agent` (`thermite/<version>`), while keeping mid-stream SSE chunk IDs consistent across a reply.
+- **Model catalog discovery:** Probing and `/models` refresh automatically query `https://opencode.ai/inference/go/v1/models` when targeting `opencode.ai/inference/go` and read `limit.context` and reasoning effort metadata from the Go catalog.
+- **Session routing & client headers:** Worker, advisor, bootstrap, judge, and Thermy turns automatically attach a stable per-conversation `x-opencode-session` header (`ses_<session>`) and an honest `User-Agent` (`thermite/<version>`), while keeping OpenAI Chat SSE chunk IDs consistent across a reply. Use the dedicated **OpenCode Go** provider rather than **Custom OpenAI-compatible** (`local-openai`), which remains generic and applies no provider-specific headers or stream rewrites.
 
 ### Manage connected providers in place
 

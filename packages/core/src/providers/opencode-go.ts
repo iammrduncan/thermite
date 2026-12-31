@@ -64,21 +64,16 @@ export function isOpenCodeGoUrl(rawUrl?: string | null): boolean {
 
 export type OpenCodeGoProviderInfo = Readonly<{
   kind?: string | null;
-  baseUrl?: string | null;
 }>;
 
 /**
- * Returns `true` for native `opencode-go` catalog connections and for Custom OpenAI-compatible
- * connections targeting OpenCode Go's HTTPS inference URL.
+ * Returns `true` strictly for native `opencode-go` catalog connections. Generic
+ * `local-openai` endpoints are never auto-detected by URL.
  */
 export function isOpenCodeGoProvider(info: OpenCodeGoProviderInfo): boolean {
-  if (
-    typeof info.kind === "string" &&
-    info.kind.trim().toLowerCase() === OPENCODE_GO_PROVIDER_KIND
-  ) {
-    return true;
-  }
-  return isOpenCodeGoUrl(info.baseUrl);
+  return (
+    typeof info.kind === "string" && info.kind.trim().toLowerCase() === OPENCODE_GO_PROVIDER_KIND
+  );
 }
 
 /**

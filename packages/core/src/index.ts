@@ -1,7 +1,5 @@
 export const THERMITE_VERSION = "1.0.0-alpha.5" as const;
 
-export const OPENCODE_GO_USER_AGENT = `thermite/${THERMITE_VERSION}` as const;
-
 export const PACKAGE = {
   name: "@thermite/core",
   version: THERMITE_VERSION,

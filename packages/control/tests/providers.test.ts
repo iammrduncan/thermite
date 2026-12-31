@@ -59,6 +59,7 @@ test("catalog: validates bundled entries, keyless local_http flags, and baseUrl 
     "openai-chatgpt",
     "grok",
     "openrouter",
+    "opencode-go",
     "huggingface",
     "anthropic",
     "openai",
@@ -88,6 +89,14 @@ test("catalog: validates bundled entries, keyless local_http flags, and baseUrl 
   assert.equal(getProviderCatalogEntry("vertex")?.connect, "service-account");
   assert.equal(getProviderCatalogEntry("openai-chatgpt")?.modelsDev, "chatgpt");
   assert.equal(getProviderCatalogEntry("google")?.modelsDev, "gemini");
+  const openCodeGo = getProviderCatalogEntry("opencode-go");
+  assert.equal(openCodeGo?.modelsDev, "opencode-go");
+  assert.equal(openCodeGo?.baseUrl, "https://opencode.ai/inference/go/openai/v1");
+  assert.equal(openCodeGo?.keyPage, "https://opencode.ai/console");
+  assert.deepEqual(openCodeGo?.steps, [
+    "Sign in, and subscribe to Go.",
+    "Open API Keys, and choose Create API Key.",
+  ]);
 
   // Every catalog entry referencing an oauth.preset must resolve cleanly in OAUTH_PRESETS.
   const presetEntries = catalog.filter((p) => p.oauth?.preset);

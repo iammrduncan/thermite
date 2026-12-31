@@ -53,7 +53,9 @@
       "authKind": "api_key",
       "apiShape": "openai_chat",
       "baseUrl": "https://opencode.ai/inference/go/openai/v1",
-      "keyPage": "https://opencode.ai/docs/console/go/",
+      "keyPage": "https://opencode.ai/console",
+      "steps": ["Sign in, and subscribe to Go.", "Open API Keys, and choose Create API Key."],
+      "docs": "https://opencode.ai/docs/console/go/",
       "modelsDev": "opencode-go",
       "defaultModels": ["deepseek-v4.1-flash", "glm-5.3", "kimi-k3.2-flash"]
     },
