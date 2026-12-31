@@ -87,6 +87,7 @@ export type JobResultMessage = R<{
   hiddenFeedbackCategory?: string;
   exitCode?: number | null;
   runtimeImageDigest?: string;
+  runtimeImageTag?: string;
   runtimeCacheHit?: boolean;
   stepResults?: readonly JobStepResult[];
   cacheReclaimedBytes?: number;
@@ -441,7 +442,7 @@ export async function handleJobResultMessage(
 ): Promise<void> {
   let parsed: JobResultMessage;
   try {
-    parsed = JSON.parse(dec.decode(msg.data)) as JobResultMessage;
+    parsed = parseJobResultMessage(JSON.parse(dec.decode(msg.data)));
   } catch (err) {
     reportErr(err);
     msg.term();
@@ -470,6 +471,17 @@ export async function handleJobResultMessage(
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const toSeed = (s: string | Uint8Array) => (typeof s === "string" ? enc.encode(s.trim()) : s);
+const LOCAL_THERMITE_RT_TAG_RE = /^localhost\/thermite-rt:[a-f0-9]{16}$/;
+
+export const parseJobResultMessage = (raw: unknown): JobResultMessage => {
+  const { runtimeImageTag: rawRuntimeImageTag, ...r } = (raw ?? {}) as Record<string, unknown>;
+  const tag = typeof rawRuntimeImageTag === "string" ? rawRuntimeImageTag.trim() : "";
+  return {
+    ...r,
+    ...(tag && LOCAL_THERMITE_RT_TAG_RE.test(tag) ? { runtimeImageTag: tag } : {}),
+  } as JobResultMessage;
+};
+
 export const parseHeartbeatMessage = (raw: unknown): MachineHeartbeatMessage => {
   const {
     transport: tr,

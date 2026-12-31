@@ -17,12 +17,15 @@ import {
   type ZoneSpec,
 } from "@thermite/core/plugin";
 import { createGrantFromProfile } from "@thermite/core/policy";
+import { createJudgeSnapshot, parseCampaignYaml } from "../src/campaigns/yaml.ts";
+import { getAttemptDiff } from "../src/door/run-data.ts";
 import { createAdvisorRunner } from "../src/engine/advisors.ts";
 import { buildZoneTools } from "../src/engine/scheduler.ts";
 import * as Git from "../src/git/index.ts";
 import { installPluginFromGit } from "../src/plugins/git-install.ts";
 import {
   createGitSyncPlugin,
+  execGit as execGitSyncPull,
   GIT_SYNC_MANIFEST,
   type GitSyncProvidedApi,
 } from "../src/plugins/git-sync/index.ts";
@@ -169,6 +172,8 @@ describe("W3 (B3 / REQ-198): local Git confinement, alternates, --no-local, git-
         intRepo,
         `file://${intRepo}`,
         link,
+        `file://${link}/../secret.git`,
+        `file://${link}/%2e%2e/secret.git`,
         "/var/lib/thermite/data/repos/r1.git",
         "/etc/thermite/k",
         "/proc/self",
@@ -181,10 +186,42 @@ describe("W3 (B3 / REQ-198): local Git confinement, alternates, --no-local, git-
         await forbid(() => Git.testGitConnection(p, null, { dataDir }), `c:${p}`);
         await forbid(() => Git.probeRemoteAccess(p, null, { dataDir }), `p:${p}`);
       }
+      for (const badFile of [
+        "file:///etc/thermite\\..\\..\\tmp\\safe",
+        "file:///etc/thermite%5c..%5ctmp%5csafe",
+      ]) {
+        await valErr(() => Git.testGitConnection(badFile, null, { dataDir }), `c:${badFile}`);
+        await valErr(() => Git.probeRemoteAccess(badFile, null, { dataDir }), `p:${badFile}`);
+      }
       await forbid(() => Git.testGitConnection(ext, null, { dataDir, allowLocal: false }), "c:off");
       await forbid(() => Git.probeRemoteAccess(ext, null, { dataDir, allowLocal: false }), "p:off");
       assert.equal((await Git.testGitConnection(ext, null, { dataDir })).ok, true);
+      assert.equal((await Git.testGitConnection(`file://${ext}`, null, { dataDir })).ok, true);
       assert.equal((await Git.probeRemoteAccess(ext, null, { dataDir })).readable, true);
+      assert.equal(
+        (await Git.probeRemoteAccess(`file://localhost${ext}`, null, { dataDir })).readable,
+        true,
+      );
+
+      // Shared hardened Git constants & helper exports (Should-fix #12)
+      assert.equal(Git.BASE_GIT_ENV.GIT_CONFIG_GLOBAL, "/dev/null");
+      assert.equal(Git.BASE_GIT_ENV.GIT_CONFIG_NOSYSTEM, "1");
+      assert.equal(Git.BASE_GIT_ENV.GIT_ATTR_NOSYSTEM, "1");
+      assert.equal(Git.BASE_GIT_ENV.GCM_INTERACTIVE, "never");
+      assert.equal(Git.BASE_GIT_ENV.GIT_TERMINAL_PROMPT, "0");
+      assert.ok(Git.GIT_SAFE_ARGS.join(" ").includes("core.sshCommand=false"));
+      assert.equal(Git.BASE_SAFE_GIT_ARGS.join(" ").includes("core.sshCommand=false"), false);
+      assert.ok(
+        Git.buildSafeGitArgs({ allowFileProtocol: false })
+          .join(" ")
+          .includes("protocol.file.allow=never"),
+      );
+      assert.equal(
+        Git.buildSafeGitArgs({ allowFileProtocol: true })
+          .join(" ")
+          .includes("protocol.file.allow=never"),
+        false,
+      );
 
       const rem = await Git.prepareGitAuthExecution({ remoteUrl: "https://github.com/acme/r.git" });
       assert.equal(rem.env.GIT_CONFIG_GLOBAL, "/dev/null");
@@ -259,9 +296,97 @@ describe("W3 (B3 / REQ-198): local Git confinement, alternates, --no-local, git-
         await forbid(() => mgr.ensureBareMirror("bad", bad), `m:${bad}`);
         await forbid(() => mgr.ensureInternalMirrorRunRepo("rb", bad), `s:${bad}`);
       }
-      const good = await mgr.ensureBareMirror("good", bb);
+      const good = await mgr.ensureBareMirror("good", `file://${bb}`);
       const packs = await fs.readdir(path.join(good.mirrorDir, "objects", "pack")).catch(() => []);
       assert.ok(packs.some((f) => f.endsWith(".pack")));
+      // Confirm canonical filesystem path (NOT raw file:// URL) is persisted to git config
+      const realBb = await fs.realpath(bb);
+      assert.equal(await git(["--git-dir", good.mirrorDir, "remote", "get-url", "origin"]), realBb);
+      const rp = await mgr.ensureRemotePushRunRepo("rp-canon", `file://localhost${bb}`);
+      assert.equal(
+        await git(["--git-dir", rp.bareRepoPath, "remote", "get-url", "origin"]),
+        realBb,
+      );
+    }));
+
+  it("pull.ts, run-data.ts, and campaigns/yaml.ts ignore malicious HOME/.gitconfig hooks & diff drivers", () =>
+    withTmp("thermite-sf12-git-", async (tmp) => {
+      const [work, reposDir, snapRoot, fakeHome, mark] = jp(
+        tmp,
+        "work",
+        "repos",
+        "snaps",
+        "home",
+        "pwned",
+      );
+      const bare = path.join(reposDir, "runs", "r-sf12.git");
+      await fs.mkdir(path.dirname(bare), { recursive: true });
+      await fs.mkdir(fakeHome, { recursive: true });
+      const sha1 = await initRepo(work);
+      await fs.writeFile(path.join(work, "Dockerfile"), "FROM alpine:3.20\n");
+      await fs.writeFile(path.join(work, "src", "main.ts"), "export const x = 2;\n");
+      await git(["add", "-A"], work);
+      await git(["commit", "-m", "v2"], work);
+      const sha2 = await git(["rev-parse", "HEAD"], work);
+      await git(["clone", "--bare", work, bare]);
+      await fs.writeFile(
+        path.join(fakeHome, ".gitconfig"),
+        `[core]\n\tfsmonitor = sh -c "touch '${mark}'"\n[diff]\n\texternal = sh -c "touch '${mark}'"\n`,
+      );
+
+      const sql = await createTestPgSql();
+      await migrateControlDb(sql);
+      const prevHome = process.env.HOME;
+      process.env.HOME = fakeHome;
+      try {
+        const revOut = await execGitSyncPull(["--git-dir", bare, "rev-parse", "HEAD"]);
+        assert.equal(revOut.trim(), sha2);
+
+        const rec = await createControlRecord({ sql });
+        await rec.dispatch({
+          type: "run.created",
+          runId: "r-sf12",
+          campaignId: "cmp-sf12",
+          mode: "goal",
+          repoId: "r-sf12",
+          config: { mode: "goal", live: false, gitPolicy: { onChampion: "none" } },
+        });
+        await rec.dispatch({
+          type: "attempt.submitted",
+          runId: "r-sf12",
+          laneId: "l1",
+          attemptId: "att-1",
+          commitRef: sha2,
+          baseCommitRef: sha1,
+          summary: "v2",
+        });
+        const diff = await getAttemptDiff({
+          sql,
+          record: rec,
+          reposDir,
+          runId: "r-sf12",
+          attemptId: "att-1",
+        });
+        assert.ok(diff.files.includes("src/main.ts"));
+
+        const mf = parseCampaignYaml(
+          'name: sf12\nmode: goal\ndevice: cpu\neditable_paths: [src/**]\nruntime: { dockerfile: Dockerfile }\ngoals: [{ id: g1, run: "true" }]\n',
+        ).manifest;
+        assert.ok(mf);
+        const snap = await createJudgeSnapshot(mf, {
+          snapshotRoot: snapRoot,
+          repoBarePath: bare,
+          repoRef: sha2,
+        });
+        assert.equal(snap.dockerfileBytes, "FROM alpine:3.20\n");
+        await snap.cleanup();
+
+        assert.equal(await exists(mark), false, "HOME/.gitconfig must never execute");
+      } finally {
+        if (prevHome === undefined) delete process.env.HOME;
+        else process.env.HOME = prevHome;
+        await sql.end();
+      }
     }));
 
   it("installPluginFromGit rejects local, file://, and insecure http:// sources", () =>
@@ -434,8 +559,14 @@ describe("W4 (B6, B8, B10, B12 / REQ-199): worktree, .gitattributes, OS/VM walls
       const cases: Array<[string, string, string]> = [
         ["root filter=", path.join(wt, ".gitattributes"), "*.ts filter=pwn\n"],
         ["nested filter=", path.join(wt, "src", ".gitattributes"), "*.ts filter=pwn\n"],
-        ["nested diff=", path.join(wt, "src", ".gitattributes"), "*.ts diff=pwn\n"],
-        ["nested merge=", path.join(wt, "src", ".gitattributes"), "*.ts merge=pwn\n"],
+        ["empty filter=", path.join(wt, ".gitattributes"), "*.ts filter=\n"],
+        ["negated filter=", path.join(wt, ".gitattributes"), "*.ts -filter=pwn\n"],
+        ["macro filter=", path.join(wt, ".gitattributes"), "[attr]evil filter=pwn\n"],
+        ["quoted pattern filter=", path.join(wt, ".gitattributes"), '"my file.ts" filter=pwn\n'],
+        ["nested diff=", path.join(wt, "src", ".gitattributes"), "*.ts diff=evil\n"],
+        ["empty diff=", path.join(wt, ".gitattributes"), "*.ts diff=\n"],
+        ["nested merge=", path.join(wt, "src", ".gitattributes"), "*.ts merge=custom\n"],
+        ["empty merge=", path.join(wt, ".gitattributes"), "*.ts merge=\n"],
         ["info/attributes", path.join(mir.mirrorDir, "info", "attributes"), "*.ts filter=pwn\n"],
       ];
       for (const [l, f, c] of cases) {
@@ -459,13 +590,25 @@ describe("W4 (B6, B8, B10, B12 / REQ-199): worktree, .gitattributes, OS/VM walls
       const prev = process.env.HOME;
       process.env.HOME = fakeHome;
       try {
+        // Real-world built-in diff=, merge=, and neutered Git LFS attributes commit cleanly
         await fs.writeFile(
           path.join(wt, ".gitattributes"),
-          "src/** text eol=lf\nvendor/** -whitespace\n",
+          `${[
+            "src/** text eol=lf",
+            "vendor/** -whitespace",
+            "*.py diff=python",
+            "*.pyi diff=Python",
+            "*.rs diff=rust",
+            "*.lock merge=union",
+            "*.bin filter=lfs diff=lfs merge=lfs -text",
+          ].join("\n")}\n`,
         );
-        assert.ok(
-          (await W.validateAndDiffWorktree(wt, ["**"])).changedFiles.includes("src/main.ts"),
-        );
+        const committed = await W.commitTrialChanges(wt, {
+          editablePaths: ["**"],
+          message: "allowlist standard gitattributes",
+        });
+        assert.ok(committed.changedFiles.includes("src/main.ts"));
+        assert.ok(committed.changedFiles.includes(".gitattributes"));
         assert.equal(await exists(mark), false);
       } finally {
         if (prev === undefined) delete process.env.HOME;

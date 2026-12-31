@@ -53,11 +53,11 @@ export type LibfxHarnessOptions = Readonly<O1 & O2 & { checkpointAfterBytes?: nu
 export function resolveLibfxRuntimePaths(
   spec: Pick<P.HarnessSessionSpec, "workspaceDir">,
   opts: Pick<LibfxHarnessOptions, "scratchDir">,
-): { home: string; workspaceRoot?: string } {
+): { home: string; workspaceRoot: string } {
   const scratch = opts.scratchDir?.trim();
   const home = scratch ? path.resolve(scratch) : path.join(os.tmpdir(), "thermite-libfx-home");
   const rawWs = spec.workspaceDir?.trim();
-  return rawWs ? { home, workspaceRoot: path.resolve(rawWs) } : { home };
+  return { home, workspaceRoot: rawWs ? path.resolve(rawWs) : home };
 }
 
 export function safeSid(...parts: readonly (string | number)[]): string {

@@ -178,6 +178,7 @@ describe("Pluggable CSS themes (bundled themes, CSS-only loader, settings valida
         assert.deepEqual(
           listed0.plugins.filter(
             (p) =>
+              p.name !== "git-sync" &&
               p.name !== "nats" &&
               p.name !== "dashboards" &&
               p.name !== "notebooks" &&

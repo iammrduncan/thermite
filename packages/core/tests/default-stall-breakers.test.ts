@@ -5,6 +5,7 @@ import {
   createInitialState,
   DEFAULT_BREAKER_CONFIG,
   type DomainEvent,
+  evaluateLaneStagnationBreaker,
   type JobStepResult,
   type ReplayEntry,
   type RunConfig,
@@ -1082,5 +1083,160 @@ describe("Default stall/loop breakers never pause or open Needs without explicit
       0,
       "default audit timeout must proceed without opening audit_timeout Need",
     );
+  });
+
+  it("never unpauses a blocked lane when resolving an advisory worker_blocked Need or while another blocking Need remains open", () => {
+    let s = setupRun({ config: { mode: "goal", advisorCooldownMs: 0 }, now: 1_000 });
+    s = reduce(
+      s,
+      { type: "lane.goal_assigned", runId: "run-1", laneId: "lane-1", goalId: "g1" },
+      1_100,
+    ).state;
+    // Open an advisory worker_blocked Need + a separate blocking worker_blocked Need on lane-1
+    s = reduce(
+      s,
+      {
+        type: "need.opened",
+        needId: "need-adv-1",
+        runId: "run-1",
+        kind: "worker_blocked",
+        advisory: true,
+        scope: { laneId: "lane-1", goalId: "g1" },
+        summary: "Advisory stall",
+      },
+      1_200,
+    ).state;
+    s = reduce(
+      s,
+      {
+        type: "need.opened",
+        needId: "need-blk-1",
+        runId: "run-1",
+        kind: "worker_blocked",
+        scope: { laneId: "lane-1", goalId: "g1" },
+        summary: "Blocking missing asset",
+        blocker: {
+          category: "missing_asset",
+          laneId: "lane-1",
+          goalId: "g1",
+          evidence: "ENOENT",
+          judgeJobsWasted: 0,
+        },
+      },
+      1_300,
+    ).state;
+    s = reduce(
+      s,
+      {
+        type: "need.opened",
+        needId: "need-blk-2",
+        runId: "run-1",
+        kind: "worker_blocked",
+        scope: { laneId: "lane-1", goalId: "g2" },
+        summary: "Second blocking Need",
+        blocker: {
+          category: "env_broken",
+          laneId: "lane-1",
+          goalId: "g2",
+          evidence: "missing cuda",
+          judgeJobsWasted: 0,
+        },
+      },
+      1_350,
+    ).state;
+    assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.status, "paused");
+    assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.workingPhase, "blocked");
+
+    // Resolving the advisory Need must NOT unpause lane-1
+    s = reduce(
+      s,
+      {
+        type: "need.resolved",
+        needId: "need-adv-1",
+        runId: "run-1",
+        resolution: "resume",
+        actor: OWNER,
+      },
+      1_400,
+    ).state;
+    assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.status, "paused");
+    assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.pauseReason, "worker_blocked");
+    assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.workingPhase, "blocked");
+
+    // Resolving only the first blocking Need while the second remains open must keep lane-1 paused
+    s = reduce(
+      s,
+      {
+        type: "need.resolved",
+        needId: "need-blk-1",
+        runId: "run-1",
+        resolution: "resume",
+        actor: OWNER,
+      },
+      1_500,
+    ).state;
+    assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.status, "paused");
+    assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.pauseReason, "worker_blocked");
+    assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.workingPhase, "blocked");
+
+    // Resolving the last blocking Need unpauses lane-1 cleanly
+    s = reduce(
+      s,
+      {
+        type: "need.resolved",
+        needId: "need-blk-2",
+        runId: "run-1",
+        resolution: "resume",
+        actor: OWNER,
+      },
+      1_600,
+    ).state;
+    assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.status, "active");
+    assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.pauseReason, undefined);
+    assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.workingPhase, "idle");
+  });
+
+  it("formats mixed-trigger Stage 2 advisory stagnation from the branch that satisfied STAGE2_ADVISORY_*", () => {
+    const lane = {
+      laneId: "lane-1",
+      status: "active" as const,
+      identicalInvalidStreak: 0,
+      noProgressStreak: 0,
+      wipStreak: 0,
+      noSubmitTurns: 4,
+      identicalPreviewErrorStreak: 9,
+      identicalPreviewErrorHash: "err-hash-9",
+    };
+    const ev1 = evaluateLaneStagnationBreaker(lane, {
+      runId: "run-1",
+      mode: "goal",
+      status: "running",
+      config: {},
+    });
+    assert.equal(ev1.stage, "teacher");
+    if (ev1.stage === "teacher") {
+      assert.equal(ev1.trigger, "no_submit_turns");
+      assert.ok(ev1.advisoryNeed);
+      assert.match(ev1.advisoryNeed.summary, /9 identical worker preview failures/);
+      assert.doesNotMatch(ev1.advisoryNeed.summary, /4 turns without a verified submission/);
+      assert.match(ev1.advisoryNeed.blocker.evidence, /9 identical worker preview failures/);
+    }
+
+    // Even when noSubmitTurns=12, if explicit goalStallLimit suppresses advisory turns (e.g. 20),
+    // identicalPreviewErrorStreak=9 still formats as identical_preview_error.
+    const ev2 = evaluateLaneStagnationBreaker(
+      { ...lane, noSubmitTurns: 12, identicalPreviewErrorStreak: 9 },
+      {
+        runId: "run-1",
+        mode: "goal",
+        status: "running",
+        config: { goalStallLimit: 20 },
+      },
+    );
+    assert.equal(ev2.stage, "teacher");
+    if (ev2.stage === "teacher") {
+      assert.ok(ev2.advisoryNeed);
+      assert.match(ev2.advisoryNeed.summary, /9 identical worker preview failures/);
+    }
   });
 });

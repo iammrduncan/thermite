@@ -863,13 +863,18 @@ export function evaluateLaneStagnationBreaker(
     const trigger: LaneStagnationTrigger = hitTeacherTurns
       ? "no_submit_turns"
       : "identical_preview_error";
-    const hitAdvisory =
-      (hitTeacherTurns &&
-        explicitNoSubmitLimit === undefined &&
-        noSubmitTurns >= STAGE2_ADVISORY_NO_SUBMIT_TURNS) ||
-      (hitTeacherErr &&
-        explicitErrLimit === undefined &&
-        identicalPreviewErrorStreak >= STAGE2_ADVISORY_IDENTICAL_PREVIEW_ERROR_STREAK);
+    const hitAdvisoryTurns =
+      hitTeacherTurns &&
+      explicitNoSubmitLimit === undefined &&
+      noSubmitTurns >= STAGE2_ADVISORY_NO_SUBMIT_TURNS;
+    const hitAdvisoryErr =
+      hitTeacherErr &&
+      explicitErrLimit === undefined &&
+      identicalPreviewErrorStreak >= STAGE2_ADVISORY_IDENTICAL_PREVIEW_ERROR_STREAK;
+    const hitAdvisory = hitAdvisoryTurns || hitAdvisoryErr;
+    const advisoryTrigger: LaneStagnationTrigger = hitAdvisoryTurns
+      ? "no_submit_turns"
+      : "identical_preview_error";
     return {
       stage: "teacher",
       reason: "lane_stagnation",
@@ -880,7 +885,7 @@ export function evaluateLaneStagnationBreaker(
         ? {
             advisoryNeed: buildLaneStagnationNeedPayload(
               lane,
-              trigger,
+              advisoryTrigger,
               noSubmitTurns,
               identicalPreviewErrorStreak,
               true,

@@ -127,27 +127,35 @@ export function parseGitRemoteUrl(raw: string): ParsedGitRemote | null {
   }
 
   if (/^file:\/\//i.test(trimmed)) {
-    if (trimmed.includes("?") || trimmed.includes("#") || /%(?![0-9A-Fa-f]{2})/.test(trimmed)) {
+    if (
+      trimmed.includes("\\") ||
+      trimmed.includes("?") ||
+      trimmed.includes("#") ||
+      /%(?![0-9A-Fa-f]{2})/.test(trimmed)
+    ) {
       return null;
     }
+    const match = /^file:\/\/([^/]*)(\/.*)$/i.exec(trimmed);
+    if (!match) return null;
+    const rawAuthority = match[1] ?? "";
+    const rawPath = match[2] ?? "";
+    if (rawAuthority.includes("@") || rawAuthority.includes(":")) return null;
+    const host = rawAuthority.toLowerCase();
+    if (host !== "" && host !== "localhost") return null;
+    let repoPath: string;
     try {
-      const u = new URL(trimmed);
-      if (u.protocol !== "file:") return null;
-      if (u.username || u.password || u.port || u.search || u.hash) return null;
-      const host = normalizeGitHost(u.host);
-      if (host && host !== "localhost") return null;
-      const repoPath = decodeURIComponent(u.pathname);
-      if (!repoPath || hasControlChars(repoPath)) return null;
-      return {
-        transport: "local",
-        host: "",
-        repoPath,
-        hasEmbeddedCredentials: false,
-        raw: trimmed,
-      };
+      repoPath = decodeURIComponent(rawPath);
     } catch {
       return null;
     }
+    if (!repoPath || repoPath.includes("\\") || hasControlChars(repoPath)) return null;
+    return {
+      transport: "local",
+      host: "",
+      repoPath,
+      hasEmbeddedCredentials: false,
+      raw: trimmed,
+    };
   }
 
   if (

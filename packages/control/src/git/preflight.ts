@@ -737,13 +737,15 @@ export async function probeRemoteAccess(
   const timeoutMs = opts.timeoutMs ?? DEFAULT_GIT_PREFLIGHT_TIMEOUT_MS;
   const activeSecrets = extractAuthSecrets(auth);
 
+  const effectiveRemoteUrl = canonicalLocalPath ?? trimmed;
+
   // 1. Readability check via non-mutating git ls-remote (10s default timeout).
   let lsOut: S;
   try {
     const res = await runGitWithAuth(
-      ["ls-remote", "--heads", "--tags", "--symref", "--", trimmed],
+      ["ls-remote", "--heads", "--tags", "--symref", "--", effectiveRemoteUrl],
       {
-        remoteUrl: trimmed,
+        remoteUrl: effectiveRemoteUrl,
         auth,
         timeoutMs,
         allowLoopback: opts.allowLoopback,

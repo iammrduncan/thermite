@@ -851,13 +851,15 @@ function resolveNeedRun(
           ...lRest
         } = l;
         const unpause =
+          prev.advisory !== true &&
           l.status === "paused" &&
-          (prevPauseReason === "worker_blocked" || prevPauseReason === "goal_stalled");
+          (prevPauseReason === "worker_blocked" || prevPauseReason === "goal_stalled") &&
+          !hasOpenWorkerBlockedOnLane(s, run.runId, lid, prev.needId);
         const nextLane: S.LaneState = {
           ...lRest,
           status: unpause ? "active" : l.status,
           ...(!unpause && prevPauseReason !== undefined ? { pauseReason: prevPauseReason } : {}),
-          ...(prev.advisory === true
+          ...(prev.advisory === true || (l.status === "paused" && !unpause)
             ? l.workingPhase !== undefined
               ? { workingPhase: l.workingPhase }
               : {}

@@ -167,6 +167,46 @@ describe("parseGitRemoteUrl", () => {
       hasEmbeddedCredentials: false,
       raw: "file:///srv/repos/demo.git",
     });
+
+    assert.deepEqual(parseGitRemoteUrl("file://LOCALHOST/srv/repos/my%20repo.git"), {
+      transport: "local",
+      host: "",
+      repoPath: "/srv/repos/my repo.git",
+      hasEmbeddedCredentials: false,
+      raw: "file://LOCALHOST/srv/repos/my%20repo.git",
+    });
+
+    // Preserve `..` and `%2e%2e` segments intact for POSIX symlink-aware canonicalization.
+    assert.equal(
+      parseGitRemoteUrl("file:///allowed/symlink_to_blocked/../secret")?.repoPath,
+      "/allowed/symlink_to_blocked/../secret",
+    );
+    assert.equal(
+      parseGitRemoteUrl("file:///allowed/symlink_to_blocked/%2e%2e/secret")?.repoPath,
+      "/allowed/symlink_to_blocked/../secret",
+    );
+  });
+
+  it("rejects file:// URLs with backslashes, unsafe authorities, queries, fragments, or control chars", () => {
+    for (const bad of [
+      "file:///etc/thermite\\..\\..\\tmp\\safe",
+      "file:///etc/thermite%5c..%5c..%5ctmp%5csafe",
+      "file:///tmp/safe?query",
+      "file:///tmp/safe#frag",
+      "file:///tmp/%ZZ",
+      "file:///tmp/%c0%af",
+      "file:///tmp/null%00byte",
+      "file:///tmp/nl%0abyte",
+      "file://user@localhost/tmp/safe",
+      "file://localhost:80/tmp/safe",
+      "file://:80/tmp/safe",
+      "file://evil.example/tmp/safe",
+      "file://127.0.0.1/tmp/safe",
+      "file://localhost",
+      "file://",
+    ]) {
+      assert.equal(parseGitRemoteUrl(bad), null, `expected ${JSON.stringify(bad)} to be rejected`);
+    }
   });
 
   it("flags embedded credentials in HTTP/HTTPS and SSH-with-password URLs", () => {

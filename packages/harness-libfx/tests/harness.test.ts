@@ -33,7 +33,7 @@ const baseSpec = (overrides?: Partial<HarnessSessionSpec>): HarnessSessionSpec =
 });
 
 describe("harness-libfx runtime isolation options (B12 / REQ-199)", () => {
-  it("resolveLibfxRuntimePaths scrubs home and omits workspaceRoot when workspaceDir is undefined", () => {
+  it("resolveLibfxRuntimePaths scrubs home and falls back workspaceRoot to home when workspaceDir is undefined", () => {
     const tmpScratch = path.join(os.tmpdir(), "thermite-harness-scratch");
     const tmpWs = path.join(os.tmpdir(), "thermite-harness-ws");
     const w = resolveLibfxRuntimePaths({ workspaceDir: tmpWs }, { scratchDir: tmpScratch });
@@ -41,15 +41,17 @@ describe("harness-libfx runtime isolation options (B12 / REQ-199)", () => {
     assert.notEqual(w.home, os.homedir());
 
     const adv = resolveLibfxRuntimePaths({ workspaceDir: undefined }, { scratchDir: tmpScratch });
-    assert.equal(adv.home, path.resolve(tmpScratch));
-    assert.equal("workspaceRoot" in adv, false);
+    assert.deepEqual(adv, {
+      home: path.resolve(tmpScratch),
+      workspaceRoot: path.resolve(tmpScratch),
+    });
 
     const blank = resolveLibfxRuntimePaths({ workspaceDir: "   " }, {});
-    assert.equal(blank.home, path.join(os.tmpdir(), "thermite-libfx-home"));
-    assert.equal("workspaceRoot" in blank, false);
+    const defaultHome = path.join(os.tmpdir(), "thermite-libfx-home");
+    assert.deepEqual(blank, { home: defaultHome, workspaceRoot: defaultHome });
   });
 
-  it("forwards scrubbed home and optional workspaceRoot into createFxEngine for worker, advisor, and gateway turns", async () => {
+  it("forwards scrubbed home and isolated workspaceRoot into createFxEngine for worker, advisor, and gateway turns", async () => {
     const captured: FxEngineRuntimeOptions[] = [];
     const scratchDir = path.join(os.tmpdir(), "thermite-harness-home-test");
     const workspaceDir = path.join(os.tmpdir(), "thermite-harness-worktree-test");
@@ -84,9 +86,9 @@ describe("harness-libfx runtime isolation options (B12 / REQ-199)", () => {
     assert.equal(captured[0]?.home, path.resolve(scratchDir));
     assert.equal(captured[0]?.workspaceRoot, path.resolve(workspaceDir));
     assert.equal(captured[1]?.home, path.resolve(scratchDir));
-    assert.equal("workspaceRoot" in (captured[1] ?? {}), false);
+    assert.equal(captured[1]?.workspaceRoot, path.resolve(scratchDir));
     assert.equal(captured[2]?.home, path.resolve(scratchDir));
-    assert.equal("workspaceRoot" in (captured[2] ?? {}), false);
+    assert.equal(captured[2]?.workspaceRoot, path.resolve(scratchDir));
   });
 
   it("real Fx.createFxEngine accepts scrubbed home and optional workspaceRoot for worker and advisor turns", async () => {

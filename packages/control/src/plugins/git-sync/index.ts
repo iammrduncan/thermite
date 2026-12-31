@@ -599,13 +599,20 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
         assertSafeRemote(rem.pushTarget);
 
         const parsedEffectivePush = parseGitRemoteUrl(rem.effectivePushUrl);
-        if (isLocal(rem.effectivePushUrl) || parsedEffectivePush?.transport === "local") {
-          await assertAllowedLocalPushTarget(rem.effectivePushUrl, bare);
+        const isLocalPushTarget = parsedEffectivePush
+          ? parsedEffectivePush.transport === "local"
+          : isLocal(rem.effectivePushUrl);
+        let pushTargetArg = rem.pushTarget;
+        let effectivePushUrl = rem.effectivePushUrl;
+        if (isLocalPushTarget) {
+          const canonicalLocal = await assertAllowedLocalPushTarget(rem.effectivePushUrl, bare);
+          effectivePushUrl = canonicalLocal;
+          pushTargetArg = canonicalLocal;
         }
 
         let pushAuth: GitAuthContext | null = null;
-        if (deps.resolveAuth && !isLocal(rem.effectivePushUrl)) {
-          pushAuth = await deps.resolveAuth(rem.effectivePushUrl, explicitCredId);
+        if (deps.resolveAuth && !isLocalPushTarget) {
+          pushAuth = await deps.resolveAuth(effectivePushUrl, explicitCredId);
           if (pushAuth) {
             redact.push(...extractAuthSecrets(pushAuth));
             if (!apiAuth && pushAuth.kind === "https_pat") apiAuth = pushAuth;
@@ -633,13 +640,14 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
         const pOpts: P.GitExecOptions = pushAuth
           ? {
               auth: pushAuth,
-              remoteUrl: rem.effectivePushUrl,
+              remoteUrl: effectivePushUrl,
               allowLoopback: deps.allowLoopback,
               resolveHost: deps.resolveHost,
               redact,
             }
           : {
-              env: await httpsAuthEnv(t, rem.effectivePushUrl, rem.forge, forgeTok, redact),
+              remoteUrl: effectivePushUrl,
+              env: await httpsAuthEnv(t, effectivePushUrl, rem.forge, forgeTok, redact),
               redact,
             };
         const defaultBranch = P.normalizeBranchRef(`thermite/${run.campaignId}/${run.runId}`);
@@ -653,7 +661,7 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
             "push",
             ...(atomic ? ["--atomic"] : []),
             "--",
-            rem.pushTarget,
+            pushTargetArg,
             ...refspecs,
           ];
           try {
@@ -670,7 +678,7 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
             }
             const lsOut = await P.gitDir(
               bare,
-              ["ls-remote", "--heads", "--", rem.pushTarget, headRef],
+              ["ls-remote", "--heads", "--", pushTargetArg, headRef],
               pOpts,
             ).catch(() => "");
             const oldSha = /^([0-9a-f]{40})\s+/i.exec(lsOut.trim())?.[1];
@@ -682,7 +690,7 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
               ...(atomic ? ["--atomic"] : []),
               leaseArg,
               "--",
-              rem.pushTarget,
+              pushTargetArg,
               ...refspecs,
             ];
             await P.gitDir(bare, retryArgs, pOpts);
@@ -833,9 +841,11 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
       const run = deps.getRun(input.runId);
       if (!run) throw nfE(`Run "${input.runId}" not found`);
       const bare = bareOf(run);
+      let canonicalLocalTarget: string | undefined;
       if (parsed.transport === "local") {
-        await assertAllowedLocalPushTarget(targetUrl, bare);
+        canonicalLocalTarget = await assertAllowedLocalPushTarget(targetUrl, bare);
       }
+      const effectiveTargetUrl = canonicalLocalTarget ?? targetUrl;
       const defaultBranch = runBranch(run);
       const branch = input.branch ? P.normalizeBranchRef(input.branch, "branch") : defaultBranch;
       const headRef = `refs/heads/${branch}`;
@@ -872,15 +882,18 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
 
       const redact = extractAuthSecrets(pushAuth);
       try {
-        await runGitWithAuth(["--git-dir", bare, "push", "--", targetUrl, `${sha}:${headRef}`], {
-          remoteUrl: targetUrl,
-          auth: pushAuth,
-          allowLoopback: deps.allowLoopback,
-          resolveHost: deps.resolveHost,
-          redact,
-          dataDir: deps.dataDir,
-          allowLocal: isLocalPushAllowed(),
-        });
+        await runGitWithAuth(
+          ["--git-dir", bare, "push", "--", effectiveTargetUrl, `${sha}:${headRef}`],
+          {
+            remoteUrl: effectiveTargetUrl,
+            auth: pushAuth,
+            allowLoopback: deps.allowLoopback,
+            resolveHost: deps.resolveHost,
+            redact,
+            dataDir: deps.dataDir,
+            allowLocal: isLocalPushAllowed(),
+          },
+        );
       } catch (err) {
         if (isThermiteError(err)) throw err;
         const raw = err instanceof Error ? err.message : String(err);

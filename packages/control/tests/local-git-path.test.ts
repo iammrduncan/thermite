@@ -117,6 +117,28 @@ describe("Wave 0: assertSafeLocalGitPath confinement (B3 / REQ-198)", () => {
       "FORBIDDEN",
       "dot-dot traversal across symlinked dir into nested dataDir",
     );
+    // file:// URLs with symlink-then-.. or %2e%2e must NOT be lexically collapsed before symlink resolution
+    await expectCode(
+      () =>
+        assertSafeLocalGitPath(`file://${path.join(tmpRoot, "a")}/../control-data/missing`, {
+          dataDir: nestedData,
+        }),
+      "FORBIDDEN",
+      "file:// symlink traversal with ..",
+    );
+    await expectCode(
+      () =>
+        assertSafeLocalGitPath(`file://${path.join(tmpRoot, "a")}/%2e%2e/control-data/missing`, {
+          dataDir: nestedData,
+        }),
+      "FORBIDDEN",
+      "file:// symlink traversal with %2e%2e",
+    );
+    await expectCode(
+      () => assertSafeLocalGitPath(`file://${liveLink}/../secret`, { dataDir }),
+      "FORBIDDEN",
+      "file:// symlink to dataDir/repos with ../secret",
+    );
 
     await expectCode(
       () => assertSafeLocalGitPath(safeRepoDir, { dataDir, allowLocal: false }),
@@ -130,7 +152,7 @@ describe("Wave 0: assertSafeLocalGitPath confinement (B3 / REQ-198)", () => {
     );
   });
 
-  it("rejects malformed paths, remote URLs, and invalid file:// authorities with VALIDATION_ERROR", async () => {
+  it("rejects malformed paths, remote URLs, backslashes, and invalid file:// authorities with VALIDATION_ERROR", async () => {
     for (const bad of [
       "",
       "  ",
@@ -139,6 +161,10 @@ describe("Wave 0: assertSafeLocalGitPath confinement (B3 / REQ-198)", () => {
       "/tmp/a\nb",
       "file://evil.example/r.git",
       "file://127.0.0.1/r.git",
+      "file://user@localhost/tmp/safe",
+      "file://localhost:80/tmp/safe",
+      "file:///etc/thermite\\..\\..\\tmp\\safe",
+      "file:///etc/thermite%5c..%5c..%5ctmp%5csafe",
       "file:///tmp/safe#/../secret.git",
       "file:///tmp/safe?../secret.git",
       "file:///%76ar/lib/thermite/data/repos/%ZZ/..",

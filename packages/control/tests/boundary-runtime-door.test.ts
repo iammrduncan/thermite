@@ -24,7 +24,7 @@ import {
   SAFE_BUILD_CACHE_VOLUME_RE,
   type WallBoundary,
 } from "@thermite/core";
-import type { JobDispatchPayload } from "../src/bus/index.ts";
+import { type JobDispatchPayload, parseJobResultMessage } from "../src/bus/index.ts";
 import { createControlDoor } from "../src/door/handlers.ts";
 import { getLocalHostStatus } from "../src/door/local-host.ts";
 import { EXAMPLES } from "../src/door/portal.ts";
@@ -41,6 +41,7 @@ import {
   buildCacheVolumeNameForEpoch,
   buildJobCacheMounts,
   buildJobSecurityEnvelope,
+  checkRunnerVersionForRuntimeFeatures,
   explainNoMachine,
   formatRecentRunnerFeedback,
   type JobSecurityEnvelopeInput,
@@ -92,6 +93,7 @@ function mkMachine(o: Partial<MachineState> & { machineId: string }): MachineSta
       { id: "cpu-0", kind: "cpu", name: "CPU", cpuCores: 8, memoryBytes: 16 * 1024 ** 3 },
     ],
     activeJobs: o.activeJobs ?? [],
+    ...(o.runnerVersion ? { runnerVersion: o.runnerVersion } : {}),
     ...(o.runtimeCapabilities ? { runtimeCapabilities: o.runtimeCapabilities } : {}),
     enrolledAt: o.enrolledAt ?? 1000,
   };
@@ -1340,6 +1342,330 @@ describe("Boundary hardening: runtime, Door, REST, notebooks & Thermy (REQ-196..
         false,
       );
     } finally {
+      await sql.end();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("Should-fix #10 & #13 + Blocker #1: advisory need auto-resume, structured runtimeImageTag + deviceIds:[] + empty-tag non-caching, and <1.0.0-alpha.5 dispatch guard", async () => {
+    // 1. parseJobResultMessage preserves valid localhost/thermite-rt:* tag and strips spoofed tags
+    const validTag = "localhost/thermite-rt:0123456789abcdef";
+    assert.equal(
+      parseJobResultMessage({
+        jobId: "j1",
+        machineId: "m1",
+        outcome: "ok",
+        runtimeImageTag: `  ${validTag}  `,
+      }).runtimeImageTag,
+      validTag,
+    );
+    assert.equal(
+      parseJobResultMessage({
+        jobId: "j1",
+        machineId: "m1",
+        outcome: "ok",
+        runtimeImageTag: "evil.registry/pwn:latest",
+      }).runtimeImageTag,
+      undefined,
+    );
+
+    // 2. Blocker #1: checkRunnerVersionForRuntimeFeatures & buildJobSecurityEnvelope fail closed for < 1.0.0-alpha.5 runners
+    const mfAlpha5 = parseCampaignYaml(
+      'name: a5\nmode: goal\ndevice: cpu\neditable_paths: [src/**]\nruntime:\n  image: alpine:3.20\n  mounts: [{ artifact: pub-ds, target: /data/pub, provider: prov-a }]\njudge:\n  hidden:\n    mounts: [{ artifact: hid-ds, target: /data/hid, provider: prov-b }]\ngoals: [{ id: g1, run: "true" }]\n',
+    ).manifest as CampaignManifest;
+    const oldRunner = mkMachine({
+      machineId: "m-alpha4",
+      runnerVersion: "1.0.0-alpha.4",
+    });
+    const newRunner = mkMachine({
+      machineId: "m-alpha5",
+      runnerVersion: "1.0.0-alpha.5",
+    });
+    const mkEnvIn = (
+      targetMachine: MachineState,
+      over: Partial<JobSecurityEnvelopeInput> = {},
+    ): JobSecurityEnvelopeInput => ({
+      jobId: "j-a5",
+      runId: "r-a5",
+      judgeEpoch: 1,
+      manifest: mfAlpha5,
+      snapshot: null,
+      targetMachine,
+      executionRole: "judge",
+      isCleanRoom: false,
+      includeHidden: true,
+      timeoutMs: 30_000,
+      controlBaseUrl: "http://127.0.0.1:8800",
+      issueArtifactPrepToken: async (pid) => `tok-${pid}`,
+      ...over,
+    });
+
+    // Hidden mounts denied on alpha.4
+    const errHidden = await buildJobSecurityEnvelope(mkEnvIn(oldRunner));
+    assert.equal(errHidden.ok, false);
+    if (!errHidden.ok) {
+      assert.match(errHidden.error, /1\.0\.0-alpha\.4.*join\.sh --upgrade/i);
+      assert.match(errHidden.error, /hiddenArtifactMounts/);
+    }
+    // Multi-provider artifactPrepTokens denied on alpha.4 even without hidden mounts
+    const mfMultiProv = parseCampaignYaml(
+      'name: mp\nmode: goal\ndevice: cpu\neditable_paths: [src/**]\nruntime:\n  image: alpine:3.20\n  mounts:\n    - { artifact: ds-a, target: /data/a, provider: prov-a }\n    - { artifact: ds-b, target: /data/b, provider: prov-b }\ngoals: [{ id: g1, run: "true" }]\n',
+    ).manifest as CampaignManifest;
+    const errMulti = await buildJobSecurityEnvelope(
+      mkEnvIn(oldRunner, { manifest: mfMultiProv, includeHidden: false }),
+    );
+    assert.equal(errMulti.ok, false);
+    if (!errMulti.ok) {
+      assert.match(errMulti.error, /multi-provider.*join\.sh --upgrade/i);
+    }
+    // Prepared localhost/thermite-rt:* tag denied on alpha.4
+    const mfPlain = parseCampaignYaml(
+      'name: plain\nmode: goal\ndevice: cpu\neditable_paths: [src/**]\ngoals: [{ id: g1, run: "true" }]\n',
+    ).manifest as CampaignManifest;
+    const errPrepTag = await buildJobSecurityEnvelope(
+      mkEnvIn(oldRunner, { manifest: mfPlain, includeHidden: false, preparedImage: validTag }),
+    );
+    assert.equal(errPrepTag.ok, false);
+    if (!errPrepTag.ok) {
+      assert.match(errPrepTag.error, /localhost\/thermite-rt:\*.*join\.sh --upgrade/i);
+    }
+    // Standard single-provider non-hidden public image STILL allowed on alpha.4
+    const mfSingleProv = parseCampaignYaml(
+      'name: sp\nmode: goal\ndevice: cpu\neditable_paths: [src/**]\nruntime:\n  image: alpine:3.20\n  mounts: [{ artifact: ds-a, target: /data/a, provider: prov-a }]\ngoals: [{ id: g1, run: "true" }]\n',
+    ).manifest as CampaignManifest;
+    assert.equal(
+      (
+        await buildJobSecurityEnvelope(
+          mkEnvIn(oldRunner, { manifest: mfSingleProv, includeHidden: false }),
+        )
+      ).ok,
+      true,
+    );
+    // alpha.5 and unversioned mock runners pass all 3 checks
+    assert.equal((await buildJobSecurityEnvelope(mkEnvIn(newRunner))).ok, true);
+    assert.equal(
+      checkRunnerVersionForRuntimeFeatures(newRunner, {
+        image: validTag,
+        hiddenArtifactMounts: [{ artifact: "h", target: "/h" }],
+        artifactPrepTokens: { a: "1", b: "2" },
+      }),
+      null,
+    );
+
+    // 3. Should-fix #13 + #10 E2E: structured runtimeImageTag without logs, deviceIds: [], never cache "", and advisory Need does not block paused-run auto-resume
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-sf13-e2e-"));
+    const repo = await initBareRepo(tmp, "sf13-repo", { "src/a.txt": "v0\n" });
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const dispatched: JobDispatchPayload[] = [];
+    let prepCount = 0;
+    const rt = await bootControlRuntime({
+      dataDir: path.join(tmp, "data"),
+      sql,
+      bus,
+      port: 0,
+      noAuthLoopback: true,
+      trialPollMs: 10,
+      maxAttemptsPerRun: 1,
+      connectRetries: 1,
+      retryDelayMs: 10,
+      harness: makeStubHarness(async (spec) => {
+        const wr = spec.tools.find((t) => t.name === "write_file");
+        await wr?.execute(
+          { path: "src/a.txt", content: "v1\n" },
+          { callId: "w1", signal: new AbortController().signal },
+        );
+        await submitWorkerTools(spec.tools, { goalId: "g1", summary: "v1", callIdPrefix: "sf13" });
+        return "submitted";
+      }),
+      onLog: () => {},
+    });
+    const origDispatch = bus.dispatchJob.bind(bus);
+    bus.dispatchJob = async (machineId, payload, opts) => {
+      dispatched.push(payload);
+      const res = await origDispatch(machineId, payload, opts);
+      const port = bus.createRunnerPort(machineId);
+      setTimeout(() => {
+        if (payload.kind === "self_test") {
+          const artifactsDigest = createHash("sha256")
+            .update(`proof:${payload.jobId}`)
+            .digest("hex");
+          void port.publishJobResult({
+            jobId: payload.jobId,
+            machineId,
+            outcome: "ok",
+            artifactsDigest,
+            selfTestNonce: payload.selfTestNonce,
+            wallBoundary: "container",
+          });
+          return;
+        }
+        if (payload.executionRole === "prepare") {
+          prepCount += 1;
+          // First prepare returns NO tag and emits NO log lines -> must NOT cache ""!
+          // Second prepare returns structured runtimeImageTag with ZERO log lines -> must resolve tag!
+          void port.publishJobResult({
+            jobId: payload.jobId,
+            runId: payload.runId,
+            machineId,
+            outcome: "ok",
+            runtimeImageDigest: `sha256:${"d".repeat(64)}`,
+            ...(prepCount >= 2 ? { runtimeImageTag: validTag } : {}),
+          });
+          return;
+        }
+        if (payload.kind === "worker_preview") {
+          void port.publishJobResult({
+            jobId: payload.jobId,
+            runId: payload.runId,
+            machineId,
+            outcome: "ok",
+            stepResults: (payload.steps ?? []).map((s) => ({
+              id: s.id,
+              kind: s.kind,
+              outcome: "ok" as const,
+              exitCode: 0,
+              durationMs: 5,
+            })),
+            exitCode: 0,
+          });
+          return;
+        }
+        const isBase = payload.laneId === "epoch-baseline";
+        void port.publishJobResult({
+          jobId: payload.jobId,
+          runId: payload.runId,
+          machineId,
+          outcome: "ok",
+          stepResults: [
+            {
+              id: "g1",
+              kind: "goal",
+              outcome: isBase ? "invalid" : "ok",
+              exitCode: isBase ? 1 : 0,
+              durationMs: 5,
+            },
+          ],
+          exitCode: 0,
+        });
+      }, 5);
+      return res;
+    };
+    try {
+      await rt.server.providerStore?.connectProvider({
+        id: "prv_sf13",
+        kind: "ollama",
+        name: "Local",
+        authKind: "local_http",
+        apiShape: "openai_chat",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "m-sf13", modelIds: ["m-sf13"] },
+        enabled: true,
+      });
+      await rt.server.providerStore?.setWorkspaceDefaultProviderId("prv_sf13");
+      const tok = await rt.server.door.execute(
+        "machines.token_create",
+        { label: "iso-sf13" },
+        AUTH(),
+      );
+      const enr = await rt.server.door.execute(
+        "machines.enroll",
+        {
+          token: tok.token,
+          publicKey: createUser().getPublicKey(),
+          name: "iso-sf13",
+          wallPlugin: "wall-container",
+          wallVersion: "1.0.0",
+          wallBoundary: "container",
+          devices: [{ id: "cpu-0", kind: "cpu", name: "CPU", cpuCores: 4 }],
+        },
+        AUTH(),
+      );
+      await bus
+        .createRunnerPort(enr.machineId)
+        .publishHeartbeat({ devices: [{ id: "cpu-0", drained: true }], activeJobs: [] });
+      await waitFor(() => Boolean(rt.server.record.getState().machines[enr.machineId]?.wallPassed));
+
+      const yaml = `name: sf13-e2e\nmode: goal\nrepo: "${repo.bare}"\ndevice: cpu\neditable_paths: [src/**]\nruntime:\n  dockerfile_inline: |\n    FROM alpine:3.20\n    RUN echo ok\ngoals: [{ id: g1, run: "true" }]\ngit: { onChampion: none }\n`;
+      const cmp = await rt.server.door.execute("campaigns.create", { name: "sf13", yaml }, AUTH());
+      const started = await rt.server.door.execute(
+        "runs.start",
+        { campaignId: cmp.campaignId, live: false },
+        AUTH(),
+      );
+      await waitFor(
+        () => rt.server.record.getState().runs[started.runId]?.status === "completed",
+        10_000,
+      );
+
+      const preps = dispatched.filter((j) => j.executionRole === "prepare");
+      assert.ok(
+        preps.length >= 2,
+        `empty tag on first prepare must not be cached (saw ${preps.length} prepares)`,
+      );
+      for (const pj of preps) {
+        assert.deepEqual(pj.deviceIds, [], "prepare job must use deviceIds: []");
+      }
+      const judgeJobs = dispatched.filter(
+        (j) =>
+          (j.executionRole === "judge" || j.executionRole === "clean_room") &&
+          j.laneId !== "epoch-baseline",
+      );
+      assert.ok(judgeJobs.length >= 1);
+      for (const jj of judgeJobs) {
+        assert.equal(
+          jj.runtime?.image,
+          validTag,
+          "subsequent jobs must use structured runtimeImageTag without needing log scraping",
+        );
+      }
+
+      // Should-fix #10 (runtime): open advisory Need must not block auto-resuming a paused run when its blocking Need resolves
+      const pauseRunId = "run-adv-autoresume";
+      await rt.server.record.dispatch({
+        type: "run.created",
+        runId: pauseRunId,
+        campaignId: cmp.campaignId,
+        mode: "goal",
+        config: { mode: "goal", live: false, gitPolicy: { onChampion: "none" } },
+      });
+      await rt.server.record.dispatch({
+        type: "run.status_changed",
+        runId: pauseRunId,
+        status: "paused",
+        reason: "custom_need",
+        actor: { principalId: "owner:bnd", principalKind: "owner_session" },
+      });
+      await rt.server.record.dispatch({
+        type: "need.opened",
+        needId: "need-adv-open",
+        runId: pauseRunId,
+        kind: "worker_blocked",
+        advisory: true,
+        scope: { laneId: "lane-1" },
+        summary: "Advisory stall",
+      });
+      await rt.server.record.dispatch({
+        type: "need.opened",
+        needId: "need-blk-custom",
+        runId: pauseRunId,
+        kind: "custom",
+        scope: {},
+        summary: "Blocking owner review",
+      });
+      // Resolving the blocking Need while advisory Need stays open MUST auto-resume run to "running"
+      await rt.server.record.dispatch({
+        type: "need.resolved",
+        needId: "need-blk-custom",
+        runId: pauseRunId,
+        resolution: "resume",
+        actor: { principalId: "owner:bnd", principalKind: "owner_session" },
+      });
+      await waitFor(() => rt.server.record.getState().runs[pauseRunId]?.status === "running");
+      assert.equal(rt.server.record.getState().needs["need-adv-open"]?.status, "open");
+    } finally {
+      await rt.close();
+      await bus.close();
       await sql.end();
       await fs.rm(tmp, { recursive: true, force: true });
     }

@@ -353,6 +353,7 @@ describe("Generic disk plugin loader (packages/control/src/plugins/loader.ts)", 
         assert.deepEqual(
           (await rt1.server.door.execute("plugins.list", {}, auth)).plugins.filter(
             (p) =>
+              p.name !== "git-sync" &&
               p.name !== "nats" &&
               p.name !== "dashboards" &&
               p.name !== "notebooks" &&

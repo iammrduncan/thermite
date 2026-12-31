@@ -124,7 +124,7 @@ import {
   type PricingSettings,
   resolvePricingSettings,
 } from "@thermite/core/providers";
-import type { SystemRegistryKey } from "@thermite/core/registries";
+import { compareSemver, parseSemver, type SystemRegistryKey } from "@thermite/core/registries";
 import {
   DEFAULT_AGENT_TRACE_TURN_MAX_BYTES,
   type LogLevel,
@@ -1667,6 +1667,40 @@ export type JobSecurityEnvelopeResult =
     }>
   | Readonly<{ ok: false; error: string }>;
 
+export const MIN_ALPHA5_RUNNER_FEATURES_VERSION = "1.0.0-alpha.5";
+const LOCAL_THERMITE_RT_TAG_RE = /^localhost\/thermite-rt:[a-f0-9]{16}$/;
+const LOCAL_THERMITE_RT_TAG_LOG_RE =
+  /(?:^|\s)(?:image|tag)=(localhost\/thermite-rt:[a-f0-9]{16})(?=\s|$)/;
+
+export function checkRunnerVersionForRuntimeFeatures(
+  machine: Pick<MachineState, "machineId" | "runnerVersion">,
+  runtime: JobDispatchRuntime | undefined,
+  opts?: Readonly<{ minVersion?: string; requiresPreparedLocalImage?: boolean }>,
+): string | null {
+  const rawVer = machine.runnerVersion?.trim();
+  if (!rawVer) return null;
+  const parsed = parseSemver(rawVer);
+  if (!parsed) return null;
+  const minVersion = opts?.minVersion ?? MIN_ALPHA5_RUNNER_FEATURES_VERSION;
+  if (compareSemver(parsed.raw, minVersion) >= 0) return null;
+
+  const missing: string[] = [];
+  if (runtime?.hiddenArtifactMounts?.length) {
+    missing.push("runtime.hiddenArtifactMounts");
+  }
+  if (runtime?.artifactPrepTokens && Object.keys(runtime.artifactPrepTokens).length > 1) {
+    missing.push("multi-provider runtime.artifactPrepTokens");
+  }
+  if (
+    opts?.requiresPreparedLocalImage ||
+    (runtime?.image && LOCAL_THERMITE_RT_TAG_RE.test(runtime.image))
+  ) {
+    missing.push("prepared localhost/thermite-rt:* image tags");
+  }
+  if (missing.length === 0) return null;
+  return `FORBIDDEN: Machine "${machine.machineId}" runs thermite-runner ${parsed.raw} (< ${minVersion}), which does not support ${missing.join(", ")}. Upgrade the runner via join.sh --upgrade before dispatching this job.`;
+}
+
 export async function buildJobSecurityEnvelope(
   i: JobSecurityEnvelopeInput,
 ): Promise<JobSecurityEnvelopeResult> {
@@ -1710,6 +1744,32 @@ export async function buildJobSecurityEnvelope(
       error: `FORBIDDEN: Machine "${i.targetMachine.machineId}" runs wall-host (boundary=app) and refuses hidden judge inputs unless allowHostHiddenInputs: true is configured on the runner.`,
     };
   }
+  const stripCache =
+    i.isCleanRoom || hasAnyHidden || resolveBuildCacheDomain(i.executionRole) === null;
+  const cacheMounts = buildJobCacheMounts(i.manifest, i.runId, i.judgeEpoch, i.isCleanRoom, {
+    executionRole: i.executionRole,
+    hasAnyHidden,
+  });
+  const baseRuntime = buildJobDispatchRuntime(i.manifest, i.snapshot, i.controlBaseUrl, {
+    stripCache,
+    ...(i.preparedImage ? { preparedImage: i.preparedImage } : {}),
+    ...(hiddenArtifactMounts.length ? { hiddenArtifactMounts } : {}),
+  });
+  const preTokenCompatErr = checkRunnerVersionForRuntimeFeatures(i.targetMachine, baseRuntime);
+  if (preTokenCompatErr) {
+    return { ok: false, error: preTokenCompatErr };
+  }
+  const runtime = await attachArtifactPrepTokens(
+    baseRuntime,
+    i.jobId,
+    i.targetMachine.machineId,
+    i.timeoutMs,
+    i.issueArtifactPrepToken,
+  );
+  const postTokenCompatErr = checkRunnerVersionForRuntimeFeatures(i.targetMachine, runtime);
+  if (postTokenCompatErr) {
+    return { ok: false, error: postTokenCompatErr };
+  }
   let hiddenJobToken = "";
   let hiddenRepo: JobHiddenRepoSpec | undefined;
   if (wantsHiddenRepo && i.hiddenRepoMirrored && i.issueHiddenGitToken) {
@@ -1727,23 +1787,6 @@ export async function buildJobSecurityEnvelope(
       ...(i.hiddenRepoMirrored.mountAt ? { mountAt: i.hiddenRepoMirrored.mountAt } : {}),
     };
   }
-  const stripCache =
-    i.isCleanRoom || hasAnyHidden || resolveBuildCacheDomain(i.executionRole) === null;
-  const cacheMounts = buildJobCacheMounts(i.manifest, i.runId, i.judgeEpoch, i.isCleanRoom, {
-    executionRole: i.executionRole,
-    hasAnyHidden,
-  });
-  const runtime = await attachArtifactPrepTokens(
-    buildJobDispatchRuntime(i.manifest, i.snapshot, i.controlBaseUrl, {
-      stripCache,
-      ...(i.preparedImage ? { preparedImage: i.preparedImage } : {}),
-      ...(hiddenArtifactMounts.length ? { hiddenArtifactMounts } : {}),
-    }),
-    i.jobId,
-    i.targetMachine.machineId,
-    i.timeoutMs,
-    i.issueArtifactPrepToken,
-  );
   return {
     ok: true,
     allowHidden,
@@ -2987,8 +3030,6 @@ export async function bootControlRuntime(
       string,
       Promise<Readonly<{ ok: true; tag: string } | { ok: false; error: string }>>
     >();
-    const LOCAL_THERMITE_RT_TAG_RE =
-      /(?:^|\s)(?:image|tag)=(localhost\/thermite-rt:[a-f0-9]{16})(?=\s|$)/;
     const hbWaiters = new Set<() => void>();
     let bootGraceUntil = 0;
     let inBusHeartbeat = 0;
@@ -4489,10 +4530,36 @@ export async function bootControlRuntime(
       let [prepToken, capturedTag] = ["", ""];
       const unsub = srv.logIngestWriter.subscribe((frame) => {
         if (frame.jobId !== p.jobId || !frame.message) return;
-        const m = LOCAL_THERMITE_RT_TAG_RE.exec(frame.message);
+        const m = LOCAL_THERMITE_RT_TAG_LOG_RE.exec(frame.message);
         if (m?.[1]) capturedTag = m[1];
       });
       try {
+        // LOCKED Q4B: prepare jobs NEVER receive judge.hidden.mounts or build caches.
+        const prepRtBase = await attachArtifactPrepTokens(
+          buildJobDispatchRuntime(p.manifest, p.snapshot, gitBaseUrl(), { stripCache: true }),
+          p.jobId,
+          p.machine.machineId,
+          p.timeoutMs,
+          realPluginHost ? issuePrepTokenFromHost : undefined,
+        );
+        const prepCompatErr = checkRunnerVersionForRuntimeFeatures(p.machine, prepRtBase, {
+          requiresPreparedLocalImage:
+            p.snapshot.dockerfileBytes !== undefined &&
+            !p.manifest.runtime?.image?.trim() &&
+            isContainerIsolatedMachine(p.machine),
+        });
+        if (prepCompatErr) {
+          return {
+            res: {
+              jobId: p.jobId,
+              runId: p.runId,
+              machineId: p.machine.machineId,
+              outcome: "invalid",
+              error: prepCompatErr,
+            },
+            tag: "",
+          };
+        }
         prepToken = srv.jobTokens.issue({
           jobId: p.jobId,
           machineId: p.machine.machineId,
@@ -4500,20 +4567,12 @@ export async function bootControlRuntime(
           executionRole: "prepare",
           ttlMs: Math.max(30_000, p.timeoutMs + 15_000),
         });
-        // LOCKED Q4B: prepare jobs NEVER receive judge.hidden.mounts or build caches.
-        const prepRtBase = await attachArtifactPrepTokens(
-          buildJobDispatchRuntime(p.manifest, p.snapshot, serverUrl, { stripCache: true }),
-          p.jobId,
-          p.machine.machineId,
-          p.timeoutMs,
-          realPluginHost ? issuePrepTokenFromHost : undefined,
-        );
         const deadlineAt = clock.now() + p.timeoutMs;
         const prepPayload: JobDispatchPayload = {
           jobId: p.jobId,
           runId: p.runId,
           laneId: "prepare-runtime",
-          deviceIds: p.deviceIds,
+          deviceIds: [],
           kind: "experiment",
           executionRole: "prepare",
           commitRef: p.commitRef,
@@ -4532,7 +4591,7 @@ export async function bootControlRuntime(
             runId: p.runId,
             laneId: "prepare-runtime",
             machineId: p.machine.machineId,
-            deviceIds: p.deviceIds,
+            deviceIds: [],
             kind: "experiment",
             executionRole: "prepare",
             deadlineAt,
@@ -4547,7 +4606,16 @@ export async function bootControlRuntime(
           throw err;
         }
         const res = await waiter;
-        if (res.outcome === "ok" && p.snapshot.dockerfileBytes !== undefined) {
+        const structuredTag =
+          typeof res.runtimeImageTag === "string" ? res.runtimeImageTag.trim() : "";
+        const resolvedTag =
+          (structuredTag && LOCAL_THERMITE_RT_TAG_RE.test(structuredTag) ? structuredTag : "") ||
+          capturedTag;
+        if (
+          res.outcome === "ok" &&
+          p.snapshot.dockerfileBytes !== undefined &&
+          resolvedTag !== ""
+        ) {
           preparedDockerfileTags.set(
             dockerfilePrepKey(
               p.runId,
@@ -4555,10 +4623,10 @@ export async function bootControlRuntime(
               p.machine.machineId,
               p.snapshot.dockerfileBytes,
             ),
-            capturedTag,
+            resolvedTag,
           );
         }
-        return { res, tag: capturedTag };
+        return { res, tag: resolvedTag };
       } finally {
         unsub();
         coordinatorOwnedJobs.delete(p.jobId);
@@ -4606,6 +4674,36 @@ export async function bootControlRuntime(
             snapshot: snap,
             timeoutMs: prepTimeoutMs,
           });
+          if (res.outcome === "ok" && recordRef) {
+            const curRun = recordRef.getState().runs[p.runId];
+            const prevPrep = curRun?.runtimePrepare;
+            if (
+              prevPrep?.status === "preparing" &&
+              (prevPrep.judgeEpoch === undefined || prevPrep.judgeEpoch === p.judgeEpoch)
+            ) {
+              const resolvedDigest = res.runtimeImageDigest ?? prevPrep.imageDigest;
+              const resolvedCacheHit = res.runtimeCacheHit ?? prevPrep.cacheHit;
+              const resolvedStorage =
+                p.machine.runtimeCapabilities?.artifactStorage ?? prevPrep.storageTarget;
+              await recordRef
+                .dispatch({
+                  type: "run.runtime_prepare_updated",
+                  runId: p.runId,
+                  status: "ready",
+                  stage: "ready",
+                  machineId: p.machine.machineId,
+                  judgeEpoch: p.judgeEpoch,
+                  clearPendingArtifactSync: false,
+                  ...(tag ? { image: tag } : prevPrep.image ? { image: prevPrep.image } : {}),
+                  ...(resolvedDigest ? { imageDigest: resolvedDigest } : {}),
+                  ...(resolvedCacheHit !== undefined ? { cacheHit: resolvedCacheHit } : {}),
+                  ...(resolvedStorage ? { storageTarget: resolvedStorage } : {}),
+                  ...(prevPrep.artifacts ? { artifacts: [...prevPrep.artifacts] } : {}),
+                  detail: `Prepared runtime for Epoch ${p.judgeEpoch} on ${p.machine.machineId}.`,
+                })
+                .catch(() => {});
+            }
+          }
           return res.outcome === "ok"
             ? { ok: true as const, tag }
             : {
@@ -4682,6 +4780,14 @@ export async function bootControlRuntime(
           issuedWireJobIds.add(wireJobId);
           let preparedImage: string | undefined;
           if (canAutoPrepare && p.repoId && p.epochBaseCommitRef) {
+            const prePrepCompatErr = checkRunnerVersionForRuntimeFeatures(
+              p.targetMachine,
+              undefined,
+              { requiresPreparedLocalImage: true },
+            );
+            if (prePrepCompatErr) {
+              return { ok: false, outcome: "invalid", error: prePrepCompatErr };
+            }
             const prepOut = await ensureMachineDockerfilePrepared({
               ...p,
               machine: p.targetMachine,
@@ -10580,9 +10686,14 @@ export async function bootControlRuntime(
             } else {
               startRunLoop(runId);
             }
-          } else if (run?.status === "paused" && isResumeResolution && !closed) {
+          } else if (
+            run?.status === "paused" &&
+            resolvedNeed?.advisory !== true &&
+            isResumeResolution &&
+            !closed
+          ) {
             const hasRemainingOpen = Object.values(postState.needs).some(
-              (n) => n.runId === runId && n.status === "open",
+              (n) => n.runId === runId && n.status === "open" && n.advisory !== true,
             );
             if (!hasRemainingOpen) {
               const p = rec
@@ -12475,7 +12586,10 @@ export async function bootControlRuntime(
       noAuthLoopback,
       portalDistDir: opts.portalDistDir,
       pluginsDir,
-      bundledPluginManifests: [...BUNDLED_PLUGINS.values()].map((b) => b.manifest),
+      bundledPluginManifests: [
+        GIT_SYNC_MANIFEST,
+        ...[...BUNDLED_PLUGINS.values()].map((b) => b.manifest),
+      ],
       corePluginSlugs,
       natsUsersConfig: {
         configPath: natsUsersConfigPath,
@@ -12837,7 +12951,15 @@ export async function bootControlRuntime(
       );
     }
 
-    // 12. Load bundled git-sync plugin (preserving persisted settings and respecting enabled=FALSE across restarts)
+    // 12. Load bundled git-sync plugin (seeding default-enabled DB row, preserving persisted settings, and respecting enabled=FALSE across restarts)
+    const [existingCountBeforeGitSync] = await sql<{ n: string | number }>`
+      SELECT COUNT(*) AS n FROM thermite_plugins
+    `;
+    await sql`
+      INSERT INTO thermite_plugins (name, version, description, source, settings, enabled)
+      VALUES (${GIT_SYNC_MANIFEST.name}, ${GIT_SYNC_MANIFEST.version}, ${GIT_SYNC_MANIFEST.description}, 'bundled:git-sync', '{}'::jsonb, TRUE)
+      ON CONFLICT (name) DO NOTHING
+    `;
     const [gitSyncRow] = await sql<{ enabled: boolean; settings: unknown }>`
       SELECT enabled, settings FROM thermite_plugins WHERE name = 'git-sync'
     `.catch(() => []);
@@ -12859,10 +12981,7 @@ export async function bootControlRuntime(
     const recordedBundledSlugs = Array.isArray(bootVal?.bundledSeededSlugs)
       ? bootVal.bundledSeededSlugs.filter((s): s is string => typeof s === "string")
       : [];
-    const [existingCountRow] = await sql<{ n: string | number }>`
-      SELECT COUNT(*) AS n FROM thermite_plugins
-    `;
-    const existingPluginCount = Number(existingCountRow?.n ?? 0);
+    const existingPluginCount = Number(existingCountBeforeGitSync?.n ?? 0);
     // Recover once if an earlier podman-compose boot marked seeded=true with 0 plugins seeded.
     const needsBootstrap =
       !bootVal?.seeded ||

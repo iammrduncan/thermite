@@ -4,13 +4,18 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { ThermiteError } from "@thermite/core/errors";
-import { type GitAuthContext, runGitWithAuth, scrubGitOutput } from "../../git/exec.ts";
+import { parseGitRemoteUrl } from "@thermite/core/git";
+import {
+  BASE_GIT_ENV,
+  buildSafeGitArgs,
+  type GitAuthContext,
+  runGitWithAuth,
+  scrubGitOutput,
+} from "../../git/exec.ts";
 import type { ResolveProviderHost } from "../../providers/ssrf.ts";
 
 type R<T> = Readonly<T>;
 const execFileP = promisify(execFile);
-const GC = ["core.fsmonitor=false", "core.hooksPath=/dev/null", "core.sshCommand=false"];
-const GIT_SAFE_ARGS = [...GC, "protocol.ext.allow=never"].flatMap((c) => ["-c", c]);
 // biome-ignore lint/suspicious/noControlCharactersInRegex: reject ASCII control bytes in git refs
 const BAD_REF_RE = /[\x00-\x1f\x7f\s+~^:?*[\\]|@{|\.\.|\/\//;
 const valE = (m: string) => new ThermiteError("VALIDATION_ERROR", m);
@@ -108,10 +113,18 @@ export async function execGit(args: readonly string[], opts?: GitExecOptions): P
     });
     return res.stdout;
   }
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", ...opts?.env };
+  const parsedRemote = opts?.remoteUrl ? parseGitRemoteUrl(opts.remoteUrl) : null;
+  const isRemoteTransport =
+    (parsedRemote !== null && parsedRemote.transport !== "local") ||
+    args.some((a) => {
+      const p = parseGitRemoteUrl(a);
+      return p !== null && p.transport !== "local";
+    });
+  const safeArgs = buildSafeGitArgs({ allowFileProtocol: !isRemoteTransport });
+  const env = { ...process.env, ...opts?.env, ...BASE_GIT_ENV };
   const o = { cwd: opts?.cwd, env, timeout: 60_000, maxBuffer: 32 * 1024 * 1024 };
   try {
-    return (await execFileP("git", [...GIT_SAFE_ARGS, ...args], o)).stdout;
+    return (await execFileP("git", [...safeArgs, ...args], o)).stdout;
   } catch (err) {
     const se = err instanceof Error && "stderr" in err ? String(err.stderr) : "";
     const raw = se.trim() || (err instanceof Error ? err.message : String(err));

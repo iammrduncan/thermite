@@ -13,6 +13,7 @@ import {
 } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
 import { validateSafeRepoUrl } from "@thermite/core/git";
+import { BASE_GIT_ENV, buildSafeGitArgs } from "../git/exec.ts";
 
 export * from "@thermite/core/campaign";
 
@@ -65,16 +66,7 @@ export function parseCampaignYaml(
 
 const execFileP = promisify(execFile);
 export const MAX_SNAPSHOT_DOCKERFILE_BYTES = 64 * 1024;
-const GIT_SAFE_ARGS = [
-  "-c",
-  "core.fsmonitor=false",
-  "-c",
-  "core.hooksPath=/dev/null",
-  "-c",
-  "core.sshCommand=false",
-  "-c",
-  "protocol.ext.allow=never",
-] as const;
+const SNAPSHOT_GIT_SAFE_ARGS = buildSafeGitArgs({ allowFileProtocol: false });
 
 type R<T> = Readonly<T>;
 type S = string;
@@ -156,11 +148,11 @@ async function readFileFromBareRepo(barePath: S, ref: S, relPath: S): Promise<S 
   try {
     const res = await execFileP(
       "git",
-      [...GIT_SAFE_ARGS, "--git-dir", barePath, "show", `${cleanRef}:${cleanRel}`],
+      [...SNAPSHOT_GIT_SAFE_ARGS, "--git-dir", barePath, "show", `${cleanRef}:${cleanRel}`],
       {
         timeout: 15_000,
         maxBuffer: MAX_SNAPSHOT_DOCKERFILE_BYTES + 4096,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        env: { ...process.env, ...BASE_GIT_ENV },
       },
     );
     return res.stdout;

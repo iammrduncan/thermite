@@ -8,6 +8,7 @@ import type * as M from "@thermite/core/machine";
 import type { PluginSql } from "@thermite/core/plugin";
 import { z } from "zod";
 import { parseCampaignYaml } from "../campaigns/index.ts";
+import { BASE_GIT_ENV, buildSafeGitArgs } from "../git/exec.ts";
 import type { ControlRecord } from "../record/index.ts";
 import { resolveRunBareRepoPath } from "../walls/worktree.ts";
 
@@ -44,12 +45,7 @@ function setCachedAttemptDiff(key: S, entry: CachedDiffEntry): void {
     attemptDiffLru.delete(oldest);
   }
 }
-const GIT_SAFE_ARGS = [
-  "core.fsmonitor=false",
-  "core.hooksPath=/dev/null",
-  "core.sshCommand=false",
-  "protocol.ext.allow=never",
-].flatMap((c) => ["-c", c]);
+const RUN_DATA_GIT_SAFE_ARGS = buildSafeGitArgs({ allowFileProtocol: false });
 
 const RUN_DIRECTIVES_SCHEMA = z.discriminatedUnion("action", [
   z.object({
@@ -341,8 +337,8 @@ function runGitCapped(
   timeoutMs = 10_000,
 ): Promise<{ ok: boolean; stdout: S; truncated: boolean }> {
   return new Promise((res) => {
-    const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
-    const child = spawn("git", [...GIT_SAFE_ARGS, "--git-dir", mirrorPath, ...args], {
+    const env = { ...process.env, ...BASE_GIT_ENV };
+    const child = spawn("git", [...RUN_DATA_GIT_SAFE_ARGS, "--git-dir", mirrorPath, ...args], {
       env,
       stdio: ["ignore", "pipe", "ignore"],
     });

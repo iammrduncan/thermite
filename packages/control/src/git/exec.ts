@@ -99,7 +99,7 @@ export type TestGitConnectionResult = R<{
   error?: S;
 }>;
 
-const BASE_SAFE_GIT_ARGS: readonly S[] = [
+export const BASE_SAFE_GIT_ARGS: readonly S[] = [
   "core.fsmonitor=false",
   "core.hooksPath=/dev/null",
   "protocol.ext.allow=never",
@@ -111,10 +111,17 @@ const BASE_SAFE_GIT_ARGS: readonly S[] = [
   "core.editor=false",
 ].flatMap((c) => ["-c", c]);
 
-const NO_SSH_GIT_ARGS: readonly S[] = [...BASE_SAFE_GIT_ARGS, "-c", "core.sshCommand=false"];
+export const GIT_SAFE_ARGS: readonly S[] = [...BASE_SAFE_GIT_ARGS, "-c", "core.sshCommand=false"];
 const REMOTE_FILE_DENY_ARGS: readonly S[] = ["-c", "protocol.file.allow=never"];
 
-const BASE_GIT_ENV: R<Record<S, S>> = {
+export function buildSafeGitArgs(
+  opts?: R<{ allowFileProtocol?: boolean; allowSsh?: boolean }>,
+): readonly S[] {
+  const base = opts?.allowSsh ? BASE_SAFE_GIT_ARGS : GIT_SAFE_ARGS;
+  return opts?.allowFileProtocol === false ? [...base, ...REMOTE_FILE_DENY_ARGS] : [...base];
+}
+
+export const BASE_GIT_ENV: R<Record<S, S>> = {
   GIT_TERMINAL_PROMPT: "0",
   GIT_CONFIG_GLOBAL: "/dev/null",
   GIT_CONFIG_NOSYSTEM: "1",
@@ -313,7 +320,6 @@ export async function prepareGitAuthExecution(
   const auth = opts?.auth ?? null;
   const parsedRemote = opts?.remoteUrl ? parseGitRemoteUrl(opts.remoteUrl) : null;
   const isRemoteTransport = parsedRemote !== null && parsedRemote.transport !== "local";
-  const remoteFileArgs = isRemoteTransport ? REMOTE_FILE_DENY_ARGS : [];
   const baseEnv: NodeJS.ProcessEnv = {
     ...process.env,
     ...opts?.env,
@@ -322,7 +328,7 @@ export async function prepareGitAuthExecution(
 
   if (!auth) {
     return {
-      gitArgs: [...NO_SSH_GIT_ARGS, ...remoteFileArgs],
+      gitArgs: buildSafeGitArgs({ allowFileProtocol: !isRemoteTransport }),
       env: baseEnv,
       tmpDir: null,
       cleanup: async () => {},
@@ -340,7 +346,7 @@ export async function prepareGitAuthExecution(
     const scope = buildHttpsExtraHeaderScope(opts.remoteUrl, auth.pathPrefix);
     const b64 = Buffer.from(`${auth.username}:${auth.token}`, "utf8").toString("base64");
     return {
-      gitArgs: [...NO_SSH_GIT_ARGS, ...remoteFileArgs],
+      gitArgs: buildSafeGitArgs({ allowFileProtocol: !isRemoteTransport }),
       env: {
         ...baseEnv,
         GIT_CONFIG_COUNT: "2",
@@ -419,7 +425,7 @@ export async function prepareGitAuthExecution(
     }
 
     return {
-      gitArgs: [...BASE_SAFE_GIT_ARGS, ...remoteFileArgs],
+      gitArgs: buildSafeGitArgs({ allowSsh: true, allowFileProtocol: !isRemoteTransport }),
       env: {
         ...baseEnv,
         ...extraEnv,
@@ -442,40 +448,48 @@ async function assertSafeGitRepoUrl(
     dataDir?: S;
     allowLocal?: boolean;
   }>,
-): Promise<void> {
+): Promise<S | null> {
   const validated = validateSafeRepoUrl(repoUrl);
   if (!validated.ok) throw valE(validated.error);
   if (validated.parsed.transport === "local") {
-    await assertSafeLocalGitPath(repoUrl, {
+    return assertSafeLocalGitPath(repoUrl, {
       dataDir: opts?.dataDir ?? process.env.THERMITE_DATA_DIR ?? "",
       ...(opts?.allowLocal !== undefined ? { allowLocal: opts.allowLocal } : {}),
     });
-  } else {
-    await assertSafeGitRemoteHost(repoUrl, {
-      allowLoopback: opts?.allowLoopback,
-      resolveHost: opts?.resolveHost,
-    });
   }
+  await assertSafeGitRemoteHost(repoUrl, {
+    allowLoopback: opts?.allowLoopback,
+    resolveHost: opts?.resolveHost,
+  });
+  return null;
 }
 
 export async function runGitWithAuth(
   args: readonly S[],
   opts?: RunGitWithAuthOptions,
 ): Promise<RunGitResult> {
+  let canonicalLocalPath: S | null = null;
   if (opts?.remoteUrl !== undefined) {
-    await assertSafeGitRepoUrl(opts.remoteUrl, opts);
+    canonicalLocalPath = await assertSafeGitRepoUrl(opts.remoteUrl, opts);
   }
+  const effectiveRemoteUrl = canonicalLocalPath ?? opts?.remoteUrl;
+  const rawRemote = opts?.remoteUrl;
+  const trimmedRemote = rawRemote?.trim();
+  const effectiveArgs =
+    canonicalLocalPath !== null && rawRemote !== undefined
+      ? args.map((a) => (a === rawRemote || a === trimmedRemote ? canonicalLocalPath : a))
+      : args;
 
   const activeSecrets = [...extractAuthSecrets(opts?.auth), ...(opts?.redact ?? [])];
   const prepared = await prepareGitAuthExecution({
-    remoteUrl: opts?.remoteUrl,
+    remoteUrl: effectiveRemoteUrl,
     auth: opts?.auth,
     env: opts?.env,
     allowLoopback: opts?.allowLoopback,
   });
 
   try {
-    const res = await execFileP("git", [...prepared.gitArgs, ...args], {
+    const res = await execFileP("git", [...prepared.gitArgs, ...effectiveArgs], {
       cwd: opts?.cwd,
       env: prepared.env,
       timeout: opts?.timeoutMs ?? 60_000,
@@ -565,18 +579,19 @@ export async function testGitConnection(
   auth?: GitAuthContext | null,
   opts?: TestGitConnectionOptions,
 ): Promise<TestGitConnectionResult> {
-  await assertSafeGitRepoUrl(repoUrl, opts);
+  const canonicalLocalPath = await assertSafeGitRepoUrl(repoUrl, opts);
 
   if (auth) {
     assertAuthMatchesRemote(repoUrl, auth, opts?.allowLoopback);
   }
 
+  const effectiveTarget = canonicalLocalPath ?? repoUrl;
   const startedAt = Date.now();
   try {
     const res = await runGitWithAuth(
-      ["ls-remote", "--symref", "--", repoUrl, "HEAD", "refs/heads/*", "refs/tags/*"],
+      ["ls-remote", "--symref", "--", effectiveTarget, "HEAD", "refs/heads/*", "refs/tags/*"],
       {
-        remoteUrl: repoUrl,
+        remoteUrl: effectiveTarget,
         auth,
         timeoutMs: opts?.timeoutMs ?? 15_000,
         allowLoopback: opts?.allowLoopback,

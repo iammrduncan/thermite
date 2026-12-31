@@ -31,6 +31,8 @@ import {
   syncGitLabMergeRequest,
 } from "../src/plugins/git-sync/index.ts";
 import { createControlRecord, createEffectRouter, migrateControlDb } from "../src/record/index.ts";
+import { bootControlRuntime } from "../src/runtime.ts";
+import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
 const execFileP = promisify(execFile);
@@ -2222,6 +2224,95 @@ test("MED-09: git-sync --force-with-lease ONLY on Thermite-owned branch after at
       await hCustom.sql.end();
     }
   } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Should-fix #11: bootControlRuntime seeds default-enabled git-sync DB row and registers GIT_SYNC_MANIFEST in bundledPluginManifests", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-gitsync-sf11-"));
+  const sql = await createTestPgSql();
+  const bus1 = createTestBus();
+  const bus2 = createTestBus();
+  const ownerGrant = createGrantFromProfile({
+    id: "g-sf11",
+    label: "owner",
+    profile: "owner",
+    grantedBy: "owner-1",
+  });
+  const ownerAuth = (viaWebPairing = false) => ({
+    principalId: "owner-1",
+    grant: ownerGrant,
+    nowMs: Date.now(),
+    ...(viaWebPairing ? { viaWebPairing: true } : {}),
+  });
+  let rt1: Awaited<ReturnType<typeof bootControlRuntime>> | null = null;
+  let rt2: Awaited<ReturnType<typeof bootControlRuntime>> | null = null;
+  try {
+    rt1 = await bootControlRuntime({
+      dataDir: path.join(dir, "data"),
+      sql,
+      bus: bus1,
+      port: 0,
+      noAuthLoopback: true,
+      connectRetries: 1,
+      retryDelayMs: 10,
+      onLog: () => {},
+    });
+
+    // 1. Fresh DB already has a seeded enabled=TRUE row for git-sync without needing plugins.install first
+    const [seededRow] = await sql<{ name: string; enabled: boolean; source: string }>`
+      SELECT name, enabled, source FROM thermite_plugins WHERE name = 'git-sync'
+    `;
+    assert.deepEqual(seededRow, {
+      name: "git-sync",
+      enabled: true,
+      source: "bundled:git-sync",
+    });
+
+    // 2. plugins.set_enabled({ name: "git-sync", enabled: false }) succeeds directly on fresh DB
+    await rt1.server.door.execute(
+      "plugins.set_enabled",
+      { name: "git-sync", enabled: false },
+      ownerAuth(),
+    );
+    assert.equal(rt1.pluginHost.getPlugin("git-sync"), null);
+
+    // 3. Even while git-sync is disabled, plugins.install over web-pairing enforces assertNotWebPairingForSecrets
+    const door1 = rt1.server.door;
+    await assert.rejects(
+      () =>
+        door1.execute(
+          "plugins.install",
+          { source: "git-sync", settings: { allowLocalPush: "true" } },
+          ownerAuth(true),
+        ),
+      (err: unknown) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+
+    // 4. Restarting Control preserves enabled=FALSE (ON CONFLICT DO NOTHING does not overwrite)
+    await rt1.close();
+    rt1 = null;
+    rt2 = await bootControlRuntime({
+      dataDir: path.join(dir, "data"),
+      sql,
+      bus: bus2,
+      port: 0,
+      noAuthLoopback: true,
+      connectRetries: 1,
+      retryDelayMs: 10,
+      onLog: () => {},
+    });
+    assert.equal(rt2.pluginHost.getPlugin("git-sync"), null);
+    const [afterRestart] = await sql<{ enabled: boolean }>`
+      SELECT enabled FROM thermite_plugins WHERE name = 'git-sync'
+    `;
+    assert.equal(afterRestart?.enabled, false);
+  } finally {
+    await rt1?.close();
+    await rt2?.close();
+    await bus1.close();
+    await bus2.close();
+    await sql.end();
     await fs.rm(dir, { recursive: true, force: true });
   }
 });

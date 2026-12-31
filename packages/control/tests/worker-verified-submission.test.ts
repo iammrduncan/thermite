@@ -748,6 +748,79 @@ describe("Worker-Verified Submission Loop (M1-M3)", () => {
     }
   });
 
+  test("3a. escalate_blocker ignores open advisory worker_blocked Needs and opens a real blocking Need", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-wvs-t3a-"));
+    let escResult: Record<string, unknown> | undefined;
+
+    const harness = makeScriptedHarness(async (spec) => {
+      const escalateTool = getTool(spec.tools, "escalate_blocker");
+      escResult = (await escalateTool.execute(
+        {
+          category: "missing_asset",
+          summary: "Weights missing on disk",
+          evidence: "ENOENT /data/weights.bin",
+          goalId: "g1",
+        },
+        makeToolCtx(),
+      )) as Record<string, unknown>;
+      return { text: "Escalated blocking asset." };
+    });
+
+    const env = await bootEngineHarness({
+      tmp,
+      mode: "goal",
+      files: { "src/a.txt": "init\n" },
+      config: { goalStallLimit: 8 },
+      harness,
+      runJob: async () => ({ outcome: "ok" }),
+    });
+    try {
+      await env.record.dispatch({
+        type: "lane.goal_assigned",
+        runId: env.runId,
+        laneId: "lane-1",
+        goalId: "g1",
+      });
+      await env.record.dispatch({
+        type: "need.opened",
+        needId: "need-adv-same-scope",
+        runId: env.runId,
+        kind: "worker_blocked",
+        advisory: true,
+        scope: { laneId: "lane-1", goalId: "g1" },
+        summary: "Advisory stall on lane-1/g1",
+      });
+      assert.equal(env.record.getState().runs[env.runId]?.lanes["lane-1"]?.status, "active");
+
+      const res = await env.engine.runGoalAttempt({
+        runId: env.runId,
+        laneId: "lane-1",
+        attemptId: "att-esc-adv",
+        repoId: env.repo.repoId,
+        machineId: env.machineId,
+        deviceIds: ["cuda-0"],
+        editablePaths: ["src/**"],
+        instructions: "Fix g1",
+        prompt: "Fix g1",
+        snapshotDir: env.snapshotDir,
+        enableWorkerPreview: true,
+        goals: [{ id: "g1", run: "./g1" }],
+      });
+
+      assert.equal("turnOutcome" in res ? res.turnOutcome : undefined, "escalated");
+      assert.equal(escResult?.deduplicated, false);
+      assert.notEqual(escResult?.needId, "need-adv-same-scope");
+      const st = env.record.getState();
+      assert.equal(st.runs[env.runId]?.lanes["lane-1"]?.status, "paused");
+      const blockingNeed = st.needs[String(escResult?.needId)];
+      assert.equal(blockingNeed?.kind, "worker_blocked");
+      assert.notEqual(blockingNeed?.advisory, true);
+    } finally {
+      await env.cleanup();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
   test("3b. Default autonomous mode hides escalate_blocker and accurately flags zeroActionTurn across clean, edited, and dirty-refusal turns", async () => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-wvs-t3b-"));
     const sawEscalateTool: boolean[] = [];

@@ -11,6 +11,8 @@ import type { CampaignRuntimeSpec, RunGitMode } from "@thermite/core/machine";
 import { isIpLiteral, normalizeHostname, parseIpv4, parseIpv6 } from "@thermite/core/net";
 import {
   assertSafeGitRemoteHost,
+  BASE_GIT_ENV,
+  GIT_SAFE_ARGS,
   type GitAuthProvider,
   isLoopbackGitHost,
   runGitWithAuth,
@@ -263,31 +265,43 @@ const buildCommitEnv = (author?: R<{ name: string; email: string }>) => {
     GIT_COMMITTER_EMAIL: m,
   };
 };
-const GC = [
-  "core.fsmonitor=false",
-  "core.hooksPath=/dev/null",
-  "core.sshCommand=false",
-  "filter.lfs.smudge=",
-  "filter.lfs.process=",
-  "core.autocrlf=false",
-  "diff.external=false",
-  "core.pager=cat",
-  "core.editor=false",
-];
-const GSAFE = [...GC, "protocol.ext.allow=never"].flatMap((c) => ["-c", c]);
+const GSAFE = GIT_SAFE_ARGS;
 const GINSPECT = GSAFE;
-const GIT_BASE_ENV = {
-  GIT_TERMINAL_PROMPT: "0",
-  GIT_CONFIG_GLOBAL: "/dev/null",
-  GIT_CONFIG_NOSYSTEM: "1",
-  GIT_ATTR_NOSYSTEM: "1",
-  GCM_INTERACTIVE: "never",
-} as const;
+const GIT_BASE_ENV = BASE_GIT_ENV;
 const INSPECT_ENV = {
   ...GIT_BASE_ENV,
   GIT_OPTIONAL_LOCKS: "0",
 } as const;
-const ATTR_DRIVER_RE = /(?:^|\s)(?:filter|diff|merge)=/i;
+const ALLOWED_DIFF_ATTRS = new Set([
+  "ada",
+  "bash",
+  "bibtex",
+  "cpp",
+  "csharp",
+  "css",
+  "dts",
+  "elixir",
+  "fortran",
+  "fountain",
+  "golang",
+  "html",
+  "java",
+  "kotlin",
+  "matlab",
+  "objc",
+  "pascal",
+  "perl",
+  "php",
+  "python",
+  "ruby",
+  "rust",
+  "scheme",
+  "tex",
+  "default",
+  "lfs",
+]);
+const ALLOWED_MERGE_ATTRS = new Set(["text", "binary", "union", "lfs"]);
+const ALLOWED_FILTER_ATTRS = new Set(["lfs"]);
 const MAX_ATTR_FILE_BYTES = 256 * 1024;
 const EXPECTED_WORKTREE_GITDIRS = new Map<string, string>();
 const META_HOSTS = new Set([
@@ -738,14 +752,62 @@ export function matchesEditablePaths(relPath: string, editablePaths: readonly st
     return new RegExp(/[*?]/.test(eff) ? `^${rx}$` : `^${rx}(?:/.*)?$`).test(n);
   });
 }
+function extractGitAttributeTokens(line: string): string[] {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.startsWith("#")) return [];
+  let i = 0;
+  if (trimmed.startsWith('"')) {
+    i = 1;
+    let closed = false;
+    while (i < trimmed.length) {
+      if (trimmed[i] === "\\" && i + 1 < trimmed.length) {
+        i += 2;
+        continue;
+      }
+      if (trimmed[i] === '"') {
+        i += 1;
+        closed = true;
+        break;
+      }
+      i += 1;
+    }
+    if (!closed) return trimmed.split(/\s+/).filter(Boolean);
+  } else {
+    while (i < trimmed.length && !/\s/.test(trimmed[i] ?? "")) {
+      if (trimmed[i] === "\\" && i + 1 < trimmed.length) {
+        i += 2;
+        continue;
+      }
+      i += 1;
+    }
+  }
+  const rest = trimmed.slice(i).trim();
+  return rest ? rest.split(/\s+/).filter(Boolean) : [];
+}
+
+function isDisallowedGitAttributeToken(token: string): boolean {
+  const eqIdx = token.indexOf("=");
+  if (eqIdx === -1) return false;
+  const rawKey = token.slice(0, eqIdx);
+  const cleanKey = rawKey.replace(/^[-!]+/, "").toLowerCase();
+  if (cleanKey !== "filter" && cleanKey !== "diff" && cleanKey !== "merge") return false;
+  if (rawKey.toLowerCase() !== cleanKey) return true;
+  const val = token.slice(eqIdx + 1);
+  if (!val) return true;
+  if (cleanKey === "diff") return !ALLOWED_DIFF_ATTRS.has(val.toLowerCase());
+  if (cleanKey === "merge") return !ALLOWED_MERGE_ATTRS.has(val.toLowerCase());
+  return !ALLOWED_FILTER_ATTRS.has(val);
+}
+
 async function scanAttributesFile(filePath: string, label: string): Promise<void> {
   const text = await readRegularFileSafe(filePath, label, MAX_ATTR_FILE_BYTES, true);
   for (const rawLine of text.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (trimmed && !trimmed.startsWith("#") && ATTR_DRIVER_RE.test(trimmed.replace(/^\S+/, ""))) {
-      throw valE(
-        `Disallowed Git attribute driver in ${label}: filter=, diff=, and merge= drivers are forbidden.`,
-      );
+    for (const token of extractGitAttributeTokens(rawLine)) {
+      if (isDisallowedGitAttributeToken(token)) {
+        throw valE(
+          `Disallowed Git attribute driver "${token}" in ${label}: custom filter=, diff=, and merge= drivers are forbidden.`,
+        );
+      }
     }
   }
 }
@@ -1905,22 +1967,23 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
   const syncUpstreamCache = async (
     src: string,
     mirrorOpts?: EnsureBareMirrorOptions,
-  ): Promise<{ cacheDir: string; mirrorKey: string }> => {
+  ): Promise<{ cacheDir: string; mirrorKey: string; effectiveSrc: string }> => {
     const validated = validateSafeRepoUrl(src);
     if (!validated.ok) throw valE(validated.error);
+    let effectiveSrc = src;
     if (validated.parsed.transport === "local") {
-      await assertSafeLocalSource(src, mirrorOpts?.dataDir ?? opts.dataDir);
+      effectiveSrc = await assertSafeLocalSource(src, mirrorOpts?.dataDir ?? opts.dataDir);
     }
-    const mirrorKey = computeMirrorCacheKey(src, mirrorOpts?.gitCredentialId);
+    const mirrorKey = computeMirrorCacheKey(effectiveSrc, mirrorOpts?.gitCredentialId);
     return withSyncLock(mirrorKey, async () => {
       await fs.mkdir(cacheRoot, { recursive: true });
       const cacheDir = path.resolve(cacheRoot, `${mirrorKey}.git`);
       if (!isInsideRoot(cacheRoot, cacheDir)) throw valE("Cache mirror escapes mirrorsDir");
-      await syncBareMirrorDir(cacheDir, src, mirrorOpts, true);
+      await syncBareMirrorDir(cacheDir, effectiveSrc, mirrorOpts, true);
       // Protect shared object cache against background GC and pruning while alternates depend on it.
       await gDir(cacheDir, "config", "gc.auto", "0");
       await gDir(cacheDir, "config", "gc.pruneExpire", "never");
-      return { cacheDir, mirrorKey };
+      return { cacheDir, mirrorKey, effectiveSrc };
     });
   };
 
@@ -2086,7 +2149,7 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       throw valE(`Invalid base_ref "${baseRef}". Use a valid Git branch, tag, or commit SHA.`);
     }
     const runRepoDir = resolveRunBareRepoPath(mDir, runId);
-    const { cacheDir, mirrorKey } = await syncUpstreamCache(src, mirrorOpts);
+    const { cacheDir, mirrorKey, effectiveSrc } = await syncUpstreamCache(src, mirrorOpts);
     let branch: string;
     let sha: string;
     if (baseRef !== undefined) {
@@ -2150,9 +2213,9 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
         () => false,
       );
       if (hasOrigin) {
-        await gDir(runRepoDir, "remote", "set-url", "origin", "--", src);
+        await gDir(runRepoDir, "remote", "set-url", "origin", "--", effectiveSrc);
       } else {
-        await gDir(runRepoDir, "remote", "add", "origin", "--", src);
+        await gDir(runRepoDir, "remote", "add", "origin", "--", effectiveSrc);
       }
     }
 
@@ -2314,13 +2377,14 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       checkId(repoId, "repoId");
       const validated = validateSafeRepoUrl(src);
       if (!validated.ok) throw valE(validated.error);
+      let effectiveSrc = src;
       if (validated.parsed.transport === "local") {
-        await assertSafeLocalSource(src, mirrorOpts?.dataDir ?? opts.dataDir);
+        effectiveSrc = await assertSafeLocalSource(src, mirrorOpts?.dataDir ?? opts.dataDir);
       }
       await fs.mkdir(mDir, { recursive: true });
       const mirrorDir = path.resolve(mDir, `${repoId}.git`);
       if (!isInsideRoot(mDir, mirrorDir)) throw valE("Mirror escapes mirrorsDir");
-      await syncBareMirrorDir(mirrorDir, src, mirrorOpts, false);
+      await syncBareMirrorDir(mirrorDir, effectiveSrc, mirrorOpts, false);
       return { repoId, mirrorDir };
     },
     async createTrialWorktree(req: TrialWorktreeRequest) {

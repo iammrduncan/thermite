@@ -5789,6 +5789,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                     n.runId === runId &&
                     n.status === "open" &&
                     n.kind === "worker_blocked" &&
+                    n.advisory !== true &&
                     n.scope.laneId === scope.laneId &&
                     n.scope.goalId === scope.goalId,
                 );
