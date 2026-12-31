@@ -36,80 +36,73 @@ export const isInsideRoot = (r: string, c: string) =>
   !path.relative(r, c).startsWith("..") && !path.isAbsolute(path.relative(r, c));
 
 const ALL_CS = (1n << 129n) - 1n;
-const csBit = (c: number, ci: boolean): bigint => {
-  const b = (k: number) => 1n << BigInt(Math.min(k, 128));
-  let m = b(c);
-  if (ci && c >= 65 && c <= 90) m |= b(c + 32);
-  else if (ci && c >= 97 && c <= 122) m |= b(c - 32);
-  return m;
-};
-const csRange = (lo: number, hi: number, ci: boolean): bigint => {
+const bit = (c: number) => 1n << BigInt(Math.min(c, 128));
+const csBit = (c: number, ci: boolean) =>
+  bit(c) | (ci && c >= 65 && c <= 90 ? bit(c + 32) : ci && c >= 97 && c <= 122 ? bit(c - 32) : 0n);
+const csRng = (lo: number, hi: number, ci: boolean) => {
   let m = hi >= 128 ? 1n << 128n : 0n;
   for (let c = lo; c <= hi && c < 128; c += 1) m |= csBit(c, ci);
   return m;
 };
-const CS_D = csRange(48, 57, false);
-const CS_W = CS_D | csRange(65, 90, false) | csRange(97, 122, false) | csBit(95, false);
-const CS_S = [9, 10, 11, 12, 13, 32].reduce((m, c) => m | csBit(c, false), 1n << 128n);
-const ESC_CODE: R<Record<string, number>> = { n: 10, r: 13, t: 9, f: 12, v: 11, "0": 0 };
-const CS_CLASS: R<Record<string, bigint>> = {
-  d: CS_D,
-  D: ~CS_D & ALL_CS,
-  w: CS_W,
-  W: ~CS_W & ALL_CS,
-  s: CS_S,
-  S: ~CS_S & ALL_CS,
-};
-const csEsc = (ch: string, ci: boolean) =>
-  CS_CLASS[ch] ?? csBit(ESC_CODE[ch] ?? ch.charCodeAt(0), ci);
-function parseCharClass(pat: string, start: number, ci: boolean): { cs: bigint; next: number } {
-  let i = start + 1;
+const CS_D = csRng(48, 57, false);
+const CS_W = CS_D | csRng(65, 90, false) | csRng(97, 122, false) | bit(95);
+const CS_S = [9, 10, 11, 12, 13, 32].reduce((m, c) => m | bit(c), 1n << 128n);
+const ESC: R<Record<string, number>> = { n: 10, r: 13, t: 9, f: 12, v: 11, "0": 0 };
+const csCls = (ch: string) =>
+  ch === "d"
+    ? CS_D
+    : ch === "D"
+      ? ~CS_D & ALL_CS
+      : ch === "w"
+        ? CS_W
+        : ch === "W"
+          ? ~CS_W & ALL_CS
+          : ch === "s"
+            ? CS_S
+            : ch === "S"
+              ? ~CS_S & ALL_CS
+              : null;
+const csEsc = (ch: string, ci: boolean) => csCls(ch) ?? csBit(ESC[ch] ?? ch.charCodeAt(0), ci);
+const QUANT_RE = /^(?:(\*)|(\+)|(\?)|\{(\d+)(?:,(\d*))?\})\??/;
+function parseQuant(s: string): [number, number, number] {
+  const m = QUANT_RE.exec(s);
+  if (!m) return [0, 1, 1];
+  const inf = Number.POSITIVE_INFINITY;
+  if (m[1] || m[2] || m[3]) return [m[0].length, m[2] ? 1 : 0, m[3] ? 1 : inf];
+  const lo = Number.parseInt(m[4] ?? "0", 10);
+  return [m[0].length, lo, m[5] === undefined ? lo : m[5] === "" ? inf : +m[5]];
+}
+function parseCharClass(pat: string, start: number, ci: boolean) {
+  let [i, cs] = [start + 1, 0n];
   const neg = pat[i] === "^";
   if (neg) i += 1;
-  let cs = 0n;
-  const nextAtom = (): [bigint, number] => {
+  const rd = (): [bigint, number] => {
     if (pat[i] === "\\" && i + 1 < pat.length) {
-      const esc = pat[i + 1] ?? "";
+      const e = pat[i + 1] ?? "";
       i += 2;
-      return [csEsc(esc, ci), esc in CS_CLASS ? -1 : (ESC_CODE[esc] ?? esc.charCodeAt(0))];
+      return [csEsc(e, ci), csCls(e) !== null ? -1 : (ESC[e] ?? e.charCodeAt(0))];
     }
     const c = pat.charCodeAt(i++);
     return [csBit(c, ci), c];
   };
   for (let first = true; i < pat.length && (first || pat[i] !== "]"); first = false) {
-    const [cur, code] = nextAtom();
+    const [cur, code] = rd();
     if (code >= 0 && pat[i] === "-" && i + 1 < pat.length && pat[i + 1] !== "]") {
       i += 1;
-      const [, hi] = nextAtom();
-      cs |= hi >= code ? csRange(code, hi, ci) : cur;
+      const [, hi] = rd();
+      cs |= hi >= code ? csRng(code, hi, ci) : cur;
     } else cs |= cur;
   }
   return { cs: neg ? ~cs & ALL_CS : cs, next: i < pat.length ? i + 1 : i };
 }
-const QUANT_RE = /^(?:(\*)|(\+)|(\?)|\{(\d+)(?:,(\d*))?\})\??/;
-function parseQuantifier(pat: string, i: number) {
-  const m = QUANT_RE.exec(pat.slice(i));
-  if (!m) return null;
-  const min = m[1] || m[3] ? 0 : m[2] ? 1 : Number.parseInt(m[4] ?? "0", 10);
-  const max =
-    m[1] || m[2]
-      ? Number.POSITIVE_INFINITY
-      : m[3]
-        ? 1
-        : m[5] === undefined
-          ? min
-          : m[5] === ""
-            ? Number.POSITIVE_INFINITY
-            : Number.parseInt(m[5], 10);
-  return { min, max, next: i + m[0].length };
-}
-type GInfo = {
+type GInfo = R<{
   next: number;
-  hasQuant: boolean;
-  hasAmbigAlt: boolean;
-  nullable: boolean;
+  hasQ: boolean;
+  ambig: boolean;
+  nullb: boolean;
+  wild: boolean;
   first: bigint;
-};
+}>;
 export function compileSafeRegex(pat: string, flags = "", maxLength = 512): RegExp {
   if (pat.length > maxLength) throw valE(`Search pattern exceeds ${maxLength} characters`);
   let re: RegExp;
@@ -119,107 +112,79 @@ export function compileSafeRegex(pat: string, flags = "", maxLength = 512): RegE
     throw valE(`Invalid search regex: ${pat}`);
   }
   const ci = flags.includes("i");
-  let unboundedCount = 0;
-  const parseGroup = (start: number, isRoot: boolean): GInfo => {
-    const branches: Array<{ nullable: boolean; first: bigint }> = [];
-    let [hasQuant, hasAmbigAlt, bFirst, bNull, prevUnb, i] = [false, false, 0n, true, 0n, start];
-    const pushBranch = () => {
-      branches.push({ nullable: bNull, first: bFirst });
-      [bFirst, bNull, prevUnb] = [0n, true, 0n];
+  let unbTotal = 0;
+  const parse = (start: number, root: boolean): GInfo => {
+    const brs: Array<[boolean, bigint]> = [];
+    let [i, wildBr, bFirst, prevUnb] = [start, 0, 0n, 0n];
+    let [hasQ, ambig, wild, bNull] = [false, false, false, true];
+    const flush = () => {
+      brs.push([bNull, bFirst]);
+      [bFirst, bNull, prevUnb, wildBr] = [0n, true, 0n, 0];
     };
     while (i < pat.length) {
       const ch = pat[i];
-      if (!isRoot && ch === ")") {
+      if (!root && ch === ")") {
         i += 1;
         break;
       }
       if (ch === "|") {
-        pushBranch();
+        flush();
         i += 1;
         continue;
       }
-      let [atomCs, atomNull, atomQuant, atomAmbig, zw, isLook] = [
-        0n,
-        false,
-        false,
-        false,
-        false,
-        false,
-      ];
-      let sub: GInfo | null = null;
+      let [cs, zw, look, sub] = [0n, false, false, null as GInfo | null];
       if (ch === "(") {
         let gs = i + 1;
-        if (pat[gs] === "?") {
-          const m = /^\?(?:(:)|([=!])|(<[=!])|<[^>]+>)/.exec(pat.slice(gs));
-          if (m) {
-            isLook = Boolean(m[2] || m[3]);
-            gs += m[0].length;
-          }
-        }
-        sub = parseGroup(gs, false);
-        i = sub.next;
-        [atomCs, atomNull, atomQuant, atomAmbig, zw] = [
-          sub.first,
-          isLook || sub.nullable,
-          sub.hasQuant,
-          sub.hasAmbigAlt,
-          isLook,
-        ];
+        const m = pat[gs] === "?" ? /^\?(?:(:)|([=!])|(<[=!])|<[^>]+>)/.exec(pat.slice(gs)) : null;
+        if (m) [look, gs] = [Boolean(m[2] || m[3]), gs + m[0].length];
+        sub = parse(gs, false);
+        [i, cs, zw] = [sub.next, sub.first, look];
       } else if (ch === "[") {
         const cls = parseCharClass(pat, i, ci);
-        [atomCs, i] = [cls.cs, cls.next];
+        [cs, i] = [cls.cs, cls.next];
       } else if (ch === "\\") {
-        const esc = pat[i + 1] ?? "";
-        if ((esc >= "1" && esc <= "9") || esc === "k") {
-          throw valE("Unsafe regex: backreferences are not permitted");
-        }
-        if (esc === "b" || esc === "B") zw = true;
-        else atomCs = csEsc(esc, ci);
+        const e = pat[i + 1] ?? "";
+        if ((e >= "1" && e <= "9") || e === "k")
+          throw valE("Unsafe regex: backreferences forbidden");
+        if (e === "b" || e === "B") zw = true;
+        else cs = csEsc(e, ci);
         i += 2;
       } else if (ch === "^" || ch === "$") [zw, i] = [true, i + 1];
-      else if (ch === ".") [atomCs, i] = [ALL_CS, i + 1];
-      else [atomCs, i] = [csBit(pat.charCodeAt(i), ci), i + 1];
-      const q = parseQuantifier(pat, i) ?? { min: 1, max: 1, next: i };
-      i = q.next;
-      if (Number.isFinite(q.max) && q.max > 100) {
+      else [cs, i] = [ch === "." ? ALL_CS : csBit(pat.charCodeAt(i), ci), i + 1];
+      const [qLen, min, max] = parseQuant(pat.slice(i));
+      i += qLen;
+      if (Number.isFinite(max) && max > 100)
         throw valE("Unsafe regex: quantifier bound exceeds 100");
-      }
-      const [isRep, isUnb] = [q.max > 1, !Number.isFinite(q.max)];
-      if (isUnb && ++unboundedCount > 4) {
-        throw valE("Unsafe regex: too many unbounded quantifiers");
-      }
-      if (sub && isRep && (isLook || sub.hasQuant || sub.nullable || sub.hasAmbigAlt)) {
+      const [isRep, isUnb] = [max > 1, !Number.isFinite(max)];
+      if (isUnb && ++unbTotal > 16) throw valE("Unsafe regex: too many unbounded quantifiers");
+      if (sub && isRep && (look || sub.hasQ || sub.nullb || sub.ambig)) {
         throw valE("Unsafe regex: nested or ambiguous quantified group");
+      }
+      if ((isUnb && cs === ALL_CS) || sub?.wild) {
+        wild = true;
+        if (++wildBr >= 2) throw valE("Unsafe regex: multiple wildcard quantifiers in branch");
       }
       if (!zw) {
         if (isUnb) {
-          if ((prevUnb & atomCs) !== 0n)
-            throw valE("Unsafe regex: adjacent overlapping quantifiers");
-          prevUnb = atomCs;
-        } else if (q.min > 0) prevUnb = 0n;
-        if (bNull) bFirst |= atomCs;
-        if (q.min > 0 && !atomNull) bNull = false;
+          if ((prevUnb & cs) !== 0n) throw valE("Unsafe regex: adjacent overlapping quantifiers");
+          prevUnb = cs;
+        } else if (min > 0) prevUnb = 0n;
+        if (bNull) bFirst |= cs;
+        if (min > 0 && !sub?.nullb) bNull = false;
       }
-      hasQuant ||= isRep || atomQuant;
-      hasAmbigAlt ||= atomAmbig;
+      hasQ ||= isRep || Boolean(sub?.hasQ);
+      ambig ||= Boolean(sub?.ambig);
     }
-    pushBranch();
-    if (branches.length >= 2) {
-      let seen = 0n;
-      for (const b of branches) {
-        if (b.nullable || (seen & b.first) !== 0n) hasAmbigAlt = true;
-        seen |= b.first;
-      }
+    flush();
+    let [seen, nullb] = [0n, false];
+    for (const [bn, bf] of brs) {
+      if (brs.length >= 2 && (bn || (seen & bf) !== 0n)) ambig = true;
+      seen |= bf;
+      nullb ||= bn;
     }
-    return {
-      next: i,
-      hasQuant,
-      hasAmbigAlt,
-      nullable: branches.some((b) => b.nullable),
-      first: branches.reduce((acc, b) => acc | b.first, 0n),
-    };
+    return { next: i, hasQ, ambig, nullb, wild, first: seen };
   };
-  parseGroup(0, true);
+  parse(0, true);
   return re;
 }
 

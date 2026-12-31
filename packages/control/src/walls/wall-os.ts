@@ -87,14 +87,13 @@ export async function createEgressAllowlistProxy(opts: EgressProxyOptions) {
 }
 function detectBwrapGitMask(workspaceDir: string): "file" | "dir" | "none" {
   const gp = path.join(workspaceDir, ".git");
-  let st: ReturnType<typeof lstatSync>;
   try {
-    st = lstatSync(gp);
+    const st = lstatSync(gp);
+    if (st.isFile()) return "file";
+    if (st.isDirectory()) return "dir";
   } catch {
     return "none";
   }
-  if (st.isFile()) return "file";
-  if (st.isDirectory()) return "dir";
   try {
     return statSync(gp).isDirectory() ? "dir" : "file";
   } catch {

@@ -1839,11 +1839,14 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       }
     }
     const visited = new Set<string>();
-    while (objQueue.length > 0 && visited.size < 32) {
+    while (objQueue.length > 0) {
       const curObj = objQueue.shift();
       if (!curObj) continue;
       const canonObj = await check(curObj);
       if (visited.has(canonObj)) continue;
+      if (visited.size >= 32) {
+        throw new ThermiteError("FORBIDDEN", "Git alternates chain exceeds maximum depth.");
+      }
       visited.add(canonObj);
       const altFile = path.join(canonObj, "info", "alternates");
       if (!(await fs.lstat(altFile).catch(() => null))) continue;
@@ -1866,51 +1869,54 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
     return canonical;
   };
 
+  const syncBareMirrorDir = async (
+    targetDir: string,
+    src: string,
+    mirrorOpts: EnsureBareMirrorOptions | undefined,
+    rmBeforeFresh: boolean,
+  ) => {
+    const dataDir = mirrorOpts?.dataDir ?? opts.dataDir;
+    const auth = opts.resolveAuth ? await opts.resolveAuth(src, mirrorOpts?.gitCredentialId) : null;
+    const gitAuthOpts = {
+      remoteUrl: src,
+      auth,
+      allowLoopback: mirrorOpts?.allowLoopback ?? opts.allowLoopback,
+      resolveHost: mirrorOpts?.resolveHost ?? opts.resolveHost,
+      ...(dataDir !== undefined ? { dataDir } : {}),
+      ...(mirrorOpts?.timeoutMs !== undefined ? { timeoutMs: mirrorOpts.timeoutMs } : {}),
+    };
+    if ((await fs.stat(path.join(targetDir, "HEAD")).catch(() => null))?.isFile()) {
+      await gDir(targetDir, "remote", "set-url", "origin", "--", src);
+      await runGitWithAuth(
+        ["--git-dir", targetDir, "fetch", "origin", ...nonPruningRefs],
+        gitAuthOpts,
+      );
+    } else {
+      if (rmBeforeFresh)
+        await fs.rm(targetDir, { recursive: true, force: true }).catch(() => undefined);
+      await runGitWithAuth(["clone", "--bare", "--no-local", "--", src, targetDir], gitAuthOpts);
+      await runGitWithAuth(
+        ["--git-dir", targetDir, "fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+        gitAuthOpts,
+      ).catch(() => undefined);
+    }
+  };
+
   const syncUpstreamCache = async (
     src: string,
     mirrorOpts?: EnsureBareMirrorOptions,
   ): Promise<{ cacheDir: string; mirrorKey: string }> => {
     const validated = validateSafeRepoUrl(src);
     if (!validated.ok) throw valE(validated.error);
-    const dataDir = mirrorOpts?.dataDir ?? opts.dataDir;
     if (validated.parsed.transport === "local") {
-      await assertSafeLocalSource(src, dataDir);
+      await assertSafeLocalSource(src, mirrorOpts?.dataDir ?? opts.dataDir);
     }
     const mirrorKey = computeMirrorCacheKey(src, mirrorOpts?.gitCredentialId);
     return withSyncLock(mirrorKey, async () => {
       await fs.mkdir(cacheRoot, { recursive: true });
       const cacheDir = path.resolve(cacheRoot, `${mirrorKey}.git`);
       if (!isInsideRoot(cacheRoot, cacheDir)) throw valE("Cache mirror escapes mirrorsDir");
-      const auth = opts.resolveAuth
-        ? await opts.resolveAuth(src, mirrorOpts?.gitCredentialId)
-        : null;
-      const allowLoopback = mirrorOpts?.allowLoopback ?? opts.allowLoopback;
-      const resolveHost = mirrorOpts?.resolveHost ?? opts.resolveHost;
-      const timeoutMs = mirrorOpts?.timeoutMs;
-      const gitAuthOpts = {
-        remoteUrl: src,
-        auth,
-        allowLoopback,
-        resolveHost,
-        ...(dataDir !== undefined ? { dataDir } : {}),
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-      };
-
-      if ((await fs.stat(path.join(cacheDir, "HEAD")).catch(() => null))?.isFile()) {
-        await gDir(cacheDir, "remote", "set-url", "origin", "--", src);
-        await runGitWithAuth(
-          ["--git-dir", cacheDir, "fetch", "origin", ...nonPruningRefs],
-          gitAuthOpts,
-        );
-      } else {
-        await fs.rm(cacheDir, { recursive: true, force: true }).catch(() => undefined);
-        await runGitWithAuth(["clone", "--bare", "--no-local", "--", src, cacheDir], gitAuthOpts);
-        await runGitWithAuth(
-          ["--git-dir", cacheDir, "fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"],
-          gitAuthOpts,
-        ).catch(() => undefined);
-      }
-
+      await syncBareMirrorDir(cacheDir, src, mirrorOpts, true);
       // Protect shared object cache against background GC and pruning while alternates depend on it.
       await gDir(cacheDir, "config", "gc.auto", "0");
       await gDir(cacheDir, "config", "gc.pruneExpire", "never");
@@ -2308,36 +2314,13 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       checkId(repoId, "repoId");
       const validated = validateSafeRepoUrl(src);
       if (!validated.ok) throw valE(validated.error);
-      const dataDir = mirrorOpts?.dataDir ?? opts.dataDir;
       if (validated.parsed.transport === "local") {
-        await assertSafeLocalSource(src, dataDir);
+        await assertSafeLocalSource(src, mirrorOpts?.dataDir ?? opts.dataDir);
       }
       await fs.mkdir(mDir, { recursive: true });
       const mirrorDir = path.resolve(mDir, `${repoId}.git`);
       if (!isInsideRoot(mDir, mirrorDir)) throw valE("Mirror escapes mirrorsDir");
-      const auth = opts.resolveAuth
-        ? await opts.resolveAuth(src, mirrorOpts?.gitCredentialId)
-        : null;
-      const allowLoopback = mirrorOpts?.allowLoopback ?? opts.allowLoopback;
-      const gitAuthOpts = {
-        remoteUrl: src,
-        auth,
-        allowLoopback,
-        ...(dataDir !== undefined ? { dataDir } : {}),
-      };
-      if ((await fs.stat(path.join(mirrorDir, "HEAD")).catch(() => null))?.isFile()) {
-        await gDir(mirrorDir, "remote", "set-url", "origin", "--", src);
-        await runGitWithAuth(
-          ["--git-dir", mirrorDir, "fetch", "origin", ...nonPruningRefs],
-          gitAuthOpts,
-        );
-      } else {
-        await runGitWithAuth(["clone", "--bare", "--no-local", "--", src, mirrorDir], gitAuthOpts);
-        await runGitWithAuth(
-          ["--git-dir", mirrorDir, "fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"],
-          gitAuthOpts,
-        ).catch(() => undefined);
-      }
+      await syncBareMirrorDir(mirrorDir, src, mirrorOpts, false);
       return { repoId, mirrorDir };
     },
     async createTrialWorktree(req: TrialWorktreeRequest) {

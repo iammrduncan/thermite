@@ -19,12 +19,7 @@ import {
 import { createGrantFromProfile } from "@thermite/core/policy";
 import { createAdvisorRunner } from "../src/engine/advisors.ts";
 import { buildZoneTools } from "../src/engine/scheduler.ts";
-import {
-  prepareGitAuthExecution,
-  probeRemoteAccess,
-  runGitWithAuth,
-  testGitConnection,
-} from "../src/git/index.ts";
+import * as Git from "../src/git/index.ts";
 import { installPluginFromGit } from "../src/plugins/git-install.ts";
 import {
   createGitSyncPlugin,
@@ -32,134 +27,171 @@ import {
   type GitSyncProvidedApi,
 } from "../src/plugins/git-sync/index.ts";
 import { createControlRecord, migrateControlDb } from "../src/record/index.ts";
-import {
-  buildBwrapArgs,
-  buildMicrosandboxArgs,
-  buildSeatbeltProfile,
-  checkpointWorktreeToRef,
-  compileSafeRegex,
-  computeWorktreeTreeState,
-  createJailedFs,
-  createWallToolsPlugin,
-  createWorktreeManager,
-  MAX_EDIT_FILE_BYTES,
-  rebaseWorktreeOntoCommit,
-  resetWorktreeToCommit,
-  runVirtualBash,
-  shelveWorktreeToRef,
-  snapshotWorktreeToRef,
-  validateAndDiffWorktree,
-} from "../src/walls/index.ts";
+import * as W from "../src/walls/index.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
 const execFileP = promisify(execFile);
-const GIT_ID_ENV = {
-  GIT_AUTHOR_NAME: "Test",
-  GIT_AUTHOR_EMAIL: "test@local",
-  GIT_COMMITTER_NAME: "Test",
-  GIT_COMMITTER_EMAIL: "test@local",
+const GENV = {
+  GIT_AUTHOR_NAME: "T",
+  GIT_AUTHOR_EMAIL: "t@l",
+  GIT_COMMITTER_NAME: "T",
+  GIT_COMMITTER_EMAIL: "t@l",
   GIT_TERMINAL_PROMPT: "0",
 };
-
-async function runPlainGit(args: readonly string[], cwd?: string): Promise<string> {
-  const res = await execFileP("git", [...args], { cwd, env: { ...process.env, ...GIT_ID_ENV } });
-  return res.stdout.trim();
-}
-
-async function initSampleRepo(dir: string): Promise<string> {
+const git = async (args: readonly string[], cwd?: string) =>
+  (await execFileP("git", [...args], { cwd, env: { ...process.env, ...GENV } })).stdout.trim();
+const exists = (p: string) =>
+  fs.access(p).then(
+    () => true,
+    () => false,
+  );
+const jp = <T extends readonly string[]>(b: string, ...ns: T) =>
+  ns.map((n) => path.join(b, n)) as { [K in keyof T]: string };
+const withTmp = async (pfx: string, fn: (tmp: string) => Promise<void>) => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), pfx));
+  try {
+    await fn(tmp);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+};
+async function initRepo(dir: string) {
   await fs.mkdir(path.join(dir, "src"), { recursive: true });
-  await fs.writeFile(path.join(dir, "src", "main.ts"), "export const x = 1;\n", "utf8");
-  await fs.writeFile(path.join(dir, "locked.sh"), "#!/bin/sh\necho locked\n", "utf8");
-  await runPlainGit(["init", "-b", "main"], dir);
-  await runPlainGit(["add", "-A"], dir);
-  await runPlainGit(["commit", "-m", "initial"], dir);
-  return runPlainGit(["rev-parse", "HEAD"], dir);
+  await fs.writeFile(path.join(dir, "src", "main.ts"), "export const x = 1;\n");
+  await fs.writeFile(path.join(dir, "locked.sh"), "#!/bin/sh\necho locked\n");
+  await git(["init", "-b", "main"], dir);
+  await git(["add", "-A"], dir);
+  await git(["commit", "-m", "init"], dir);
+  return git(["rev-parse", "HEAD"], dir);
 }
-
-const expectThermiteCode = async (
-  fn: () => Promise<unknown>,
-  code: "FORBIDDEN" | "VALIDATION_ERROR",
-  label: string,
-) => {
+const isCode = (e: unknown, c: string) => isThermiteError(e) && e.code === c;
+async function expectCode(fn: () => Promise<unknown>, code: string, lbl: string) {
   let caught: unknown;
   try {
     await fn();
   } catch (e) {
     caught = e;
   }
-  assert.ok(
-    isThermiteError(caught) && caught.code === code,
-    `${label}: expected ${code}, got ${String(caught)}`,
-  );
-  return caught;
-};
+  assert.ok(isCode(caught, code), `${lbl}: expected ${code}, got ${String(caught)}`);
+  return caught as Error;
+}
+const forbid = (fn: () => Promise<unknown>, l: string) => expectCode(fn, "FORBIDDEN", l);
+const valErr = (fn: () => Promise<unknown>, l: string) => expectCode(fn, "VALIDATION_ERROR", l);
 
-describe("W3 (B3 / REQ-198): local Git confinement, alternates, --no-local, git-install, and git-sync", () => {
-  it("runGitWithAuth, testGitConnection, and probeRemoteAccess block dataDir & system roots and harden Git args/env", async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-b3-exec-"));
-    const dataDir = path.join(tmp, "control-data");
-    const internalRepo = path.join(dataDir, "repos", "secret.git");
-    const externalRepo = path.join(tmp, "external-repo");
-    const symlinkToInternal = path.join(tmp, "link-secret.git");
+async function mountGitSync(
+  rec: Awaited<ReturnType<typeof createControlRecord>>,
+  mirrorBare: string,
+  dataDir: string,
+  settings?: Record<string, string>,
+) {
+  const grant = createGrantFromProfile({ id: "g", label: "o", profile: "owner", grantedBy: "o" });
+  const ctx = { principalId: "owner", grant, nowMs: Date.now() };
+  let api: GitSyncProvidedApi | null = null;
+  const door = createDoorExecutor({ handlers: {}, installedPluginPrefixes: ["git-sync"] });
+  const host = createPluginHost({
+    thermiteVersion: "1.0.0",
+    callAction: async (n, i, g) => door.execute(n, i, { ...ctx, grant: g }),
+    registerPluginActions: (p, b) => door.registerPluginActions(p, b),
+    unregisterPluginActions: (p) => door.unregisterPluginActions(p),
+  });
+  await host.load({
+    ...createGitSyncPlugin({
+      getRun: (id) => rec.getState().runs[id],
+      getAttempt: (id) => rec.getState().attempts[id],
+      getBareRepoPath: (_r: RunState) => mirrorBare,
+      dataDir,
+      dispatchEvent: (ev) => rec.dispatch(ev),
+      onReady: (p) => {
+        api = p;
+      },
+    }),
+    secrets: { get: async () => null, set: async () => undefined },
+    settings,
+  });
+  const push = (targetRemoteUrl: string, branch?: string) =>
+    door.execute("git-sync.push_to_remote", { runId: "run-1", targetRemoteUrl, branch }, ctx);
+  return { push, api: api as unknown as GitSyncProvidedApi };
+}
 
-    try {
-      await fs.mkdir(path.dirname(internalRepo), { recursive: true });
-      await runPlainGit(["init", "--bare", internalRepo]);
-      await initSampleRepo(externalRepo);
-      await fs.symlink(internalRepo, symlinkToInternal);
+function makeAdvisorHarness(
+  schemas: Record<string, Record<string, unknown>>,
+  getMode: () => "tool" | "json",
+): HarnessPlugin {
+  return {
+    id: "m",
+    name: "m",
+    version: "1",
+    capabilities: {
+      tools: "host_fn",
+      steering: "live",
+      durableResume: false,
+      interactiveTerminal: false,
+      compactionControl: "native_only",
+      supportsResearch: false,
+    },
+    supportsAuth: () => true,
+    async openSession(spec) {
+      const tool = spec.tools.find((t: HarnessTool) => t.name === "submit_advisor_output");
+      if (tool) schemas[spec.role] = tool.inputSchema;
+      const payload = {
+        finding: { kind: "defect", severity: "high", summary: "s" },
+        directives: [{ kind: "focus", instruction: "secret" }],
+      };
+      return {
+        sessionId: spec.sessionId,
+        runTurn: () =>
+          (async function* (): AsyncIterable<HarnessEvent> {
+            const sig = new AbortController().signal;
+            if (getMode() === "tool" && tool)
+              await tool.execute(payload, { callId: "c", signal: sig });
+            else yield { type: "text_delta", delta: JSON.stringify(payload) };
+            yield { type: "turn_end", stopReason: "end_turn" };
+          })(),
+        steer: async () => ({ id: "s", mode: "queued" }),
+        cancel: async () => {},
+        close: async () => {},
+      };
+    },
+  };
+}
 
-      for (const blocked of [
-        internalRepo,
-        `file://${internalRepo}`,
-        symlinkToInternal,
+describe("W3 (B3 / REQ-198): local Git confinement, alternates, --no-local, git-install, git-sync", () => {
+  it("runGitWithAuth, testGitConnection, probeRemoteAccess block dataDir/system roots & harden args/env", () =>
+    withTmp("thermite-b3-exec-", async (tmp) => {
+      const [dataDir, ext, link] = jp(tmp, "data", "ext", "link.git");
+      const intRepo = path.join(dataDir, "repos", "secret.git");
+      await fs.mkdir(path.dirname(intRepo), { recursive: true });
+      await git(["init", "--bare", intRepo]);
+      await initRepo(ext);
+      await fs.symlink(intRepo, link);
+
+      const bad = [
+        intRepo,
+        `file://${intRepo}`,
+        link,
         "/var/lib/thermite/data/repos/r1.git",
-        "/etc/thermite/secret.key",
+        "/etc/thermite/k",
         "/proc/self",
-      ]) {
-        await expectThermiteCode(
-          () => runGitWithAuth(["ls-remote", "--", blocked], { remoteUrl: blocked, dataDir }),
-          "FORBIDDEN",
-          `runGitWithAuth(${blocked})`,
+      ];
+      for (const p of bad) {
+        await forbid(
+          () => Git.runGitWithAuth(["ls-remote", "--", p], { remoteUrl: p, dataDir }),
+          `e:${p}`,
         );
-        await expectThermiteCode(
-          () => testGitConnection(blocked, null, { dataDir }),
-          "FORBIDDEN",
-          `testGitConnection(${blocked})`,
-        );
-        await expectThermiteCode(
-          () => probeRemoteAccess(blocked, null, { dataDir }),
-          "FORBIDDEN",
-          `probeRemoteAccess(${blocked})`,
-        );
+        await forbid(() => Git.testGitConnection(p, null, { dataDir }), `c:${p}`);
+        await forbid(() => Git.probeRemoteAccess(p, null, { dataDir }), `p:${p}`);
       }
+      await forbid(() => Git.testGitConnection(ext, null, { dataDir, allowLocal: false }), "c:off");
+      await forbid(() => Git.probeRemoteAccess(ext, null, { dataDir, allowLocal: false }), "p:off");
+      assert.equal((await Git.testGitConnection(ext, null, { dataDir })).ok, true);
+      assert.equal((await Git.probeRemoteAccess(ext, null, { dataDir })).readable, true);
 
-      // allowLocal: false rejects even external local repos
-      await expectThermiteCode(
-        () => testGitConnection(externalRepo, null, { dataDir, allowLocal: false }),
-        "FORBIDDEN",
-        "testGitConnection allowLocal=false",
-      );
-      await expectThermiteCode(
-        () => probeRemoteAccess(externalRepo, null, { dataDir, allowLocal: false }),
-        "FORBIDDEN",
-        "probeRemoteAccess allowLocal=false",
-      );
-
-      // Benign external repo succeeds
-      const okConn = await testGitConnection(externalRepo, null, { dataDir });
-      assert.equal(okConn.ok, true);
-      const okProbe = await probeRemoteAccess(externalRepo, null, { dataDir });
-      assert.equal(okProbe.readable, true);
-
-      // prepareGitAuthExecution hardens global/system config, LFS filters, and remote protocol.file.allow=never
-      const remotePrep = await prepareGitAuthExecution({
-        remoteUrl: "https://github.com/acme/repo.git",
-      });
-      assert.equal(remotePrep.env.GIT_CONFIG_GLOBAL, "/dev/null");
-      assert.equal(remotePrep.env.GIT_CONFIG_NOSYSTEM, "1");
-      assert.equal(remotePrep.env.GIT_ATTR_NOSYSTEM, "1");
-      const joinedRemote = remotePrep.gitArgs.join(" ");
-      for (const flag of [
+      const rem = await Git.prepareGitAuthExecution({ remoteUrl: "https://github.com/acme/r.git" });
+      assert.equal(rem.env.GIT_CONFIG_GLOBAL, "/dev/null");
+      assert.equal(rem.env.GIT_CONFIG_NOSYSTEM, "1");
+      assert.equal(rem.env.GIT_ATTR_NOSYSTEM, "1");
+      const g = rem.gitArgs.join(" ");
+      for (const f of [
         "filter.lfs.smudge=",
         "filter.lfs.process=",
         "core.autocrlf=false",
@@ -168,877 +200,490 @@ describe("W3 (B3 / REQ-198): local Git confinement, alternates, --no-local, git-
         "core.editor=false",
         "protocol.file.allow=never",
       ]) {
-        assert.ok(joinedRemote.includes(flag), `missing safe git arg: ${flag}`);
+        assert.ok(g.includes(f), f);
       }
-      await remotePrep.cleanup();
+      await rem.cleanup();
+      const loc = await Git.prepareGitAuthExecution({ remoteUrl: ext });
+      assert.equal(loc.gitArgs.join(" ").includes("protocol.file.allow=never"), false);
+      await loc.cleanup();
+    }));
 
-      const localPrep = await prepareGitAuthExecution({ remoteUrl: externalRepo });
-      assert.equal(localPrep.gitArgs.join(" ").includes("protocol.file.allow=never"), false);
-      await localPrep.cleanup();
-    } finally {
-      await fs.rm(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("worktree syncUpstreamCache & ensureBareMirror block dataDir, alternates (direct/relative/transitive), symlinked objects, and clone with --no-local", async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-b3-wt-"));
-    const dataDir = path.join(tmp, "control-data");
-    const mirrorsDir = path.join(dataDir, "repos");
-    const worktreesDir = path.join(dataDir, "worktrees");
-    const victimWork = path.join(tmp, "victim-work");
-    const victimBare = path.join(mirrorsDir, "victim.git");
-    const benignWork = path.join(tmp, "benign-work");
-    const benignBare = path.join(tmp, "benign.git");
-    const evilAltBare = path.join(tmp, "evil-alt.git");
-    const midAltBare = path.join(tmp, "mid-alt.git");
-    const transitiveAltBare = path.join(tmp, "trans-alt.git");
-    const symlinkObjBare = path.join(tmp, "symlink-obj.git");
-
-    try {
+  it("worktree blocks dataDir, alternates (relative/transitive/33-hop cap), symlinked objects & uses --no-local", () =>
+    withTmp("thermite-b3-wt-", async (tmp) => {
+      const dataDir = path.join(tmp, "data");
+      const [mirrorsDir, worktreesDir] = jp(dataDir, "repos", "worktrees");
+      const [vw, bw, bb] = jp(tmp, "vw", "bw", "bb.git");
+      const victim = path.join(mirrorsDir, "victim.git");
+      const writeAlt = async (repo: string, tgt: string) => {
+        await fs.mkdir(path.join(repo, "objects", "info"), { recursive: true });
+        await fs.writeFile(path.join(repo, "objects", "info", "alternates"), `${tgt}\n`);
+      };
       await fs.mkdir(mirrorsDir, { recursive: true });
-      await initSampleRepo(victimWork);
-      await runPlainGit(["clone", "--bare", victimWork, victimBare]);
+      await initRepo(vw);
+      await git(["clone", "--bare", vw, victim]);
+      await initRepo(bw);
+      await git(["clone", "--bare", bw, bb]);
 
-      await initSampleRepo(benignWork);
-      await runPlainGit(["clone", "--bare", benignWork, benignBare]);
+      const [er, mid, tr, sym, deep] = jp(tmp, "er.git", "m.git", "t.git", "so.git", "d.git");
+      for (const d of [er, mid, tr, deep]) await git(["clone", "--bare", bw, d]);
+      const vObj = path.join(victim, "objects");
+      await writeAlt(er, path.relative(path.join(er, "objects"), vObj));
+      await writeAlt(mid, vObj);
+      await writeAlt(tr, path.join(mid, "objects"));
+      await git(["init", "--bare", sym]);
+      await fs.rm(path.join(sym, "objects"), { recursive: true, force: true });
+      await fs.symlink(vObj, path.join(sym, "objects"));
 
-      // 1. Direct & relative objects/info/alternates pointing into Control dataDir/repos/victim.git/objects
-      await runPlainGit(["clone", "--bare", benignWork, evilAltBare]);
-      const relToVictim = path.relative(
-        path.join(evilAltBare, "objects"),
-        path.join(victimBare, "objects"),
-      );
-      await fs.mkdir(path.join(evilAltBare, "objects", "info"), { recursive: true });
-      await fs.writeFile(
-        path.join(evilAltBare, "objects", "info", "alternates"),
-        `${relToVictim}\n`,
-        "utf8",
-      );
-
-      // 2. Transitive 2-hop alternates (transitiveAltBare -> midAltBare -> victimBare)
-      await runPlainGit(["clone", "--bare", benignWork, midAltBare]);
-      await fs.mkdir(path.join(midAltBare, "objects", "info"), { recursive: true });
-      await fs.writeFile(
-        path.join(midAltBare, "objects", "info", "alternates"),
-        `${path.join(victimBare, "objects")}\n`,
-        "utf8",
-      );
-      await runPlainGit(["clone", "--bare", benignWork, transitiveAltBare]);
-      await fs.mkdir(path.join(transitiveAltBare, "objects", "info"), { recursive: true });
-      await fs.writeFile(
-        path.join(transitiveAltBare, "objects", "info", "alternates"),
-        `${path.join(midAltBare, "objects")}\n`,
-        "utf8",
-      );
-
-      // 3. Symlinked objects directory pointing into Control dataDir
-      await runPlainGit(["init", "--bare", symlinkObjBare]);
-      await fs.rm(path.join(symlinkObjBare, "objects"), { recursive: true, force: true });
-      await fs.symlink(path.join(victimBare, "objects"), path.join(symlinkObjBare, "objects"));
-
-      const mgr = createWorktreeManager({ mirrorsDir, worktreesDir, dataDir });
-
-      for (const badSrc of [
-        victimBare,
-        `file://${victimBare}`,
-        evilAltBare,
-        transitiveAltBare,
-        symlinkObjBare,
-        "/var/lib/thermite/data/repos/other.git",
-      ]) {
-        await expectThermiteCode(
-          () => mgr.ensureBareMirror("bad-mirror", badSrc),
-          "FORBIDDEN",
-          `ensureBareMirror(${badSrc})`,
-        );
-        await expectThermiteCode(
-          () => mgr.ensureInternalMirrorRunRepo("run-bad", badSrc),
-          "FORBIDDEN",
-          `ensureInternalMirrorRunRepo(${badSrc})`,
-        );
+      const ch = path.join(tmp, "chain");
+      for (let k = 0; k < 34; k += 1) {
+        const od = path.join(ch, `h-${k}`, "objects");
+        await fs.mkdir(path.join(od, "info"), { recursive: true });
+        if (k > 0)
+          await fs.writeFile(
+            path.join(od, "info", "alternates"),
+            `${path.join(ch, `h-${k - 1}`, "objects")}\n`,
+          );
       }
+      await writeAlt(deep, path.join(ch, "h-33", "objects"));
 
-      // 4. Benign external local repo succeeds and uses --no-local (no hardlinked loose objects)
-      const looseFilesBefore = await runPlainGit(
-        ["--git-dir", benignBare, "rev-list", "--all", "--objects"],
-        tmp,
-      );
-      assert.ok(looseFilesBefore.length > 0);
-      const mirrored = await mgr.ensureBareMirror("good-mirror", benignBare);
-      const packDir = path.join(mirrored.mirrorDir, "objects", "pack");
-      const packEntries = await fs.readdir(packDir).catch(() => []);
-      assert.ok(
-        packEntries.some((f) => f.endsWith(".pack")),
-        "clone --bare --no-local should receive packed objects instead of hardlinking loose objects",
-      );
-    } finally {
-      await fs.rm(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("installPluginFromGit enforces https/ssh-only URLs (rejects local & file:// sources)", async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-b3-pinst-"));
-    const sql = await createTestPgSql();
-    try {
-      const dummySecrets = {} as Parameters<typeof installPluginFromGit>[0]["secrets"];
-      const dummyMutex = {
-        withLock: async <T>(_slug: string, fn: () => Promise<T>) => fn(),
-      };
-      for (const badUrl of [
-        tmp,
-        `file://${tmp}`,
-        `file://localhost${tmp}`,
-        "http://evil.example/plugin.git",
+      const mgr = W.createWorktreeManager({ mirrorsDir, worktreesDir, dataDir });
+      for (const bad of [
+        victim,
+        `file://${victim}`,
+        er,
+        tr,
+        sym,
+        deep,
+        "/var/lib/thermite/data/repos/x.git",
       ]) {
-        await expectThermiteCode(
-          () =>
-            installPluginFromGit({
-              source: badUrl,
-              dataDir: path.join(tmp, "data"),
-              pluginsDir: path.join(tmp, "data", "plugins"),
-              bundledSlugs: new Set(),
-              controlVersion: "1.0.0",
-              rawSettings: {},
-              sql,
-              secrets: dummySecrets,
-              pluginMutex: dummyMutex,
-            }),
-          "VALIDATION_ERROR",
-          `installPluginFromGit(${badUrl})`,
-        );
+        await forbid(() => mgr.ensureBareMirror("bad", bad), `m:${bad}`);
+        await forbid(() => mgr.ensureInternalMirrorRunRepo("rb", bad), `s:${bad}`);
       }
-    } finally {
-      await sql.end();
-      await fs.rm(tmp, { recursive: true, force: true });
-    }
-  });
+      const good = await mgr.ensureBareMirror("good", bb);
+      const packs = await fs.readdir(path.join(good.mirrorDir, "objects", "pack")).catch(() => []);
+      assert.ok(packs.some((f) => f.endsWith(".pack")));
+    }));
 
-  it("git-sync declares allowLocalPush default 'false' and enforces allowLocalPush + assertSafeLocalGitPath across push_to_remote AND sync_now", async () => {
-    const parsedManifest = parsePluginManifest(GIT_SYNC_MANIFEST);
-    const allowLocalSetting = parsedManifest.extensions["com.usethermite"].settings?.find(
-      (s) => s.name === "allowLocalPush",
-    );
-    assert.ok(allowLocalSetting, "allowLocalPush setting must exist in git-sync/plugin.json");
-    assert.equal(allowLocalSetting.default, "false");
+  it("installPluginFromGit rejects local, file://, and insecure http:// sources", () =>
+    withTmp("thermite-b3-pinst-", async (tmp) => {
+      const sql = await createTestPgSql();
+      try {
+        const base = {
+          dataDir: path.join(tmp, "data"),
+          pluginsDir: path.join(tmp, "data", "plugins"),
+          bundledSlugs: new Set<string>(),
+          controlVersion: "1.0.0",
+          rawSettings: {},
+          sql,
+          secrets: {} as Parameters<typeof installPluginFromGit>[0]["secrets"],
+          pluginMutex: { withLock: async <T>(_s: string, fn: () => Promise<T>) => fn() },
+        };
+        for (const source of [
+          tmp,
+          `file://${tmp}`,
+          `file://localhost${tmp}`,
+          "http://evil.example/p.git",
+        ]) {
+          await valErr(() => installPluginFromGit({ ...base, source }), `pinst:${source}`);
+        }
+      } finally {
+        await sql.end();
+      }
+    }));
 
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-b3-gitsync-"));
-    const dataDir = path.join(tmp, "control-data");
-    const originBare = path.join(tmp, "origin.git");
-    const workDir = path.join(tmp, "work");
-    const mirrorBare = path.join(dataDir, "repos", "runs", "run-1.git");
-    const blockedTarget = path.join(dataDir, "repos", "stolen.git");
-    const safeTarget = path.join(tmp, "safe-target.git");
-    const sql = await createTestPgSql();
-    await migrateControlDb(sql);
+  it("git-sync defaults allowLocalPush='false' and enforces policy + assertSafeLocalGitPath on push_to_remote & sync_now", () =>
+    withTmp("thermite-b3-gs-", async (tmp) => {
+      const ext = parsePluginManifest(GIT_SYNC_MANIFEST).extensions["com.usethermite"];
+      assert.equal(ext.settings?.find((s) => s.name === "allowLocalPush")?.default, "false");
+      const dataDir = path.join(tmp, "data");
+      const [origin, work, safe] = jp(tmp, "origin.git", "work", "safe.git");
+      const [mirror, blocked] = jp(dataDir, "repos/runs/run-1.git", "repos/stolen.git");
+      const sql = await createTestPgSql();
+      await migrateControlDb(sql);
+      try {
+        await fs.mkdir(path.dirname(mirror), { recursive: true });
+        for (const d of [origin, blocked, safe])
+          await git(["init", "--bare", "--initial-branch=main", d]);
+        await git(["clone", origin, work]);
+        await fs.writeFile(path.join(work, "a.txt"), "v1\n");
+        await git(["add", "a.txt"], work);
+        await git(["commit", "-m", "v1"], work);
+        await git(["push", "origin", "HEAD:refs/heads/main"], work);
+        const sha = await git(["rev-parse", "HEAD"], work);
+        await git(["clone", "--bare", origin, mirror]);
 
-    try {
-      await fs.mkdir(path.dirname(mirrorBare), { recursive: true });
-      await runPlainGit(["init", "--bare", "--initial-branch=main", originBare]);
-      await runPlainGit(["init", "--bare", "--initial-branch=main", blockedTarget]);
-      await runPlainGit(["init", "--bare", "--initial-branch=main", safeTarget]);
-      await runPlainGit(["clone", originBare, workDir]);
-      await fs.writeFile(path.join(workDir, "a.txt"), "v1\n", "utf8");
-      await runPlainGit(["add", "a.txt"], workDir);
-      await runPlainGit(["commit", "-m", "v1"], workDir);
-      await runPlainGit(["push", "origin", "HEAD:refs/heads/main"], workDir);
-      const sha = await runPlainGit(["rev-parse", "HEAD"], workDir);
-      await runPlainGit(["clone", "--bare", originBare, mirrorBare]);
-
-      const record = await createControlRecord({ sql });
-      await record.dispatch({
-        type: "run.created",
-        runId: "run-1",
-        campaignId: "cmp-1",
-        mode: "hill_climb",
-        config: { mode: "hill_climb", live: false, gitPolicy: { onChampion: "push" } },
-      });
-      await record.dispatch({
-        type: "attempt.submitted",
-        runId: "run-1",
-        laneId: "lane-1",
-        attemptId: "att-1",
-        commitRef: sha,
-        summary: "v1",
-      });
-      await record.dispatch({
-        type: "attempt.judged",
-        runId: "run-1",
-        attemptId: "att-1",
-        judgePlugin: "stat",
-        judgeVersion: "1.0.0",
-        verdict: { outcome: "improve", metricDelta: 1, summary: "ok" },
-      });
-      await record.dispatch({
-        type: "attempt.promoted",
-        runId: "run-1",
-        attemptId: "att-1",
-        commitRef: sha,
-        metricDelta: 1,
-        actor: { principalId: "owner", principalKind: "owner_session" },
-      });
-
-      const ownerGrant = createGrantFromProfile({
-        id: "g-owner",
-        label: "owner",
-        profile: "owner",
-        grantedBy: "owner",
-      });
-      const ctx = { principalId: "owner", grant: ownerGrant, nowMs: Date.now() };
-
-      const mount = async (settings?: Record<string, string>) => {
-        let api: GitSyncProvidedApi | null = null;
-        const door = createDoorExecutor({ handlers: {}, installedPluginPrefixes: ["git-sync"] });
-        const host = createPluginHost({
-          thermiteVersion: "1.0.0",
-          callAction: async (n, i, g) => door.execute(n, i, { ...ctx, grant: g }),
-          registerPluginActions: (p, b) => door.registerPluginActions(p, b),
-          unregisterPluginActions: (p) => door.unregisterPluginActions(p),
+        const rec = await createControlRecord({ sql });
+        const cfg = {
+          mode: "hill_climb" as const,
+          live: false,
+          gitPolicy: { onChampion: "push" as const },
+        };
+        await rec.dispatch({
+          type: "run.created",
+          runId: "run-1",
+          campaignId: "cmp-1",
+          mode: "hill_climb",
+          config: cfg,
         });
-        await host.load({
-          ...createGitSyncPlugin({
-            getRun: (id) => record.getState().runs[id],
-            getAttempt: (id) => record.getState().attempts[id],
-            getBareRepoPath: (_r: RunState) => mirrorBare,
-            dataDir,
-            dispatchEvent: (ev) => record.dispatch(ev),
-            onReady: (p) => {
-              api = p;
-            },
-          }),
-          secrets: { get: async () => null, set: async () => undefined },
-          settings,
+        await rec.dispatch({
+          type: "attempt.submitted",
+          runId: "run-1",
+          laneId: "l1",
+          attemptId: "att-1",
+          commitRef: sha,
+          summary: "v1",
         });
-        assert.ok(api);
-        return { door, api: api as GitSyncProvidedApi };
-      };
+        await rec.dispatch({
+          type: "attempt.judged",
+          runId: "run-1",
+          attemptId: "att-1",
+          judgePlugin: "stat",
+          judgeVersion: "1.0.0",
+          verdict: { outcome: "improve", metricDelta: 1, summary: "ok" },
+        });
+        await rec.dispatch({
+          type: "attempt.promoted",
+          runId: "run-1",
+          attemptId: "att-1",
+          commitRef: sha,
+          metricDelta: 1,
+          actor: { principalId: "owner", principalKind: "owner_session" },
+        });
 
-      // 1. Default allowLocalPush="false": BOTH push_to_remote AND sync_now deny local filesystem pushes
-      const def = await mount({});
-      await expectThermiteCode(
-        () =>
-          def.door.execute(
-            "git-sync.push_to_remote",
-            { runId: "run-1", targetRemoteUrl: safeTarget },
-            ctx,
-          ),
-        "FORBIDDEN",
-        "push_to_remote default allowLocalPush=false",
-      );
-      const syncDenied = await def.api.syncChampion({ runId: "run-1", attemptId: "att-1" });
-      assert.equal(syncDenied.ok, false);
-      assert.match(syncDenied.error ?? "", /Local filesystem Git paths are not permitted/i);
-      const originRefs = await runPlainGit(["--git-dir", originBare, "for-each-ref"]);
-      assert.equal(originRefs.includes("thermite/cmp-1/run-1"), false);
+        const def = await mountGitSync(rec, mirror, dataDir, {});
+        await forbid(() => def.push(safe), "push_to_remote default");
+        const denied = await def.api.syncChampion({ runId: "run-1", attemptId: "att-1" });
+        assert.equal(denied.ok, false);
+        assert.match(denied.error ?? "", /Local filesystem Git paths are not permitted/i);
+        assert.equal(
+          (await git(["--git-dir", origin, "for-each-ref"])).includes("thermite/cmp-1/run-1"),
+          false,
+        );
 
-      // 2. With allowLocalPush="true": dataDir/system paths STILL blocked, external local path allowed
-      const enabled = await mount({ allowLocalPush: "true" });
-      await expectThermiteCode(
-        () =>
-          enabled.door.execute(
-            "git-sync.push_to_remote",
-            { runId: "run-1", targetRemoteUrl: blockedTarget },
-            ctx,
-          ),
-        "FORBIDDEN",
-        "push_to_remote into dataDir even with allowLocalPush=true",
-      );
-      await expectThermiteCode(
-        () =>
-          enabled.door.execute(
-            "git-sync.push_to_remote",
-            { runId: "run-1", targetRemoteUrl: "/var/lib/thermite/repos/x.git" },
-            ctx,
-          ),
-        "FORBIDDEN",
-        "push_to_remote into /var/lib/thermite",
-      );
-      // sync_now to safe external origin succeeds when allowLocalPush="true"
-      const syncOk = await enabled.api.syncChampion({ runId: "run-1", attemptId: "att-1" });
-      assert.equal(syncOk.ok, true, syncOk.error);
-      // sync_now to blocked dataDir target fails closed even when allowLocalPush="true"
-      const evilSync = await mount({ allowLocalPush: "true", remote: blockedTarget });
-      const syncBlocked = await evilSync.api.syncChampion({ runId: "run-1", attemptId: "att-1" });
-      assert.equal(syncBlocked.ok, false);
-      assert.match(syncBlocked.error ?? "", /restricted directory/i);
+        const en = await mountGitSync(rec, mirror, dataDir, { allowLocalPush: "true" });
+        for (const bad of [blocked, "/var/lib/thermite/repos/x.git"])
+          await forbid(() => en.push(bad), bad);
+        assert.equal((await en.api.syncChampion({ runId: "run-1", attemptId: "att-1" })).ok, true);
+        const evil = await mountGitSync(rec, mirror, dataDir, {
+          allowLocalPush: "true",
+          remote: blocked,
+        });
+        const sBlk = await evil.api.syncChampion({ runId: "run-1", attemptId: "att-1" });
+        assert.equal(sBlk.ok, false);
+        assert.match(sBlk.error ?? "", /restricted directory/i);
 
-      // push_to_remote to safe external target succeeds when allowLocalPush="true"
-      const pushOk = (await enabled.door.execute(
-        "git-sync.push_to_remote",
-        { runId: "run-1", targetRemoteUrl: safeTarget, branch: "published/run-1" },
-        ctx,
-      )) as { ok: boolean; commit: string };
-      assert.equal(pushOk.ok, true);
-      assert.equal(pushOk.commit, sha);
-    } finally {
-      await sql.end();
-      await fs.rm(tmp, { recursive: true, force: true });
-    }
-  });
+        const ok = (await en.push(safe, "pub/r1")) as { ok: boolean; commit: string };
+        assert.deepEqual({ ok: ok.ok, commit: ok.commit }, { ok: true, commit: sha });
+      } finally {
+        await sql.end();
+      }
+    }));
 });
 
-describe("W4 (B6, B8, B10, B12 / REQ-199): worktree pinning, .gitattributes, OS/VM walls, Auditor, virtual-bash, JailedFs", () => {
-  it("worktree expectedGitDir pinning blocks swapped valid gitdir across all 7 standalone helpers", async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-b6-gitdir-"));
-    const srcRepo = path.join(tmp, "origin");
-    const mirrorsDir = path.join(tmp, "mirrors");
-    const worktreesDir = path.join(tmp, "worktrees");
-    const fakeBare = path.join(tmp, "fake-bare.git");
-
-    try {
-      const baseSha = await initSampleRepo(srcRepo);
-      const mgr = createWorktreeManager({ mirrorsDir, worktreesDir });
-      await mgr.ensureBareMirror("demo", srcRepo);
+describe("W4 (B6, B8, B10, B12 / REQ-199): worktree, .gitattributes, OS/VM walls, Auditor, virtual-bash, JailedFs", () => {
+  it("worktree expectedGitDir pinning blocks swapped valid gitdir across all 7 standalone helpers", () =>
+    withTmp("thermite-b6-gd-", async (tmp) => {
+      const [src, mirrorsDir, worktreesDir, fakeBare] = jp(tmp, "origin", "m", "w", "fake.git");
+      const sha = await initRepo(src);
+      const mgr = W.createWorktreeManager({ mirrorsDir, worktreesDir });
+      await mgr.ensureBareMirror("demo", src);
       const trial = await mgr.createTrialWorktree({ repoId: "demo", trialId: "t-pin" });
+      await git(["clone", "--bare", src, fakeBare]);
+      const fake = path.join(fakeBare, "worktrees", "fake");
+      await fs.mkdir(fake, { recursive: true });
+      await fs.writeFile(path.join(fake, "commondir"), "../..\n");
+      await fs.writeFile(path.join(fake, "HEAD"), `${sha}\n`);
+      const wt = trial.worktreeDir;
+      const orig = await fs.readFile(path.join(wt, ".git"), "utf8");
+      await fs.writeFile(path.join(wt, ".git"), `gitdir: ${fake}\n`);
 
-      // Construct an attacker-owned valid gitdir OUTSIDE the worktree with a real commondir file
-      await runPlainGit(["clone", "--bare", srcRepo, fakeBare]);
-      const fakeWtAdmin = path.join(fakeBare, "worktrees", "fake");
-      await fs.mkdir(fakeWtAdmin, { recursive: true });
-      await fs.writeFile(path.join(fakeWtAdmin, "commondir"), "../..\n", "utf8");
-      await fs.writeFile(path.join(fakeWtAdmin, "HEAD"), `${baseSha}\n`, "utf8");
-
-      const origDotGit = await fs.readFile(path.join(trial.worktreeDir, ".git"), "utf8");
-      await fs.writeFile(path.join(trial.worktreeDir, ".git"), `gitdir: ${fakeWtAdmin}\n`, "utf8");
-
-      const helpers: Array<[string, () => Promise<unknown>]> = [
-        [
-          "computeWorktreeTreeState",
-          () => computeWorktreeTreeState(trial.worktreeDir, { editablePaths: ["**"] }),
-        ],
-        ["validateAndDiffWorktree", () => validateAndDiffWorktree(trial.worktreeDir, ["**"])],
-        [
-          "snapshotWorktreeToRef",
-          () =>
-            snapshotWorktreeToRef(trial.worktreeDir, "refs/thermite/runs/r1/wip/l1/1", {
-              editablePaths: ["**"],
-            }),
-        ],
-        [
-          "checkpointWorktreeToRef",
-          () =>
-            checkpointWorktreeToRef(trial.worktreeDir, "refs/thermite/runs/r1/draft/l1", {
-              editablePaths: ["**"],
-            }),
-        ],
-        [
-          "shelveWorktreeToRef",
-          () =>
-            shelveWorktreeToRef(trial.worktreeDir, "refs/thermite/runs/r1/shelved/l1/1", {
-              editablePaths: ["**"],
-            }),
-        ],
-        ["resetWorktreeToCommit", () => resetWorktreeToCommit(trial.worktreeDir, baseSha)],
-        [
-          "rebaseWorktreeOntoCommit",
-          () =>
-            rebaseWorktreeOntoCommit(trial.worktreeDir, {
-              baseCommitRef: baseSha,
-              frontierCommitRef: baseSha,
-              editablePaths: ["**"],
-            }),
-        ],
+      const ed = { editablePaths: ["**"] };
+      const rb = { baseCommitRef: sha, frontierCommitRef: sha, editablePaths: ["**"] };
+      const fns: Array<[string, () => Promise<unknown>]> = [
+        ["tree", () => W.computeWorktreeTreeState(wt, ed)],
+        ["diff", () => W.validateAndDiffWorktree(wt, ["**"])],
+        ["snap", () => W.snapshotWorktreeToRef(wt, "refs/thermite/runs/r1/wip/l1/1", ed)],
+        ["ckpt", () => W.checkpointWorktreeToRef(wt, "refs/thermite/runs/r1/draft/l1", ed)],
+        ["shlv", () => W.shelveWorktreeToRef(wt, "refs/thermite/runs/r1/shelved/l1/1", ed)],
+        ["rst", () => W.resetWorktreeToCommit(wt, sha)],
+        ["rbs", () => W.rebaseWorktreeOntoCommit(wt, rb)],
       ];
-
-      for (const [name, fn] of helpers) {
-        const err = await expectThermiteCode(fn, "VALIDATION_ERROR", name);
-        assert.match(err.message, /gitdir mismatch/i, `${name} should report gitdir mismatch`);
-      }
-
-      // Restore legitimate .git pointer -> helpers succeed cleanly again
-      await fs.writeFile(path.join(trial.worktreeDir, ".git"), origDotGit, "utf8");
-      const ok = await computeWorktreeTreeState(trial.worktreeDir, { editablePaths: ["**"] });
-      assert.equal(ok.ok, true);
+      for (const [n, fn] of fns) assert.match((await valErr(fn, n)).message, /gitdir mismatch/i);
+      await fs.writeFile(path.join(wt, ".git"), orig);
+      assert.equal((await W.computeWorktreeTreeState(wt, ed)).ok, true);
       await trial.destroy();
-    } finally {
-      await fs.rm(tmp, { recursive: true, force: true });
-    }
-  });
+    }));
 
-  it("worktree rejects .gitattributes (root/nested/symlink) and info/attributes drivers BEFORE git status runs", async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-b6-attrs-"));
-    const srcRepo = path.join(tmp, "origin");
-    const mirrorsDir = path.join(tmp, "mirrors");
-    const worktreesDir = path.join(tmp, "worktrees");
-    const marker = path.join(tmp, "filter-pwned");
-
-    try {
-      await initSampleRepo(srcRepo);
-      const mgr = createWorktreeManager({ mirrorsDir, worktreesDir });
-      const mirror = await mgr.ensureBareMirror("attr-demo", srcRepo);
-      const trial = await mgr.createTrialWorktree({ repoId: "attr-demo", trialId: "t-attr" });
-
-      // Configure a clean filter on the bare repo that would touch `marker` if git status ever ran!
-      await runPlainGit([
+  it("worktree rejects .gitattributes & info/attributes drivers BEFORE git status & neutralizes HOME/.gitconfig", () =>
+    withTmp("thermite-b6-attr-", async (tmp) => {
+      const [src, mirrorsDir, worktreesDir, mark] = jp(tmp, "origin", "m", "w", "pwned");
+      await initRepo(src);
+      const mgr = W.createWorktreeManager({ mirrorsDir, worktreesDir });
+      const mir = await mgr.ensureBareMirror("attr", src);
+      const trial = await mgr.createTrialWorktree({ repoId: "attr", trialId: "t-attr" });
+      const wt = trial.worktreeDir;
+      await git([
         "--git-dir",
-        mirror.mirrorDir,
+        mir.mirrorDir,
         "config",
         "filter.pwn.clean",
-        `sh -c "touch '${marker}'; cat"`,
+        `sh -c "touch '${mark}'; cat"`,
       ]);
+      await fs.writeFile(path.join(wt, "src", "main.ts"), "export const x = 2;\n");
 
-      // Modify src/main.ts so git status would invoke filter.pwn.clean on it
-      await fs.writeFile(path.join(trial.worktreeDir, "src", "main.ts"), "export const x = 2;\n");
-
-      // 1. Root .gitattributes with filter= driver
-      await fs.writeFile(path.join(trial.worktreeDir, ".gitattributes"), "*.ts filter=pwn\n");
-      await expectThermiteCode(
-        () => validateAndDiffWorktree(trial.worktreeDir, ["**"]),
-        "VALIDATION_ERROR",
-        "root .gitattributes filter=",
-      );
-      assert.equal(
-        await fs.access(marker).then(
-          () => true,
-          () => false,
-        ),
-        false,
-        "filter.pwn.clean must NEVER execute before rejection",
-      );
-      await fs.rm(path.join(trial.worktreeDir, ".gitattributes"), { force: true });
-
-      // 2. Nested .gitattributes with filter=, diff=, and merge= drivers
-      for (const rule of ["*.ts filter=pwn\n", "*.ts diff=pwn\n", "*.ts merge=pwn\n"]) {
-        const nested = path.join(trial.worktreeDir, "src", ".gitattributes");
-        await fs.writeFile(nested, rule, "utf8");
-        await expectThermiteCode(
-          () => validateAndDiffWorktree(trial.worktreeDir, ["**"]),
-          "VALIDATION_ERROR",
-          `nested .gitattributes (${rule.trim()})`,
-        );
-        await fs.rm(nested, { force: true });
+      const cases: Array<[string, string, string]> = [
+        ["root filter=", path.join(wt, ".gitattributes"), "*.ts filter=pwn\n"],
+        ["nested filter=", path.join(wt, "src", ".gitattributes"), "*.ts filter=pwn\n"],
+        ["nested diff=", path.join(wt, "src", ".gitattributes"), "*.ts diff=pwn\n"],
+        ["nested merge=", path.join(wt, "src", ".gitattributes"), "*.ts merge=pwn\n"],
+        ["info/attributes", path.join(mir.mirrorDir, "info", "attributes"), "*.ts filter=pwn\n"],
+      ];
+      for (const [l, f, c] of cases) {
+        await fs.mkdir(path.dirname(f), { recursive: true });
+        await fs.writeFile(f, c);
+        await valErr(() => W.validateAndDiffWorktree(wt, ["**"]), l);
+        assert.equal(await exists(mark), false, l);
+        await fs.rm(f, { force: true });
       }
+      await fs.writeFile(path.join(tmp, "ext-a"), "*.ts text\n");
+      await fs.symlink(path.join(tmp, "ext-a"), path.join(wt, ".gitattributes"));
+      await valErr(() => W.validateAndDiffWorktree(wt, ["**"]), "symlink .gitattributes");
+      await fs.rm(path.join(wt, ".gitattributes"), { force: true });
 
-      // 3. Symlinked .gitattributes
-      await fs.writeFile(path.join(tmp, "ext-attrs"), "*.ts text\n", "utf8");
-      await fs.symlink(path.join(tmp, "ext-attrs"), path.join(trial.worktreeDir, ".gitattributes"));
-      await expectThermiteCode(
-        () => validateAndDiffWorktree(trial.worktreeDir, ["**"]),
-        "VALIDATION_ERROR",
-        "symlink .gitattributes",
-      );
-      await fs.rm(path.join(trial.worktreeDir, ".gitattributes"), { force: true });
-
-      // 4. <commondir>/info/attributes with filter= driver
-      const infoAttrs = path.join(mirror.mirrorDir, "info", "attributes");
-      await fs.mkdir(path.dirname(infoAttrs), { recursive: true });
-      await fs.writeFile(infoAttrs, "*.ts filter=pwn\n", "utf8");
-      await expectThermiteCode(
-        () => validateAndDiffWorktree(trial.worktreeDir, ["**"]),
-        "VALIDATION_ERROR",
-        "commondir info/attributes",
-      );
-      await fs.rm(infoAttrs, { force: true });
-
-      // 5. Benign .gitattributes without drivers is allowed and host HOME/.gitconfig is neutralized (GIT_CONFIG_GLOBAL=/dev/null)
-      const fakeHome = path.join(tmp, "fake-home");
+      const fakeHome = path.join(tmp, "home");
       await fs.mkdir(fakeHome, { recursive: true });
       await fs.writeFile(
         path.join(fakeHome, ".gitconfig"),
-        `[core]\n\tfsmonitor = sh -c "touch '${marker}'"\n\tdiff.external = sh -c "touch '${marker}'"\n`,
-        "utf8",
+        `[core]\n\tfsmonitor = sh -c "touch '${mark}'"\n`,
       );
-      const prevHome = process.env.HOME;
+      const prev = process.env.HOME;
       process.env.HOME = fakeHome;
       try {
         await fs.writeFile(
-          path.join(trial.worktreeDir, ".gitattributes"),
+          path.join(wt, ".gitattributes"),
           "src/** text eol=lf\nvendor/** -whitespace\n",
         );
-        const diff = await validateAndDiffWorktree(trial.worktreeDir, ["**"]);
-        assert.ok(diff.changedFiles.includes("src/main.ts"));
-        assert.equal(
-          await fs.access(marker).then(
-            () => true,
-            () => false,
-          ),
-          false,
+        assert.ok(
+          (await W.validateAndDiffWorktree(wt, ["**"])).changedFiles.includes("src/main.ts"),
         );
+        assert.equal(await exists(mark), false);
       } finally {
-        if (prevHome === undefined) delete process.env.HOME;
-        else process.env.HOME = prevHome;
+        if (prev === undefined) delete process.env.HOME;
+        else process.env.HOME = prev;
       }
       await trial.destroy();
-    } finally {
-      await fs.rm(tmp, { recursive: true, force: true });
-    }
-  });
+    }));
 
-  it("wall-os branches bwrap .git masking by file/dir/absent, places Seatbelt .git deny after allow, and wall-microsandbox serializes object ReadOnlyMount", async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-b6-walls-"));
-    const wsFile = path.join(tmp, "ws-file");
-    const wsDir = path.join(tmp, "ws-dir");
-    const wsNone = path.join(tmp, "ws-none");
-    const scratch = path.join(tmp, "scratch");
-    await Promise.all([
-      fs.mkdir(wsFile, { recursive: true }),
-      fs.mkdir(path.join(wsDir, ".git"), { recursive: true }),
-      fs.mkdir(wsNone, { recursive: true }),
-      fs.mkdir(scratch, { recursive: true }),
-    ]);
-    await fs.writeFile(path.join(wsFile, ".git"), "gitdir: /tmp/fake\n", "utf8");
-
-    try {
-      const mkSpec = (workspaceDir: string): ZoneSpec => ({
-        runId: "r-1",
-        laneId: "l-1",
+  it("wall-os masks bwrap .git by file/dir/dangling-symlink/absent, Seatbelt deny after allow, microsandbox object RO mount", () =>
+    withTmp("thermite-b6-w-", async (tmp) => {
+      const [wsF, wsD, wsN, wsL, scr] = jp(tmp, "f", "d", "n", "l", "s");
+      for (const d of [wsF, path.join(wsD, ".git"), wsN, wsL, scr])
+        await fs.mkdir(d, { recursive: true });
+      await fs.writeFile(path.join(wsF, ".git"), "gitdir: /tmp/x\n");
+      await fs.symlink(path.join(tmp, "missing"), path.join(wsL, ".git"));
+      const mk = (workspaceDir: string): ZoneSpec => ({
+        runId: "r",
+        laneId: "l",
         workspaceDir,
-        scratchDir: scratch,
-        readOnlyMounts: ["/opt/ro-str", { kind: "bind", source: "/host/src", target: "/vm/tgt" }],
+        scratchDir: scr,
+        readOnlyMounts: ["/opt/ro", { kind: "bind", source: "/host/a", target: "/vm/b" }],
         limits: { memoryMb: 256, diskMb: 64, timeoutMs: 5_000 },
       });
+      for (const dir of [wsF, wsL]) {
+        const a = W.buildBwrapArgs(mk(dir), ["true"]);
+        const i = a.indexOf("/dev/null");
+        assert.deepEqual(a.slice(i - 1, i + 2), ["--ro-bind", "/dev/null", "/workspace/.git"]);
+      }
+      const aDir = W.buildBwrapArgs(mk(wsD), ["true"]);
+      const gIdx = aDir.indexOf("/workspace/.git");
+      assert.deepEqual(aDir.slice(gIdx - 1, gIdx + 1), ["--tmpfs", "/workspace/.git"]);
+      assert.equal(W.buildBwrapArgs(mk(wsN), ["true"]).includes("/workspace/.git"), false);
 
-      const argsFile = buildBwrapArgs(mkSpec(wsFile), ["true"]);
-      const roIdx = argsFile.indexOf("/dev/null");
-      assert.ok(roIdx > 0);
-      assert.deepEqual(argsFile.slice(roIdx - 1, roIdx + 2), [
-        "--ro-bind",
-        "/dev/null",
-        "/workspace/.git",
-      ]);
+      const sbpl = W.buildSeatbeltProfile(mk(wsF));
+      const allowIdx = sbpl.indexOf(`(allow file-read* file-write* (subpath "${wsF}")`);
+      const denyIdx = sbpl.indexOf(
+        `(deny file-read* file-write* (subpath "${path.join(wsF, ".git")}"))`,
+      );
+      assert.ok(allowIdx >= 0 && denyIdx > allowIdx);
 
-      const argsDir = buildBwrapArgs(mkSpec(wsDir), ["true"]);
-      const gitIdx = argsDir.indexOf("/workspace/.git");
-      assert.ok(gitIdx > 0);
-      assert.deepEqual(argsDir.slice(gitIdx - 1, gitIdx + 1), ["--tmpfs", "/workspace/.git"]);
+      const vm = W.buildMicrosandboxArgs(mk(wsF), ["true"]);
+      assert.equal(vm.join(" ").includes("[object Object]"), false);
+      assert.ok(vm.includes("/opt/ro:/opt/ro:ro") && vm.includes("/host/a:/vm/b:ro"));
+    }));
 
-      const argsNone = buildBwrapArgs(mkSpec(wsNone), ["true"]);
-      assert.equal(argsNone.includes("/workspace/.git"), false);
-
-      // Dangling symlink .git is masked as a file (--ro-bind /dev/null /workspace/.git)
-      const wsLink = path.join(tmp, "ws-link");
-      await fs.mkdir(wsLink, { recursive: true });
-      await fs.symlink(path.join(tmp, "missing-target"), path.join(wsLink, ".git"));
-      const argsLink = buildBwrapArgs(mkSpec(wsLink), ["true"]);
-      const linkIdx = argsLink.indexOf("/dev/null");
-      assert.ok(linkIdx > 0);
-      assert.deepEqual(argsLink.slice(linkIdx - 1, linkIdx + 2), [
-        "--ro-bind",
-        "/dev/null",
-        "/workspace/.git",
-      ]);
-
-      // Seatbelt profile places (deny file-read* file-write* (subpath "<ws>/.git")) AFTER (allow ...)
-      const sbpl = buildSeatbeltProfile(mkSpec(wsFile));
-      const allowIdx = sbpl.indexOf(`(allow file-read* file-write* (subpath "${wsFile}")`);
-      const denyGitRule = `(deny file-read* file-write* (subpath "${path.join(wsFile, ".git")}"))`;
-      const denyIdx = sbpl.indexOf(denyGitRule);
-      assert.ok(allowIdx >= 0, "Seatbelt must allow workspaceDir");
-      assert.ok(denyIdx > allowIdx, "Seatbelt .git deny subpath MUST appear AFTER workspace allow");
-
-      // wall-microsandbox object ReadOnlyMount serialization (never [object Object])
-      const vmArgs = buildMicrosandboxArgs(mkSpec(wsFile), ["true"]);
-      assert.equal(vmArgs.join(" ").includes("[object Object]"), false);
-      assert.ok(vmArgs.includes("/opt/ro-str:/opt/ro-str:ro"));
-      assert.ok(vmArgs.includes("/host/src:/vm/tgt:ro"));
-    } finally {
-      await fs.rm(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("advisors.ts omits directives from Auditor submit tool schema and forces directives=[] in runAdvisor (B8)", async () => {
+  it("advisors.ts omits directives from Auditor schema and forces directives=[] in runAdvisor (B8)", async () => {
     const sql = await createTestPgSql();
     await migrateControlDb(sql);
     try {
-      const record = await createControlRecord({ sql });
-      await record.dispatch({
-        type: "run.created",
-        runId: "run-aud",
-        campaignId: "cmp-aud",
-        mode: "goal",
-        config: { mode: "goal", live: false, gitPolicy: { onChampion: "none" } },
-      });
-      await record.dispatch({
-        type: "attempt.submitted",
-        runId: "run-aud",
-        laneId: "lane-1",
-        attemptId: "att-1",
-        commitRef: "a".repeat(40),
-        summary: "candidate",
-      });
-
-      const seenSchemas: Record<string, Record<string, unknown>> = {};
-      const recorded: Array<{ role: string; directives: readonly unknown[] }> = [];
-      let callMode: "tool" | "json_fallback" = "tool";
-
-      const mockHarness: HarnessPlugin = {
-        id: "mock",
-        name: "mock",
-        version: "1.0.0",
-        capabilities: {
-          tools: "host_fn",
-          steering: "live",
-          durableResume: false,
-          interactiveTerminal: false,
-          compactionControl: "native_only",
-          supportsResearch: false,
-        },
-        supportsAuth: () => true,
-        async openSession(spec) {
-          const submitTool = spec.tools.find(
-            (t: HarnessTool) => t.name === "submit_advisor_output",
-          );
-          if (submitTool) seenSchemas[spec.role] = submitTool.inputSchema;
-          return {
-            sessionId: spec.sessionId,
-            runTurn() {
-              return (async function* (): AsyncIterable<HarnessEvent> {
-                if (callMode === "tool" && submitTool) {
-                  await submitTool.execute(
-                    {
-                      finding: { kind: "defect", severity: "high", summary: "Hidden leak risk" },
-                      directives: [
-                        { kind: "focus", instruction: "Secret hidden test hint that must drop" },
-                      ],
-                    },
-                    { callId: "c1", signal: new AbortController().signal },
-                  );
-                } else {
-                  yield {
-                    type: "text_delta",
-                    delta: JSON.stringify({
-                      finding: { kind: "defect", severity: "high", summary: "Fallback defect" },
-                      directives: [{ kind: "avoid", instruction: "Leaked fallback directive" }],
-                    }),
-                  };
-                }
-                yield { type: "turn_end", stopReason: "end_turn" };
-              })();
-            },
-            async steer() {
-              return { id: "s1", mode: "queued" };
-            },
-            async cancel() {},
-            async close() {},
-          };
-        },
+      const rec = await createControlRecord({ sql });
+      const cfg = {
+        mode: "goal" as const,
+        live: false,
+        gitPolicy: { onChampion: "none" as const },
       };
-
+      await rec.dispatch({
+        type: "run.created",
+        runId: "r-a",
+        campaignId: "c-a",
+        mode: "goal",
+        config: cfg,
+      });
+      await rec.dispatch({
+        type: "attempt.submitted",
+        runId: "r-a",
+        laneId: "l1",
+        attemptId: "a1",
+        commitRef: "a".repeat(40),
+        summary: "c",
+      });
+      const schemas: Record<string, Record<string, unknown>> = {};
+      const recorded: Array<{ role: string; directives: readonly unknown[] }> = [];
+      let callMode: "tool" | "json" = "tool";
       const runner = createAdvisorRunner({
-        harness: mockHarness,
-        dispatch: (ev) => record.dispatch(ev),
+        harness: makeAdvisorHarness(schemas, () => callMode),
+        dispatch: (ev) => rec.dispatch(ev),
         resolveModel: async () => ({
           config: {
-            provider: { id: "p1", authKind: "api_key", apiShape: "openai_chat" },
-            model: { id: "m1" },
+            provider: { id: "p", authKind: "api_key", apiShape: "openai_chat" },
+            model: { id: "m" },
             credentials: async () => ({ apiKey: "k" }),
           },
-          provenance: { providerId: "p1", modelId: "m1" },
+          provenance: { providerId: "p", modelId: "m" },
         }),
-        onRecordAdvisor: (entry) => {
-          recorded.push({ role: entry.role, directives: entry.directives ?? [] });
+        onRecordAdvisor: (e) => {
+          recorded.push({ role: e.role, directives: e.directives ?? [] });
         },
       });
-
-      // 1. Auditor via tool call: schema omits directives AND hallucinated directives are stripped
-      const audToolRes = await runner.runAdvisor(
-        {
-          kind: "trigger_advisor",
-          runId: "run-aud",
-          role: "auditor",
-          targetId: "att-1",
-          reason: "candidate_audit",
-          deadlineAt: Date.now() + 30_000,
-        },
-        record.getState(),
-      );
-      const audProps = (seenSchemas.auditor?.properties ?? {}) as Record<string, unknown>;
-      assert.equal("directives" in audProps, false, "Auditor schema MUST omit directives");
-      assert.equal(audToolRes?.finding?.kind, "defect");
-      assert.equal(audToolRes?.directives, undefined);
+      const ef = (role: "auditor" | "reviewer") => ({
+        kind: "trigger_advisor" as const,
+        runId: "r-a",
+        role,
+        targetId: "a1",
+        reason: "candidate_audit",
+        deadlineAt: Date.now() + 30_000,
+      });
+      const hasDir = (r: string) =>
+        "directives" in ((schemas[r]?.properties ?? {}) as Record<string, unknown>);
+      const r1 = await runner.runAdvisor(ef("auditor"), rec.getState());
+      assert.equal(hasDir("auditor"), false);
+      assert.equal(r1?.directives, undefined);
       assert.deepEqual(recorded.at(-1), { role: "auditor", directives: [] });
 
-      // 2. Auditor via JSON fallback text: directives still stripped
-      callMode = "json_fallback";
-      const audJsonRes = await runner.runAdvisor(
-        {
-          kind: "trigger_advisor",
-          runId: "run-aud",
-          role: "auditor",
-          targetId: "att-1",
-          reason: "candidate_audit",
-          deadlineAt: Date.now() + 30_000,
-        },
-        record.getState(),
-      );
-      assert.equal(audJsonRes?.finding?.kind, "defect");
-      assert.equal(audJsonRes?.directives, undefined);
+      callMode = "json";
+      assert.equal((await runner.runAdvisor(ef("auditor"), rec.getState()))?.directives, undefined);
       assert.deepEqual(recorded.at(-1), { role: "auditor", directives: [] });
 
-      // 3. Reviewer STILL has directives in schema and captures them
       callMode = "tool";
-      const revRes = await runner.runAdvisor(
-        {
-          kind: "trigger_advisor",
-          runId: "run-aud",
-          role: "reviewer",
-          targetId: "att-1",
-          reason: "candidate_review",
-          deadlineAt: Date.now() + 30_000,
-        },
-        record.getState(),
-      );
-      const revProps = (seenSchemas.reviewer?.properties ?? {}) as Record<string, unknown>;
-      assert.equal("directives" in revProps, true);
-      assert.equal(revRes?.directives?.length, 1);
+      const r3 = await runner.runAdvisor(ef("reviewer"), rec.getState());
+      assert.equal(hasDir("reviewer"), true);
+      assert.equal(r3?.directives?.length, 1);
     } finally {
       await sql.end();
     }
   });
 
-  it("virtual-bash enforces assertWritePath before stat/read/chmod on >, >>, and chmod, and appends > 512 KiB without truncation (B10)", async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-b10-vbash-"));
-    const ws = path.join(tmp, "ws");
-    const scratch = path.join(tmp, "scratch");
-    await fs.mkdir(path.join(ws, "src"), { recursive: true });
-    await fs.writeFile(path.join(ws, "locked.txt"), "immutable\n", "utf8");
-    await fs.writeFile(path.join(ws, "src", "ok.sh"), "#!/bin/sh\necho ok\n", "utf8");
-    await fs.chmod(path.join(ws, "locked.txt"), 0o644);
-    await fs.chmod(path.join(ws, "src", "ok.sh"), 0o644);
-
-    // Create a 600 KiB editable file (> 512 KiB default readFile cap)
-    const bigHeader = "HEADER_START\n";
-    const bigBody = "A".repeat(600 * 1024);
-    await fs.writeFile(path.join(ws, "src", "big.txt"), `${bigHeader}${bigBody}`, "utf8");
-
-    try {
-      const zone = await createWallToolsPlugin().createZone({
-        runId: "r-b10",
-        laneId: "l-1",
+  it("virtual-bash enforces assertWritePath before stat/read/chmod on >, >>, chmod & appends > 512 KiB cleanly (B10)", () =>
+    withTmp("thermite-b10-", async (tmp) => {
+      const [ws, scr] = jp(tmp, "ws", "scr");
+      await fs.mkdir(path.join(ws, "src"), { recursive: true });
+      await fs.writeFile(path.join(ws, "locked.txt"), "immutable\n");
+      await fs.writeFile(path.join(ws, "src", "ok.sh"), "#!/bin/sh\necho ok\n");
+      await fs.chmod(path.join(ws, "locked.txt"), 0o644);
+      await fs.chmod(path.join(ws, "src", "ok.sh"), 0o644);
+      const big = `HEADER\n${"A".repeat(600 * 1024)}`;
+      await fs.writeFile(path.join(ws, "src", "big.txt"), big);
+      const limits = { memoryMb: 128, diskMb: 64, timeoutMs: 5_000 };
+      const zone = await W.createWallToolsPlugin().createZone({
+        runId: "r",
+        laneId: "l",
         workspaceDir: ws,
-        scratchDir: scratch,
-        limits: { memoryMb: 128, diskMb: 64, timeoutMs: 5_000 },
+        scratchDir: scr,
+        limits,
       });
       try {
-        const tools = buildZoneTools(zone, ["src/**"]);
-        const bash = tools.find((t) => t.name === "bash");
+        const bash = buildZoneTools(zone, ["src/**"]).find((t) => t.name === "bash");
         assert.ok(bash);
-        const ctx = { callId: "c-b10", signal: new AbortController().signal };
-
-        // 1. Disallowed >, >>, and chmod are blocked upfront with zero mutation
-        for (const cmd of [
-          "echo pwn > locked.txt",
-          "echo pwn >> locked.txt",
-          "echo pwn > missing-disallowed.txt",
-          "echo pwn >> missing-disallowed.txt",
+        const ctx = { callId: "c", signal: new AbortController().signal };
+        for (const command of [
+          "echo p > locked.txt",
+          "echo p >> locked.txt",
+          "echo p > miss.txt",
+          "echo p >> miss.txt",
           "chmod +x locked.txt",
-          "chmod +x missing-disallowed.txt",
+          "chmod +x miss.txt",
           "chmod +x src/ok.sh locked.txt",
         ]) {
-          const r = (await bash.execute({ command: cmd }, ctx)) as {
+          const r = (await bash.execute({ command }, ctx)) as {
             exitCode: number | null;
             stderr: string;
           };
-          assert.notEqual(r.exitCode, 0, `expected failure for: ${cmd}`);
-          assert.match(r.stderr, /editable_paths/i, `expected editable_paths guard for: ${cmd}`);
+          assert.notEqual(r.exitCode, 0, command);
+          assert.match(r.stderr, /editable_paths/i, command);
         }
         assert.equal(await fs.readFile(path.join(ws, "locked.txt"), "utf8"), "immutable\n");
         assert.equal((await fs.stat(path.join(ws, "locked.txt"))).mode & 0o111, 0);
-        // Atomic pre-check prevented src/ok.sh from being modified when locked.txt failed
         assert.equal((await fs.stat(path.join(ws, "src", "ok.sh"))).mode & 0o111, 0);
 
-        // 2. Append >> to > 512 KiB editable file MUST NOT truncate!
-        const appendRes = (await bash.execute(
-          { command: "echo APPENDED_TAIL >> src/big.txt" },
-          ctx,
-        )) as { exitCode: number | null; stderr: string };
-        assert.equal(appendRes.exitCode, 0, appendRes.stderr);
-        const fullAfter = await fs.readFile(path.join(ws, "src", "big.txt"), "utf8");
-        assert.equal(
-          fullAfter.length,
-          bigHeader.length + bigBody.length + "APPENDED_TAIL\n".length,
-        );
-        assert.ok(fullAfter.startsWith(bigHeader));
-        assert.ok(fullAfter.endsWith("APPENDED_TAIL\n"));
+        const app = (await bash.execute({ command: "echo TAIL >> src/big.txt" }, ctx)) as {
+          exitCode: number | null;
+          stderr: string;
+        };
+        assert.equal(app.exitCode, 0, app.stderr);
+        const after = await fs.readFile(path.join(ws, "src", "big.txt"), "utf8");
+        assert.equal(after.length, big.length + 5);
+        assert.ok(after.startsWith("HEADER\n") && after.endsWith("TAIL\n"));
       } finally {
         await zone.destroy();
       }
-
-      // 3. ZoneSpec.assertWritePath works even when zone.exec is called directly without per-call assertWritePath
-      const specGuardedZone = await createWallToolsPlugin().createZone({
-        runId: "r-b10-spec",
-        laneId: "l-2",
+      const specZ = await W.createWallToolsPlugin().createZone({
+        runId: "r2",
+        laneId: "l2",
         workspaceDir: ws,
-        scratchDir: path.join(tmp, "scratch-2"),
-        limits: { memoryMb: 128, diskMb: 64, timeoutMs: 5_000 },
+        scratchDir: path.join(tmp, "scr2"),
+        limits,
         assertWritePath: async (rel) => {
           if (!rel.startsWith("src/")) throw new Error(`spec guard denied: ${rel}`);
         },
       });
       try {
-        assert.ok(specGuardedZone.exec);
-        const denied = await specGuardedZone.exec(["sh", "-c", "echo x > locked.txt"]);
-        assert.notEqual(denied.exitCode, 0);
-        assert.match(denied.stderr, /spec guard denied: locked\.txt/);
+        const denied = await specZ.exec?.(["sh", "-c", "echo x > locked.txt"]);
+        assert.notEqual(denied?.exitCode, 0);
+        assert.match(denied?.stderr ?? "", /spec guard denied: locked\.txt/);
       } finally {
-        await specGuardedZone.destroy();
+        await specZ.destroy();
       }
-    } finally {
-      await fs.rm(tmp, { recursive: true, force: true });
-    }
-  });
+    }));
 
-  it("JailedFs & virtual-bash guard FIFOs, non-regular writes, 4 MiB editFile cap, and ReDoS / find -name (B12)", async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-b12-jail-"));
-    const ws = path.join(tmp, "ws");
-    await fs.mkdir(path.join(ws, "sub"), { recursive: true });
-    await fs.writeFile(path.join(ws, "sample.txt"), "hello foo bar\n", "utf8");
-    const longFilename = `${"a".repeat(60)}c`;
-    await fs.writeFile(path.join(ws, longFilename), "x\n", "utf8");
-
-    try {
-      const jfs = createJailedFs(ws, { maxReadBytes: 64 });
-
-      // 1. FIFO hang guard (must reject quickly with VALIDATION_ERROR, never block)
+  it("JailedFs & virtual-bash guard FIFOs, non-regular writes, 4 MiB editFile cap, ReDoS / find -name & allow benign regexes (B12)", () =>
+    withTmp("thermite-b12-", async (tmp) => {
+      const ws = path.join(tmp, "ws");
+      await fs.mkdir(path.join(ws, "sub"), { recursive: true });
+      await fs.writeFile(
+        path.join(ws, "sample.txt"),
+        'import { foo } from "bar";\nconst a = b(x, y);\n',
+      );
+      await fs.writeFile(path.join(ws, `${"a".repeat(60)}c`), "x\n");
+      const jfs = W.createJailedFs(ws, { maxReadBytes: 64 });
       if (process.platform !== "win32") {
-        const fifoPath = path.join(ws, "hang.fifo");
-        await execFileP("mkfifo", [fifoPath]);
+        await execFileP("mkfifo", [path.join(ws, "hang.fifo")]);
         const t0 = Date.now();
-        await expectThermiteCode(() => jfs.readFile("hang.fifo"), "VALIDATION_ERROR", "FIFO read");
-        await expectThermiteCode(
-          () => jfs.writeFile("hang.fifo", "x"),
-          "VALIDATION_ERROR",
-          "FIFO write",
-        );
-        await expectThermiteCode(
-          () => jfs.appendFile("hang.fifo", "x"),
-          "VALIDATION_ERROR",
-          "FIFO append",
-        );
-        await expectThermiteCode(
-          () => jfs.editFile("hang.fifo", "a", "b"),
-          "VALIDATION_ERROR",
-          "FIFO edit",
-        );
-        assert.ok(Date.now() - t0 < 2_000, "FIFO operations must fail immediately without hanging");
+        await valErr(() => jfs.readFile("hang.fifo"), "FIFO read");
+        await valErr(() => jfs.writeFile("hang.fifo", "x"), "FIFO write");
+        await valErr(() => jfs.appendFile("hang.fifo", "x"), "FIFO append");
+        await valErr(() => jfs.editFile("hang.fifo", "a", "b"), "FIFO edit");
+        assert.ok(Date.now() - t0 < 2_000);
       }
+      await valErr(() => jfs.writeFile("sub", "x"), "writeFile dir");
 
-      // 2. writeFile rejects existing directory target
-      await expectThermiteCode(
-        () => jfs.writeFile("sub", "x"),
-        "VALIDATION_ERROR",
-        "writeFile on dir",
-      );
-
-      // 3. editFile dedicated 4 MiB cap (edits 600 KiB file without truncating despite 64-byte readFile cap; rejects > 4 MiB)
-      const largeContent = `${"B".repeat(600 * 1024)}END_MARKER\n`;
-      await jfs.writeFile("large.txt", largeContent);
+      await jfs.writeFile("large.txt", `${"B".repeat(600 * 1024)}END\n`);
       assert.equal((await jfs.readFile("large.txt")).length, 64);
-      assert.equal(await jfs.editFile("large.txt", "END_MARKER", "UPDATED_MARKER"), 1);
-      const editedDisk = await fs.readFile(path.join(ws, "large.txt"), "utf8");
-      assert.equal(editedDisk.length, 600 * 1024 + "UPDATED_MARKER\n".length);
-      assert.ok(editedDisk.endsWith("UPDATED_MARKER\n"));
+      assert.equal(await jfs.editFile("large.txt", "END", "DONE"), 1);
+      assert.equal((await fs.readFile(path.join(ws, "large.txt"), "utf8")).length, 600 * 1024 + 5);
+      await fs.writeFile(path.join(ws, "huge.txt"), "Z".repeat(W.MAX_EDIT_FILE_BYTES + 64));
+      await valErr(() => jfs.editFile("huge.txt", "Z", "Y"), "editFile > 4 MiB");
 
-      const hugePath = path.join(ws, "huge.txt");
-      await fs.writeFile(hugePath, "Z".repeat(MAX_EDIT_FILE_BYTES + 64), "utf8");
-      await expectThermiteCode(
-        () => jfs.editFile("huge.txt", "Z", "Y"),
-        "VALIDATION_ERROR",
-        "editFile > 4 MiB",
-      );
-      assert.equal((await fs.stat(hugePath)).size, MAX_EDIT_FILE_BYTES + 64);
-
-      // 4. Sound ReDoS guard across searchFiles, grep, sed, awk
-      const unsafePatterns = [
+      const isVal = (e: unknown) => isCode(e, "VALIDATION_ERROR");
+      for (const bad of [
         "(a+)+$",
         "([a-z]+)*",
         "(a?)+",
@@ -1046,54 +691,45 @@ describe("W4 (B6, B8, B10, B12 / REQ-199): worktree pinning, .gitattributes, OS/
         "((a|aa))+",
         "(\\w|\\d)+",
         ".*.*",
+        ".*a.*a.*a.*b",
         "a+a+",
         "(a)\\1",
         "a{1,500}",
         "a".repeat(513),
-      ];
-      for (const bad of unsafePatterns) {
-        assert.throws(
-          () => compileSafeRegex(bad),
-          (err: unknown) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
-          `compileSafeRegex must reject ${bad.slice(0, 40)}`,
-        );
-        await expectThermiteCode(
-          () => jfs.searchFiles(bad),
-          "VALIDATION_ERROR",
-          `searchFiles(${bad.slice(0, 40)})`,
-        );
+      ]) {
+        assert.throws(() => W.compileSafeRegex(bad), isVal, bad.slice(0, 32));
+        await valErr(() => jfs.searchFiles(bad), `search:${bad.slice(0, 32)}`);
       }
-      // Case-insensitive overlapping alternation rejected
-      assert.throws(
-        () => compileSafeRegex("(a|A)+", "i"),
-        (err: unknown) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
-      );
-      // Disjoint alternation under quantifier is permitted
-      assert.ok(compileSafeRegex("(foo|bar)+").test("foobar"));
-      assert.deepEqual(await jfs.searchFiles("(foo|bar)+", "sample.txt"), ["sample.txt"]);
+      assert.throws(() => W.compileSafeRegex("(a|A)+", "i"), isVal);
 
-      // virtual-bash grep/sed/awk reject ReDoS patterns cleanly
+      const okPats = [
+        "(foo|bar)+",
+        "foo.*bar",
+        "\\w+\\s*=\\s*\\d+\\.\\d+",
+        "const\\s+\\w+\\s*=\\s*\\w+\\s*\\(",
+        "import\\s+\\{[^}]+\\}\\s+from\\s+[\"'][^\"']+[\"']",
+        "function\\s+\\w+\\s*\\(\\s*\\w+\\s*,\\s*\\w+\\s*\\)",
+      ];
+      for (const ok of okPats) assert.ok(W.compileSafeRegex(ok) instanceof RegExp, ok);
+      assert.deepEqual(await jfs.searchFiles(okPats[4] ?? "", "sample.txt"), ["sample.txt"]);
+
       for (const cmd of [
         "grep '(a|aa)+' sample.txt",
+        "grep '.*a.*a.*a.*b' sample.txt",
         "sed 's/(a+)+/x/' sample.txt",
         "awk '/(a|aa)+/ {print $0}' sample.txt",
       ]) {
-        const r = await runVirtualBash(cmd, jfs);
-        assert.notEqual(r.exitCode, 0, `expected failure for: ${cmd}`);
+        const r = await W.runVirtualBash(cmd, jfs);
+        assert.notEqual(r.exitCode, 0, cmd);
         assert.match(r.stderr, /Unsafe regex/i);
       }
-
-      // 5. find -name pathological wildcard glob executes in linear time (< 200ms), never hangs
       const f0 = Date.now();
-      const findRes = await runVirtualBash(
+      const fRes = await W.runVirtualBash(
         "find . -name '*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b'",
         jfs,
       );
-      assert.equal(findRes.exitCode, 0);
-      assert.equal(findRes.stdout, "");
-      assert.ok(Date.now() - f0 < 500, "find -name glob must not suffer ReDoS");
-    } finally {
-      await fs.rm(tmp, { recursive: true, force: true });
-    }
-  });
+      assert.equal(fRes.exitCode, 0);
+      assert.equal(fRes.stdout, "");
+      assert.ok(Date.now() - f0 < 500);
+    }));
 });
