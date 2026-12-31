@@ -6243,7 +6243,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               at: now(),
             };
           }
-          await deps.worktrees.clearWipDraftRef?.(repoId, runId, laneId);
+          if (shelved !== null) {
+            await deps.worktrees.clearWipDraftRef?.(repoId, runId, laneId);
+          }
         }
         await wt.destroy();
         return {
