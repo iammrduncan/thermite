@@ -59,6 +59,7 @@ function makeMachine(overrides: Partial<Api.MachineSummary> = {}): Api.MachineSu
 
 describe("Compute & Machine Detail editorial hairline UI (REQ-080 Item #4)", () => {
   let vite: ViteDevServer;
+  let apiMod: typeof Api;
   let computeMod: typeof ComputeMod;
   let localRunnerMod: typeof LocalRunnerMod;
 
@@ -70,6 +71,7 @@ describe("Compute & Machine Detail editorial hairline UI (REQ-080 Item #4)", () 
       logLevel: "silent",
       optimizeDeps: { noDiscovery: true },
     });
+    apiMod = (await vite.ssrLoadModule("/src/app/api.ts")) as typeof Api;
     computeMod = (await vite.ssrLoadModule("/src/app/ComputeView.tsx")) as typeof ComputeMod;
     localRunnerMod = (await vite.ssrLoadModule(
       "/src/app/LocalRunnerCard.tsx",
@@ -330,5 +332,344 @@ describe("Compute & Machine Detail editorial hairline UI (REQ-080 Item #4)", () 
     assert.match(computeSrc, /"Undrain"/);
     assert.match(detailSrc, /machines\.undrain/);
     assert.match(detailSrc, /"Undrain machine"/);
+  });
+
+  it("LocalRunnerCard defaults to container wall when engine detected, preserves attached wallPlugin, surfaces UNISOLATED_HOST notice, and uses 45s poll timeout", () => {
+    assert.equal(localRunnerMod.POLL_TIMEOUT_MS, 45_000);
+
+    // Default wall resolution matches attached wallPlugin first, then containerEngine / wallMode
+    assert.equal(
+      localRunnerMod.resolveDefaultLocalWall(
+        { wallPlugin: "wall-container" },
+        { wallMode: "host", containerEngine: null },
+      ),
+      "container",
+    );
+    assert.equal(
+      localRunnerMod.resolveDefaultLocalWall(
+        { wallPlugin: "container" },
+        { wallMode: "host", containerEngine: null },
+      ),
+      "container",
+    );
+    assert.equal(
+      localRunnerMod.resolveDefaultLocalWall(
+        { wallPlugin: "wall-host" },
+        { wallMode: "container", containerEngine: "docker" },
+      ),
+      "host",
+    );
+    assert.equal(
+      localRunnerMod.resolveDefaultLocalWall(
+        { wallPlugin: "host" },
+        { wallMode: "container", containerEngine: "podman" },
+      ),
+      "host",
+    );
+    assert.equal(
+      localRunnerMod.resolveDefaultLocalWall(null, {
+        wallMode: "host",
+        containerEngine: "docker",
+      }),
+      "container",
+    );
+    assert.equal(
+      localRunnerMod.resolveDefaultLocalWall(null, {
+        wallMode: "host",
+        containerEngine: "podman",
+      }),
+      "container",
+    );
+    assert.equal(
+      localRunnerMod.resolveDefaultLocalWall(null, {
+        wallMode: "container",
+        containerEngine: undefined,
+      }),
+      "container",
+    );
+    assert.equal(
+      localRunnerMod.resolveDefaultLocalWall(null, {
+        wallMode: "host",
+        containerEngine: null,
+      }),
+      "host",
+    );
+
+    const baseDevices: Api.DeviceInfo[] = [
+      {
+        id: "cpu:0",
+        kind: "cpu",
+        name: "Workstation CPU (12 cores)",
+        cpuCores: 12,
+        memoryBytes: 32 * 1024 ** 3,
+      },
+    ];
+
+    // Unattached host with podman engine: selects Container wall (podman), hides UNISOLATED_HOST warning
+    const containerHtml = renderToStaticMarkup(
+      createElement(localRunnerMod.LocalRunnerCard, {
+        localHost: {
+          available: true,
+          canConfigure: true,
+          allowedDevices: null,
+          host: {
+            hostname: "workstation-01",
+            platform: "linux",
+            arch: "x64",
+            wallMode: "container",
+            containerEngine: "podman",
+            devices: baseDevices,
+          },
+          machine: null,
+        },
+        bare: true,
+        onRefresh: async () => {},
+      }),
+    );
+    assert.match(containerHtml, /data-testid="local-runner-wall-control"/);
+    assert.match(containerHtml, /Execution wall/);
+    assert.match(containerHtml, /aria-checked="true"[^>]*>Container wall \(podman\)</);
+    assert.match(containerHtml, /aria-checked="false"[^>]*>Host wall \(unisolated\)</);
+    assert.doesNotMatch(containerHtml, /data-testid="local-host-unisolated-notice"/);
+    assert.doesNotMatch(containerHtml, /<select\b/);
+    assert.doesNotMatch(containerHtml, /border-l-[24]|border-l-needs/);
+
+    // Attached host running wall-host: selects Host wall and shows flat 1px UNISOLATED_HOST M.Callout
+    const hostWallHtml = renderToStaticMarkup(
+      createElement(localRunnerMod.LocalRunnerCard, {
+        localHost: {
+          available: true,
+          canConfigure: true,
+          allowedDevices: null,
+          host: {
+            hostname: "workstation-01",
+            platform: "linux",
+            arch: "x64",
+            wallMode: "container",
+            containerEngine: "docker",
+            devices: baseDevices,
+          },
+          machine: makeMachine({ name: "workstation-01", wallPlugin: "wall-host" }),
+        },
+        bare: true,
+        onRefresh: async () => {},
+      }),
+    );
+    assert.match(hostWallHtml, /aria-checked="true"[^>]*>Host wall \(unisolated\)</);
+    assert.match(hostWallHtml, /data-testid="local-host-unisolated-notice"/);
+    assert.match(hostWallHtml, /data-tone="needs"/);
+    assert.match(hostWallHtml, /UNISOLATED_HOST/);
+    assert.match(hostWallHtml, /boundary: app/);
+    assert.doesNotMatch(hostWallHtml, /border-l-[24]|border-l-needs/);
+
+    // Non-container host (containerEngine: null): defaults to Host wall and shows honest UNISOLATED_HOST notice
+    const noEngineHtml = renderToStaticMarkup(
+      createElement(localRunnerMod.LocalRunnerCard, {
+        localHost: {
+          available: true,
+          canConfigure: true,
+          allowedDevices: null,
+          host: {
+            hostname: "macbook-pro",
+            platform: "darwin",
+            arch: "arm64",
+            wallMode: "host",
+            containerEngine: null,
+            devices: baseDevices,
+          },
+          machine: null,
+        },
+        bare: true,
+        onRefresh: async () => {},
+      }),
+    );
+    assert.match(noEngineHtml, /aria-checked="true"[^>]*>Host wall \(unisolated\)</);
+    assert.match(noEngineHtml, /data-testid="local-host-unisolated-notice"/);
+    assert.match(noEngineHtml, /UNISOLATED_HOST/);
+    assert.match(noEngineHtml, /boundary: app/);
+
+    const localSrc = readFileSync(resolve(UI_ROOT, "src/app/LocalRunnerCard.tsx"), "utf8");
+    assert.match(localSrc, /wall:\s*requestedWall/);
+    assert.match(localSrc, /const isModified = devicesModified \|\| wallModified;/);
+    assert.match(localSrc, /45_000/);
+  });
+
+  it("ComputeView suppresses top local attach nag once pool has machines, exposes This machine in Add machine modal, and wires retired machine deletion across Compute and Machine Detail", () => {
+    // Decision 2a: top local attach strip only on empty pool or active localPending
+    assert.equal(
+      computeMod.shouldShowLocalAttachStrip({
+        localHostAvailable: true,
+        attachedLocal: false,
+        localLimitsOpen: false,
+        localPending: false,
+        machineCount: 0,
+      }),
+      true,
+    );
+    assert.equal(
+      computeMod.shouldShowLocalAttachStrip({
+        localHostAvailable: true,
+        attachedLocal: false,
+        localLimitsOpen: false,
+        localPending: false,
+        machineCount: 1,
+      }),
+      false,
+    );
+    assert.equal(
+      computeMod.shouldShowLocalAttachStrip({
+        localHostAvailable: true,
+        attachedLocal: true,
+        localLimitsOpen: false,
+        localPending: false,
+        machineCount: 2,
+      }),
+      false,
+    );
+    assert.equal(
+      computeMod.shouldShowLocalAttachStrip({
+        localHostAvailable: true,
+        attachedLocal: false,
+        localLimitsOpen: false,
+        localPending: true,
+        machineCount: 2,
+      }),
+      true,
+    );
+    assert.equal(
+      computeMod.shouldShowLocalAttachStrip({
+        localHostAvailable: true,
+        attachedLocal: false,
+        localLimitsOpen: true,
+        localPending: true,
+        machineCount: 0,
+      }),
+      false,
+    );
+    assert.equal(
+      computeMod.shouldShowLocalAttachStrip({
+        localHostAvailable: false,
+        attachedLocal: false,
+        localLimitsOpen: false,
+        localPending: false,
+        machineCount: 0,
+      }),
+      false,
+    );
+
+    // Add machine modal enrollment modes include "This machine" when unattached local host is available
+    assert.deepEqual(
+      computeMod.buildAddMachineModes({
+        pluginLabel: "P2P Pairing",
+        hasPluginSlots: true,
+        canAttachLocal: true,
+      }),
+      [
+        { value: "plugin", label: "P2P Pairing" },
+        { value: "direct", label: "Direct Token Join" },
+        { value: "local", label: "This machine" },
+      ],
+    );
+    assert.deepEqual(
+      computeMod.buildAddMachineModes({
+        hasPluginSlots: false,
+        canAttachLocal: true,
+      }),
+      [
+        { value: "direct", label: "Direct Token Join" },
+        { value: "local", label: "This machine" },
+      ],
+    );
+    assert.deepEqual(
+      computeMod.buildAddMachineModes({
+        hasPluginSlots: false,
+        canAttachLocal: false,
+      }),
+      [{ value: "direct", label: "Direct Token Join" }],
+    );
+
+    // Delete confirm copy matches contract verbatim
+    const retiredMachine = makeMachine({ name: "gpu-retired-01", status: "retired" });
+    assert.deepEqual(computeMod.machineLifecycleConfirmCopy(retiredMachine, "machines.delete"), {
+      title: "Delete gpu-retired-01?",
+      text: "Permanently removes retired machine gpu-retired-01 from Compute. Past run, attempt, event, and log history is preserved.",
+      keep: "Keep record",
+      lose: "Delete machine",
+    });
+
+    // Source contracts for ComputeView, MachineDetailView, and api.ts
+    const computeSrc = readFileSync(resolve(UI_ROOT, "src/app/ComputeView.tsx"), "utf8");
+    const detailSrc = readFileSync(resolve(UI_ROOT, "src/app/MachineDetailView.tsx"), "utf8");
+    const apiSrc = readFileSync(resolve(UI_ROOT, "src/app/api.ts"), "utf8");
+
+    assert.match(computeSrc, /action:\s*"machines\.delete"/);
+    assert.match(computeSrc, /label:\s*"Delete"[\s\S]*?icon:\s*Trash2Icon[\s\S]*?red:\s*true/);
+    assert.match(computeSrc, /Api\.deleteMachine\(client,\s*machineId\)/);
+    assert.match(computeSrc, /onClose=\{\(\) => setOpen\(false\)\}/);
+
+    assert.match(detailSrc, /data-testid="machine-detail-delete-btn"/);
+    assert.match(detailSrc, /setPendingAction\("machines\.delete"\)/);
+    assert.match(detailSrc, /Api\.deleteMachine\(client,\s*machine\.machineId\)/);
+    assert.match(detailSrc, /navigate\("#\/compute"\)/);
+
+    assert.match(apiSrc, /export const deleteMachine\s*=/);
+    assert.match(apiSrc, /\.call\("machines\.delete"/);
+    assert.match(apiSrc, /containerEngine\?:\s*"docker"\s*\|\s*"podman"\s*\|\s*null/);
+    assert.match(apiSrc, /machineId\?:\s*S/);
+  });
+
+  it("api.ts configureLocalHost forwards explicit wall and deleteMachine calls machines.delete via ThermiteClient", async () => {
+    const calls: Array<{ name: string; input: unknown }> = [];
+    const fakeClient = {
+      call: async (name: string, input: unknown) => {
+        calls.push({ name, input });
+        if (name === "machines.local_host_configure") {
+          return {
+            queued: true,
+            requestId: "req_1",
+            devices: (input as { devices?: string[] | null }).devices ?? null,
+          };
+        }
+        if (name === "machines.delete") {
+          return {
+            machineId: (input as { machineId: string }).machineId,
+            deleted: true,
+            deletedAt: "2026-12-31T00:00:00.000Z",
+          };
+        }
+        throw new Error(`Unexpected action ${name}`);
+      },
+      callAction: async () => {
+        throw new Error("unused");
+      },
+      callPlugin: async () => {
+        throw new Error("unused");
+      },
+    } as unknown as Parameters<typeof Api.deleteMachine>[0];
+
+    const cfgRes = await apiMod.configureLocalHost(
+      { devices: ["cpu:0"], wall: "container" },
+      fakeClient,
+    );
+    assert.equal(cfgRes.queued, true);
+    assert.deepEqual(cfgRes.devices, ["cpu:0"]);
+
+    const delRes = await apiMod.deleteMachine(fakeClient, "mach_ret_01", "decommissioned");
+    assert.deepEqual(delRes, {
+      machineId: "mach_ret_01",
+      deleted: true,
+      deletedAt: "2026-12-31T00:00:00.000Z",
+    });
+
+    assert.deepEqual(calls, [
+      {
+        name: "machines.local_host_configure",
+        input: { devices: ["cpu:0"], wall: "container" },
+      },
+      {
+        name: "machines.delete",
+        input: { machineId: "mach_ret_01", reason: "decommissioned" },
+      },
+    ]);
   });
 });

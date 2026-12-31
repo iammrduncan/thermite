@@ -554,6 +554,8 @@ export type LocalHostInfo = Readonly<{
   platform: S;
   arch: S;
   wallMode: "host" | "container";
+  containerEngine?: "docker" | "podman" | null;
+  machineId?: S;
   detectedAt?: S;
   devices: readonly DeviceInfo[];
 }>;
@@ -573,6 +575,15 @@ export type ConfigureLocalHostResult = Readonly<{
   queued: true;
   requestId: S;
   devices: readonly S[] | null;
+}>;
+export type DeleteMachineInput = Readonly<{
+  machineId: S;
+  reason?: S;
+}>;
+export type DeleteMachineResult = Readonly<{
+  machineId: S;
+  deleted: true;
+  deletedAt: S;
 }>;
 export type LiveMessage = {
   id: number;
@@ -871,15 +882,30 @@ const invalidateMachines = (client?: ThermiteClient) => {
 };
 export const configureLocalHost = (
   body: ConfigureLocalHostBody = {},
+  client: ThermiteClient = createAppClient(),
 ): Promise<ConfigureLocalHostResult> =>
-  createAppClient()
+  client
     .call("machines.local_host_configure", {
       ...(body.name !== undefined ? { name: body.name } : {}),
       ...(body.devices !== undefined ? { devices: body.devices ? [...body.devices] : null } : {}),
       ...(body.wall !== undefined ? { wall: body.wall } : {}),
     })
     .then((res) => {
-      invalidateMachines();
+      invalidateMachines(client);
+      return res;
+    });
+export const deleteMachine = (
+  client: ThermiteClient,
+  machineId: S,
+  reason?: S,
+): Promise<DeleteMachineResult> =>
+  client
+    .call("machines.delete", {
+      machineId,
+      ...(reason !== undefined ? { reason } : {}),
+    })
+    .then((res) => {
+      invalidateMachines(client);
       return res;
     });
 export const reverifyMachine = (machineId: S) =>

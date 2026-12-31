@@ -1128,8 +1128,103 @@ function runMockAnalyticsQuery(
   };
 }
 
+interface MockLocalHostState {
+  hostname: string;
+  wallMode: "host" | "container";
+  containerEngine: "docker" | "podman" | null;
+  machineId?: string;
+  allowedDevices: string[] | null;
+}
+
+const mockLocalHostStates = new WeakMap<MockControlState, MockLocalHostState>();
+
+function getMockLocalHostState(state: MockControlState): MockLocalHostState {
+  let existing = mockLocalHostStates.get(state);
+  if (!existing) {
+    const initialMachine = state.machines[0] ?? null;
+    existing = {
+      hostname: "local-host",
+      wallMode: "container",
+      containerEngine: "docker",
+      ...(initialMachine ? { machineId: initialMachine.machineId } : {}),
+      allowedDevices: null,
+    };
+    mockLocalHostStates.set(state, existing);
+  }
+  return existing;
+}
+
+function findMockLocalMachine(
+  state: MockControlState,
+  lh: MockLocalHostState,
+): MockControlState["machines"][number] | null {
+  const nonRetired = state.machines.filter((m) => m.status !== "retired");
+  if (lh.machineId) {
+    const byId = nonRetired.find((m) => m.machineId === lh.machineId);
+    if (byId) return byId;
+  }
+  const target = lh.hostname.trim().toLowerCase();
+  const byHost = nonRetired.find((m) => m.name.trim().toLowerCase() === target);
+  if (byHost) return byHost;
+  if (nonRetired.length === 1 && nonRetired[0]?.name.trim().toLowerCase() === "local-host") {
+    return nonRetired[0];
+  }
+  return null;
+}
+
+function handleMockMachineRetire(state: MockControlState, machineId: string): MockRouteResult {
+  const idx = state.machines.findIndex((m) => m.machineId === machineId);
+  const mach = state.machines[idx];
+  if (!mach) {
+    return {
+      status: 404,
+      body: { error: { code: "NOT_FOUND", message: `Machine "${machineId}" not found.` } },
+    };
+  }
+  state.machines[idx] = { ...mach, status: "retired", activeJobs: [] };
+  return { body: { machineId, status: "retired" } };
+}
+
+function handleMockMachineDelete(
+  state: MockControlState,
+  machineId: string,
+  nowIso: string,
+): MockRouteResult {
+  const mach = state.machines.find((m) => m.machineId === machineId);
+  if (!mach) {
+    return {
+      status: 404,
+      body: { error: { code: "NOT_FOUND", message: `Machine "${machineId}" not found.` } },
+    };
+  }
+  if (mach.status !== "retired") {
+    return {
+      status: 409,
+      body: {
+        error: {
+          code: "CONFLICT",
+          message: `Retire machine "${machineId}" before deleting it.`,
+        },
+      },
+    };
+  }
+  if ((mach.activeJobs?.length ?? 0) > 0) {
+    return {
+      status: 409,
+      body: {
+        error: {
+          code: "CONFLICT",
+          message: `Machine "${machineId}" still has active jobs.`,
+        },
+      },
+    };
+  }
+  state.machines = state.machines.filter((m) => m.machineId !== machineId);
+  return { body: { machineId, deleted: true, deletedAt: nowIso } };
+}
+
 function handleCoreAction(
-  name: CoreActionName,
+  name: CoreActionName | "machines.delete",
   input: Record<string, unknown>,
   state: MockControlState,
   nowMs: number,
@@ -2099,29 +2194,99 @@ function handleCoreAction(
       return { body: m };
     }
 
-    case "machines.local_host_get":
+    case "machines.local_host_get": {
+      const lh = getMockLocalHostState(state);
+      const matched = findMockLocalMachine(state, lh);
       return {
         body: {
           available: true,
           canConfigure: true,
           host: {
-            hostname: "local-host",
+            hostname: lh.hostname,
             platform: "linux",
             arch: "x64",
-            wallMode: "container",
+            wallMode: lh.wallMode,
+            containerEngine: lh.containerEngine,
+            ...(lh.machineId ? { machineId: lh.machineId } : {}),
             detectedAt: nowIso,
-            devices: state.machines[0]?.devices ?? [],
+            devices: matched?.devices ?? state.machines[0]?.devices ?? [],
           },
-          machine: state.machines[0] ?? null,
-          allowedDevices: null,
+          machine: matched,
+          allowedDevices: lh.allowedDevices,
         },
       };
+    }
 
-    case "machines.local_host_configure":
+    case "machines.local_host_configure": {
+      const lh = getMockLocalHostState(state);
+      const matched = findMockLocalMachine(state, lh);
+      const existingWall: "host" | "container" | null =
+        matched?.wallPlugin === "wall-container" || matched?.wallPlugin === "container"
+          ? "container"
+          : matched?.wallPlugin === "wall-host" || matched?.wallPlugin === "host"
+            ? "host"
+            : null;
+      const requestedWall: "host" | "container" | undefined =
+        input.wall === "host" || input.wall === "container" ? input.wall : undefined;
+      const nextWall: "host" | "container" =
+        requestedWall ?? existingWall ?? lh.wallMode ?? (lh.containerEngine ? "container" : "host");
+      lh.wallMode = nextWall;
+      const devices =
+        input.devices === null
+          ? null
+          : Array.isArray(input.devices)
+            ? input.devices.filter((d): d is string => typeof d === "string" && d.length > 0)
+            : lh.allowedDevices;
+      lh.allowedDevices = devices;
+      const wallPlugin = nextWall === "container" ? "wall-container" : "wall-host";
+      if (matched) {
+        const idx = state.machines.findIndex((m) => m.machineId === matched.machineId);
+        const current = idx >= 0 ? state.machines[idx] : undefined;
+        if (current) {
+          state.machines[idx] = {
+            ...current,
+            wallPlugin,
+            wallPassed: true,
+            status: "online",
+          };
+        }
+      } else {
+        const newId = nextId("m_local");
+        lh.machineId = newId;
+        const hostDevices = state.machines[0]?.devices ?? [
+          {
+            id: "cpu-0",
+            kind: "cpu",
+            name: "Local Host CPU (8 cores)",
+            cpuCores: 8,
+            memoryBytes: 34_359_738_368,
+            capabilities: ["cpu", "x64"],
+          },
+        ];
+        state.machines.unshift({
+          machineId: newId,
+          name: str(input.name) || lh.hostname,
+          status: "online",
+          wallPlugin,
+          wallVersion: "1.0.0",
+          wallPassed: true,
+          degraded: false,
+          infraCrashStreak: 0,
+          wallDetail:
+            nextWall === "container"
+              ? "runner active wall selfTest verified"
+              : "host wall active (unisolated process-group sandbox)",
+          lastHeartbeatAt: nowIso,
+          activeJobs: [],
+          devices: hostDevices,
+          runnerVersion: state.version,
+        });
+      }
       return {
         status: 202,
-        body: { queued: true, requestId: nextId("req"), devices: null },
+        body: { queued: true, requestId: nextId("req"), devices },
       };
+    }
 
     case "machines.token_create":
       return {
@@ -2186,11 +2351,11 @@ function handleCoreAction(
       return { body: { machineId, status: "online" } };
     }
 
-    case "machines.retire": {
-      const machineId = str(input.machineId);
-      state.machines = state.machines.filter((m) => m.machineId !== machineId);
-      return { body: { machineId, status: "retired" } };
-    }
+    case "machines.retire":
+      return handleMockMachineRetire(state, str(input.machineId));
+
+    case "machines.delete":
+      return handleMockMachineDelete(state, str(input.machineId), nowIso);
 
     case "kb.collections_list": {
       const kind = str(input.kind);
@@ -3304,6 +3469,14 @@ function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRout
       state.gitCredentials[idx] = updated;
       return { body: { credential: updated } };
     }
+  }
+  const machRetire = /^\/v1\/machines\/([^/]+)\/retire$/.exec(pathname);
+  if (method === "POST" && machRetire?.[1]) {
+    return handleMockMachineRetire(state, decodeURIComponent(machRetire[1]));
+  }
+  const machDelete = /^\/v1\/machines\/([^/]+)$/.exec(pathname);
+  if (method === "DELETE" && machDelete?.[1]) {
+    return handleMockMachineDelete(state, decodeURIComponent(machDelete[1]), nowIso);
   }
   if (method === "POST" && pathname === "/v1/plugins/git-sync/push-to-remote") {
     return {

@@ -9,6 +9,7 @@ import {
   PlayCircleIcon,
   PowerOffIcon,
   RefreshCwIcon,
+  Trash2Icon,
 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import * as Api from "./api.ts";
@@ -25,6 +26,7 @@ import {
   getDeviceIsolationBadge,
   getMachineDrainToggleAction,
   isMachineDegraded,
+  type MachineConfirmAction,
   MachineDegradedCallout,
   machineLifecycleConfirmCopy,
   matchDeviceProbe,
@@ -447,9 +449,7 @@ export function MachineDetailView({
   const [reverifyBusy, setReverifyBusy] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [copiedFix, setCopiedFix] = useState(false);
-  const [pendingAction, setPendingAction] = useState<"machines.drain" | "machines.retire" | null>(
-    null,
-  );
+  const [pendingAction, setPendingAction] = useState<MachineConfirmAction | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(
@@ -605,13 +605,20 @@ export function MachineDetailView({
   };
 
   const executeLifecycle = async (
-    action: "machines.drain" | "machines.undrain" | "machines.retire",
+    action: "machines.drain" | "machines.undrain" | "machines.retire" | "machines.delete",
   ) => {
     if (!machine || actionBusy) return;
     setActionBusy(true);
     setActErr("");
     setNotice("");
     try {
+      if (action === "machines.delete") {
+        await Api.deleteMachine(client, machine.machineId);
+        Api.invalidateClientQueries(client, ["machines"]);
+        Api.invalidateActiveQueryTags(["machines"]);
+        navigate("#/compute");
+        return;
+      }
       await client.call(action, { machineId: machine.machineId });
       Api.invalidateClientQueries(client, ["machines"]);
       Api.invalidateActiveQueryTags(["machines"]);
@@ -921,19 +928,34 @@ export function MachineDetailView({
                 ))}
               </M.Select>
             )}
-            <P.Button
-              type="button"
-              size="xs"
-              variant="outline"
-              disabled={reverifyBusy || machine.status === "retired"}
-              onClick={() => void handleReverify()}
-            >
-              <RefreshCwIcon
-                className={reverifyBusy ? "size-3 animate-spin" : "size-3"}
-                aria-hidden="true"
-              />
-              {reverifyBusy ? "Reverifying…" : "Reverify"}
-            </P.Button>
+            {machine.status === "retired" ? (
+              <P.Button
+                type="button"
+                size="xs"
+                variant="outline"
+                data-testid="machine-detail-delete-btn"
+                disabled={actionBusy}
+                onClick={() => setPendingAction("machines.delete")}
+                className="border-wrong-edge text-wrong hover:bg-wrong-tint hover:text-wrong"
+              >
+                <Trash2Icon className="size-3" aria-hidden="true" />
+                {actionBusy ? "Deleting…" : "Delete machine"}
+              </P.Button>
+            ) : (
+              <P.Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={reverifyBusy}
+                onClick={() => void handleReverify()}
+              >
+                <RefreshCwIcon
+                  className={reverifyBusy ? "size-3 animate-spin" : "size-3"}
+                  aria-hidden="true"
+                />
+                {reverifyBusy ? "Reverifying…" : "Reverify"}
+              </P.Button>
+            )}
             {lifecycleLines.length > 0 && (
               <M.Menu lines={lifecycleLines}>
                 <P.Button

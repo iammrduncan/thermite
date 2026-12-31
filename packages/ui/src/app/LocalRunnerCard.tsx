@@ -4,13 +4,35 @@ import { useEffect, useId, useRef, useState } from "react";
 import * as Api from "./api.ts";
 
 const POLL_INTERVAL_MS = 1500;
-const POLL_TIMEOUT_MS = 15_000;
+export const POLL_TIMEOUT_MS = 45_000;
+
+export type LocalWallMode = "container" | "host";
 
 type PollState = {
   prevMachineId: string | null;
+  requestedWall: LocalWallMode;
   deadline: number;
   tick: number;
 };
+
+export function wallModeFromPlugin(wallPlugin?: string | null): LocalWallMode | null {
+  const normalized = wallPlugin?.trim().toLowerCase();
+  if (!normalized) return null;
+  if (normalized === "wall-container" || normalized === "container") return "container";
+  if (normalized === "wall-host" || normalized === "host") return "host";
+  return null;
+}
+
+export function resolveDefaultLocalWall(
+  machine: Pick<Api.MachineSummary, "wallPlugin"> | null | undefined,
+  host: Pick<Api.LocalHostInfo, "wallMode" | "containerEngine"> | null | undefined,
+): LocalWallMode {
+  const fromMachine = wallModeFromPlugin(machine?.wallPlugin);
+  if (fromMachine) return fromMachine;
+  if (host?.containerEngine) return "container";
+  if (host?.wallMode === "container") return "container";
+  return "host";
+}
 
 function buildInitialSelection(
   devices: readonly Api.DeviceInfo[],
@@ -43,15 +65,19 @@ export function LocalRunnerCard({
   const machine =
     localHost?.machine && localHost.machine.status !== "retired" ? localHost.machine : null;
   const canConfigure = Boolean(localHost?.canConfigure);
+  const serverWall = resolveDefaultLocalWall(machine, host);
 
   const serverKey = `${devices.map((d) => d.id).join(",")}|${
     allowedDevices === null ? "*" : [...allowedDevices].sort().join(",")
-  }`;
+  }|${serverWall}`;
 
-  const [draft, setDraft] = useState<{ key: string; ids: Set<string> }>(() => ({
-    key: serverKey,
-    ids: buildInitialSelection(devices, allowedDevices),
-  }));
+  const [draft, setDraft] = useState<{ key: string; ids: Set<string>; wall: LocalWallMode }>(
+    () => ({
+      key: serverKey,
+      ids: buildInitialSelection(devices, allowedDevices),
+      wall: serverWall,
+    }),
+  );
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [poll, setPoll] = useState<PollState | null>(null);
@@ -108,16 +134,21 @@ export function LocalRunnerCard({
 
   const serverSelected = buildInitialSelection(devices, allowedDevices);
   const selected = draft.key === serverKey ? draft.ids : serverSelected;
+  const selectedWall = draft.key === serverKey ? draft.wall : serverWall;
   const selectedIds = devices.filter((d) => selected.has(d.id)).map((d) => d.id);
   const allSelected = devices.length > 0 && selectedIds.length === devices.length;
-  const isModified =
+  const devicesModified =
     selected.size !== serverSelected.size || [...selected].some((id) => !serverSelected.has(id));
+  const wallModified = selectedWall !== serverWall;
+  const isModified = devicesModified || wallModified;
   const isAttached = Boolean(machine);
+  const showUnisolatedNotice = selectedWall === "host" || host.containerEngine === null;
 
   const toggleDevice = (deviceId: string, nextChecked: boolean) => {
     setErr("");
     setDraft((prev) => {
       const base = prev.key === serverKey ? prev.ids : serverSelected;
+      const wall = prev.key === serverKey ? prev.wall : serverWall;
       const next = new Set(base);
       if (nextChecked) {
         next.add(deviceId);
@@ -125,7 +156,16 @@ export function LocalRunnerCard({
         if (next.size <= 1) return prev;
         next.delete(deviceId);
       }
-      return { key: serverKey, ids: next };
+      return { key: serverKey, ids: next, wall };
+    });
+  };
+
+  const selectWall = (nextWall: LocalWallMode) => {
+    if (!canConfigure || pending) return;
+    setErr("");
+    setDraft((prev) => {
+      const ids = prev.key === serverKey ? prev.ids : serverSelected;
+      return { key: serverKey, ids, wall: nextWall };
     });
   };
 
@@ -135,10 +175,19 @@ export function LocalRunnerCard({
     setErr("");
     setTimedOut(false);
     const prevMachineId = machine?.machineId ?? null;
-    void Api.configureLocalHost({ devices: allSelected ? null : selectedIds })
+    const requestedWall = selectedWall;
+    void Api.configureLocalHost({
+      devices: allSelected ? null : selectedIds,
+      wall: requestedWall,
+    })
       .then(
         () => {
-          setPoll({ prevMachineId, deadline: Date.now() + POLL_TIMEOUT_MS, tick: 0 });
+          setPoll({
+            prevMachineId,
+            requestedWall,
+            deadline: Date.now() + POLL_TIMEOUT_MS,
+            tick: 0,
+          });
           void Promise.resolve(onRefreshRef.current()).catch(() => {
             // Polling timer handles subsequent refreshes if the immediate reload fails.
           });
@@ -177,11 +226,18 @@ export function LocalRunnerCard({
         : "Attaching…"
       : !isAttached
         ? "Attach this machine"
-        : allSelected
-          ? "Allow all detected devices"
-          : "Apply device limits";
+        : wallModified && !devicesModified
+          ? "Apply wall mode"
+          : wallModified
+            ? "Apply configuration"
+            : allSelected
+              ? "Allow all detected devices"
+              : "Apply device limits";
 
   const showTimedOut = timedOut && !(machine?.status === "online" && machine.wallPassed);
+  const containerWallLabel = host.containerEngine
+    ? `Container wall (${host.containerEngine})`
+    : "Container wall";
 
   const body = (
     <>
@@ -197,6 +253,40 @@ export function LocalRunnerCard({
         By default, all detected devices are available and each run claims the device and resources
         it needs. Uncheck devices only to keep them off-limits.
       </p>
+
+      <div className="flex flex-col gap-1.5" data-testid="local-runner-wall-control">
+        <span className="text-xs font-semibold text-foreground">Execution wall</span>
+        <div
+          aria-disabled={!canConfigure || pending || undefined}
+          className={!canConfigure || pending ? "pointer-events-none opacity-60" : undefined}
+        >
+          <M.Segmented
+            small
+            label="Execution wall"
+            options={[
+              { value: "container" as const, label: containerWallLabel },
+              { value: "host" as const, label: "Host wall (unisolated)" },
+            ]}
+            chosen={selectedWall}
+            onChoose={selectWall}
+          />
+        </div>
+      </div>
+
+      {showUnisolatedNotice && (
+        <M.Callout
+          tone="needs"
+          eyebrow="UNISOLATED_HOST · boundary: app"
+          data-testid="local-host-unisolated-notice"
+          className="py-2.5"
+        >
+          <p className="text-xs leading-relaxed text-soft">
+            {host.containerEngine === null && selectedWall === "container"
+              ? "No Docker or Podman engine was detected on this host. Container wall requires Docker or Podman; otherwise jobs run with Host wall (boundary: app) directly on the host OS without container filesystem or network isolation."
+              : "Runs directly on the host OS (boundary: app) without container filesystem or network isolation."}
+          </p>
+        </M.Callout>
+      )}
 
       {devices.length > 0 ? (
         <ul className="divide-y border-y">
@@ -243,15 +333,20 @@ export function LocalRunnerCard({
 
       {poll && (
         <p className="text-xs text-quiet">
-          {poll.prevMachineId
-            ? "Applying device configuration and waiting for local runner…"
-            : "Waiting for local runner to come online…"}
+          {poll.requestedWall === "container"
+            ? poll.prevMachineId
+              ? "Applying configuration and verifying container wall self-test (first image pull may take up to 45s)…"
+              : "Attaching local runner and verifying container wall self-test (first image pull may take up to 45s)…"
+            : poll.prevMachineId
+              ? "Applying configuration and waiting for local runner…"
+              : "Waiting for local runner to come online…"}
         </p>
       )}
 
       {showTimedOut && (
         <p className="text-xs text-quiet">
-          Request queued. Refresh shortly if this machine is still starting up.
+          Request queued. Container image pull or runner startup may still be running — refresh
+          shortly.
         </p>
       )}
 

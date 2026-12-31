@@ -1463,3 +1463,101 @@ test("mock-control PATCH /v1/machines/:machineId/artifact-plugins validates slug
   );
   assert.equal(retiredRes.status, 409);
 });
+
+test("mock-control aligns POST /v1/machines/:id/retire, enforces DELETE /v1/machines/:id retired-only guard, and preserves local-host wall/machineId", async () => {
+  const ctrl = createMockControlHandler({ scenario: "active-lab" });
+
+  // 1. Local host returns container wallMode, docker containerEngine, and matches by machineId
+  const lhInitial = await callMock(ctrl, "GET", "/v1/machines/local-host");
+  assert.equal(lhInitial.status ?? 200, 200);
+  assertMatchesActionOutput("machines.local_host_get", lhInitial.body);
+  const lhBody = lhInitial.body as {
+    available: boolean;
+    host: {
+      hostname: string;
+      wallMode: string;
+      containerEngine?: string | null;
+      machineId?: string;
+    };
+    machine: { machineId: string; name: string; wallPlugin: string } | null;
+    allowedDevices: string[] | null;
+  };
+  assert.equal(lhBody.available, true);
+  assert.equal(lhBody.host.wallMode, "container");
+  assert.equal(lhBody.host.containerEngine, "docker");
+  assert.equal(lhBody.host.machineId, "m_gpu_a");
+  assert.equal(lhBody.machine?.machineId, "m_gpu_a");
+  assert.equal(lhBody.machine?.name, "gpu-node-a");
+
+  // 2. Device-limit edit without wall preserves existing wall-container (zero silent downgrade)
+  const cfgDevices = await callMock(ctrl, "POST", "/v1/machines/local-host/configure", {
+    devices: ["cpu-0"],
+  });
+  assert.equal(cfgDevices.status, 202);
+  assertMatchesActionOutput("machines.local_host_configure", cfgDevices.body);
+  const lhAfterDevices = (await callMock(ctrl, "GET", "/v1/machines/local-host"))
+    .body as typeof lhBody;
+  assert.deepEqual(lhAfterDevices.allowedDevices, ["cpu-0"]);
+  assert.equal(lhAfterDevices.host.wallMode, "container");
+  assert.equal(lhAfterDevices.machine?.wallPlugin, "wall-container");
+
+  // 3. Explicit wall switch updates wallMode and machine wallPlugin, and subsequent edits preserve it
+  const cfgHostWall = await callMock(ctrl, "POST", "/v1/machines/local-host/configure", {
+    devices: null,
+    wall: "host",
+  });
+  assert.equal(cfgHostWall.status, 202);
+  const lhHostWall = (await callMock(ctrl, "GET", "/v1/machines/local-host")).body as typeof lhBody;
+  assert.equal(lhHostWall.host.wallMode, "host");
+  assert.equal(lhHostWall.machine?.wallPlugin, "wall-host");
+  assert.equal(lhHostWall.allowedDevices, null);
+
+  await callMock(ctrl, "POST", "/v1/machines/local-host/configure", { devices: ["cpu-0"] });
+  const lhPreservedHost = (await callMock(ctrl, "GET", "/v1/machines/local-host"))
+    .body as typeof lhBody;
+  assert.equal(lhPreservedHost.host.wallMode, "host");
+  assert.equal(lhPreservedHost.machine?.wallPlugin, "wall-host");
+
+  // 4. DELETE /v1/machines/:id refuses active machines with 409 and unknown machines with 404
+  const delActive = await callMock(ctrl, "DELETE", "/v1/machines/m_gpu_b");
+  assert.equal(delActive.status, 409);
+  const delMissing = await callMock(ctrl, "DELETE", "/v1/machines/m_does_not_exist");
+  assert.equal(delMissing.status, 404);
+  const retireMissing = await callMock(ctrl, "POST", "/v1/machines/m_does_not_exist/retire", {});
+  assert.equal(retireMissing.status, 404);
+
+  // 5. POST /v1/machines/:id/retire transitions machine to retired without deleting it
+  const retired = await callMock(ctrl, "POST", "/v1/machines/m_gpu_b/retire", {});
+  assert.equal(retired.status ?? 200, 200);
+  assert.deepEqual(retired.body, { machineId: "m_gpu_b", status: "retired" });
+  const afterRetire = await callMock(ctrl, "GET", "/v1/machines/m_gpu_b");
+  assert.equal(afterRetire.status ?? 200, 200);
+  assert.equal((afterRetire.body as { status: string }).status, "retired");
+
+  // 6. DELETE /v1/machines/:id removes retired machine and returns 404 on repeat
+  const deleted = await callMock(ctrl, "DELETE", "/v1/machines/m_gpu_b");
+  assert.equal(deleted.status ?? 200, 200);
+  const delBody = deleted.body as { machineId: string; deleted: boolean; deletedAt: string };
+  assert.equal(delBody.machineId, "m_gpu_b");
+  assert.equal(delBody.deleted, true);
+  assert.equal(typeof delBody.deletedAt, "string");
+  assert.equal((await callMock(ctrl, "GET", "/v1/machines/m_gpu_b")).status, 404);
+  assert.equal((await callMock(ctrl, "DELETE", "/v1/machines/m_gpu_b")).status, 404);
+
+  // 7. Retiring & deleting the matched local machine detaches local-host, and configure re-attaches on container wall
+  await callMock(ctrl, "POST", "/v1/machines/m_gpu_a/retire", {});
+  const lhDetached = (await callMock(ctrl, "GET", "/v1/machines/local-host")).body as typeof lhBody;
+  assert.equal(lhDetached.machine, null);
+  const delLocal = await callMock(ctrl, "DELETE", "/v1/machines/m_gpu_a");
+  assert.equal(delLocal.status ?? 200, 200);
+  const reattach = await callMock(ctrl, "POST", "/v1/machines/local-host/configure", {
+    devices: null,
+    wall: "container",
+  });
+  assert.equal(reattach.status, 202);
+  const lhReattached = (await callMock(ctrl, "GET", "/v1/machines/local-host"))
+    .body as typeof lhBody;
+  assert.ok(lhReattached.machine);
+  assert.equal(lhReattached.machine.wallPlugin, "wall-container");
+  assert.equal(lhReattached.host.machineId, lhReattached.machine.machineId);
+});

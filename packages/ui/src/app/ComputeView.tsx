@@ -704,10 +704,51 @@ export function formatCacheSummary(caps?: Api.MachineRuntimeCapabilities): strin
   return "";
 }
 
+export type MachineConfirmAction = "machines.drain" | "machines.retire" | "machines.delete";
+export type AddMachineModalMode = "plugin" | "direct" | "local";
+
+export function shouldShowLocalAttachStrip(opts: {
+  readonly localHostAvailable: boolean;
+  readonly attachedLocal: boolean;
+  readonly localLimitsOpen: boolean;
+  readonly localPending: boolean;
+  readonly machineCount: number;
+}): boolean {
+  return Boolean(
+    opts.localHostAvailable &&
+      !opts.localLimitsOpen &&
+      (opts.localPending || (!opts.attachedLocal && opts.machineCount === 0)),
+  );
+}
+
+export function buildAddMachineModes(opts: {
+  readonly pluginLabel?: string;
+  readonly hasPluginSlots: boolean;
+  readonly canAttachLocal: boolean;
+}): readonly { value: AddMachineModalMode; label: string }[] {
+  const out: { value: AddMachineModalMode; label: string }[] = [];
+  if (opts.hasPluginSlots) {
+    out.push({ value: "plugin", label: opts.pluginLabel ?? "P2P Pairing" });
+  }
+  out.push({ value: "direct", label: "Direct Token Join" });
+  if (opts.canAttachLocal) {
+    out.push({ value: "local", label: "This machine" });
+  }
+  return out;
+}
+
 export function machineLifecycleConfirmCopy(
   machine: Api.MachineSummary,
-  action: "machines.drain" | "machines.retire",
+  action: MachineConfirmAction,
 ): { title: string; text: string; keep: string; lose: string } {
+  if (action === "machines.delete") {
+    return {
+      title: `Delete ${machine.name}?`,
+      text: `Permanently removes retired machine ${machine.name} from Compute. Past run, attempt, event, and log history is preserved.`,
+      keep: "Keep record",
+      lose: "Delete machine",
+    };
+  }
   const activeJobs = machine.activeJobs?.length ?? 0;
   if (action === "machines.retire") {
     return {
@@ -1134,14 +1175,14 @@ export function ComputeView({
   const [copiedFixId, setCopiedFixId] = useState("");
   const [pendingAction, setPendingAction] = useState<{
     machine: Api.MachineSummary;
-    action: "machines.drain" | "machines.retire";
+    action: MachineConfirmAction;
   } | null>(null);
   const [open, setOpenState] = useState(false);
   const [filter, setFilter] = useState<ComputeFilter>("all");
   const [search, setSearch] = useState("");
   const [platform, setPlatform] = useState<JoinPlatform>("linux");
   const [joinWall, setJoinWall] = useState<JoinWall>("container");
-  const [modalMode, setModalMode] = useState<"plugin" | "direct">("plugin");
+  const [modalMode, setModalMode] = useState<AddMachineModalMode>("plugin");
   const [mint, setMint] = useState({
     busy: false,
     err: "",
@@ -1191,8 +1232,15 @@ export function ComputeView({
   const attachedLocal =
     localHost?.machine && localHost.machine.status !== "retired" ? localHost.machine : null;
   const showLocalLimitsTrigger = Boolean(localHost?.available && attachedLocal);
-  const showLocalAttachStrip = Boolean(
-    localHost?.available && (!attachedLocal || localPending) && !localLimitsOpen,
+  const showLocalAttachStrip = shouldShowLocalAttachStrip({
+    localHostAvailable: Boolean(localHost?.available),
+    attachedLocal: Boolean(attachedLocal),
+    localLimitsOpen,
+    localPending,
+    machineCount: machines.length,
+  });
+  const canAttachLocalInModal = Boolean(
+    localHost?.available && (!attachedLocal || modalMode === "local"),
   );
 
   const setOpen = (next: boolean) => {
@@ -1237,17 +1285,21 @@ export function ComputeView({
 
   const executeAction = (
     machineId: string,
-    action: "machines.drain" | "machines.undrain" | "machines.retire",
+    action: "machines.drain" | "machines.undrain" | "machines.retire" | "machines.delete",
     machineDegraded = false,
   ) => {
     setBusyId(machineId);
     setActErr("");
-    void client
-      .call(action, { machineId })
+    const req =
+      action === "machines.delete"
+        ? Api.deleteMachine(client, machineId)
+        : client.call(action, { machineId }).then(() => {
+            Api.invalidateClientQueries(client, ["machines"]);
+            Api.invalidateActiveQueryTags(["machines"]);
+          });
+    void req
       .then(
         () => {
-          Api.invalidateClientQueries(client, ["machines"]);
-          Api.invalidateActiveQueryTags(["machines"]);
           if (action === "machines.undrain") {
             setMachineNotice((prev) => ({
               ...prev,
@@ -1405,7 +1457,17 @@ export function ComputeView({
     [pendingAction],
   );
 
+  const addModeOptions = useMemo(
+    () =>
+      buildAddMachineModes({
+        pluginLabel: addSlots[0]?.label,
+        hasPluginSlots: addSlots.length > 0,
+        canAttachLocal: canAttachLocalInModal,
+      }),
+    [addSlots, canAttachLocalInModal],
+  );
   const showPluginSlot = addSlots.length > 0 && modalMode === "plugin";
+  const showLocalModalSlot = modalMode === "local" && Boolean(localHost?.available);
 
   return (
     <M.Workbench>
@@ -1650,6 +1712,15 @@ export function ComputeView({
                           red: true,
                           onChoose: () =>
                             setPendingAction({ machine: m, action: "machines.retire" }),
+                        });
+                      }
+                      if (!busy && m.status === "retired") {
+                        menuLines.push({
+                          label: "Delete",
+                          icon: Trash2Icon,
+                          red: true,
+                          onChoose: () =>
+                            setPendingAction({ machine: m, action: "machines.delete" }),
                         });
                       }
 
@@ -2009,22 +2080,31 @@ export function ComputeView({
         open={open}
         onOpenChange={setOpen}
         title="Add compute machine"
-        description="Enroll a Linux, macOS, or CLI runner with a one-time join token."
+        description={
+          canAttachLocalInModal
+            ? "Attach this machine directly or enroll a Linux, macOS, or CLI runner with a one-time join token."
+            : "Enroll a Linux, macOS, or CLI runner with a one-time join token."
+        }
       >
         <div className="flex min-w-0 flex-col gap-4">
-          {addSlots.length > 0 && (
+          {addModeOptions.length > 1 && (
             <M.Segmented
               label="Enrollment mode"
-              options={[
-                { value: "plugin", label: addSlots[0]?.label ?? "P2P Pairing" },
-                { value: "direct", label: "Direct Token Join" },
-              ]}
+              options={addModeOptions}
               chosen={modalMode}
               onChoose={(next) => setModalMode(next)}
             />
           )}
 
-          {showPluginSlot ? (
+          {showLocalModalSlot && localHost ? (
+            <LocalRunnerCard
+              bare
+              localHost={localHost}
+              onRefresh={view.reload}
+              onPendingChange={setLocalPending}
+              onClose={() => setOpen(false)}
+            />
+          ) : showPluginSlot ? (
             <div className="flex min-w-0 flex-col gap-4">
               {addSlots.map((s) => (
                 <div key={s.id} className="min-w-0">
