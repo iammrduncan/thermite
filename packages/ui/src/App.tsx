@@ -28,12 +28,10 @@ import {
 import { canGrantEditRun } from "./app/grant-helpers.ts";
 import type { SidebarSnapshot } from "./app/HomeView.tsx";
 import {
-  beginPluginBatch,
-  endPluginBatch,
+  createPluginUiLoader,
   getUiView,
   installPluginRuntimeBridge,
   isPluginTabVisibleInNav,
-  loadModule,
   PluginErrorBoundary,
   type PluginRouteContext,
   type PluginSlotSpec,
@@ -42,7 +40,6 @@ import {
   subscribeUiView,
   type UiRouteSnapshot,
   type UiRunViewSnapshot,
-  unregisterPlugin,
   usePluginSlots,
   usePluginTabs,
 } from "./app/plugin-bridge.ts";
@@ -625,9 +622,7 @@ export function App() {
   const [openNeeds, setOpenNeeds] = useState(0);
   const [recentRuns, setRecentRuns] = useState<Api.RunSummary[]>([]);
 
-  const activePluginUi = useRef(new Map<string, string>());
-  const everLoadedEntries = useRef(new Set<string>());
-  const pluginLoadGen = useRef(0);
+  const pluginUiLoader = useMemo(() => createPluginUiLoader(), []);
   const sidebarSyncSeq = useRef(0);
   const sidebarInFlightRef = useRef(false);
   const sidebarPendingRef = useRef(false);
@@ -732,63 +727,6 @@ export function App() {
     [applyPluginTheme],
   );
 
-  const loadPluginUiModules = useCallback(
-    async (plugins: readonly Api.PluginSummary[], timeoutMs?: number) => {
-      const enabled = new Map<string, string>();
-      for (const p of plugins) {
-        const entry = p.uiEntry;
-        if (p.enabled && entry?.startsWith("/v1/plugins/")) {
-          enabled.set(p.name, entry);
-        }
-      }
-      beginPluginBatch();
-      let timerId: ReturnType<typeof setTimeout> | undefined;
-      try {
-        for (const [name, prevEntry] of [...activePluginUi.current.entries()]) {
-          if (enabled.get(name) !== prevEntry) {
-            unregisterPlugin(name);
-            activePluginUi.current.delete(name);
-          }
-        }
-        const loads: Promise<unknown>[] = [];
-        for (const [name, entry] of enabled) {
-          if (activePluginUi.current.get(name) === entry) continue;
-          activePluginUi.current.set(name, entry);
-          const sep = entry.includes("?") ? "&" : "?";
-          const moduleUrl = everLoadedEntries.current.has(entry)
-            ? `${entry}${sep}reload=${++pluginLoadGen.current}`
-            : entry;
-          everLoadedEntries.current.add(entry);
-          loads.push(
-            loadModule(moduleUrl).catch((err) => {
-              if (activePluginUi.current.get(name) === entry) {
-                activePluginUi.current.delete(name);
-              }
-              console.error(`Failed to load plugin UI "${name}" (${moduleUrl}):`, err);
-            }),
-          );
-        }
-        if (loads.length > 0) {
-          const allSettled = Promise.allSettled(loads);
-          if (timeoutMs && timeoutMs > 0) {
-            await Promise.race([
-              allSettled,
-              new Promise<void>((resolve) => {
-                timerId = setTimeout(resolve, timeoutMs);
-              }),
-            ]);
-          } else {
-            await allSettled;
-          }
-        }
-      } finally {
-        if (timerId !== undefined) clearTimeout(timerId);
-        endPluginBatch();
-      }
-    },
-    [],
-  );
-
   const syncSidebar = useCallback(() => {
     if (sidebarInFlightRef.current) {
       sidebarPendingRef.current = true;
@@ -866,7 +804,7 @@ export function App() {
       void Api.listPlugins(client, {}, force ? { force: true } : undefined)
         .then(({ plugins }) => {
           if (cancelled || seq !== syncSeq) return;
-          return loadPluginUiModules(plugins, PLUGIN_BOOT_TIMEOUT_MS);
+          return pluginUiLoader.sync(plugins, PLUGIN_BOOT_TIMEOUT_MS);
         })
         .catch((err) => {
           if (!cancelled && seq === syncSeq) console.error("Failed to list plugins:", err);
@@ -884,7 +822,7 @@ export function App() {
       cancelled = true;
       window.removeEventListener("thermite:plugins-changed", onPluginsChanged);
     };
-  }, [client, auth?.authenticated, loadPluginUiModules]);
+  }, [client, auth?.authenticated, pluginUiLoader]);
 
   useEffect(() => {
     applyUiSurfaceDom(readCachedUiSurface(), false);
@@ -1102,6 +1040,7 @@ export function App() {
       try {
         const status = await Api.getAuthStatus();
         if (!status.authenticated) {
+          pluginUiLoader.unregisterAll();
           await loadOnboarding().catch(() => {});
           setAuth(status);
           setAuthMe(null);
@@ -1123,7 +1062,7 @@ export function App() {
           fromAuth ? { force: true } : undefined,
         ).catch(() => ({ plugins: [] as Api.PluginSummary[] }));
         const pluginModulesPromise = pluginsPromise.then(({ plugins }) =>
-          loadPluginUiModules(plugins, PLUGIN_BOOT_TIMEOUT_MS),
+          pluginUiLoader.sync(plugins, PLUGIN_BOOT_TIMEOUT_MS),
         );
         const [meRes, setRes, themeRes, pluginsRes, needsRes, runsRes, providersRes] =
           await Promise.all([
@@ -1178,7 +1117,7 @@ export function App() {
         setBootErr(Api.errMsg(e));
       }
     },
-    [client, loadPluginUiModules, applyThemeFromSettings],
+    [client, pluginUiLoader, applyThemeFromSettings],
   );
 
   useEffect(() => void loadSession(false), [loadSession]);

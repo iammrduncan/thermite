@@ -25,8 +25,9 @@ Validated by `PluginManifestSchema` (`packages/core/src/plugin/manifest.ts`).
 | `extensions["com.usethermite"].ui` | `string \| { entry?, slots? }` | No | Relative path or structured `{ entry, slots }` object. |
 | `extensions["com.usethermite"].uiSlots` | `PluginUiSlot[]` | No | Declared UI slot IDs from `PLUGIN_UI_SLOTS`. |
 | `extensions["com.usethermite"].css` | `string` | No | Relative path to `theme.css` (required whenever `theme` is present). |
-| `extensions["com.usethermite"].theme` | `ThemeMeta` | No | `{ label, modes?: ("light" \| "dark")[], swatches?: { bg, fg, accent, card? }, author? }`. Hex colors only (`#RGB`, `#RRGGBB`, `#RRGGBBAA`). |
-| `extensions["com.usethermite"].migrations` | `string` | No | Relative directory for plugin SQL migrations (executed inside `plugin_<name>`). |
+| `extensions["com.usethermite"].theme` | `ThemeMeta` | No | `{ label, modes?: ("light" \| "dark")[], swatches?: { bg, fg, accent, card? }, author?, gpuEffect?: boolean }`. `gpuEffect: true` shows **Canvas / GPU effect** in **Setup › Appearance**. Hex colors only (`#RGB`, `#RRGGBB`, `#RRGGBBAA`). |
+| `extensions["com.usethermite"].migrations` | `string` | No | Relative directory for plugin SQL migrations (executed inside `plugin_<name>`; cannot be combined with `database: false`). |
+| `extensions["com.usethermite"].database` | `boolean` | No | `false` when the plugin stores nothing: Control creates no `plugin_<name>` schema and `t.sql` rejects (cannot be combined with `migrations`). |
 | `extensions["com.usethermite"].provides` | `string[]` | No | Logical capability tags advertised to dependents and registries (max `64`). Include `"artifact_provider"` alongside a non-empty `runner` entry (or set `category: "artifacts"` with a non-empty `runner` entry) to advertise a runner-capable artifact provider for `machines.enroll` `recommendedArtifactPlugins` and runner boot-time discovery. |
 | `extensions["com.usethermite"].settings` | `SettingDef[]` | No | Array of `{ name, description, default?, secret? }`. |
 | `extensions["com.usethermite"].needs` | `Record<slug, string \| { optional?, range? }>` | No | Plugin dependencies by slug. |
@@ -35,7 +36,7 @@ Validated by `PluginManifestSchema` (`packages/core/src/plugin/manifest.ts`).
 
 ## UI slots (`PLUGIN_UI_SLOTS`)
 
-Defined in `packages/core/src/plugin/manifest.ts`. Browser ESM modules register components into these slots via `window.__THERMITE_PLUGIN_RUNTIME__`, rendered inside `PluginErrorBoundary`.
+Defined in `packages/core/src/plugin/manifest.ts`. Browser ESM modules register components into these slots via `window.__THERMITE_PLUGIN_RUNTIME__`, rendered inside `PluginErrorBoundary`. Modules that attach side effects outside a slot (observers, listeners, timers, styles, or canvases) register a teardown callback via `window.__THERMITE_PLUGIN_RUNTIME__.registerCleanup(pluginName, cleanup)`, which runs once on disable, update, uninstall, failed load, or sign-out.
 
 | Slot ID | Host surface | Purpose |
 | --- | --- | --- |
@@ -64,7 +65,7 @@ Defined in `packages/core/src/plugin/types.ts`. `setup(t)` may return an optiona
 | --- | --- | --- |
 | `t.name` | `string` | Validated plugin slug. |
 | `t.settings` | `Readonly<Record<string, string>>` | Non-secret plugin settings from Control config. |
-| `t.sql` | `PluginSql` | Tagged-template SQL client confined via `search_path` to `plugin_<name>` (supports `begin`, `unsafe`). |
+| `t.sql` | `PluginSql` | Tagged-template SQL client confined via `search_path` to `plugin_<name>` (supports `begin`, `unsafe`). Rejects when `extensions["com.usethermite"].database` is `false`. |
 | `t.secrets` | `{ get(k), set(k, v) }` | AES-256-GCM sealed plugin secret store. |
 | `t.localUrl` | `string` | Local Control base URL. |
 | `t.signal` | `AbortSignal` | Aborted when the plugin unloads or Control shuts down. |

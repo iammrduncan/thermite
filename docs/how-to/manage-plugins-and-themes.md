@@ -1,10 +1,10 @@
 ---
 title: Manage plugins, surface styles, themes, and avatars
-description: Install and toggle plugins, switch Magnesium surface styles (Cozy, Glass, Crisp), apply CSS-only theme packs, and customize Thermy's avatar.
+description: Install and toggle plugins, switch Magnesium surface styles (Cozy, Glass, Crisp), apply bundled CSS-only theme packs or optional canvas/GPU themes, and customize Thermy's avatar.
 diataxis: how-to
 ---
 
-Use **Setup › Plugins** and **Setup › Appearance** to enable optional Control/runner extensions, switch Magnesium surface materiality, install CSS-only theme packs, and customize Thermy's avatar without restarting Control or editing code.
+Use **Setup › Plugins** and **Setup › Appearance** to enable optional Control/runner extensions, switch Magnesium surface materiality, install bundled CSS-only theme packs (or optional third-party canvas/GPU themes), and customize Thermy's avatar without restarting Control or editing code.
 
 **Prerequisites:** A running Control instance and an owner session (or a `PolicyGrant` token with `plugins:manage` for plugin CLI commands, or `settings:write` for workspace theme defaults).
 
@@ -63,6 +63,8 @@ Thermite ships **Thermite (Default)** (warm flame accents paired with Blue Flame
 - `theme-dracula` — Dracula Dark and Alucard Light palette.
 - `theme-slate` — neutral cool blue-slate Light and Dark palette.
 - `theme-high-contrast` — WCAG AAA high-contrast tokens (intentionally locks opaque surfaces even when `Glass` is selected).
+
+A theme can also run JavaScript in your browser to draw behind the app. **Setup › Appearance** marks such a theme **Canvas / GPU effect**. The effect uses the GPU of the machine showing the page: pick another theme while a run measures on that same machine. None of the bundled themes do this.
 
 To activate a bundled theme:
 

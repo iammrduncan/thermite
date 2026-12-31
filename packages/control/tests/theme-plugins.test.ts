@@ -4,10 +4,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { isThermiteError } from "@thermite/core/errors";
-import { validateAndSanitizeThemeCss } from "@thermite/core/plugin";
+import { createPluginHost, validateAndSanitizeThemeCss } from "@thermite/core/plugin";
 import { createGrantFromProfile } from "@thermite/core/policy";
 import { bootControlRuntime, resolveActiveTheme } from "../src/index.ts";
-import { readLocalPluginManifest, resolvePluginsDir } from "../src/plugins/loader.ts";
+import {
+  loadPluginFromDisk,
+  readLocalPluginManifest,
+  resolvePluginsDir,
+} from "../src/plugins/loader.ts";
+import { migrateControlDb } from "../src/record/index.ts";
+import { createSecretsStore } from "../src/secrets.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
@@ -547,6 +553,206 @@ describe("Pluggable CSS themes (bundled themes, CSS-only loader, settings valida
       );
       const html = await (await fetch(`${rt.url}/`)).text();
       assert.ok(html.includes('data-theme-plugin="hybrid-theme"'));
+    } finally {
+      await rt.close();
+      await bus.close();
+      await sql.end();
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("JS/canvas theme with database: false + gpuEffect: true creates 0 PG schemas, rejects t.sql, round-trips theme.gpuEffect in plugins.list, and honors module-exported database: false", async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), "thermite-theme-gpufx-"));
+    const customPluginsDir = join(tmpRoot, "plugins");
+    const dataDir = join(tmpRoot, "data");
+    const portalDistDir = join(tmpRoot, "portal-dist");
+    await createMinimalPortalDist(portalDistDir);
+
+    // 1. Disk plugin declaring database: false + gpuEffect: true + control + css + uiEntry
+    const gpuDir = join(customPluginsDir, "theme-gpu-fx");
+    await mkdir(join(gpuDir, "src"), { recursive: true });
+    await writeFile(
+      join(gpuDir, "plugin.json"),
+      JSON.stringify({
+        name: "theme-gpu-fx",
+        version: "1.0.0",
+        description: "Optional WebGL2 theme with zero database schema.",
+        license: "Apache-2.0",
+        extensions: {
+          "com.usethermite": {
+            minThermite: "1.0.0",
+            control: "./src/index.ts",
+            css: "./theme.css",
+            uiEntry: "/v1/plugins/theme-gpu-fx/ui.js",
+            database: false,
+            theme: {
+              label: "GPU FX",
+              modes: ["dark"],
+              gpuEffect: true,
+              swatches: { bg: "#05070a", fg: "#f4f6fb", accent: "#60a5fa" },
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+    await writeFile(
+      join(gpuDir, "theme.css"),
+      ":root.dark { --background: #05070a; --primary: #60a5fa; }\n",
+      "utf8",
+    );
+    await writeFile(
+      join(gpuDir, "src", "index.ts"),
+      `export function setup(t) {
+  t.route("GET", "/ui.js", () => ({
+    status: 200,
+    headers: { "content-type": "text/javascript; charset=utf-8" },
+    body: "export {};\\n",
+  }), { auth: "public" });
+  t.route("GET", "/peek", async () => {
+    await t.sql\`SELECT 1\`;
+    return { status: 200, body: { ok: true } };
+  }, { auth: "public" });
+}
+`,
+      "utf8",
+    );
+
+    // 2. Disk plugin where plugin.json omits database, while module manifest sets database: false
+    const modNoDbDir = join(customPluginsDir, "theme-mod-nodb");
+    await mkdir(join(modNoDbDir, "src"), { recursive: true });
+    await writeFile(
+      join(modNoDbDir, "plugin.json"),
+      JSON.stringify({
+        name: "theme-mod-nodb",
+        version: "1.0.0",
+        description: "Module manifest declares database: false.",
+        license: "Apache-2.0",
+        extensions: {
+          "com.usethermite": {
+            minThermite: "1.0.0",
+            control: "./src/index.ts",
+            css: "./theme.css",
+            theme: { label: "Mod NoDB", modes: ["dark"], gpuEffect: true },
+          },
+        },
+      }),
+      "utf8",
+    );
+    await writeFile(
+      join(modNoDbDir, "theme.css"),
+      ":root.dark { --background: #090b10; --primary: #38bdf8; }\n",
+      "utf8",
+    );
+    await writeFile(
+      join(modNoDbDir, "src", "index.ts"),
+      `export const manifest = {
+  name: "theme-mod-nodb",
+  version: "1.0.0",
+  description: "Module manifest declares database: false.",
+  extensions: {
+    "com.usethermite": {
+      minThermite: "1.0.0",
+      control: "./src/index.ts",
+      css: "./theme.css",
+      database: false,
+      theme: { label: "Mod NoDB", modes: ["dark"], gpuEffect: true },
+    },
+  },
+};
+export function setup(t) {
+  t.route("GET", "/peek", async () => {
+    await t.sql\`SELECT 1\`;
+    return { status: 200, body: { ok: true } };
+  }, { auth: "public" });
+}
+`,
+      "utf8",
+    );
+
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const auth = ownerAuth();
+
+    const rt = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus,
+      port: 0,
+      noAuthLoopback: true,
+      portalDistDir,
+      pluginsDir: customPluginsDir,
+      connectRetries: 1,
+      retryDelayMs: 10,
+      enablePlugins: [],
+    });
+
+    try {
+      // Available listing before install preserves theme.gpuEffect === true
+      const beforeList = await rt.server.door.execute("plugins.list", {}, auth);
+      const availGpu = (beforeList.available ?? []).find((p) => p.name === "theme-gpu-fx");
+      assert.ok(availGpu, "theme-gpu-fx must appear in plugins.list available");
+      assert.equal(availGpu.theme?.gpuEffect, true);
+
+      // Install theme-gpu-fx -> 0 plugin_theme_gpu_fx PG schema, t.sql rejects, plugins.list preserves gpuEffect
+      await rt.server.door.execute("plugins.install", { source: "theme-gpu-fx" }, auth);
+
+      const gpuSchemas = await sql<{ nspname: string }>`
+        SELECT nspname FROM pg_namespace WHERE nspname = 'plugin_theme_gpu_fx'
+      `;
+      assert.equal(gpuSchemas.length, 0, "database: false theme must create 0 Postgres schemas");
+
+      const afterList = await rt.server.door.execute("plugins.list", {}, auth);
+      const installedGpu = afterList.plugins.find((p) => p.name === "theme-gpu-fx");
+      assert.ok(installedGpu, "theme-gpu-fx must appear in installed plugins");
+      assert.equal(installedGpu.enabled, true);
+      assert.equal(installedGpu.theme?.gpuEffect, true);
+      assert.equal(installedGpu.uiEntry, "/v1/plugins/theme-gpu-fx/ui.js?v=1.0.0");
+      assert.match(
+        installedGpu.cssEntry ?? "",
+        /^\/v1\/plugins\/theme-gpu-fx\/theme\.css\?v=[0-9a-f]{12}$/,
+      );
+
+      const peekRoute = rt.pluginHost.routes.get("GET /v1/plugins/theme-gpu-fx/peek");
+      assert.ok(peekRoute);
+      await assert.rejects(
+        async () => peekRoute.handler({ query: {}, headers: {} } as never),
+        /No SQL configured/,
+      );
+
+      // Direct loadPluginFromDisk verifies module-exported manifest database: false fails closed
+      const directSql = await createTestPgSql();
+      try {
+        await migrateControlDb(directSql);
+        const host = createPluginHost({
+          thermiteVersion: "1.0.0",
+          callAction: async (name) => assert.fail(`unexpected ${name}`),
+        });
+        const loaded = await loadPluginFromDisk({
+          pluginsDir: customPluginsDir,
+          slug: "theme-mod-nodb",
+          sql: directSql,
+          secrets: await createSecretsStore(directSql, join(tmpRoot, "direct-secret.key")),
+          pluginHost: host,
+        });
+        assert.equal(loaded.theme?.gpuEffect, true);
+        const modSchemas = await directSql<{ nspname: string }>`
+          SELECT nspname FROM pg_namespace WHERE nspname = 'plugin_theme_mod_nodb'
+        `;
+        assert.equal(
+          modSchemas.length,
+          0,
+          "module manifest database: false must create 0 Postgres schemas",
+        );
+        const modPeek = host.routes.get("GET /v1/plugins/theme-mod-nodb/peek");
+        assert.ok(modPeek);
+        await assert.rejects(
+          async () => modPeek.handler({ query: {}, headers: {} } as never),
+          /No SQL configured/,
+        );
+      } finally {
+        await directSql.end();
+      }
     } finally {
       await rt.close();
       await bus.close();

@@ -133,6 +133,66 @@ test("ThemeMetaSchema and manifest refinement enforce css presence and strict fi
     }).success,
     true,
   );
+
+  // gpuEffect accepts boolean or undefined and rejects non-booleans
+  assert.equal(ThemeMetaSchema.safeParse({ label: "Ok", gpuEffect: true }).success, true);
+  assert.equal(ThemeMetaSchema.safeParse({ label: "Ok", gpuEffect: false }).success, true);
+  assert.equal(ThemeMetaSchema.safeParse({ label: "Ok", gpuEffect: "yes" }).success, false);
+  assert.equal(ThemeMetaSchema.safeParse({ label: "Ok", gpuEffect: 1 }).success, false);
+  assert.equal(ThemeMetaSchema.safeParse({ label: "Ok", gpuEffect: null }).success, false);
+
+  // database: false parses cleanly alongside control + gpuEffect theme metadata
+  const noDbTheme = parsePluginManifest({
+    name: "theme-canvas",
+    version: "1.0.0",
+    description: "Optional canvas theme with no database schema.",
+    extensions: {
+      "com.usethermite": {
+        minThermite: "1.0.0",
+        control: "./index.js",
+        css: "./theme.css",
+        database: false,
+        theme: {
+          label: "Canvas",
+          modes: ["dark"],
+          gpuEffect: true,
+        },
+      },
+    },
+  });
+  assert.equal(noDbTheme.extensions["com.usethermite"].database, false);
+  assert.equal(noDbTheme.extensions["com.usethermite"].theme?.gpuEffect, true);
+
+  // database: false combined with migrations MUST fail validation
+  assert.throws(
+    () =>
+      parsePluginManifest({
+        name: "bad-no-db",
+        version: "1.0.0",
+        description: "Contradictory database: false + migrations.",
+        extensions: {
+          "com.usethermite": {
+            minThermite: "1.0.0",
+            control: "./index.js",
+            database: false,
+            migrations: "./migrations",
+          },
+        },
+      }),
+    (err: unknown) => {
+      assert.equal(isThermiteError(err), true);
+      if (!isThermiteError(err)) return false;
+      assert.equal(err.code, "VALIDATION_ERROR");
+      const issues = Array.isArray(err.details) ? (err.details as Array<{ message?: string }>) : [];
+      assert.ok(
+        issues.some((i) =>
+          i.message?.includes("database: false cannot be combined with migrations"),
+        ),
+        `Expected migrations contradiction message, got ${JSON.stringify(err.details)}`,
+      );
+      return true;
+    },
+  );
 });
 
 test("validateAndSanitizeThemeCss accepts valid token CSS, @media, [data-theme], and .lucide", () => {

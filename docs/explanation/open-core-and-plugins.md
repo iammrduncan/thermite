@@ -23,7 +23,7 @@ An unused or disabled plugin must cost:
 - **`0` PostgreSQL tables**
 - **`0` initial UI bundle bytes**
 
-When a plugin is enabled, any persistent state lives strictly inside its own isolated PostgreSQL schema (`plugin_<name>`, created via `createPluginSql` with confined `search_path`) rather than core migrations. Unloading or disabling a plugin tears down its hooks, routes, sockets, and background tasks cleanly without destabilizing Core.
+When a plugin is enabled, any persistent state lives strictly inside its own isolated PostgreSQL schema (`plugin_<name>`, created via `createPluginSql` with confined `search_path`) rather than core migrations — and stateless plugins can declare `"database": false` in `plugin.json` so Control creates no schema and rejects `t.sql`. Unloading or disabling a plugin tears down its hooks, routes, sockets, background tasks, and registered browser cleanups (`registerCleanup`) cleanly without destabilizing Core.
 
 **The trade-off:** Keeping optional features behind typed plugin seams requires maintaining stable manifest, SQL, UI-slot, and action contracts — slightly more design work upfront than calling internal Control helpers directly. In return, a single-user CPU installation pays zero runtime or memory overhead for RunPod, WireGuard, ROCm, or semantic vector embeddings it never enables.
 

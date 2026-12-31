@@ -403,6 +403,8 @@ export interface ThermitePluginRuntime {
   registerSlot(spec: PluginSlotSpec): () => void;
   unregisterSlot(id: string): void;
   unregisterPlugin(pluginName: string): void;
+  /** Runs `cleanup` once when the plugin is disabled, updated or uninstalled. Returns an undo. */
+  registerCleanup(pluginName: string, cleanup: () => void): () => void;
   getSlots(slot?: PluginSlotName): readonly PluginSlotSpec[];
   usePluginSlots(slot: PluginSlotName): readonly PluginSlotSpec[];
   subscribe(listener: () => void): () => void;
@@ -421,6 +423,7 @@ declare global {
 const tabMap = new Map<string, PluginTabSpec>();
 const tabNavOverrides = new Map<string, boolean>();
 const slotMap = new Map<string, PluginSlotSpec>();
+const cleanupMap = new Map<string, Set<() => void>>();
 const listeners = new Set<() => void>();
 const emptySlots: readonly PluginSlotSpec[] = Object.freeze([]);
 let snapshot: readonly PluginTabSpec[] = Object.freeze([]);
@@ -763,7 +766,29 @@ export function registerSlot(spec: PluginSlotSpec): () => void {
   return () => unregisterSlot(spec.id);
 }
 export const unregisterSlot = (id: string) => void (slotMap.delete(id) && emit());
+export function registerCleanup(pluginName: string, cleanup: () => void): () => void {
+  if (typeof pluginName !== "string" || !pluginName.trim() || typeof cleanup !== "function") {
+    throw new TypeError("registerCleanup requires a non-empty pluginName and a cleanup function.");
+  }
+  const cleanups = cleanupMap.get(pluginName) ?? new Set<() => void>();
+  cleanups.add(cleanup);
+  cleanupMap.set(pluginName, cleanups);
+  return () => {
+    cleanups.delete(cleanup);
+    if (!cleanups.size && cleanupMap.get(pluginName) === cleanups) cleanupMap.delete(pluginName);
+  };
+}
 export function unregisterPlugin(pluginName: string): void {
+  const cleanups = cleanupMap.get(pluginName);
+  cleanupMap.delete(pluginName);
+  for (const cleanup of cleanups ?? []) {
+    try {
+      cleanup();
+    } catch (err) {
+      // One plugin's faulty cleanup must not stop the rest, or the disable itself.
+      console.error(`Plugin "${pluginName}" cleanup failed:`, err);
+    }
+  }
   let changed = false;
   for (const [id, spec] of [...tabMap.entries()]) {
     if (spec.pluginName === pluginName) {
@@ -823,6 +848,119 @@ export async function loadModule(url: string): Promise<unknown> {
   }
   await ensurePluginMagnesium();
   return import(/* @vite-ignore */ parsed.href);
+}
+
+export interface PluginUiLoaderDeps {
+  loadModule?: (url: string) => Promise<unknown>;
+  onError?: (name: string, url: string, err: unknown) => void;
+}
+
+export function createPluginUiLoader(deps: PluginUiLoaderDeps = {}) {
+  const loadMod = deps.loadModule ?? loadModule;
+  const onErr =
+    deps.onError ?? ((n, u, e) => console.error(`Failed to load plugin UI "${n}" (${u}):`, e));
+  const active = new Map<string, string>();
+  const seen = new Set<string>();
+  const seqBy = new Map<string, number>();
+  const inFlight = new Map<string, Promise<void>>();
+  let gen = 0;
+  let epoch = 0;
+  let batches = 0;
+
+  const bump = (n: string) => {
+    const next = (seqBy.get(n) ?? 0) + 1;
+    seqBy.set(n, next);
+    return next;
+  };
+  const drop = (n: string) => {
+    bump(n);
+    active.delete(n);
+    unregisterPlugin(n);
+  };
+  const isCurrent = (n: string, s: number, e: string) => seqBy.get(n) === s && active.get(n) === e;
+
+  const unregisterAll = () => {
+    epoch += 1;
+    beginPluginBatch();
+    try {
+      for (const n of new Set([...active.keys(), ...inFlight.keys()])) drop(n);
+    } finally {
+      while (batches > 0) {
+        batches -= 1;
+        endPluginBatch();
+      }
+      endPluginBatch();
+    }
+  };
+
+  const sync = async (
+    plugins: readonly {
+      readonly name: string;
+      readonly enabled: boolean;
+      readonly uiEntry?: string;
+    }[],
+    timeoutMs?: number,
+  ) => {
+    const enabled = new Map<string, string>();
+    for (const p of plugins) {
+      if (p.enabled && p.uiEntry?.startsWith("/v1/plugins/")) enabled.set(p.name, p.uiEntry);
+    }
+    const myEpoch = epoch;
+    batches += 1;
+    beginPluginBatch();
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      for (const [n, prev] of [...active.entries()]) {
+        if (enabled.get(n) !== prev) drop(n);
+      }
+      const loads: Promise<void>[] = [];
+      for (const [n, entry] of enabled) {
+        if (active.get(n) === entry) continue;
+        active.set(n, entry);
+        const seq = bump(n);
+        const url = seen.has(entry)
+          ? `${entry}${entry.includes("?") ? "&" : "?"}reload=${++gen}`
+          : entry;
+        seen.add(entry);
+        const prev = inFlight.get(n);
+        const run = async () => {
+          if (!isCurrent(n, seq, entry)) return;
+          try {
+            await loadMod(url);
+            if (!isCurrent(n, seq, entry)) unregisterPlugin(n);
+          } catch (err) {
+            if (isCurrent(n, seq, entry)) active.delete(n);
+            unregisterPlugin(n);
+            onErr(n, url, err);
+          }
+        };
+        const task = (prev ? prev.catch(() => {}).then(run) : run()).finally(() => {
+          if (inFlight.get(n) === task) inFlight.delete(n);
+        });
+        inFlight.set(n, task);
+        loads.push(task);
+      }
+      if (loads.length > 0) {
+        const all = Promise.allSettled(loads);
+        await (timeoutMs && timeoutMs > 0
+          ? Promise.race([
+              all,
+              new Promise<void>((r) => {
+                timerId = setTimeout(r, timeoutMs);
+              }),
+            ])
+          : all);
+      }
+    } finally {
+      if (timerId !== undefined) clearTimeout(timerId);
+      if (myEpoch === epoch && batches > 0) {
+        batches -= 1;
+        endPluginBatch();
+      }
+    }
+  };
+
+  return { sync, unregisterAll, active };
 }
 export const usePluginTabs = () => useSyncExternalStore(subscribe, getTabs, getTabs);
 const setupSeg = (h: string) => {
@@ -1005,6 +1143,7 @@ export function installPluginRuntimeBridge(client: ThermiteClient): ThermitePlug
     registerSlot,
     unregisterSlot,
     unregisterPlugin,
+    registerCleanup,
     getSlots,
     usePluginSlots,
     subscribe,

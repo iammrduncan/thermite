@@ -83,7 +83,7 @@ Install optional plugins from **Setup › Plugins** or `thermite plugins install
 
 ### CSS-only theme packs
 
-All theme packs compose cleanly across Magnesium's three surface styles (`Cozy`, `Glass`, and `Crisp`) with zero JavaScript, zero database tables, and strict CSS sanitization (`<= 64 KiB`, token-only custom properties):
+All theme packs here compose cleanly across Magnesium's three surface styles (`Cozy`, `Glass`, and `Crisp`) with zero JavaScript, zero database tables, and strict CSS sanitization (`<= 64 KiB`, token-only custom properties):
 
 | Plugin | License | Summary |
 | --- | --- | --- |
@@ -91,6 +91,8 @@ All theme packs compose cleanly across Magnesium's three surface styles (`Cozy`,
 | [`theme-dracula`](./theme-dracula/README.md) | MIT | Dracula dark and Alucard light theme pack built on the official Dracula palette. |
 | [`theme-high-contrast`](./theme-high-contrast/README.md) | Apache-2.0 | WCAG AAA high-contrast surfaces, borders, thicker icons, and locked opaque rendering (Light & Dark). |
 | [`theme-slate`](./theme-slate/README.md) | Apache-2.0 | Cool blue-slate surfaces with crisp indigo accents (Light & Dark). |
+
+A theme plugin may instead draw behind the app with browser JavaScript. It declares `"gpuEffect": true`, so **Setup › Appearance** marks it **Canvas / GPU effect**, and hands its teardown to `registerCleanup()`; see [Author a plugin](../docs/how-to/author-a-plugin.md).
 
 ## Pro & Enterprise plugins (commercial catalog)
 
@@ -107,6 +109,6 @@ Commercial self-hosted plugins are listed in [`plugins/commercial.json`](./comme
 
 ## Security & isolation guarantees
 
-- **Isolated PostgreSQL schemas:** Stateful plugins receive a confined `plugin_<name>` PostgreSQL schema (`search_path` restricted) and never modify Core tables.
+- **Isolated PostgreSQL schemas:** Stateful plugins receive a confined `plugin_<name>` PostgreSQL schema (`search_path` restricted) and never modify Core tables. A plugin that declares `"database": false` gets no schema and no SQL access.
 - **Automatic secret sealing:** Manifest settings marked `secret: true` are encrypted with AES-256-GCM into Control's sealed secrets store and stripped from plaintext plugin settings automatically.
 - **Unified `PolicyGrant`, Thermy opt-in, & default-deny endpoints:** Plugin actions appear automatically across REST, policy-filtered MCP, and `thermite plugin` (see the [API, MCP & CLI reference](../docs/reference/api-mcp-cli.md)). Interactive Thermy sessions auto-expose optional plugin read-only actions (`mcp.readOnly: true`, unless `thermy.exposed: false`) and expose mutating plugin actions only on explicit `ActionDef.thermy.exposed: true` opt-in (default-deny), intersected with `callerGrant` and hot-synced live without restarting Control ([Plugin API reference](../docs/reference/plugin-api-and-slots.md#action-metadata-for-thermy-actiondefthermy)). Every plugin HTTP route and WebSocket requires an explicit auth policy, and internal `run_worker`/`run_advisor` agents are structurally denied (`403 FORBIDDEN`).

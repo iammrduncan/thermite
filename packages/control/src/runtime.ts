@@ -12575,7 +12575,8 @@ export async function bootControlRuntime(
         settings,
         secrets,
       });
-      const usesSql = Boolean(def.manifest.extensions["com.usethermite"].migrations);
+      const bundledExt = def.manifest.extensions["com.usethermite"];
+      const usesSql = bundledExt.database !== false && Boolean(bundledExt.migrations);
       const pluginSql = usesSql
         ? sql.begin && sql.unsafe
           ? await createPluginSql(sql, def.manifest.name)

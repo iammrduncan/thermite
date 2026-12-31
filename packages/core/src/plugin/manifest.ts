@@ -40,6 +40,7 @@ export const SEMVER_RE =
 const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 const hexColor = z.string().regex(HEX_COLOR_RE, "Expected #hex color");
 const themeMode = z.enum(["light", "dark"]);
+const optB = z.boolean().optional();
 
 export const ThemeMetaSchema = z
   .object({
@@ -61,13 +62,15 @@ export const ThemeMetaSchema = z
       .optional()
       .describe("Preview color swatches for the theme picker."),
     author: z.string().trim().min(1).max(80).optional().describe("Theme author or attribution."),
+    gpuEffect: optB.describe(
+      "True when the theme also draws a canvas or GPU effect with browser JavaScript.",
+    ),
   })
   .describe("Theme plugin display metadata.");
 export type ThemeMeta = z.infer<typeof ThemeMetaSchema>;
 
 const s = z.string().min(1);
 const optS = z.string().optional();
-const optB = z.boolean().optional();
 const slug = z.string().regex(PLUGIN_NAME_RE);
 const ver = z.string().regex(SEMVER_RE);
 const badPath = /^(?:[/\\]|[A-Za-z]:)|\0|(?:^|[/\\])\.\.(?:[/\\]|$)/;
@@ -94,6 +97,8 @@ const thermiteExt = z
     provides: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
     defaultEnabled: optB,
     core: optB,
+    /** `false`: the plugin stores nothing, so Control creates no `plugin_<name>` schema for it. */
+    database: optB,
     ui: z.union([relPath, PluginUiSchema]).optional(),
     theme: ThemeMetaSchema.optional(),
     settings: z.array(setting).optional(),
@@ -102,6 +107,9 @@ const thermiteExt = z
   })
   .refine((e) => e.theme === undefined || e.css !== undefined, {
     message: "theme metadata requires a css entry",
+  })
+  .refine((e) => e.database !== false || e.migrations === undefined, {
+    message: "database: false cannot be combined with migrations",
   });
 const base = { name: slug, version: ver, description: s, license: s.optional() };
 const ext = z.object({ "com.usethermite": thermiteExt }).passthrough();
