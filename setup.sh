@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${THERMITE_VERSION:-v1.0.0-alpha.4}"
+VERSION="${THERMITE_VERSION:-v1.0.0-alpha.5}"
 PORT="${THERMITE_PORT:-8800}"
 NATS_PORT=4222
 ENGINE="${THERMITE_ENGINE:-}"
@@ -59,7 +59,7 @@ Options:
   -h, --help            Show this help message
 
 Positional arguments:
-  [version]             Release tag to install (default: v1.0.0-alpha.4)
+  [version]             Release tag to install (default: v1.0.0-alpha.5)
 EOF
 }
 

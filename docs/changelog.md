@@ -4,7 +4,7 @@ description: Release highlights for Thermite v1 and earlier releases.
 diataxis: reference
 ---
 
-## v1.0.0-alpha.5 · Unreleased
+## v1.0.0-alpha.5 · 31 December 2026
 
 Defense-in-depth isolation hardening across local runners, hidden judge mounts, build caches, Dockerfiles, Git paths, and advisor walls; container-first 1-click local host attachment with a quieter Compute view; permanent deletion of retired machines (`machines.delete`); executable worker scripts and non-blocking stall advisories; and optional API key support for `local_http` / `local-openai` providers (#157).
 

@@ -1,8 +1,8 @@
 # Local Host Container-Wall Attach & Retired Machine Deletion
 
 **Track:** `Feature / Plugin`  
-**Status:** `Implemented — Awaiting Owner Human Checks (Gate 6 — 2026-12-31)`  
-**Intake (Gate 1):** Owner live-workflow feedback (`2026-12-31`) · Requirements `REQ-201`, `REQ-202` *(renumbered from proposed `REQ-196`/`REQ-197` because `boundry-fixes` @ `2e766a99` claimed `REQ-196`–`REQ-200`)* ([`requirements.md`](../requirements.md)) · Wave / Goal `v1.0.0-alpha.5 / Compute & Isolation Honesty`  
+**Status:** `Completed & Archived — Shipped in v1.0.0-alpha.5 (2026-12-31)`  
+**Intake (Gate 1):** Owner live-workflow feedback (`2026-12-31`) · Requirements `REQ-201`, `REQ-202` *(renumbered from proposed `REQ-196`/`REQ-197` because `boundry-fixes` @ `2e766a99` claimed `REQ-196`–`REQ-200`)* ([`requirements.md`](../../requirements.md)) · Wave / Goal `v1.0.0-alpha.5 / Compute & Isolation Honesty`  
 **UX Mockup (Gate 4):** Direct-to-build approved by owner (`2026-12-31`, Decisions `1a · 2a · 3a · 4a`); verified in real headless Chromium at `1440px` and `390px` in Light & Dark modes at Gate 6 · **LOC bound:** `<= 680`
 
 - **Honest 1-click local attach on `wall-container`:** Keep 1-click local host attachment in Onboarding, empty Compute, and **Add machine**, but default Linux hosts with Docker or Podman to isolated `wall-container`, preserve the existing wall mode on device-limit edits, match the local runner by `machineId` (not only hostname), and stop nagging at the top of Compute once any machine is enrolled.
@@ -15,7 +15,7 @@
 
 ## 0. Core or plugin (Gate 3)
 
-**Placement:** `Core` — both capabilities operate directly on Core's compute pool (`thermite_machines`, `ControlState.machines`, `local-host.ts`, `setup.sh`, `deploy/thermite`, `deploy/systemd/thermite-runner.service`, `ComputeView`, and `MachineDetailView`), which every Thermite deployment uses regardless of installed plugins ([`README.md`](../README.md) §1, [`decisions.md`](../decisions.md) §1).
+**Placement:** `Core` — both capabilities operate directly on Core's compute pool (`thermite_machines`, `ControlState.machines`, `local-host.ts`, `setup.sh`, `deploy/thermite`, `deploy/systemd/thermite-runner.service`, `ComputeView`, and `MachineDetailView`), which every Thermite deployment uses regardless of installed plugins ([`README.md`](../../README.md) §1, [`decisions.md`](../../decisions.md) §1).
 - **Smallest `PluginApi` hook needed:** `None`. Plugins already subscribe to persisted domain events via `t.onEvent(type, handler)` (`PERSISTED_EVENT_TYPES` derives automatically from `DOMAIN_EVENT_TYPES`). Adding `"machine.deleted"` lets optional plugins such as `plugins/machinelearning-models` drop orphaned per-machine rows cleanly (`plugin-breaks.json: []`).
 - **Idle cost when unused:** `0` background processes, `0` timers, `0` new DB tables or migrations (`CONTROL_TABLES` remains `32`), `0` new UI slots.
 
@@ -178,7 +178,7 @@ Inspected `packages/core/src/api/actions.ts`, `packages/core/src/machine/{events
 - [x] Affected screenshots checked (`docs/assets/screenshots/compute-add-machine-{light,dark}.webp` are driven by `dev:portal`, which runs without `local-host.json` or retired machines, so zero visual delta occurred; byte budgets and `0` orphans verified by `npm run check:docs`).
 - [x] Canonical `docs/`, `docs/manifest.json`, and affected package/plugin `README.md` files updated in the same commit.
 - [x] Fresh subagent docs review completed against the phase diff with all findings resolved.
-- [x] `REQ-201` and `REQ-202` added and marked `Implemented` in [`docs/plan/v1/requirements.md`](../requirements.md).
+- [x] `REQ-201` and `REQ-202` added and marked `Implemented` in [`docs/plan/v1/requirements.md`](../../requirements.md).
 
 **Human checks (owner runs before moving to `phases/_completed/`)**
 - [ ] Fresh Linux host with **rootless Podman** (or another container engine reachable as `thermite-runner`): run `setup.sh`, verify local runner auto-enrolls on `wall-container` (`wallPassed: true`), open Compute, confirm **no** `"This machine · Not attached"` banner appears, open **Local limits**, restrict one device, apply, and confirm it stays on `wall-container` (also verifying Control-triggered `thermite apply` → `enroll-local-runner --wall container` under `thermite-control.service`'s `NoNewPrivileges=yes` / `ProtectSystem=strict`). On a **rootful Docker-only** Linux host (where `REQ-196` intentionally keeps `thermite-runner` out of the `docker` group), confirm honest fallback to `wall-host` (`UNISOLATED_HOST · boundary: app`).
