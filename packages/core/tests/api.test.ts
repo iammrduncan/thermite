@@ -445,6 +445,23 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       runId: i.runId,
       token: "teacher-tok-1",
     }),
+    "runs.reset_lane": (i) => ({
+      runId: i.runId,
+      mode: i.mode ?? "fresh_session",
+      lanes: [
+        {
+          laneId: i.laneId === "all" ? "lane-1" : i.laneId,
+          status: i.mode === "pause" ? "paused" : "active",
+          pauseReason: i.mode === "pause" ? "manual" : null,
+          previousSessionGen: 1,
+          sessionGen: i.mode === "pause" ? 1 : 2,
+          abortedInFlightTurn: false,
+          discardedWip: i.mode === "discard_wip",
+          queuedNote: Boolean(i.note),
+          skippedReason: null,
+        },
+      ],
+    }),
     "ideas.list": (i) => ({
       runId: i.runId,
       ideas: [
@@ -1047,6 +1064,13 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
     topic: "Inspect quantization block scaling",
     laneId: "lane-1",
   },
+  "runs.reset_lane": {
+    runId: "run-1",
+    laneId: "lane-1",
+    mode: "fresh_session",
+    note: "Retry with simpler kernel",
+    reason: "Compaction thrash recovery",
+  },
   "ideas.list": { runId: "run-1", status: "queued", limit: 20 },
   "ideas.enqueue": {
     runId: "run-1",
@@ -1156,7 +1180,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 97);
+    assert.equal(CORE_ACTIONS.length, 98);
 
     const names = new Set<string>();
     const routes = new Set<string>();

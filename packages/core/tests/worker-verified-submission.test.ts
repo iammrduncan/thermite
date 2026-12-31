@@ -96,7 +96,7 @@ function seedRun(mode: "goal" | "hill_climb" = "goal", configOverrides: Partial<
 
 describe("Worker-Verified Submission Core (M1-M3)", () => {
   it("registers the 4 additive domain events while keeping CORE_ACTIONS at 88", () => {
-    assert.equal(DOMAIN_EVENT_TYPES.length, 56);
+    assert.equal(DOMAIN_EVENT_TYPES.length, 57);
     for (const evType of [
       "lane.goal_assigned",
       "lane.wip_updated",
@@ -105,7 +105,7 @@ describe("Worker-Verified Submission Core (M1-M3)", () => {
     ] as const) {
       assert.equal(DOMAIN_EVENT_TYPES.includes(evType), true, `missing ${evType}`);
     }
-    assert.equal(CORE_ACTIONS.length, 97);
+    assert.equal(CORE_ACTIONS.length, 98);
 
     // All 4 new domain events route to O(runs) EVENTS stream subjects cleanly
     const subjectCases: readonly [DomainEvent, string][] = [

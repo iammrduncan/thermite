@@ -114,6 +114,7 @@ export type WorkerResearchRequest = Readonly<{
 
 export type LaneWorkingPhase =
   "idle" | "working" | "previewing" | "ready" | "blocked" | "awaiting_verdict";
+export type LaneResetMode = "fresh_session" | "discard_wip" | "pause" | "resume";
 
 export type SubmissionGateMode = "verified_preview" | "explicit_only";
 
@@ -184,7 +185,7 @@ type R<X> = Readonly<X>;
 type Strs = readonly string[];
 type Nums = Readonly<Record<string, number>>;
 type Meta = Readonly<Record<string, unknown>>;
-type Sev = "low" | "medium" | "high";
+export type AuditFindingSeverity = "low" | "medium" | "high" | "critical";
 
 export type NeedScope = R<{
   attemptId?: string;
@@ -262,7 +263,12 @@ export type WorkerBaselineEntry = R<{
   measuredAt: number;
 }>;
 export type GitChampionPolicy = R<{ onChampion: GitAction; branch?: string; base?: string }>;
-type Finding = { kind: AuditFindingKind; summary: string; severity?: Sev; evidence?: string };
+type Finding = {
+  kind: AuditFindingKind;
+  summary: string;
+  severity?: AuditFindingSeverity;
+  evidence?: string;
+};
 export type AuditFinding = R<Finding>;
 type Caps1 = { maxTurns?: number; maxAttempts?: number; maxDurationMs?: number };
 export type RunCaps = R<Caps1 & { maxSpendUsd?: number; maxFailedAttempts?: number }>;

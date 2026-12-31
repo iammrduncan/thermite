@@ -674,6 +674,7 @@ export function evaluateAuditFinding(ctx: BreakerCtx, r0: S.RunState, ev: AdvEv)
   }
   if (S.isTerminalRun(run)) return { run };
   if (!tid || !f || (f.kind !== "defect" && f.kind !== "gaming")) return { run };
+  if (f.kind === "defect" && f.severity === "low") return { run };
   const a = ctx.state.attempts[tid];
   if (!a || a.runId !== run.runId || S.isTerminalAttemptStatus(a.status)) return { run };
   // Strict 3-state separation (GOAL-12 / REQ-092): audit_hold fires ONLY on promotion-eligible verdicts.

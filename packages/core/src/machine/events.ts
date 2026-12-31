@@ -24,6 +24,7 @@ export const DOMAIN_EVENT_TYPES = [
   "lane.goal_assigned",
   "lane.wip_updated",
   "lane.wip_shelved",
+  "lane.reset",
   "machine.enrolled",
   "machine.heartbeat",
   "machine.wall_checked",
@@ -321,6 +322,18 @@ export type DomainEvent =
         shelved: T.LaneShelvedWip;
         clearActiveGoal?: boolean;
         clearActiveIdea?: boolean;
+      }
+    >
+  | REv<
+      "lane.reset",
+      {
+        laneId: string;
+        mode: T.LaneResetMode;
+        sessionGen: number;
+        shelved?: T.LaneShelvedWip;
+        clearActiveIdea?: boolean;
+        reason?: string;
+        actor?: ActorRef;
       }
     >
   | MEv<

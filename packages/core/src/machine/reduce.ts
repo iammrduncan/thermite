@@ -1016,6 +1016,7 @@ const WORKER_ACTIVITY_EVENTS = new Set<PersistedDomainEvent["type"]>([
 
 function isWorkerActivityEvent(e: PersistedDomainEvent): boolean {
   if (WORKER_ACTIVITY_EVENTS.has(e.type)) return true;
+  if (e.type === "lane.reset") return e.mode !== "pause";
   return e.type === "run.status_changed" && e.status === "running";
 }
 
@@ -1208,7 +1209,8 @@ function reducePersisted(
             l.status === "paused" &&
             l.pauseReason === "worker_blocked" &&
             hasOpenWorkerBlockedOnLane(s, e.runId, l.laneId);
-          if (isAuditHeld || isWorkerBlocked) {
+          const isManualPaused = l.status === "paused" && l.pauseReason === "manual";
+          if (isAuditHeld || isWorkerBlocked || isManualPaused) {
             if (l.noProgressStreak || l.wipStreak) {
               lanes = S.put(lanes, l.laneId, {
                 ...l,
@@ -2280,6 +2282,83 @@ function reducePersisted(
         ...(extra.length ? { extra } : {}),
         ...(synNeeds.length ? { syn: synNeeds } : {}),
         ...(synEvents.length ? { synEvents } : {}),
+      });
+    }
+    case "lane.reset": {
+      if (!run || S.isTerminalRun(run) || run.mode === "research") return noop(s);
+      const prevLane = S.ensureLane(run, e.laneId);
+      const nextWorkingPhase: T.LaneWorkingPhase =
+        prevLane.workingPhase === "awaiting_verdict" ? "awaiting_verdict" : "idle";
+      const sanitizedGen = Number.isFinite(e.sessionGen)
+        ? Math.max(0, Math.trunc(e.sessionGen))
+        : 0;
+      const nextSessionGen = Math.max(prevLane.sessionGen ?? 0, sanitizedGen);
+      let nextLane: S.LaneState;
+      switch (e.mode) {
+        case "fresh_session": {
+          const { identicalPreviewErrorHash: _dropIpeh, ...laneRest } = prevLane;
+          nextLane = {
+            ...laneRest,
+            workingPhase: nextWorkingPhase,
+            sessionGen: nextSessionGen,
+            identicalPreviewErrorStreak: 0,
+          };
+          break;
+        }
+        case "discard_wip": {
+          const { activeIdeaId: prevIdeaId, ...laneRest } = stripLaneWipFields(prevLane);
+          const recentShelved = e.shelved
+            ? [...(prevLane.recentShelved ?? []), e.shelved].slice(-MAX_LANE_RECENT_SHELVED)
+            : prevLane.recentShelved;
+          const shelvedCount = e.shelved ? (prevLane.shelvedCount ?? 0) + 1 : prevLane.shelvedCount;
+          nextLane = {
+            ...laneRest,
+            ...(!e.clearActiveIdea && prevIdeaId !== undefined ? { activeIdeaId: prevIdeaId } : {}),
+            workingPhase: nextWorkingPhase,
+            sessionGen: nextSessionGen,
+            noSubmitTurns: 0,
+            identicalPreviewErrorStreak: 0,
+            ...(shelvedCount !== undefined ? { shelvedCount } : {}),
+            ...(recentShelved !== undefined ? { recentShelved } : {}),
+          };
+          break;
+        }
+        case "pause": {
+          if (S.hasOpenBlockingNeedOnLane(s, e.runId, e.laneId) !== null) return noop(s);
+          nextLane = {
+            ...prevLane,
+            status: "paused",
+            pauseReason: "manual",
+            workingPhase: nextWorkingPhase,
+          };
+          break;
+        }
+        case "resume": {
+          if (
+            S.hasOpenBlockingNeedOnLane(s, e.runId, e.laneId) !== null ||
+            prevLane.status !== "paused" ||
+            prevLane.pauseReason !== "manual"
+          ) {
+            return noop(s);
+          }
+          const {
+            pauseReason: _dropPr,
+            identicalPreviewErrorHash: _dropIpeh,
+            ...laneRest
+          } = prevLane;
+          nextLane = {
+            ...laneRest,
+            status: "active",
+            workingPhase: nextWorkingPhase,
+            sessionGen: nextSessionGen,
+            identicalPreviewErrorStreak: 0,
+            noSubmitTurns: 0,
+          };
+          break;
+        }
+      }
+      return fin("lane", {
+        p: { r: { ...run, lanes: S.put(run.lanes, e.laneId, nextLane) } },
       });
     }
     case "machine.enrolled": {

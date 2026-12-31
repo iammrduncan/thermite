@@ -465,6 +465,158 @@ export function isConfiguredWorkerLaneId(run: RunState, laneId: string): boolean
   return true;
 }
 
+/** Resolves concrete configured worker lane IDs (`["lane-1", ..., "lane-N"]`); `[]` for research. */
+export function resolveConfiguredWorkerLaneIds(
+  run: RunState,
+  workerLanesOverride?: number,
+): readonly string[] {
+  if (run.mode === "research") return [];
+  const raw =
+    typeof workerLanesOverride === "number" &&
+    Number.isFinite(workerLanesOverride) &&
+    workerLanesOverride >= 1
+      ? workerLanesOverride
+      : run.config.parallelism?.workerLanes;
+  const explicit =
+    typeof raw === "number" && Number.isFinite(raw) && raw >= 1 ? Math.trunc(raw) : undefined;
+  const lanePools = (run.config.resources?.pools ?? []).filter(
+    (p) => typeof p.role === "object" && p.role !== null && typeof p.role.laneId === "string",
+  );
+  const allocs = getMachineAllocations(run.config.resources);
+  const count = Math.min(
+    64,
+    Math.max(1, explicit ?? (lanePools.length > 0 ? lanePools.length : Math.max(allocs.length, 1))),
+  );
+  return Array.from({ length: count }, (_, idx) => `lane-${idx + 1}`);
+}
+
+export type OpenBlockingLaneNeed = R<{ needId: string; kind: T.NeedKind }>;
+const LANE_BLOCKING_KINDS = new Set<T.NeedKind>([
+  "audit_hold",
+  "audit_timeout",
+  "worker_blocked",
+  "build_loop",
+  "goal_stalled",
+]);
+
+/** Returns an open non-advisory blocking Need holding `(runId, laneId)` (or run-scoped `infra_paused`). */
+export function hasOpenBlockingNeedOnLane(
+  state: ControlState,
+  runId: string,
+  laneId: string,
+): OpenBlockingLaneNeed | null {
+  let fallback: OpenBlockingLaneNeed | null = null;
+  for (const n of Object.values(state.needs)) {
+    if (n.runId !== runId || n.status !== "open" || n.advisory === true) continue;
+    if (n.kind === "infra_paused") {
+      if ((n.scope.laneId === undefined || n.scope.laneId === laneId) && !fallback)
+        fallback = { needId: n.needId, kind: n.kind };
+      continue;
+    }
+    if (!LANE_BLOCKING_KINDS.has(n.kind)) continue;
+    const lid =
+      n.scope.laneId ??
+      n.blocker?.laneId ??
+      (n.scope.attemptId ? state.attempts[n.scope.attemptId]?.laneId : undefined);
+    if (lid !== laneId) continue;
+    if (n.kind === "audit_hold" || n.kind === "audit_timeout")
+      return { needId: n.needId, kind: n.kind };
+    if (!fallback) fallback = { needId: n.needId, kind: n.kind };
+  }
+  return fallback;
+}
+
+const isOpenAuditNeed = (n: NeedState | undefined, runId: string): boolean =>
+  n !== undefined &&
+  n.runId === runId &&
+  n.status === "open" &&
+  (n.kind === "audit_hold" || n.kind === "audit_timeout");
+
+/** True when a Goal run has a current-epoch passing attempt in `status === "held"` with open audit hold. */
+export function hasHeldPassingGoalAttempt(state: ControlState, run: RunState): boolean {
+  if (run.mode !== "goal") return false;
+  const curEpoch = run.judgeEpoch ?? 1;
+  for (const a of Object.values(state.attempts)) {
+    if (a.runId !== run.runId || a.status !== "held" || a.verdict?.outcome !== "pass") continue;
+    const attemptEpoch = a.verdicts[a.verdicts.length - 1]?.judgeEpoch ?? a.judgeEpoch ?? 1;
+    if (attemptEpoch !== curEpoch) continue;
+    if (
+      (a.pendingNeedId && isOpenAuditNeed(state.needs[a.pendingNeedId], run.runId)) ||
+      Object.values(state.needs).some(
+        (n) => isOpenAuditNeed(n, run.runId) && n.scope.attemptId === a.attemptId,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export type AllLanesPausedSummary = R<{
+  allPaused: boolean;
+  label?: string;
+  parkedOnAuditHold?: boolean;
+}>;
+const BREAKER_PAUSE_REASONS = new Set([
+  "build_loop",
+  "worker_blocked",
+  "goal_stalled",
+  "infra_crash_loop",
+]);
+
+/** Summarizes whether a running code run has zero active worker lanes (all paused or parked on audit hold). */
+export function summarizeAllLanesPaused(
+  state: ControlState,
+  run: RunState,
+  workerLanesOverride?: number,
+): AllLanesPausedSummary {
+  if (run.status !== "running" || run.mode === "research") return { allPaused: false };
+  if (run.mode === "goal" && hasHeldPassingGoalAttempt(state, run)) {
+    return { allPaused: true, label: "all lanes paused (audit review)", parkedOnAuditHold: true };
+  }
+  const laneIds = resolveConfiguredWorkerLaneIds(run, workerLanesOverride);
+  if (laneIds.length === 0) return { allPaused: false };
+  const pausedLanes: LaneState[] = [];
+  for (const lid of laneIds) {
+    const lane = run.lanes[lid];
+    if (lane?.status !== "paused") return { allPaused: false };
+    pausedLanes.push(lane);
+  }
+  if (pausedLanes.every((l) => l.pauseReason === "audit_hold" || l.pauseReason === "audit_timeout"))
+    return { allPaused: true, label: "all lanes paused (audit review)", parkedOnAuditHold: true };
+  if (pausedLanes.every((l) => l.pauseReason === "manual"))
+    return { allPaused: true, label: "all lanes paused (manual)" };
+  if (
+    pausedLanes.every(
+      (l) => l.pauseReason !== undefined && BREAKER_PAUSE_REASONS.has(l.pauseReason),
+    )
+  ) {
+    return { allPaused: true, label: "all lanes paused (breaker)" };
+  }
+  return { allPaused: true, label: "all lanes paused" };
+}
+
+/** Formats a 1-2 line Git champion delivery note for code-mode Workers/Advisors (`""` for research). */
+export function formatGitDeliveryNote(run: RunState): string {
+  if (run.mode === "research") return "";
+  const policy = run.config.gitPolicy;
+  const action = policy?.onChampion ?? "none";
+  const branch = policy?.branch?.trim();
+  const base = policy?.base?.trim();
+  const gitMode = run.gitMode;
+  if (action === "none" || gitMode === "internal_mirror" || gitMode === "internal_managed") {
+    const detail =
+      action === "none"
+        ? `onChampion=none${gitMode ? ` (gitMode=${gitMode})` : ""}; Control`
+        : `Control (gitMode=${gitMode})`;
+    return `Git champion delivery: ${detail} stores promoted champions in its bare mirror without remote pushes. Do not run git push/PR commands or open worker_blocked Needs over missing remote push/PR tools.`;
+  }
+  const branchPart = branch ? ` on branch "${branch}"` : "";
+  const basePart = action === "pr" && base ? ` (base "${base}")` : "";
+  const modePart = gitMode ? ` [${gitMode}]` : "";
+  return `Git champion delivery: Control (git-sync) automatically handles post-promotion "${action}" delivery${branchPart}${basePart}${modePart}. Do not attempt git push/PR commands in worker sandboxes or open worker_blocked Needs over missing push/PR tools or credentials.`;
+}
+
 /**
  * Returns `true` iff at least one configured worker lane (or research hypothesis) can still run.
  * Used to prevent periodic Teacher triggers from firing endlessly when every configured worker

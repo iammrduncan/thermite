@@ -163,8 +163,8 @@ test("static Sans-I/O purity: zero I/O imports, clocks, randomness, classes, or 
   }
 });
 
-test("all 56 DomainEvents and all 7 Effects: persisted vs ephemeral separation and live privacy guard", () => {
-  assert.equal(DOMAIN_EVENT_TYPES.length, 56);
+test("all 57 DomainEvents and all 7 Effects: persisted vs ephemeral separation and live privacy guard", () => {
+  assert.equal(DOMAIN_EVENT_TYPES.length, 57);
   assert.deepEqual(EPHEMERAL_EVENT_TYPES, ["machine.heartbeat", "clock.tick"]);
   assert.equal(EFFECT_KINDS.length, 7);
 
@@ -812,6 +812,18 @@ test("all 56 DomainEvents and all 7 Effects: persisted vs ephemeral separation a
       },
     },
     2008.8,
+  );
+  applyOne(
+    {
+      type: "lane.reset",
+      runId: "r-priv",
+      laneId: "lane-1",
+      mode: "fresh_session",
+      sessionGen: 2,
+      reason: "reset in test",
+      actor: OWNER,
+    },
+    2009,
   );
   applyOne(
     {

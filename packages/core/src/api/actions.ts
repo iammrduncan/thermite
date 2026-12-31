@@ -1887,6 +1887,9 @@ const Run = o({
   judgeEpoch: pInt.describe("Current judge comparability epoch number."),
   judgeContractDigest: opt.describe("SHA-256 digest of the active judge contract."),
   progressSummary: s.max(160).optional().describe("Short human-readable progress summary."),
+  allLanesPaused: ob.describe(
+    "True when a running code run has zero active worker lanes (all paused or parked on audit review).",
+  ),
   hasRepository: ob.describe("True when the run is backed by a Git repository."),
   goalSummary: GoalSummarySchema.optional().describe("Goal-mode pass/fail progress counts."),
   startup: RunStartupStateSchema.optional().describe("Current run startup stage and timestamps."),
@@ -1971,6 +1974,10 @@ export const NeedBlockerDetailSchema = o({
 const RunLane = o({
   laneId: s,
   status: s,
+  pauseReason: opt.describe(
+    "Why the lane is paused (manual, audit_hold, audit_timeout, worker_blocked, build_loop, goal_stalled, or infra_crash_loop).",
+  ),
+  sessionGen: uInt.describe("Monotonic worker harness session generation counter."),
   activeJobId: opt,
   workingPhase: LaneWorkingPhaseSchema.optional(),
   activeGoalId: opt,
@@ -4570,6 +4577,43 @@ const dmO = o({
   runId: s.describe("Run identifier."),
   directives: arr(RunDirective).describe("Active steering directives remaining on the run."),
 });
+export const LaneResetModeSchema = e(["fresh_session", "discard_wip", "pause", "resume"]);
+const LaneStatusOutSchema = e(["active", "paused"]);
+const rrlI = o({
+  runId: id.describe("Target Goal or Hill-Climb run ID."),
+  laneId: id.describe('Worker lane ID ("lane-1") or "all".'),
+  mode: LaneResetModeSchema.optional().describe("Reset mode (default: fresh_session)."),
+  note: s.trim().min(1).max(2_000).optional().describe("1-turn note for next session (no pause)."),
+  reason: s.trim().max(500).optional().describe("Operator reason for audit trail."),
+  idempotencyKey: s.trim().min(1).max(128).optional().describe("Idempotency key for safe retries."),
+}).superRefine((v, ctx) => {
+  if (v.mode === "pause" && v.note !== undefined) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["note"],
+      message: 'Cannot provide "note" when mode is "pause".',
+    });
+  }
+});
+const rrlLaneO = o({
+  laneId: s.describe("Target worker lane ID."),
+  status: LaneStatusOutSchema.describe("Lane status after reset (active or paused)."),
+  pauseReason: s.nullable().optional().describe("Active pause reason if paused, or null."),
+  previousSessionGen: nnInt.describe("Worker session generation prior to reset."),
+  sessionGen: nnInt.describe("Worker session generation after reset."),
+  abortedInFlightTurn: b.describe("True when an in-flight worker turn was aborted."),
+  discardedWip: b.describe("True when WIP edits were shelved and cleared."),
+  queuedNote: b.describe("True when a steering note was queued for the next turn."),
+  skippedReason: s
+    .nullable()
+    .optional()
+    .describe("Skip reason when targeting all lanes (for example need_paused)."),
+});
+const rrlO = o({
+  runId: s.describe("Target run identifier."),
+  mode: LaneResetModeSchema.describe("Applied lane reset mode."),
+  lanes: arr(rrlLaneO).describe("Per-lane reset outcomes."),
+});
 const rttI = o({
   runId: id.describe("Running campaign run ID to trigger a Teacher round on."),
   topic: s
@@ -5180,6 +5224,13 @@ export const CORE_ACTIONS = [
     rttI,
     rttO,
     "Queues an immediate out-of-band Teacher review round on an active run, optionally focused on a specific topic or laneId.",
+  ),
+  idem(
+    "runs.reset_lane",
+    "POST /runs/:runId/lanes/:laneId/reset|runs:write|Reset, discard WIP, pause, or resume a worker lane.",
+    rrlI,
+    rrlO,
+    "Rotates sessionGen (preserving or shelving WIP) or pauses/resumes a Goal or Hill-Climb lane (or all). Never bypasses open Needs or interrupts Judge jobs.",
   ),
   ro(
     "ideas.list",

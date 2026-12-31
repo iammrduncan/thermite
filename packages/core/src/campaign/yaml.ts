@@ -1199,6 +1199,27 @@ export type CampaignGoal = z.output<typeof GoalS>;
 export type CampaignManifest = z.output<typeof CampaignManifestSchema>;
 
 /**
+ * Pure Sans-I/O check for whether a campaign manifest configures any hidden evaluation surface
+ * across all 5 hidden sources: `judge.hidden.repo`, `judge.hidden.mounts`, `judge.hidden.dynamic`,
+ * `goals[].hidden`, and `cases.*.hidden`.
+ */
+export function hasCampaignHiddenEvaluation(
+  manifest: CampaignManifest | undefined | null,
+): boolean {
+  if (!manifest) return false;
+  const hidden = manifest.judge?.hidden as
+    | { repo?: unknown; mounts?: readonly unknown[]; dynamic?: unknown }
+    | undefined;
+  return Boolean(
+    hidden?.repo ||
+      (hidden?.mounts && hidden.mounts.length > 0) ||
+      hidden?.dynamic ||
+      (manifest.goals ?? []).some((g) => g.hidden === true) ||
+      Object.values(manifest.cases ?? {}).some((c) => c.hidden === true),
+  );
+}
+
+/**
  * Pure Sans-I/O Goal dependency DAG validator (REQ-113):
  * rejects self-dependencies, unknown goal IDs, public goals depending on `hidden: true` goals,
  * and cycles (reporting the exact cycle path via 3-color DFS).
