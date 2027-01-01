@@ -227,7 +227,7 @@ Supported only in code execution modes (`hill_climb` and `goal`; rejected in `re
 | `lane_submit_policy` | enum | `"await_verdict"` or `"async_continue"`. |
 | `allow_shared_judge_timing` | `boolean` | Opt in to shared-GPU timing during Hill-Climb judging (Tier 3 contract field). |
 | `submission_gate` | enum | `"verified_preview"` or `"explicit_only"`. |
-| `worker_max_regression_pct` | `number` | `0..1`. Max allowed preview regression before submission. |
+| `worker_max_regression_pct` | `number` | `0..1`. Max allowed preview regression before submission (default `0.05` on comparable exclusive pools; bypassed on non-comparable asymmetric/shared pools unless set explicitly, and workers can pass `refreshBaseline: true` to `run_experiment`). |
 | `worker_probe` | `boolean` | Enable worker preview probes before Judge submission. |
 
 ### `limits` (all optional — zero default research caps)

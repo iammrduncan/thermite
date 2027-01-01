@@ -55,7 +55,7 @@ Open **Setup › Appearance** (`#/setup/appearance`) — or select **Manage them
 
 Surface styles are orthogonal to color themes: every bundled CSS theme harmonizes across `Cozy`, `Glass`, and `Crisp`.
 
-## Apply a CSS-only theme pack
+## Apply a theme pack
 
 Thermite ships **Thermite (Default)** (warm flame accents paired with Blue Flame Thermy) plus four optional CSS-only theme packs (disabled by default):
 

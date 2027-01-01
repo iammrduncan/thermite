@@ -180,7 +180,7 @@
       "slug": "manage-plugins-and-themes",
       "aliases": ["plugins-guide", "pkg-design-system"],
       "title": "Manage Plugins, Surface Styles, Themes, and Avatars",
-      "description": "Install and toggle plugins, switch Magnesium surface styles (Cozy, Glass, Crisp), apply CSS-only theme packs, and customize Thermy's avatar.",
+      "description": "Install and toggle plugins, switch Magnesium surface styles (Cozy, Glass, Crisp), apply bundled CSS-only theme packs or optional canvas/GPU themes, and customize Thermy's avatar.",
       "section": "How-to",
       "repoPath": "docs/how-to/manage-plugins-and-themes.md",
       "format": "markdown",
@@ -203,7 +203,7 @@
     {
       "slug": "author-a-plugin",
       "title": "Author a Thermite Plugin",
-      "description": "Build and test an open-source Control, runner, campaign, or CSS-only theme plugin using plugin.json, PluginApi, PluginSql, explicit auth policies, and UI slots.",
+      "description": "Build and test an open-source Control, runner, campaign, or theme plugin using plugin.json, PluginApi, PluginSql, explicit auth policies, cleanup hooks, and UI slots.",
       "section": "How-to",
       "repoPath": "docs/how-to/author-a-plugin.md",
       "format": "markdown",

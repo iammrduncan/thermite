@@ -48,7 +48,7 @@ thermite kb grant-create --grantee-collection <campaignCollectionId> \
 thermite kb search --query "cache blocking" --json
 ```
 
-Control mediates the agent-facing `kb_search`, `kb_read`, and `kb_write` tools in-process with server-bound `collectionId`, `runId`, and `slot`. The `combiner` role receives zero KB briefing and zero KB tools; `auditor`, `reviewer`, `advisor`, and `judge` roles remain read-only without `kb_write` and never see worker self-justification notes (`worker:*` slots). In `research` mode, Research Reviewer also receives Control-verified citations and read-only `list_sources` / `read_source` access to archived primary sources.
+Control mediates the agent-facing `kb_search`, `kb_read`, and `kb_write` tools in-process with server-bound `collectionId`, `runId`, and `slot`. Long `briefing_item_ids` entries (sliced at 8,000 characters on `runs.start` / `runs.update_campaign`, or 1,500 characters in role briefings) and long inline `briefing_text` snapshots append an explicit `[TRUNCATED ...]` footer, return non-fatal `warnings`, and direct workers to paginate the remainder with `kb_read({ itemId, offset, maxChars })`. The `combiner` role receives zero KB briefing and zero KB tools; `auditor`, `reviewer`, `advisor`, and `judge` roles remain read-only without `kb_write` and never see worker self-justification notes (`worker:*` slots). In `research` mode, Research Reviewer also receives Control-verified citations and read-only `list_sources` / `read_source` access to archived primary sources.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/knowledge-search-dark.webp" />

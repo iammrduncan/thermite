@@ -55,9 +55,9 @@ Task-focused guides for running campaigns, working with Thermy, and operating yo
 - [Use Knowledge Base and web research](how-to/use-knowledge-and-web-research.md) — manage campaign collections, briefings, cross-collection grants, PDF literature reviews with local-only privacy, and the bundled `web` plugin.
 - [Explore logs and dashboards](how-to/explore-logs-and-dashboards.md) — filter unified logs and LLM requests in Explorer, save views, export JSONL/CSV, and drill down from Core Dashboards.
 - [Run Notebooks](how-to/run-notebooks.md) — launch isolated Jupyter kernels on enrolled GPU or Apple Silicon runners and connect from VS Code.
-- [Manage plugins and themes](how-to/manage-plugins-and-themes.md) — install and toggle plugins, pick Magnesium surface styles (`Cozy`, `Glass`, `Crisp`), apply CSS-only theme packs, and customize Thermy's avatar.
+- [Manage plugins and themes](how-to/manage-plugins-and-themes.md) — install and toggle plugins, pick Magnesium surface styles (`Cozy`, `Glass`, `Crisp`), apply bundled CSS-only theme packs or optional canvas/GPU themes, and customize Thermy's avatar.
 - [Use cloud and hardware plugins](how-to/use-cloud-and-hardware-plugins.md) — operate `compute-ssh`, `compute-runpod`, `device-rocm`, `device-vulkan`, `machinelearning-models`, `skills-mcp`, `p2p-webrtc`, `net-wireguard`, and `knowledge-ingest-pdf`, plus current HPC boundaries.
-- [Author a plugin](how-to/author-a-plugin.md) — build OSS extensions or CSS-only themes against `PluginApi`, `PluginSql`, explicit route auth, and UI slots.
+- [Author a plugin](how-to/author-a-plugin.md) — build OSS extensions or theme plugins against `PluginApi`, `PluginSql`, explicit route auth, browser cleanup hooks, and UI slots.
 
 ### Security and operations
 

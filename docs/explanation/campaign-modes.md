@@ -41,7 +41,7 @@ A naive autonomous loop submits every edit straight to the authoritative Judge. 
 
 Thermite separates **worker exploration** from **authoritative judging**:
 
-1. **Edit & preview (`worker_preview`):** Inside its lane worktree, a worker edits files allowed by `editable_paths` and can run bounded preview builds/checks (`worker_probe`) to verify the code compiles and does not severely regress (`worker_max_regression_pct`).
+1. **Edit & preview (`worker_preview`):** Inside its lane worktree, a worker edits files allowed by `editable_paths` and can run bounded preview builds/checks (`worker_probe`) to verify the code compiles and does not severely regress (`worker_max_regression_pct`). When the worker pool is asymmetric or non-exclusive relative to the Judge pool (for example, shared E-cores vs. an exclusive P-core Judge), Control records a `baselineCaveat` and skips default `WORKER_REGRESSION` soft-blocking unless `worker_max_regression_pct` is set explicitly, so valid guard-passing changes still reach the paired Judge cleanly (workers can also pass `refreshBaseline: true` to `run_experiment`).
 2. **Submission gate:** Under `submission_gate: "verified_preview"` (vs. `"explicit_only"`), workers verify changes locally before handing a clean candidate commit to Control. Preview failures do not consume Judge epochs or pollute formal verdicts; if a lane hits repeated identical preview errors or turns without submitting, Control triggers non-blocking Teacher rescue (`lane_stagnation`) instead of halting the campaign.
 3. **Authoritative Judge:** Once submitted, Control preserves the commit, snapshots the immutable Judge contract outside the worker's worktree, dispatches clean-room evaluation jobs to the runner pool, and records the score of record.
 
