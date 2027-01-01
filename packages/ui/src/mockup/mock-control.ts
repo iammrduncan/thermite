@@ -4,6 +4,7 @@ import {
   type CoreActionName,
   MAX_CAMPAIGN_DRAFT_YAML_BYTES,
   MAX_CAMPAIGN_DRAFTS_PER_PRINCIPAL,
+  normalizeInboxItemRef,
   type OutputOf,
   type RegistrySource,
   type SystemPluginUpdateEntry,
@@ -1985,6 +1986,57 @@ function handleCoreAction(
       };
     }
 
+    case "runs.reset_lane": {
+      const runId = str(input.runId);
+      const run = state.runs[runId];
+      if (!run) {
+        return {
+          status: 404,
+          body: { error: { code: "NOT_FOUND", message: `Run "${runId}" not found.` } },
+        };
+      }
+      const mode = (str(input.mode, "fresh_session") || "fresh_session") as
+        | "fresh_session"
+        | "discard_wip"
+        | "pause"
+        | "resume";
+      const runLanes = run.lanes ?? [];
+      const laneId = str(input.laneId, "lane-1");
+      const targetIds =
+        laneId === "all"
+          ? runLanes.length > 0
+            ? runLanes.map((l) => l.laneId)
+            : ["lane-1"]
+          : [laneId];
+      const lanes = targetIds.map((lid) => {
+        const existing = runLanes.find((l) => l.laneId === lid);
+        const prevGen = existing?.sessionGen ?? 0;
+        const nextGen = mode === "pause" ? prevGen : prevGen + 1;
+        const nextStatus: "active" | "paused" =
+          mode === "pause"
+            ? "paused"
+            : mode === "resume"
+              ? "active"
+              : existing?.status === "paused"
+                ? "paused"
+                : "active";
+        const nextPauseReason =
+          mode === "pause" ? "manual" : mode === "resume" ? null : (existing?.pauseReason ?? null);
+        return {
+          laneId: lid,
+          status: nextStatus,
+          pauseReason: nextPauseReason,
+          previousSessionGen: prevGen,
+          sessionGen: nextGen,
+          abortedInFlightTurn: false,
+          discardedWip: mode === "discard_wip",
+          queuedNote: Boolean(str(input.note)),
+          skippedReason: null,
+        };
+      });
+      return { body: { runId, mode, lanes } };
+    }
+
     case "ideas.list": {
       const runId = str(input.runId);
       const ideas = state.ideasByRun[runId] ?? [];
@@ -2147,7 +2199,12 @@ function handleCoreAction(
     case "needs.list": {
       const status = str(input.status);
       const runId = str(input.runId);
+      const rawNeedId = typeof input.needId === "string" ? input.needId : "";
       let needs = state.needs;
+      if (rawNeedId) {
+        const normalized = normalizeInboxItemRef(rawNeedId);
+        needs = normalized ? needs.filter((n) => n.needId === normalized) : [];
+      }
       if (status) needs = needs.filter((n) => n.status === status);
       if (runId) needs = needs.filter((n) => n.runId === runId);
       const offset =
@@ -3809,10 +3866,7 @@ function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRout
       const rest = sub.slice("inbox/".length);
       if (rest && !rest.includes("/")) {
         const rawRef = decodeURIComponent(rest);
-        const match = /(?:^|[#/])plugins\/inbox\?([^#]*)/i.exec(rawRef);
-        const itemId = match
-          ? (new URLSearchParams(match[1] ?? "").get("item") ?? "").trim()
-          : rawRef;
+        const itemId = normalizeInboxItemRef(rawRef);
         const found = inboxItems.find((it) => it.id === itemId || it.needId === itemId);
         if (!found) {
           return {

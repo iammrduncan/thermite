@@ -9605,7 +9605,12 @@ export async function bootControlRuntime(
                     });
               const onDone = (r: Awaited<typeof trialP>) => {
                 const ar0 = r.abortedBySwitch && "turnAbortReason" in r ? r.turnAbortReason : "";
-                if (ar0 === "lane_reset_discard" && "shelvedWip" in r && r.shelvedWip)
+                if (
+                  ar0 === "lane_reset_discard" &&
+                  laneResetBarrier.has(laneKey) &&
+                  "shelvedWip" in r &&
+                  r.shelvedWip
+                )
                   resetShelvedWip.set(laneKey, r.shelvedWip);
               };
               const done = trialP.then(onDone, () => undefined);
@@ -9733,7 +9738,11 @@ export async function bootControlRuntime(
                 continue;
               }
               zeroActionStreak = 0;
-              if ("sessionRotateNeeded" in res && res.sessionRotateNeeded === true)
+              if (
+                "sessionRotateNeeded" in res &&
+                res.sessionRotateNeeded === true &&
+                getLaneSessionGen(runId, laneId) === curSessionGen
+              )
                 rotateOnce("after submit", "context_saturated");
               if ("commitRef" in res && typeof res.commitRef === "string" && res.commitRef) {
                 lastAttemptCommitRef = res.commitRef;
@@ -10193,6 +10202,7 @@ export async function bootControlRuntime(
                 aborted.set(lid, false);
                 return [];
               }
+              resetShelvedWip.delete(`${runId}:${lid}`);
               laneResetAbort.set(`${runId}:${lid}`, abortRsn);
               abortLanes.push(lid);
               aborted.set(lid, Boolean(td || (at && !at.signal.aborted)));
@@ -10211,7 +10221,8 @@ export async function bootControlRuntime(
             liveLane?: RunState["lanes"][string],
           ) => {
             const key = `${runId}:${lid}`;
-            let shelved = resetShelvedWip.get(key);
+            const rawShelved = resetShelvedWip.get(key);
+            let shelved = rawShelved && reason ? { ...rawShelved, reason } : rawShelved;
             resetShelvedWip.delete(key);
             const repoId = resolveEffectiveRepoIdForRun(liveRun);
             if (!shelved && repoId) {

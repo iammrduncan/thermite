@@ -896,7 +896,7 @@ test("device-cuda selfTest flags Podman < 5.0 vs CDI >= 0.7.0 or additionalGids 
   const gpuCsv = "0, NVIDIA RTX 4090, 24564, 512, 2, 36, 580.178\n";
 
   const makeCuda = (opts: {
-    cdiText: string | null | (() => string | null);
+    cdiText: string | null | ((path: string) => string | null);
     podmanStdout?: string;
     podmanOk?: boolean;
     onPodmanCall?: () => void;
@@ -1011,6 +1011,28 @@ test("device-cuda selfTest flags Podman < 5.0 vs CDI >= 0.7.0 or additionalGids 
   assert.equal(rep05Gids.ok, false);
   assert.equal(rep05Gids.probes.cdi_version, "incompatible (0.5.0 with podman 4.9.3)");
   assert.match(rep05Gids.detail ?? "", /additionalGids/);
+
+  // 4b. Multi-path CDI: /etc/cdi/nvidia.yaml is 0.5.0 clean, but /var/run/cdi/nvidia.yaml is 0.8.0 -> fails naming second file
+  const cudaMultiPath = makeCuda({
+    exists: (p) => p === "/etc/cdi/nvidia.yaml" || p === "/var/run/cdi/nvidia.yaml",
+    cdiText: (p) =>
+      p === "/etc/cdi/nvidia.yaml"
+        ? "cdiVersion: 0.5.0\nkind: nvidia.com/gpu\n"
+        : p === "/var/run/cdi/nvidia.yaml"
+          ? "cdiVersion: 0.8.0\nkind: nvidia.com/gpu\n"
+          : null,
+    podmanStdout: "podman version 4.9.3\n",
+  });
+  const repMultiPath = await cudaMultiPath.selfTest?.({
+    wallId: "wall-container",
+    wallBoundary: "container",
+    containerEngine: "podman",
+  });
+  assert.ok(repMultiPath);
+  assert.equal(repMultiPath.ok, false);
+  assert.equal(repMultiPath.probes.cdi_spec, "/var/run/cdi/nvidia.yaml");
+  assert.equal(repMultiPath.probes.cdi_version, "incompatible (0.8.0 with podman 4.9.3)");
+  assert.match(repMultiPath.detail ?? "", /\/var\/run\/cdi\/nvidia\.yaml/);
 
   // 5. Podman 5.2.0 + cdiVersion 0.8.0 (with additionalGids) -> passes with cdi_version probe recorded
   const cudaPodman5 = makeCuda({

@@ -421,6 +421,78 @@ describe("Wave 0: evaluateAuditFinding severity matrix & CORE_ACTIONS runs.reset
       low.state,
     );
 
+    // Historical v1.0.0-alpha.5 Goal logs persisted advisor.completed(defect, low) followed by
+    // need.opened(audit_hold); replay() must not prematurely advance Goal frontier or supersede
+    // queued Goal ideas before applying the trailing audit_hold need.
+    const baseWithGoalIdea = apply(
+      mkRun("r-legacy-low", "goal", { parallelism: { workerLanes: 1 } }),
+      sub("r-legacy-low", "a0", "lane-1"),
+      {
+        type: "attempt.judged",
+        runId: "r-legacy-low",
+        attemptId: "a0",
+        verdict: {
+          outcome: "fail",
+          details: { goalChecks: [{ goalId: "g1", passed: false }], stage: "partial" },
+        },
+        judgePlugin: "goal",
+        judgeVersion: "1",
+        judgeEpoch: 1,
+      },
+      {
+        type: "run.frontier_updated",
+        runId: "r-legacy-low",
+        attemptId: "a0",
+        reason: "owner pin",
+        actor: OWNER,
+      },
+      sub("r-legacy-low", "a1", "lane-1"),
+      passJudge("r-legacy-low", "a1"),
+      {
+        type: "idea.enqueued",
+        runId: "r-legacy-low",
+        ideaId: "idea-g1",
+        title: "Refine goal g1",
+        priority: "normal",
+        dedupeKey: "k-g1",
+        provenance: { producerKind: "owner", producerId: "o" },
+        payload: { mode: "goal", targetGoalIds: ["g1"] },
+      },
+    );
+    const prevRun = runOf(baseWithGoalIdea, "r-legacy-low");
+    eq(prevRun.pinnedBaseAttemptId, "a0");
+    const legacySeq = baseWithGoalIdea.seq;
+    const legacyReplayed = replay(baseWithGoalIdea, [
+      {
+        seq: legacySeq + 1,
+        now: NOW + 10,
+        event: adv("r-legacy-low", "a1", {
+          kind: "defect",
+          severity: "low",
+          summary: "legacy nit",
+        }),
+      },
+      {
+        seq: legacySeq + 2,
+        now: NOW + 10,
+        event: {
+          type: "need.opened",
+          needId: "need-legacy-hold",
+          runId: "r-legacy-low",
+          kind: "audit_hold",
+          summary: "legacy low defect hold",
+          scope: { laneId: "lane-1", attemptId: "a1" },
+        },
+      },
+    ]);
+    const legacyRun = runOf(legacyReplayed, "r-legacy-low");
+    eq(legacyReplayed.ideas["idea-g1"]?.status, "queued");
+    eq(legacyRun.frontierAttemptId, prevRun.frontierAttemptId);
+    eq(legacyRun.pinnedBaseAttemptId, "a0");
+    eq(legacyRun.frontierGeneration, prevRun.frontierGeneration);
+    eq(legacyReplayed.attempts.a1?.status, "held");
+    eq(legacyReplayed.needs["need-legacy-hold"]?.status, "open");
+
     const holds: readonly [kind: "defect" | "gaming", sev?: AuditFindingSeverity][] = [
       ["defect", "medium"],
       ["defect", "high"],

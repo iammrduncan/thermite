@@ -2620,7 +2620,9 @@ export function createThermyStore(rt) {
   }
 
   async function stopInboxBriefing(itemId) {
-    const item = getState().inbox.find((i) => i.id === itemId);
+    const cur = getState();
+    const item =
+      cur.inbox.find((i) => i.id === itemId) ?? cur.inboxDetailsById?.[itemId]?.item ?? null;
     const sid = item?.sessionId || item?.briefing?.sessionId || "";
     if (sid) {
       await stopTurn(sid);
@@ -4167,32 +4169,50 @@ export function createThermyStore(rt) {
   async function updateInboxItems(ids, patch) {
     const list = Array.from(ids);
     if (list.length === 0) return;
+    const applyItemPatch = (item) => ({
+      ...item,
+      ...(patch.unread !== undefined ? { unread: patch.unread } : {}),
+      ...(patch.starred !== undefined ? { starred: patch.starred } : {}),
+      ...(patch.archived !== undefined
+        ? { archived: patch.archived, unread: patch.archived ? false : item.unread }
+        : {}),
+    });
     // Optimistic update
     const idSet = new Set(list);
     update((prev) => {
       const nextInbox = prev.inbox.map((item) =>
-        idSet.has(item.id)
-          ? {
-              ...item,
-              ...(patch.unread !== undefined ? { unread: patch.unread } : {}),
-              ...(patch.starred !== undefined ? { starred: patch.starred } : {}),
-              ...(patch.archived !== undefined
-                ? { archived: patch.archived, unread: patch.archived ? false : item.unread }
-                : {}),
-            }
-          : item,
+        idSet.has(item.id) ? applyItemPatch(item) : item,
       );
+      let nextDetails = prev.inboxDetailsById;
+      for (const id of list) {
+        const entry = prev.inboxDetailsById?.[id];
+        if (entry?.item) {
+          if (nextDetails === prev.inboxDetailsById) nextDetails = { ...prev.inboxDetailsById };
+          nextDetails[id] = { ...entry, item: applyItemPatch(entry.item) };
+        }
+      }
       return {
         ...prev,
         inbox: nextInbox,
+        inboxDetailsById: nextDetails,
         unreadCount: nextInbox.filter((i) => i.unread && !i.archived && i.status === "open").length,
       };
     });
+    const refreshDetachedDetails = async () => {
+      const cur = getState();
+      const inList = new Set(cur.inbox.map((i) => i.id));
+      const detailIds = list.filter((id) => !inList.has(id) || Boolean(cur.inboxDetailsById?.[id]));
+      if (detailIds.length > 0) {
+        await Promise.all(detailIds.map((id) => loadInboxDetail(id)));
+      }
+    };
     try {
       await api.inboxUpdate({ ids: list, ...patch });
       await refreshInbox();
+      await refreshDetachedDetails();
     } catch {
       await refreshInbox();
+      await refreshDetachedDetails();
     }
   }
 
@@ -4391,6 +4411,13 @@ export function createThermyStore(rt) {
         window.dispatchEvent(new CustomEvent("thermite:runs-changed"));
       }
       await Promise.all([refreshInbox(), refreshBriefing()]);
+      const cur = getState();
+      if (
+        item.id &&
+        (cur.inboxDetailsById?.[item.id] || !cur.inbox.some((i) => i.id === item.id))
+      ) {
+        await loadInboxDetail(item.id);
+      }
       return true;
     } catch (e) {
       update({ sendingError: errMsg(e) });
@@ -7865,7 +7892,14 @@ function makeInboxScreen(rt, store, ui) {
     };
 
     const closeThread = () => {
+      const closingId = openThreadId || state.selectedInboxId || "";
       setOpenThreadId(null);
+      if (
+        closingId &&
+        (state.selectedInboxId === closingId || Boolean(state.inboxDetailErrorById?.[closingId]))
+      ) {
+        store.update({ selectedInboxId: "" });
+      }
       syncInboxHash("");
     };
 
@@ -7919,9 +7953,16 @@ function makeInboxScreen(rt, store, ui) {
       return true;
     });
 
+    const validSelectedInboxId =
+      state.selectedInboxId &&
+      !state.inboxDetailErrorById?.[state.selectedInboxId] &&
+      (allItems.some((i) => i.id === state.selectedInboxId) ||
+        Boolean(state.inboxDetailsById?.[state.selectedInboxId]?.item))
+        ? state.selectedInboxId
+        : null;
     const activeThreadId =
       effectiveLayout === "split"
-        ? (openThreadId ?? state.selectedInboxId ?? filtered[0]?.id ?? null)
+        ? (openThreadId ?? validSelectedInboxId ?? filtered[0]?.id ?? null)
         : openThreadId;
     const selected = activeThreadId
       ? (allItems.find((i) => i.id === activeThreadId) ??

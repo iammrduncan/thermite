@@ -286,6 +286,36 @@ test("real-app mockup harness supports interactive in-memory mutations, resets, 
   assertMatchesActionOutput("tokens.revoke", rev.body);
 
   // Reset restores clean initial scenario state, and setRouteOverrides swaps overrides live.
+  // runs.reset_lane and needs.list({ needId }) URL normalization match CORE_ACTIONS schemas.
+  const firstRunId = Object.keys(ctrl.getState().runs)[0] ?? "run_matmul_01";
+  const resetLaneRes = await callMock(ctrl, "POST", `/v1/runs/${firstRunId}/lanes/lane-1/reset`, {
+    mode: "fresh_session",
+    note: "Try tiled kernel",
+  });
+  assert.equal(resetLaneRes.status ?? 200, 200);
+  assertMatchesActionOutput("runs.reset_lane", resetLaneRes.body);
+  const firstNeed = ctrl.getState().needs[0];
+  if (firstNeed) {
+    const needByUrl = await callMock(
+      ctrl,
+      "GET",
+      `/v1/needs?needId=${encodeURIComponent(`#/plugins/inbox?item=${firstNeed.needId}`)}`,
+    );
+    assert.equal(needByUrl.status ?? 200, 200);
+    assertMatchesActionOutput("needs.list", needByUrl.body);
+    assert.deepEqual(
+      (needByUrl.body as { needs: Array<{ needId: string }> }).needs.map((n) => n.needId),
+      [firstNeed.needId],
+    );
+    const needEmpty = await callMock(
+      ctrl,
+      "GET",
+      `/v1/needs?needId=${encodeURIComponent("#/plugins/inbox?item=")}`,
+    );
+    assertMatchesActionOutput("needs.list", needEmpty.body);
+    assert.deepEqual((needEmpty.body as { needs: unknown[] }).needs, []);
+  }
+
   // Campaign drafts CRUD + launched draft transition (2A) validate against CORE_ACTIONS Zod schemas.
   const savedDraft = await callMock(ctrl, "POST", "/v1/campaigns/drafts", {
     name: "cpu-bench-draft",

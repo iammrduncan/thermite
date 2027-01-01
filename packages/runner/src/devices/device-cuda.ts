@@ -824,13 +824,14 @@ export function createCudaDevicePlugin(opts?: CudaDeviceOptions): DevicePluginWi
           detail: driver ? `Host CUDA ready · driver ${driver}` : "Host CUDA ready",
         };
       }
-      const foundCdi = cdiPaths.find((p) => {
+      const existingCdiPaths = cdiPaths.filter((p) => {
         try {
           return exists(p);
         } catch {
           return false;
         }
       });
+      const foundCdi = existingCdiPaths[0];
       if (!foundCdi) {
         return {
           ok: false,
@@ -860,31 +861,43 @@ export function createCudaDevicePlugin(opts?: CudaDeviceOptions): DevicePluginWi
             "CUDA CDI spec invalid or incomplete. Run 'sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml' and reverify.",
         };
       }
-      let cdiText: string | null = null;
-      try {
-        cdiText = readFile(foundCdi);
-      } catch {
-        cdiText = null;
+      const readableSpecs: Array<{
+        path: string;
+        text: string;
+        parsed: NonNullable<ReturnType<typeof parseCdiSpecVersion>>;
+      }> = [];
+      for (const specPath of existingCdiPaths) {
+        let txt: string | null = null;
+        try {
+          txt = readFile(specPath);
+        } catch {
+          txt = null;
+        }
+        if (txt === null) continue;
+        const parsed = parseCdiSpecVersion(txt);
+        if (parsed !== null) readableSpecs.push({ path: specPath, text: txt, parsed });
       }
-      const parsedCdi = cdiText !== null ? parseCdiSpecVersion(cdiText) : null;
+      const primaryParsedCdi = readableSpecs[0]?.parsed ?? null;
 
-      if (ctx.containerEngine === "podman" && cdiText !== null && parsedCdi !== null) {
+      if (ctx.containerEngine === "podman" && readableSpecs.length > 0) {
         const podmanRes = await exec(["podman", "--version"]).catch(() => null);
         if (podmanRes?.ok) {
-          const compat = checkPodmanCdiCompatibility(cdiText, podmanRes.stdout, foundCdi);
-          if (!compat.compatible) {
-            return {
-              ok: false,
-              devicePluginId: "device-cuda",
-              probes: {
-                nvidia_smi: smiVal,
-                cdi_spec: foundCdi,
-                cdi_list: "ok",
-                cdi_version: compat.probeValue,
-                fractional_isolation: fractionalProbe,
-              },
-              detail: compat.detail,
-            };
+          for (const spec of readableSpecs) {
+            const compat = checkPodmanCdiCompatibility(spec.text, podmanRes.stdout, spec.path);
+            if (!compat.compatible) {
+              return {
+                ok: false,
+                devicePluginId: "device-cuda",
+                probes: {
+                  nvidia_smi: smiVal,
+                  cdi_spec: spec.path,
+                  cdi_list: "ok",
+                  cdi_version: compat.probeValue,
+                  fractional_isolation: fractionalProbe,
+                },
+                detail: compat.detail,
+              };
+            }
           }
         }
       }
@@ -896,7 +909,7 @@ export function createCudaDevicePlugin(opts?: CudaDeviceOptions): DevicePluginWi
           nvidia_smi: smiVal,
           cdi_spec: foundCdi,
           cdi_list: "ok",
-          ...(parsedCdi ? { cdi_version: parsedCdi.version } : {}),
+          ...(primaryParsedCdi ? { cdi_version: primaryParsedCdi.version } : {}),
           fractional_isolation: fractionalProbe,
         },
         detail: driver ? `CDI ready · driver ${driver}` : "CDI ready",

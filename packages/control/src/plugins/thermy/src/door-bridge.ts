@@ -2759,10 +2759,13 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
         rawLimit !== undefined && Number.isFinite(rawLimit)
           ? Math.max(1, Math.min(50, rawLimit))
           : 25;
+      const scopedGrant = effectiveGrant.scope
+        ? { ...callerGrant, scope: effectiveGrant.scope }
+        : callerGrant;
       try {
         const res = await inboxReader.list(
           { filter, ...(query ? { query } : {}), limit },
-          { grant: callerGrant, principalId },
+          { grant: scopedGrant, principalId },
         );
         const shaped = isPlainObj(res)
           ? { _untrustedDataNotice: THERMY_UNTRUSTED_DATA_NOTICE, ...res }
@@ -2829,8 +2832,11 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
           error: "Provide a non-empty Inbox item / Need ID or #/plugins/inbox?item=... URL.",
         };
       }
+      const scopedGrant = effectiveGrant.scope
+        ? { ...callerGrant, scope: effectiveGrant.scope }
+        : callerGrant;
       try {
-        const res = await inboxReader.get(itemId, { grant: callerGrant, principalId });
+        const res = await inboxReader.get(itemId, { grant: scopedGrant, principalId });
         const shaped = isPlainObj(res)
           ? { found: true, _untrustedDataNotice: THERMY_UNTRUSTED_DATA_NOTICE, ...res }
           : { found: true, _untrustedDataNotice: THERMY_UNTRUSTED_DATA_NOTICE, data: res };

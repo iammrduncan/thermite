@@ -264,7 +264,9 @@ const noop = (state: S.ControlState): ReduceResult => ({ state, effects: [] });
 
 export function replay(initial: S.ControlState, events: readonly ReplayEntry[]): S.ControlState {
   let cur = initial;
-  for (const e of events) {
+  for (let i = 0; i < events.length; i += 1) {
+    const e = events[i];
+    if (!e) continue;
     if (e.seq !== undefined) {
       if (e.seq <= cur.seq) continue;
       if (e.seq > cur.seq + 1) cur = { ...cur, seq: e.seq - 1 };
@@ -273,7 +275,18 @@ export function replay(initial: S.ControlState, events: readonly ReplayEntry[]):
       } else if (e.event.type === "clock.tick") {
         cur = reduceClockTick(cur, e.event).state;
       } else {
-        cur = reducePersisted(cur, e.event, e.now, true).state;
+        const nextEv = events[i + 1]?.event;
+        const suppressLowDefectFrontierAdvance =
+          e.event.type === "advisor.completed" &&
+          e.event.role === "auditor" &&
+          e.event.finding?.kind === "defect" &&
+          e.event.finding?.severity === "low" &&
+          Boolean(e.event.targetId) &&
+          nextEv?.type === "need.opened" &&
+          nextEv.kind === "audit_hold" &&
+          nextEv.runId === e.event.runId &&
+          nextEv.scope.attemptId === e.event.targetId;
+        cur = reducePersisted(cur, e.event, e.now, true, suppressLowDefectFrontierAdvance).state;
       }
       if (cur.seq < e.seq) cur = { ...cur, seq: e.seq };
       continue;
@@ -1025,6 +1038,7 @@ function reducePersisted(
   e: PersistedDomainEvent,
   now: number,
   replayingPersisted = false,
+  suppressLowDefectFrontierAdvance = false,
 ): ReduceResult {
   const pSeq = s.seq + 1;
   let seq = pSeq;
@@ -3540,6 +3554,7 @@ function reducePersisted(
         e.targetId &&
         wasPendingAudit &&
         !aud.syntheticNeed &&
+        !suppressLowDefectFrontierAdvance &&
         nextRun.mode === "goal" &&
         !S.isTerminalRun(nextRun)
       ) {

@@ -158,7 +158,9 @@ test("W1/W2/W4/W5 lane recovery, prompts, skills & live runs.reset_lane E2E", as
     await Promise.all([ex("needs.resolve", { needId: "n1", resolution: "decline" }, own), l2P]);
     const rd = (await rst({ runId, laneId: "lane-2", mode: "discard_wip", reason: "C" })).lanes[0];
     assert.ok(rd?.abortedInFlightTurn && rd?.discardedWip);
-    assert.ok((st().runs[runId]?.lanes["lane-2"]?.shelvedCount ?? 0) >= 1);
+    const lane2AfterDiscard = st().runs[runId]?.lanes["lane-2"];
+    assert.ok((lane2AfterDiscard?.shelvedCount ?? 0) >= 1);
+    assert.equal(lane2AfterDiscard?.recentShelved?.at(-1)?.reason, "C");
     await rst({ runId: "rh", laneId: "lane-1", mode: "pause" });
     const hd = await ex("runs.get", { runId: "rh" }, own);
     const { runs } = await ex("runs.list", {}, own);
