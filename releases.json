@@ -1,12 +1,20 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-31T05:58:38Z",
-  "latest": "1.0.0-alpha.5",
+  "generatedAt": "2027-01-01T00:42:45Z",
+  "latest": "1.0.0-alpha.6",
   "channels": {
     "stable": null,
-    "prerelease": "1.0.0-alpha.5"
+    "prerelease": "1.0.0-alpha.6"
   },
   "releases": [
+    {
+      "version": "1.0.0-alpha.6",
+      "tag": "v1.0.0-alpha.6",
+      "publishedAt": "2027-01-01T00:42:45Z",
+      "image": "ghcr.io/iammrduncan/thermite:v1.0.0-alpha.6",
+      "minRunnerVersion": "1.0.0-alpha.5",
+      "notesUrl": "https://github.com/iammrduncan/thermite/releases/tag/v1.0.0-alpha.6"
+    },
     {
       "version": "1.0.0-alpha.5",
       "tag": "v1.0.0-alpha.5",

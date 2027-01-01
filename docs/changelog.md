@@ -4,7 +4,7 @@ description: Release highlights for Thermite v1 and earlier releases.
 diataxis: reference
 ---
 
-## v1.0.0-alpha.6 · Unreleased
+## v1.0.0-alpha.6 · 1 January 2027
 
 First-class per-lane recovery (`runs.reset_lane`), catalog-independent compaction and read-only tool-loop guards, calibrated Auditor severity and sibling Goal lane parking, shareable Thermy Inbox deep-links and read-only Inbox lookup tools, native OpenCode Go provider support (#102, #158), hill-climb operational fixes (#159, #160), and browser plugin cleanup hooks with stateless `database: false` and `Canvas / GPU effect` themes (#136).
 

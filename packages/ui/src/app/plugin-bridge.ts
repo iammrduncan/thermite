@@ -16,7 +16,7 @@ import type { PluginBrand } from "./plugin-magnesium.ts";
 
 declare const __THERMITE_UI_VERSION__: string | undefined;
 const RUNTIME_VERSION =
-  typeof __THERMITE_UI_VERSION__ === "string" ? __THERMITE_UI_VERSION__ : "1.0.0-alpha.5";
+  typeof __THERMITE_UI_VERSION__ === "string" ? __THERMITE_UI_VERSION__ : "1.0.0-alpha.6";
 
 export type PluginTabLayout = "screen" | "workbench";
 export type PluginTabContext = {

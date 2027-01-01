@@ -265,7 +265,7 @@ export const JOIN_SH_OPTIONS = [
   {
     flag: "`--version <tag>`",
     description:
-      "Release tag to install or upgrade to (default: `THERMITE_VERSION` or `v1.0.0-alpha.5`).",
+      "Release tag to install or upgrade to (default: `THERMITE_VERSION` or `v1.0.0-alpha.6`).",
   },
   {
     flag: "`--refresh-cli`",
@@ -323,7 +323,7 @@ export const SETUP_SH_OPTIONS = [
   },
   {
     flag: "`[version]`",
-    description: "Optional positional release tag to install (default: `v1.0.0-alpha.5`).",
+    description: "Optional positional release tag to install (default: `v1.0.0-alpha.6`).",
   },
 ];
 
