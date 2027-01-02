@@ -15,12 +15,16 @@ import { buildOpenApiSpec } from "../src/door/portal.ts";
 import { migrateControlDb } from "../src/index.ts";
 import {
   buildThermyProviderBaseUrl,
+  clampHomeBriefingMaxOutputTokens,
   cleanHighlightTitle,
   createStubThermyBackend,
   createThermyLlmFetch,
   createThermyPlugin,
   formatThermyTurnNonceMarker,
+  HOME_BRIEFING_MAX_OUTPUT_TOKENS,
+  HOME_BRIEFING_TIMEOUT_MS,
   parseHomeBriefingJson,
+  resolveHomeBriefingMaxOutputTokens,
   sanitizeHomeBriefingProse,
   type ThermyHomeSummaryAskInput,
   type ThermyHomeSummaryAskResult,
@@ -988,6 +992,108 @@ describe("M2 Thermy Morning Desk Home Briefing: quiet lab, debounce, fingerprint
       assert.equal(capRes.status, "fallback");
       assert.equal(capRes.source, "deterministic");
       assert.equal(summaryCalls, 0);
+    } finally {
+      await host.unload("thermy");
+      await baseSql.end();
+    }
+  });
+
+  it("scales Morning Desk maxOutputTokens by autoBriefEffort with reasoning headroom and clamps to model limits", async () => {
+    assert.deepEqual(HOME_BRIEFING_MAX_OUTPUT_TOKENS, {
+      low: 4_096,
+      default: 4_096,
+      medium: 8_192,
+      high: 16_384,
+    });
+    assert.equal(HOME_BRIEFING_TIMEOUT_MS, 60_000);
+    assert.equal(resolveHomeBriefingMaxOutputTokens("low"), 4_096);
+    assert.equal(resolveHomeBriefingMaxOutputTokens("default"), 4_096);
+    assert.equal(resolveHomeBriefingMaxOutputTokens("medium"), 8_192);
+    assert.equal(resolveHomeBriefingMaxOutputTokens("high"), 16_384);
+    assert.equal(resolveHomeBriefingMaxOutputTokens(undefined), 4_096);
+
+    // Clamping preserves reasoning headroom on normal models, respects model maxOutputTokens,
+    // and stays strictly below small contextWindow so libfx never throws RangeError.
+    assert.equal(
+      clampHomeBriefingMaxOutputTokens(8_192, { contextWindow: 128_000, maxOutputTokens: 16_384 }),
+      8_192,
+    );
+    assert.equal(
+      clampHomeBriefingMaxOutputTokens(16_384, { contextWindow: 128_000, maxOutputTokens: 4_096 }),
+      4_096,
+    );
+    assert.equal(clampHomeBriefingMaxOutputTokens(4_096, { contextWindow: 4_096 }), 2_048);
+    assert.equal(clampHomeBriefingMaxOutputTokens(16_384, { contextWindow: 32_768 }), 16_384);
+    assert.equal(clampHomeBriefingMaxOutputTokens(4_096, { contextWindow: 2 }), 1);
+
+    const baseSql = await createTestPgSql();
+    await migrateControlDb(baseSql);
+    const pluginSql = await createPluginSql(baseSql, "thermy");
+    const state = makeActiveLabState();
+    const askInputs: ThermyHomeSummaryAskInput[] = [];
+
+    const door = createDoorExecutor({
+      actions: [],
+      handlers: {},
+      installedPluginPrefixes: ["thermy"],
+    });
+    const host = createPluginHost({
+      thermiteVersion: "1.0.0",
+      callAction: (name, input, grant) =>
+        door.execute(name, input, { principalId: "plugin:thermy", grant, nowMs: Date.now() }),
+      registerPluginActions: (p, defs) => door.registerPluginActions(p, defs),
+      unregisterPluginActions: (p) => door.unregisterPluginActions(p),
+    });
+
+    const backend = createStubThermyBackend({
+      onAutonomousHomeSummary: async (input) => {
+        askInputs.push(input);
+        return {
+          text: JSON.stringify({
+            headline: "Two runs active with clear progress",
+            narrative: "**Kernel Qualification** and **Beta Optimization** are running normally.",
+          }),
+          model: "o4-mini",
+        };
+      },
+    });
+
+    const def = createThermyPlugin({
+      getDoor: () => door,
+      getState: () => state,
+      providerStore: makeProviderStore(() => [
+        makeProviderRecord({
+          id: "prov_openai",
+          kind: "openai",
+          apiShape: "openai_responses",
+          config: { defaultModel: "o4-mini" },
+        }),
+      ]),
+      backend,
+      now: () => 1_700_000_400_000,
+    });
+    await host.load({ manifest: def.manifest, setup: def.setup, sql: pluginSql });
+
+    try {
+      const ownerAuth = {
+        principalId: "owner",
+        grant: makeOwnerGrant(),
+        nowMs: 1_700_000_400_000,
+      };
+      for (const [effort, expectedMax] of [
+        ["low", 4_096],
+        ["default", 4_096],
+        ["medium", 8_192],
+        ["high", 16_384],
+      ] as const) {
+        await door.execute("thermy.config_update", { autoBriefEffort: effort }, ownerAuth);
+        await door.execute("thermy.briefing_refresh", { force: true }, ownerAuth);
+        const last = askInputs.at(-1);
+        assert.ok(last, `expected askAutonomousHomeSummary call for effort=${effort}`);
+        assert.equal(last.effort, effort);
+        assert.equal(last.maxOutputTokens, expectedMax);
+        assert.equal(last.timeoutMs, 60_000);
+      }
     } finally {
       await host.unload("thermy");
       await baseSql.end();

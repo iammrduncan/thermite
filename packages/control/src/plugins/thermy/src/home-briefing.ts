@@ -22,10 +22,65 @@ export const HOME_ROUTINE_MIN_GAP_MS = 300_000;
 export const HOME_STALE_REFRESH_MS = 15 * 60_000;
 export const HOME_SNAPSHOT_MAX_BYTES = 12_288;
 export const HOME_NARRATIVE_MAX_CHARS = 750;
+export const HOME_BRIEFING_MAX_OUTPUT_TOKENS: Readonly<Record<ThermyBriefingEffort, number>> = {
+  low: 4_096,
+  default: 4_096,
+  medium: 8_192,
+  high: 16_384,
+};
+export const HOME_BRIEFING_TIMEOUT_MS = 60_000;
 const DAY_MS = 86_400_000;
 const MAX_HIGHLIGHT_TITLE_CHARS = 90;
 const MAX_HEADLINE_WORDS = 12;
 const MAX_HEADLINE_CHARS = 120;
+
+/**
+ * Resolves output-token headroom for Morning Desk synthesis.
+ * Reasoning models count internal thinking tokens against `max_output_tokens` /
+ * `max_completion_tokens` / `max_tokens`, so a flat 500-token cap exhausts reasoning
+ * before emitting the JSON summary on non-Anthropic reasoning providers.
+ */
+export function resolveHomeBriefingMaxOutputTokens(effort?: ThermyBriefingEffort | string): number {
+  switch (effort) {
+    case "high":
+      return HOME_BRIEFING_MAX_OUTPUT_TOKENS.high;
+    case "medium":
+      return HOME_BRIEFING_MAX_OUTPUT_TOKENS.medium;
+    case "low":
+      return HOME_BRIEFING_MAX_OUTPUT_TOKENS.low;
+    default:
+      return HOME_BRIEFING_MAX_OUTPUT_TOKENS.default;
+  }
+}
+
+/**
+ * Clamps the requested Morning Desk output limit against known model ceilings so
+ * small-context or lower-output-limit models neither return HTTP 400 nor trip libfx's
+ * `maxOutputTokens < contextWindow` guard.
+ */
+export function clampHomeBriefingMaxOutputTokens(
+  requested: number,
+  limits?: Readonly<{ contextWindow?: number | null; maxOutputTokens?: number | null }>,
+): number {
+  let limit = Number.isFinite(requested) && requested >= 1 ? Math.floor(requested) : 4_096;
+  if (
+    typeof limits?.maxOutputTokens === "number" &&
+    Number.isFinite(limits.maxOutputTokens) &&
+    limits.maxOutputTokens >= 1
+  ) {
+    limit = Math.min(limit, Math.floor(limits.maxOutputTokens));
+  }
+  if (
+    typeof limits?.contextWindow === "number" &&
+    Number.isFinite(limits.contextWindow) &&
+    limits.contextWindow >= 2
+  ) {
+    const cw = Math.floor(limits.contextWindow);
+    const safeCap = Math.min(cw - 1, Math.max(1, Math.floor(cw / 2)));
+    limit = Math.min(limit, safeCap);
+  }
+  return Math.max(1, limit);
+}
 
 export type HomeBriefingRow = {
   owner_principal_id: string;
@@ -791,8 +846,8 @@ export function createHomeBriefingController(
         instructions,
         text,
         effort: config.autoBriefEffort,
-        maxOutputTokens: 500,
-        timeoutMs: 30_000,
+        maxOutputTokens: resolveHomeBriefingMaxOutputTokens(config.autoBriefEffort),
+        timeoutMs: HOME_BRIEFING_TIMEOUT_MS,
         ...(params.signal ? { signal: params.signal } : {}),
       });
       if (disposed || params.signal?.aborted) {

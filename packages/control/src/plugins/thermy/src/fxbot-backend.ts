@@ -51,6 +51,11 @@ import {
   validateThermyMcpUrl,
 } from "./door-bridge.ts";
 import {
+  clampHomeBriefingMaxOutputTokens,
+  HOME_BRIEFING_TIMEOUT_MS,
+  resolveHomeBriefingMaxOutputTokens,
+} from "./home-briefing.ts";
+import {
   buildThermyProviderBaseUrl,
   createThermyLlmFetch,
   extractThermyProviderIdFromBaseUrl,
@@ -5102,6 +5107,24 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       if (!bridgeHandle?.models?.ask) {
         throw new ThermiteError("INTERNAL", "Thermy models.ask bridge is unavailable.");
       }
+      const profile = await fx.profiles.get(profileId).catch(() => null);
+      let modelLimits: { contextWindow?: number; maxOutputTokens?: number } | undefined;
+      if (profile?.provider && profile.model) {
+        const modelsList = await fx.providers.models(profile.provider).catch(() => []);
+        const found = modelsList.find((m) => m.id === profile.model);
+        if (found) {
+          modelLimits = {
+            ...(found.contextWindow !== undefined ? { contextWindow: found.contextWindow } : {}),
+            ...(found.maxOutputTokens !== undefined
+              ? { maxOutputTokens: found.maxOutputTokens }
+              : {}),
+          };
+        }
+      }
+      const maxOutputTokens = clampHomeBriefingMaxOutputTokens(
+        input.maxOutputTokens ?? resolveHomeBriefingMaxOutputTokens(input.effort),
+        modelLimits,
+      );
       const nonce = randomUUID();
       turnOverridesByNonce.set(nonce, {
         ...(input.effort ? { effort: input.effort } : {}),
@@ -5114,13 +5137,13 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           instructions: taggedInstructions,
           text: input.text,
           effort: "",
-          maxOutputTokens: input.maxOutputTokens ?? 500,
-          timeoutMs: input.timeoutMs ?? 30_000,
+          maxOutputTokens,
+          timeoutMs: input.timeoutMs ?? HOME_BRIEFING_TIMEOUT_MS,
         });
-        const profile = await fx.profiles.get(profileId).catch(() => null);
+        const latestProfile = profile ?? (await fx.profiles.get(profileId).catch(() => null));
         return {
           text,
-          ...(profile?.model ? { model: profile.model } : {}),
+          ...(latestProfile?.model ? { model: latestProfile.model } : {}),
         };
       } finally {
         turnOverridesByNonce.delete(nonce);
